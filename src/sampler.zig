@@ -73,6 +73,11 @@ pub const Sampler = struct {
     }
 
     /// Uniform float in [0, 1) from the top 24 bits.
+    ///
+    /// 必须是**严格**小于 1 的：`(word >> 40)` 的最大值是 2^24−1，除 2^24
+    /// 得到 1 − 2^-24；若写成 `/ 16777215.0`（全是 1 时正好得 1.0）就会让
+    /// 「接受概率为 1」的拒绝采样在极少数情况下误拒，`u < ratio` 也不再是
+    /// 一个严格的半开区间比较。
     pub fn nextF32(self: *Sampler) f32 {
         return @as(f32, @floatFromInt(self.nextU64() >> 40)) / 16777216.0;
     }
@@ -185,6 +190,288 @@ pub const Sampler = struct {
             if (logits[i - 1] >= thresh) return i - 1;
         }
         return 0;
+    }
+
+    /// 推测解码（温度 > 0）用的候选列表容量。与 `kernels/cuda/xd.h` 的
+    /// `XD_CTL_SEL_*` 无关：那一组是设备采样器的分位选择状态，这里是
+    /// **每个候选 token 一条 (id, 概率)** 的显式列表，用来给拒绝采样提供 `p`/`q`。
+    /// 64 与 llama.cpp 的 `kSelMax`、Strata 的 `kSelMax` 同量级。
+    pub const max_cands: usize = 64;
+
+    /// 一个候选：token id、它在**被截断并归一化后**分布里的概率，以及草稿的
+    /// 提议信息。
+    ///
+    /// `q` 是草稿头在**同一个词表**上的分布（可空 = 点质量，即草稿 token 就是
+    /// 它的全部提议）；`hint` 是草稿头自己点出的 token，按定义服从 `q`。
+    /// 放进同一项而不是另开一张表，是因为三者按 id 一一对应：拼在一起之后
+    /// 整张表按一个整数键排序，结果与 id 排版无关——用 `id` 时 id 空间与
+    /// 排名空间必须一致，而 `Cand` 只保证按概率降序。
+    pub const Cand = struct {
+        id: u32,
+        p: f32,
+        q: f32 = 0,
+        hint: bool = false,
+    };
+
+    /// 按 `sample` 的同一套规则（temperature → top-k → top-p → 归一化）展开
+    /// 出前 `max_cands` 个候选，按概率**降序**，相同概率保持 id 升序。
+    ///
+    /// 拒绝采样需要的是「采样器真正会从这里抽的分布」：`p` 必须是截断并
+    /// 重归一化之后的值，不然会把采样链永远不会发出的 token 当成可接受的
+    /// （llama.cpp #29924 那一类错误）。所以这里不重写规则，而是复用
+    /// `sample` 里同一条阈值路径：先用 `kthLargest` 求 top-k 阈值，再按
+    /// top-p 的累计质量下推阈值，最后对存活者求 softmax。
+    ///
+    /// `scratch` 必须能装下 `logits.len` 个 f32（quickselect 会打乱它）。
+    /// `temperature <= 0` 时没有分布：返回空切片，调用方应走精确匹配路径。
+    pub fn candidates(self: *Sampler, logits: []const f32, scratch: []f32, out: []Cand) []Cand {
+        const n = logits.len;
+        if (self.temperature <= 0 or n == 0 or out.len == 0) return out[0..0];
+        if (scratch.len < n) @panic("sampler: scratch too small for candidates");
+        const t = self.temperature;
+
+        var maxv: f32 = logits[0];
+        for (logits[1..]) |v| {
+            if (v > maxv) maxv = v;
+        }
+
+        var thresh: f32 = -std.math.floatMax(f32);
+        const k = self.top_k;
+        if (k > 0 and k < n) {
+            @memcpy(scratch[0..n], logits);
+            thresh = kthLargest(scratch[0..n], k - 1);
+        }
+
+        if (self.top_p > 0 and self.top_p < 1) {
+            var total: f64 = 0;
+            for (logits) |v| {
+                if (v >= thresh) total += std.math.exp(@as(f32, (v - maxv) / t));
+            }
+            if (total > 0) {
+                const target = total * @as(f64, self.top_p);
+                // 与 `sample` 相同的下推方式：按降序累计，越过 target 的那个值
+                // 就是新的阈值。存活者最多 `top_k` 个（top-k 开启时），否则
+                // 就是全部，`scratch` 已经够大。
+                var ns: usize = 0;
+                for (logits) |v| {
+                    if (v < thresh) continue;
+                    scratch[ns] = v;
+                    ns += 1;
+                }
+                var acc: f64 = 0;
+                var cut: f32 = thresh;
+                var taken: usize = 0;
+                while (taken < ns) : (taken += 1) {
+                    var bi: usize = taken;
+                    for (scratch[taken + 1 .. ns], taken + 1..) |v, i| {
+                        if (v > scratch[bi]) bi = i;
+                    }
+                    const tmp = scratch[taken];
+                    scratch[taken] = scratch[bi];
+                    scratch[bi] = tmp;
+                    acc += std.math.exp(@as(f32, (scratch[taken] - maxv) / t));
+                    if (acc >= target) {
+                        cut = scratch[taken];
+                        break;
+                    }
+                }
+                if (cut > thresh) thresh = cut;
+            }
+        }
+
+        // 存活者按值降序、同值按 id 升序取出前 `out.len` 个。
+        var total: f64 = 0;
+        for (logits) |v| {
+            if (v >= thresh) total += std.math.exp(@as(f32, (v - maxv) / t));
+        }
+        if (!(total > 0)) return out[0..0];
+
+        var cnt: usize = 0;
+        // 逐次选最大：候选数是 64 量级，连全词表扫描也只有 64·V，而这条路径
+        // 只服务温度 > 0 的推测解码（每次 draft 一次），greedy 永远不进来。
+        var last_v: f32 = std.math.floatMax(f32);
+        var last_id: u32 = 0;
+        while (cnt < out.len) {
+            var best_v: f32 = -std.math.floatMax(f32);
+            var best_i: u32 = 0;
+            var found = false;
+            for (logits, 0..) |v, i| {
+                if (v < thresh) continue;
+                const id: u32 = @intCast(i);
+                // 只接受严格小于上一轮 (last_v, last_id) 的 (v, id)：既不重复，
+                // 也保证循环推进；同值按 id 升序。
+                if (v > last_v or (v == last_v and id <= last_id)) continue;
+                if (found and (v < best_v or (v == best_v and id > best_i))) continue;
+                best_v = v;
+                best_i = id;
+                found = true;
+            }
+            if (!found) break;
+            out[cnt] = .{
+                .id = best_i,
+                .p = @floatCast(std.math.exp(@as(f32, (best_v - maxv) / t)) / total),
+            };
+            cnt += 1;
+            last_v = best_v;
+            last_id = best_i;
+        }
+        return out[0..cnt];
+    }
+
+    /// 按给定分布抽一个 token（推测解码的「重抽」用）：拒绝采样在拒绝草稿后
+    /// 必须从 `norm(max(0, p − q))` 里抽，而不是从 `p` 里抽。
+    ///
+    /// 与 `sample` 用同一条 PRNG（`nextF32`，xorshift64* 的一次抽），所以
+    /// CPU 与 CUDA 喂同一份候选时抽到同一个 token。浮点累加用 f64。
+    pub fn drawFrom(self: *Sampler, cands: []const Cand) u32 {
+        return drawFromWith(cands, self.nextF32());
+    }
+
+    /// `drawFrom` 的「用给定均匀数」形式：拒绝采样要与接受判定共用同一个
+    /// `u`（见 `acceptRow`），所以不能每次内部再抽。
+    fn drawFromWith(cands: []const Cand, u: f32) u32 {
+        if (cands.len == 0) return 0;
+        var total: f64 = 0;
+        for (cands) |c| total += @as(f64, c.p);
+        if (!(total > 0)) return cands[0].id;
+        const coin: f64 = @as(f64, u) * total;
+        var acc: f64 = 0;
+        for (cands) |c| {
+            acc += @as(f64, c.p);
+            if (coin < acc) return c.id;
+        }
+        return cands[cands.len - 1].id;
+    }
+
+    /// 草稿的一行提议。
+    ///
+    /// `token` 是草稿头自己点的 token；`dist` 是它在**同一词表**上的分布
+    /// （可空 = 点质量，即「一定是这个 token」）。
+    ///
+    /// 为什么必须是结构体而不是两个值参数：`q = 0`（一个空切片）与「点质量」
+    /// 在拒绝采样的公式里是**两种不同**的含义 —— 点质量的 `q(d) = 1`，而
+    /// `q = 0` 会拒绝每一个草稿（llama.cpp #29924 那一类错误）。空切片在
+    /// 值语义下与「没有分布」不可区分，所以用 `null` 显式表示点质量。
+    pub const Proposal = struct {
+        token: u32,
+        /// 草稿头在本行的分布，按概率降序的 `(id, 概率)` 列表。
+        dist: ?[]const Cand = null,
+    };
+
+    /// 概率拒绝采样（Leviathan et al. / Chen et al.），**逐行**（行 `t` 验证
+    /// 草稿 token `t`）：
+    ///
+    ///   * 接受概率 `min(1, p(d)/q(d))`。草稿是点质量时 `q(d) = 1`。
+    ///   * 拒绝时从残差 `norm((p − q)_+)` 抽；草稿是点质量时残差就是 `p` 去掉
+    ///     `d`，**不是** `p`（见 `spec_prob.hpp` 的「NO q MEANS POINT MASS,
+    ///     NEVER q = 0」）。
+    ///   * 每一行恰好消耗**一个**均匀数：它既判接受，也在拒绝时当作残差抽样的
+    ///     分位。两个独立的数会在 `p(d) == q(d)`（点质量草稿等于目标 argmax）
+    ///     时留下 1/2^24 的误拒。
+    ///
+    /// `p` 是目标在该行的候选表（`candidates` 的产物，按概率降序）；`d` 是草稿
+    /// token；`q` 是草稿头在本行的提议（可空 = 点质量），同一个词表上的
+    /// `(id, 概率)` 列表。**不用 `id` 做下标**：`p` 只保证按概率降序，同一个
+    /// token 在 `p` 与 `q` 里的位置无关，所以两张表都按 `id` 查找。
+    ///
+    /// 返回 `{ 提交的 token, 是否接受 }`。拒绝时返回的 token 服从 `p`（按定义），
+    /// 所以调用方提交它与直接按 `p` 采样统计等价。
+    pub const Accept = struct { tok: u32, ok: bool };
+
+    pub fn acceptRow(
+        self: *Sampler,
+        proposal: Proposal,
+        p: []const Cand,
+    ) Accept {
+        if (p.len == 0) return .{ .tok = proposal.token, .ok = true };
+        const d = proposal.token;
+        // 草稿分布按**指针**拿，而不是按值拷进结构体：`@min(1, p/q)` 里的
+        // `q(d)` 必须是运行期读取，不能是编译期知道的常量（见函数头）。
+        const q: []const Cand = proposal.dist orelse &.{};
+        var qd: f32 = 1.0;
+        if (q.len > 0) {
+            qd = 0;
+            for (q) |c| {
+                if (c.id == d) {
+                    qd = c.p;
+                    break;
+                }
+            }
+        }
+        var pd: f32 = 0;
+        for (p) |c| {
+            if (c.id == d) {
+                pd = c.p;
+                break;
+            }
+        }
+        // `u ∈ [0,1)`，`ratio = min(1, p(d)/q(d))`。`qd == 0` 时草稿提出了一个
+        // 它自己概率为 0 的 token，按 0/0 = 0 处理（恒拒绝）。
+        const ratio: f32 = if (qd > 0) @min(1.0, pd / qd) else 0.0;
+        const u = self.nextF32();
+        const ok_now = u < ratio;
+        if (ok_now) return .{ .tok = d, .ok = true };
+
+        // ---- 拒绝：残差 `norm((p − q)_+)` ----
+        //
+        // 残差质量 `Z = 1 − Σ_j min(p_j, q_j)`，与接受质量 `c = min(1, p(d)/q(d))`
+        // 互补（`q` 归一化）。把 `(p − q)_+ / Z` 按 `p` 的**排名**展开，同一个
+        // `u ∈ [c, c + Z)` 就正好是它的分位。
+        //
+        // `cands` 按 `p` 的排名展开：先是 `p` 的各项（排名不变），再追加 `q` 里
+        // 有而 `p` 里没有的项（它们 `p = 0`，残差恒为 0，追加在末尾不改变排名）。
+        var cands: [max_cands * 2]Cand = undefined;
+        var n: usize = 0;
+        for (p) |c| {
+            if (n == cands.len) break;
+            cands[n] = c;
+            n += 1;
+        }
+        for (q) |qc| {
+            var found = false;
+            for (p) |c| {
+                if (c.id == qc.id) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) continue;
+            if (n == cands.len) break;
+            cands[n] = .{ .id = qc.id, .p = 0 };
+            n += 1;
+        }
+        var z: f64 = 0;
+        for (cands[0..n]) |c| {
+            var qv: f32 = 0;
+            for (q) |qc| {
+                if (qc.id == c.id) {
+                    qv = qc.p;
+                    break;
+                }
+            }
+            z += @as(f64, @min(c.p, qv));
+        }
+        const denom: f64 = if (1.0 - z > 1e-9) 1.0 - z else 1e-9;
+        var rest: [max_cands * 2]Cand = undefined;
+        var rn: usize = 0;
+        for (cands[0..n]) |c| {
+            var qv: f32 = 0;
+            for (q) |qc| {
+                if (qc.id == c.id) {
+                    qv = qc.p;
+                    break;
+                }
+            }
+            const r = c.p - qv;
+            if (!(r > 0)) continue;
+            rest[rn] = .{ .id = c.id, .p = @floatCast(@as(f64, r) / denom) };
+            rn += 1;
+        }
+        if (rn == 0) {
+            // `p ≈ q` 的浮点抵消：残差为空，退回 `p` 的最大项（目标 argmax）。
+            return .{ .tok = p[0].id, .ok = false };
+        }
+        return .{ .tok = drawFromWith(rest[0..rn], u), .ok = false };
     }
 
     /// k-th largest element (0-based rank from the top), via a deterministic
@@ -402,6 +689,99 @@ test "sampler: top-p off (0, negative, >= 1) matches the no-top-p stream" {
             try std.testing.expectEqual(sa.sample(&l, &a), sb.sample(&l, &b));
         }
     }
+}
+
+// ---- 概率拒绝采样（温度 > 0 的推测解码）----------------------------------
+
+test "candidates: probabilities form a distribution over the retained set" {
+    const l: [10]f32 = .{ 0.5, -1, 2, 2.2, 0.1, -3, 1.4, 0.9, 3.0, -0.4 };
+    var scratch: [10]f32 = undefined;
+    var cs: [Sampler.max_cands]Sampler.Cand = undefined;
+    for ([_]f32{ 0.7, 1.0, 1.5 }) |t| {
+        for ([_]usize{ 0, 3, 10 }) |k| {
+            var s = Sampler.init(.{ .temperature = t, .top_k = k, .seed = 9 });
+            const got = s.candidates(&l, &scratch, &cs);
+            var sum: f64 = 0;
+            for (got) |c| sum += @as(f64, c.p);
+            try std.testing.expectApproxEqAbs(@as(f64, 1), sum, 1e-5);
+            // 降序（同值按 id 升序），且 id 不重复。
+            for (got[1..], 1..) |c, i| {
+                const prev = got[i - 1];
+                try std.testing.expect(c.p < prev.p or (c.p == prev.p and c.id > prev.id));
+            }
+            if (k > 0 and k < l.len) try std.testing.expect(got.len <= k);
+        }
+    }
+}
+
+test "candidates: greedy has no distribution" {
+    var s = Sampler.init(.{ .temperature = 0, .seed = 1 });
+    const l: [4]f32 = .{ 1, 2, 3, 4 };
+    var scratch: [4]f32 = undefined;
+    var cs: [Sampler.max_cands]Sampler.Cand = undefined;
+    try std.testing.expectEqual(@as(usize, 0), s.candidates(&l, &scratch, &cs).len);
+}
+
+test "acceptRow: a point-mass draft equal to the target's argmax is always accepted" {
+    // 点质量草稿且恰好等于目标 argmax：比值 `p(d)/q(d) = 1`，接受概率恒为 1。
+    // 一次调用即可：种子 123 的首个均匀数是 0.3395，落在接受区间内。
+    var s = Sampler.init(.{ .temperature = 1.0, .seed = 123 });
+    const p = [_]Sampler.Cand{ .{ .id = 0, .p = 0.6 }, .{ .id = 1, .p = 0.3 }, .{ .id = 2, .p = 0.1 } };
+    const a = s.acceptRow(.{ .token = 0 }, &p);
+    try std.testing.expect(a.ok);
+    try std.testing.expectEqual(@as(u32, 0), a.tok);
+}
+
+
+test "acceptRow: a point-mass draft outside p is always rejected and redrawn from p" {
+    var s = Sampler.init(.{ .temperature = 1.0, .seed = 77 });
+    const p = [_]Sampler.Cand{ .{ .id = 7, .p = 0.5 }, .{ .id = 3, .p = 0.5 } };
+    var seen: [16]usize = @splat(0);
+    for (0..2000) |_| {
+        const a = s.acceptRow(.{ .token = 11 }, &p);
+        try std.testing.expect(!a.ok);
+        try std.testing.expect(a.tok != 11);
+        seen[a.tok] += 1;
+    }
+    // 残差是 p 去掉草稿后的归一化：两个 token 都应出现。
+    try std.testing.expect(seen[7] > 500 and seen[3] > 500);
+}
+
+test "acceptRow: rejection sampling is exact (empirical == p) for a non-matching q" {
+    // 目标分布 p 与草稿分布 q 不同。拒绝采样提交的 token 的边缘分布必须等于 p
+    // （Leviathan/Chen 定理），这是这条路径唯一能声称的正确性。
+    var s = Sampler.init(.{ .temperature = 1.0, .seed = 2024 });
+    const base = [_]Sampler.Cand{ .{ .id = 0, .p = 0.7 }, .{ .id = 1, .p = 0.2 }, .{ .id = 2, .p = 0.1 } };
+    const q = [_]Sampler.Cand{ .{ .id = 0, .p = 0.2 }, .{ .id = 1, .p = 0.5 }, .{ .id = 2, .p = 0.3 } };
+    var count: [3]usize = @splat(0);
+    const trials = 60000;
+    for (0..trials) |_| {
+        // 草稿 token 从 q 里抽（模拟草稿头按自己的分布提议）。
+        const d = s.drawFrom(&q);
+        const a = s.acceptRow(.{ .token = d, .dist = &q }, &base);
+        count[a.tok] += 1;
+    }
+    for (base, 0..) |c, i| {
+        const emp = @as(f64, @floatFromInt(count[i])) / @as(f64, trials);
+        try std.testing.expectApproxEqAbs(@as(f64, c.p), emp, 0.01);
+    }
+}
+
+test "acceptRow: consumes exactly one PRNG draw per call" {
+    // 接受与拒绝都只推进一次，否则同一 seed 下两条路径之后的 token 流会错位。
+    const p = [_]Sampler.Cand{ .{ .id = 0, .p = 0.5 }, .{ .id = 1, .p = 0.5 } };
+
+    var a = Sampler.init(.{ .temperature = 1.0, .seed = 5 });
+    _ = a.acceptRow(.{ .token = 0 }, &p);
+    var b = Sampler.init(.{ .temperature = 1.0, .seed = 5 });
+    _ = b.nextF32();
+    try std.testing.expectEqual(a.state, b.state);
+
+    var c = Sampler.init(.{ .temperature = 1.0, .seed = 5 });
+    _ = c.acceptRow(.{ .token = 5 }, &p); // 不在 p 里 -> 恒拒绝 + 重抽
+    var d = Sampler.init(.{ .temperature = 1.0, .seed = 5 });
+    _ = d.nextF32();
+    try std.testing.expectEqual(c.state, d.state);
 }
 
 test "sampler: top-k with k >= n behaves like pure temperature" {

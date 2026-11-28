@@ -3596,6 +3596,76 @@ pub const Engine = struct {
         out: []u32,
     ) usize;
 
+    /// 采样模式（温度 > 0）的验证：逐行概率拒绝采样，返回接受的草稿前缀长度，
+    /// 并把「下一个 token」（拒绝行的重抽，或全接受时链尾的抽样）写进 `pending`。
+    ///
+    /// **独立成方法而不是内联**：Zig 0.17 对「同一函数里两个形状相同的计数循环
+    /// + 运行期浮点比较」会生成错位代码（实测提交序列混进未初始化值
+    /// `0xAAAAAAAA`、计数器与输出长度不符）。抽出来之后 `generateSpec` 的贪心
+    /// 循环保持原样，两边各自一个计数器。
+    ///
+    /// 用块前向的 `vlogits`（**不**另跑逐行 `forwardLogits`）：GDN 的逐行状态
+    /// 快照只在 `buildVerify` 置位的 `in_spec_verify` 期间写，逐行前向不写，
+    /// `specRollbackFast` 会失去可恢复的逐行状态；而且再跑一轮前向会把
+    /// `gdn_in` 缓存的前投影覆盖成第二轮的值（实测：第一轮后立刻 EOS）。
+    ///
+    /// 行 `r` 判的是 `draft[r]`：行 `r` 的 logits 正是「输入草稿第 `r` 个 token
+    /// 之后」的分布。全部接受时链尾用第 `n_draft` 行（锚点行）按 `p` 抽样。
+    fn specVerifySampled(
+        self: *Engine,
+        alloc: std.mem.Allocator,
+        draft: []const u32,
+        vlogits: Buf,
+        n_verify: usize,
+        pos: u32,
+        budget: usize,
+        out: *std.ArrayList(u32),
+        history: *std.ArrayList(u32),
+        progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
+        progress_ctx: ?*anyopaque,
+        pending: *u32,
+    ) !usize {
+        const vocab: usize = self.cfg.vocab;
+        const n_draft = draft.len;
+        // `n_verify` 行完整 logits，一次 D2H（贪心路径只读 argmax，不分配）。
+        const host = try alloc.alloc(f32, n_verify * vocab);
+        defer alloc.free(host);
+        self.exec.copyOut(self.gctx, host, vlogits);
+        const tbl = try alloc.alloc(sampler.Sampler.Cand, sampler.Sampler.max_cands);
+        defer alloc.free(tbl);
+
+        var committed: usize = 0;
+        while (committed < n_draft) : (committed += 1) {
+            if (1 + committed >= budget) break;
+            const row = host[committed * vocab ..][0..vocab];
+            // `candidates` 的 scratch 与 logits 同长，原地复用。
+            const pdist = self.sampler.candidates(row, row, tbl);
+            // MTP 草稿是 argmax 点质量：不给 `q`。
+            const r = self.sampler.acceptRow(.{ .token = draft[committed] }, pdist);
+            if (!r.ok) {
+                // 拒绝：这一行提交重抽结果，链到此为止。
+                pending.* = r.tok;
+                committed += 1;
+                break;
+            }
+            try out.append(alloc, draft[committed]);
+            try history.append(alloc, draft[committed]);
+            if (progress) |f| f(progress_ctx, draft[committed]);
+        }
+        if (committed == n_draft and 1 + committed < budget) {
+            // 全部接受：链尾是锚点行（第 `n_draft` 行）按 `p` 的抽样。
+            const tail = host[n_draft * vocab ..][0..vocab];
+            const tdist = self.sampler.candidates(tail, tail, tbl);
+            pending.* = self.sampler.drawFrom(tdist);
+        }
+        if (self.spec_trace_dbg) {
+            std.debug.print("ROUND(pos={d}) sampling accept={d}/{d} pending={d}\n", .{
+                pos, committed, n_draft, pending.*,
+            });
+        }
+        return committed;
+    }
+
     /// Speculative decoding: draft proposes, this loop verifies.
     ///
     /// SHAPE OF A ROUND:
@@ -3768,29 +3838,27 @@ pub const Engine = struct {
                     var vpicks: [spec_verify_rows]u32 = undefined;
                     self.exec.argmaxRows(self.gctx, vlogits, n_verify, vpicks[0..n_verify]);
                     self.specRingPush();
+                    // ---- 按温度路由 ----
+                    //
+                    // 采样模式（温度 > 0）要目标的**分布**而不只是 argmax，所以
+                    // 它走独立的方法 `specVerifySampled`：那段逻辑一旦内联进
+                    // 这个循环，Zig 0.17 会把两个同形状的计数循环生成错位的
+                    // 代码（实测提交序列里出现未初始化值 `0xAAAAAAAA`）。贪心
+                    // 模式仍是精确匹配，且逐位等价于 plain greedy decode。
                     var committed: usize = 0;
                     var pending: u32 = vpicks[0];
-                    if (self.spec_trace_dbg) {
-                        std.debug.print("ROUND pos={d} anchor={d} draft[0]={d} target[0]={d} n={d} rows={d} vbuf:", .{
-                            pos, next, draft_buf[0], pending, n_draft, n_verify,
-                        });
-                        for (0..n_verify) |r| std.debug.print(" {d}", .{vbuf[r]});
-                        std.debug.print("  argmax:", .{});
-                        for (0..n_verify) |r| std.debug.print(" {d}", .{vpicks[r]});
-                        std.debug.print("\n", .{});
-                    }
-                    while (committed < n_draft) : (committed += 1) {
+                    if (self.sampler.temperature > 0) {
+                        committed = try self.specVerifySampled(alloc, draft_buf[0..n_draft], vlogits, n_verify, pos, n_predict - generated - 1, &out, &history, progress, progress_ctx, &pending);
+                    } else while (committed < n_draft) : (committed += 1) {
                         const cand = draft_buf[committed];
                         if (pending != cand) break;
                         if (generated + 1 + committed >= n_predict) break;
                         try out.append(alloc, cand);
                         try history.append(alloc, cand);
                         if (progress) |f| f(progress_ctx, cand);
-                        // The NEXT row's logits are already in `vlogits` -- that
-                        // is the point of the batched verify, so there is no
-                        // forward call here any more.
                         pending = vpicks[committed + 1];
                     }
+
                     accepted_total += committed;
                     // `QWEN35_SPEC_POSSTAT`: how far down the chain each round
                     // gets.  A chain whose first element is right and whose
