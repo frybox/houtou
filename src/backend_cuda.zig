@@ -306,229 +306,79 @@ const Launch = if (cuda_linked) struct {
     const quantize_q8_k_mmq = Kernels.q35_launch_quantize_q8_K_mmq;
     const mmq_dp4a_wants = Kernels.q35_mmq_dp4a_wants;
     const mmq_act_block_bytes = Kernels.q35_mmq_act_block_bytes;
-    fn dequantize(g: backend.StepCtx, ttype: c_int, d_src: ?*const anyopaque, d_dst: ?[*]f32, nblocks: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_dequantize(ttype, d_src, d_dst, nblocks, stream);
-    }
-    fn dequantize_row(g: backend.StepCtx, ttype: c_int, d_src_row: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_dequantize_row(ttype, d_src_row, d_dst, cols, stream);
-    }
+    const dequantize = Kernels.q35_launch_dequantize;
+    const dequantize_row = Kernels.q35_launch_dequantize_row;
     /// 多行行反量化，行号从每步控制块读。见 `api.h`。
-    fn dequantize_rows_ctl(g: backend.StepCtx, ttype: c_int, d_src_base: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, row_bytes: c_int, d_ctl: ?*const anyopaque, rows: c_int, scratch: ?[*]c_int, scratch_ints: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_dequantize_rows_ctl(ttype, d_src_base, d_dst, cols, row_bytes, d_ctl, rows, scratch, scratch_ints, stream);
-    }
-    fn mul_mat_vec(g: backend.StepCtx, d_w: ?*const anyopaque, d_xq: ?*const anyopaque, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_mul_mat_vec(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
-    }
-    fn mul_mat_vec_f32(g: backend.StepCtx, d_w: ?[*]const f32, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_mul_mat_vec_f32(d_w, d_x, d_out, rows, cols, tokens, stream);
-    }
-    fn mul_mat_vec_w16(g: backend.StepCtx, d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_mul_mat_vec_w16(d_w, d_x, d_out, rows, cols, tokens, ttype, stream);
-    }
+    const dequantize_rows_ctl = Kernels.q35_launch_dequantize_rows_ctl;
+    const mul_mat_vec = Kernels.q35_launch_mul_mat_vec;
+    const mul_mat_vec_f32 = Kernels.q35_launch_mul_mat_vec_f32;
+    const mul_mat_vec_w16 = Kernels.q35_launch_mul_mat_vec_w16;
     const init_tables = Kernels.q35_launch_init_tables;
     const deinit_tables = Kernels.q35_launch_deinit_tables;
     const tables_bytes = Kernels.q35_iq_tables_bytes;
-    fn scale_vec(g: backend.StepCtx, d_x: ?[*]f32, s: f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_scale_vec(d_x, s, n, stream);
-    }
-    fn l2norm_qk_scale(g: backend.StepCtx, d_x: ?[*]f32, nk: c_int, kd: c_int, k_offset: c_int, eps: f32, qscale: f32, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_l2norm_qk_scale(d_x, nk, kd, k_offset, eps, qscale, stream);
-    }
+    const scale_vec = Kernels.q35_launch_scale_vec;
+    const l2norm_qk_scale = Kernels.q35_launch_l2norm_qk_scale;
     /// 是转发器，不是别名。`g` 决定这次发射是被录制、被重放还是直接执行（见
     /// `graphDispatch`）；其余参数就是 kernel 自己的参数，所以调用点上的
     /// `Launch.x(a, b, c)` 读起来和它包装的 launcher 一模一样。
-    fn add_resid(g: backend.StepCtx, dst: ?[*]f32, src: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_add_resid(dst, src, n, stream);
-    }
-    fn copy_range(g: backend.StepCtx, d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_copy_range(d_dst, d_src, n, stream);
-    }
-    fn copy_range_rows_ctl(g: backend.StepCtx, d_dst: ?[*]f32, d_src: ?[*]const f32, row_elems: c_int, d_ctl: ?*const anyopaque, cap_elems: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_copy_range_rows_ctl(d_dst, d_src, row_elems, d_ctl, cap_elems, stream);
-    }
-    fn kv_quant(g: backend.StepCtx, d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_kv_quant(d_x, d_out, nblocks, kind, stream);
-    }
-    fn kv_quant_dslot(g: backend.StepCtx, d_x: ?[*]const f32, d_out_base: ?*anyopaque, d_slot: ?*const c_int, nblocks_per_row: c_int, rows_this: c_int, row_bytes: c_int, kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_kv_quant_dslot(d_x, d_out_base, d_slot, nblocks_per_row, rows_this, row_bytes, kind, stream);
-    }
-    fn attn_chunk_dyn(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_slot0: ?[*]const c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_attn_chunk_dyn(d_q, d_gate, d_kcache, d_vcache, d_gout, d_slot0, rows, heads, gqa, hd, kv_dim, scale, kv_kind, stream);
-    }
+    const add_resid = Kernels.q35_launch_add_resid;
+    const copy_range = Kernels.q35_launch_copy_range;
+    const copy_range_rows_ctl = Kernels.q35_launch_copy_range_rows_ctl;
+    const kv_quant = Kernels.q35_launch_kv_quant;
+    const kv_quant_dslot = Kernels.q35_launch_kv_quant_dslot;
+    const attn_chunk_dyn = Kernels.q35_launch_attn_chunk_dyn;
     const attn_chunk_dyn_smem = Kernels.q35_attn_chunk_dyn_smem;
     const func_kv_quant_dslot = Kernels.q35_func_kv_quant_dslot;
-    fn deinterleave_qg(g: backend.StepCtx, d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_deinterleave_qg(d_q, d_gate, d_src, heads, hd, stream);
-    }
-    fn deinterleave_qg_strided(g: backend.StepCtx, d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, tokens: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_deinterleave_qg_strided(d_q, d_gate, d_src, heads, hd, tokens, stream);
-    }
-    fn zero_buf(g: backend.StepCtx, d_buf: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_zero_buf(d_buf, n, stream);
-    }
-    fn rmsnorm(g: backend.StepCtx, d_out: ?[*]f32, d_x: ?[*]const f32, d_w: ?[*]const f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_rmsnorm(d_out, d_x, d_w, rows, n, eps, stream);
-    }
-    fn l2norm(g: backend.StepCtx, d_x: ?[*]f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_l2norm(d_x, rows, n, eps, stream);
-    }
-    fn silu(g: backend.StepCtx, d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_silu(d_x, n, stream);
-    }
-    fn mul_silu(g: backend.StepCtx, d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_mul_silu(d_out, d_gate, n, stream);
-    }
-    fn mul_sigmoid(g: backend.StepCtx, d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_mul_sigmoid(d_out, d_gate, n, stream);
-    }
-    fn swiglu(g: backend.StepCtx, d_gate: ?[*]f32, d_up: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_swiglu(d_gate, d_up, n, stream);
-    }
-    fn softmax(g: backend.StepCtx, d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_softmax(d_x, n, stream);
-    }
-    fn conv_step(g: backend.StepCtx, d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_conv_step(d_conv, d_y, d_wconv, n, stream);
-    }
-    fn argmax(g: backend.StepCtx, d_x: ?[*]const f32, n: c_int, d_out: ?*c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_argmax(d_x, n, d_out, stream);
-    }
-    fn argmax_batch(g: backend.StepCtx, d_x: ?[*]const f32, n: c_int, rows: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_argmax_batch(d_x, n, rows, d_out, stream);
-    }
-    fn argmax_conf(g: backend.StepCtx, d_x: ?[*]const f32, n: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_argmax_conf(d_x, n, d_out, stream);
-    }
-    fn sample(g: backend.StepCtx, d_logits: ?[*]const f32, n: c_int, d_ctl: ?*c_int, d_scratch: ?*anyopaque, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_sample(d_logits, n, d_ctl, d_scratch, stream);
-    }
+    const deinterleave_qg = Kernels.q35_launch_deinterleave_qg;
+    const deinterleave_qg_strided = Kernels.q35_launch_deinterleave_qg_strided;
+    const zero_buf = Kernels.q35_launch_zero_buf;
+    const rmsnorm = Kernels.q35_launch_rmsnorm;
+    const l2norm = Kernels.q35_launch_l2norm;
+    const silu = Kernels.q35_launch_silu;
+    const mul_silu = Kernels.q35_launch_mul_silu;
+    const mul_sigmoid = Kernels.q35_launch_mul_sigmoid;
+    const swiglu = Kernels.q35_launch_swiglu;
+    const softmax = Kernels.q35_launch_softmax;
+    const conv_step = Kernels.q35_launch_conv_step;
+    const argmax = Kernels.q35_launch_argmax;
+    const argmax_batch = Kernels.q35_launch_argmax_batch;
+    const argmax_conf = Kernels.q35_launch_argmax_conf;
+    const sample = Kernels.q35_launch_sample;
     const sample_init = Kernels.q35_launch_sample_init;
     const sample_deinit = Kernels.q35_launch_sample_deinit;
     const sample_scratch_ints = Kernels.q35_sample_scratch_ints;
     const sample_ctl_ints = Kernels.q35_sample_ctl_ints;
-    fn attn_decode(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_attn_decode(d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, slot, heads, gqa, hd, kv_dim, scale, kv_kind, stream);
-    }
-    fn attn_chunk(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_attn_chunk(d_q, d_gate, d_kcache, d_vcache, d_gout, slot0, rows, heads, gqa, hd, kv_dim, scale, kv_kind, stream);
-    }
+    const attn_decode = Kernels.q35_launch_attn_decode;
+    const attn_chunk = Kernels.q35_launch_attn_chunk;
     const attn_chunk_max_rows = Kernels.q35_attn_chunk_max_rows;
-    fn attn_decode_dyn(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_attn_decode_dyn(d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_slot, heads, gqa, hd, kv_dim, scale, kv_kind, stream);
-    }
-    fn attn_decode_coal(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_attn_decode_coal(d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, slot, heads, gqa, hd, kv_dim, scale, kv_kind, stream);
-    }
-    fn attn_decode_split2(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_attn_decode_split2(d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part, slot, heads, gqa, hd, kv_dim, scale, split, kv_kind, stream);
-    }
-    fn attn_decode_split_dyn(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_attn_decode_split_dyn(d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind, stream);
-    }
+    const attn_decode_dyn = Kernels.q35_launch_attn_decode_dyn;
+    const attn_decode_coal = Kernels.q35_launch_attn_decode_coal;
+    const attn_decode_split2 = Kernels.q35_launch_attn_decode_split2;
+    const attn_decode_split_dyn = Kernels.q35_launch_attn_decode_split_dyn;
     const set_int1 = Kernels.q35_launch_set_int1;
     const copy_range_dslot = Kernels.q35_launch_copy_range_dslot;
     const xd_ctl_publish = Kernels.q35_launch_xd_ctl_publish;
-    fn gdn_step(g: backend.StepCtx, d_state: ?[*]f32, d_k: ?[*]const f32, d_v: ?[*]const f32, d_q: ?[*]const f32, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, gamma: f32, beta: f32, vd: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_gdn_step(d_state, d_k, d_v, d_q, d_km, d_delta, d_out, gamma, beta, vd, stream);
-    }
-    fn gdn_step_rows(g: backend.StepCtx, d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, d_gamma: ?[*]const f32, d_beta: ?[*]const f32, heads: c_int, nk: c_int, kd: c_int, vd: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_gdn_step_rows(d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, d_delta, d_out, d_gamma, d_beta, heads, nk, kd, vd, stream);
-    }
-    fn gdn_step_rows_chunk(g: backend.StepCtx, d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_gdn_step_rows_chunk(d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, km_stride, d_delta, delta_stride, d_out, out_stride, d_gamma, gamma_stride, d_beta, beta_stride, heads, nk, kd, vd, rows, stream);
-    }
-    fn gdn_step_rows_snap(g: backend.StepCtx, d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, d_snap: ?[*]f32, nsnap: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_gdn_step_rows_snap(d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, km_stride, d_delta, delta_stride, d_out, out_stride, d_gamma, gamma_stride, d_beta, beta_stride, d_snap, nsnap, heads, nk, kd, vd, rows, stream);
-    }
-    fn gdn_step_wy(g: backend.StepCtx, d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_gdn_step_wy(d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, km_stride, d_delta, delta_stride, d_out, out_stride, d_gamma, gamma_stride, d_beta, beta_stride, heads, nk, kd, vd, rows, stream);
-    }
-    fn gdn_gamma(g: backend.StepCtx, d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_gdn_gamma(d_a_raw, d_b_raw, d_ssm_a, d_dt_bias, d_gamma, nv, stream);
-    }
+    const gdn_step = Kernels.q35_launch_gdn_step;
+    const gdn_step_rows = Kernels.q35_launch_gdn_step_rows;
+    const gdn_step_rows_chunk = Kernels.q35_launch_gdn_step_rows_chunk;
+    const gdn_step_rows_snap = Kernels.q35_launch_gdn_step_rows_snap;
+    const gdn_step_wy = Kernels.q35_launch_gdn_step_wy;
+    const gdn_gamma = Kernels.q35_launch_gdn_gamma;
     // 仅 prefill 使用的按行/跨步孪生版本。列在这里（并在 stub 分支里以同样顺序
     // 列出），好让 `Launch` 成为 launcher 与它"无 CUDA"回退之间唯一的接缝：
     // `dGdnPrefillCore` 的调用点曾直接写 `Kernels.q35_launch_*`，那让这 4 个 stub
     // 变成死代码，并让 `zig build`（不带 -Dcuda）在**链接期**因未定义符号失败
     // —— 这类失败是上面的类型错误抓不到的。
-    fn conv_step_rows(g: backend.StepCtx, d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, tokens: c_int, y_stride: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_conv_step_rows(d_conv, d_y, d_wconv, n, tokens, y_stride, stream);
-    }
-    fn gdn_gamma_rows(g: backend.StepCtx, d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, tokens: c_int, a_stride: c_int, b_stride: c_int, gamma_stride: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_gdn_gamma_rows(d_a_raw, d_b_raw, d_ssm_a, d_dt_bias, d_gamma, nv, tokens, a_stride, b_stride, gamma_stride, stream);
-    }
-    fn l2norm_strided(g: backend.StepCtx, d_x: ?[*]f32, row_offset: c_int, rows: c_int, n: c_int, eps: f32, tokens: c_int, row_stride: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_l2norm_strided(d_x, row_offset, rows, n, eps, tokens, row_stride, stream);
-    }
-    fn scale_vec_strided(g: backend.StepCtx, d_x: ?[*]f32, offset: c_int, s: f32, n: c_int, tokens: c_int, stride: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_scale_vec_strided(d_x, offset, s, n, tokens, stride, stream);
-    }
-    fn rope64(g: backend.StepCtx, d_x: ?[*]f32, heads: c_int, hd: c_int, pos: c_int, base: f32, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_rope64(d_x, heads, hd, pos, base, stream);
-    }
-    fn rope64_dpos(g: backend.StepCtx, d_x: ?[*]f32, heads: c_int, hd: c_int, d_ctl: ?*const anyopaque, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_rope64_dpos(d_x, heads, hd, d_ctl, stream);
-    }
+    const conv_step_rows = Kernels.q35_launch_conv_step_rows;
+    const gdn_gamma_rows = Kernels.q35_launch_gdn_gamma_rows;
+    const l2norm_strided = Kernels.q35_launch_l2norm_strided;
+    const scale_vec_strided = Kernels.q35_launch_scale_vec_strided;
+    const rope64 = Kernels.q35_launch_rope64;
+    const rope64_dpos = Kernels.q35_launch_rope64_dpos;
     const rope64_setenv = Kernels.q35_launch_rope64_setenv;
-    fn rope64_rows(g: backend.StepCtx, d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_rope64_rows(d_x, rows, heads, hd, pos0, base, stream);
-    }
-    fn rope_rows_dim(g: backend.StepCtx, d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_rope_rows_dim(d_x, rows, heads, hd, pos0, base, rotary_dim, stream);
-    }
-    fn rope64_rows_dpos(g: backend.StepCtx, d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, d_ctl: ?*const anyopaque, stream: ?*anyopaque) c_int {
-        _ = g;
-        return Kernels.q35_launch_rope64_rows_dpos(d_x, rows, heads, hd, d_ctl, stream);
-    }
+    const rope64_rows = Kernels.q35_launch_rope64_rows;
+    const rope_rows_dim = Kernels.q35_launch_rope_rows_dim;
+    const rope64_rows_dpos = Kernels.q35_launch_rope64_rows_dpos;
 } else struct {
     fn quantize_q8_0(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int {
         _ = .{ d_x, d_out, nblocks, stream };
@@ -553,33 +403,27 @@ const Launch = if (cuda_linked) struct {
     fn mmq_act_block_bytes() c_int {
         return 288;
     }
-    fn dequantize(g: backend.StepCtx, ttype: c_int, d_src: ?*const anyopaque, d_dst: ?[*]f32, nblocks: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn dequantize(ttype: c_int, d_src: ?*const anyopaque, d_dst: ?[*]f32, nblocks: c_int, stream: ?*anyopaque) c_int {
         _ = .{ ttype, d_src, d_dst, nblocks, stream };
         return stubNoCudaKernels();
     }
-    fn dequantize_row(g: backend.StepCtx, ttype: c_int, d_src_row: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn dequantize_row(ttype: c_int, d_src_row: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, stream: ?*anyopaque) c_int {
         _ = .{ ttype, d_src_row, d_dst, cols, stream };
         return stubNoCudaKernels();
     }
-    fn dequantize_rows_ctl(g: backend.StepCtx, ttype: c_int, d_src_base: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, row_bytes: c_int, d_ctl: ?*const anyopaque, rows: c_int, scratch: ?[*]c_int, scratch_ints: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn dequantize_rows_ctl(ttype: c_int, d_src_base: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, row_bytes: c_int, d_ctl: ?*const anyopaque, rows: c_int, scratch: ?[*]c_int, scratch_ints: c_int, stream: ?*anyopaque) c_int {
         _ = .{ ttype, d_src_base, d_dst, cols, row_bytes, d_ctl, rows, scratch, scratch_ints, stream };
         return stubNoCudaKernels();
     }
-    fn mul_mat_vec(g: backend.StepCtx, d_w: ?*const anyopaque, d_xq: ?*const anyopaque, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn mul_mat_vec(d_w: ?*const anyopaque, d_xq: ?*const anyopaque, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_w, d_xq, d_out, rows, cols, tokens, ttype, stream };
         return stubNoCudaKernels();
     }
-    fn mul_mat_vec_f32(g: backend.StepCtx, d_w: ?[*]const f32, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn mul_mat_vec_f32(d_w: ?[*]const f32, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_w, d_x, d_out, rows, cols, tokens, stream };
         return stubNoCudaKernels();
     }
-    fn mul_mat_vec_w16(g: backend.StepCtx, d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn mul_mat_vec_w16(d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_w, d_x, d_out, rows, cols, tokens, ttype, stream };
         return stubNoCudaKernels();
     }
@@ -593,33 +437,27 @@ const Launch = if (cuda_linked) struct {
     fn tables_bytes() callconv(.c) c_ulonglong {
         return 0;
     }
-    fn scale_vec(g: backend.StepCtx, d_x: ?[*]f32, s: f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn scale_vec(d_x: ?[*]f32, s: f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, s, n, stream };
         return stubNoCudaKernels();
     }
-    fn add_resid(g: backend.StepCtx, d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn add_resid(d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_dst, d_src, n, stream };
         return stubNoCudaKernels();
     }
-    fn copy_range(g: backend.StepCtx, d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn copy_range(d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_dst, d_src, n, stream };
         return stubNoCudaKernels();
     }
-    fn copy_range_rows_ctl(g: backend.StepCtx, d_dst: ?[*]f32, d_src: ?[*]const f32, row_elems: c_int, d_ctl: ?*const anyopaque, cap_elems: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn copy_range_rows_ctl(d_dst: ?[*]f32, d_src: ?[*]const f32, row_elems: c_int, d_ctl: ?*const anyopaque, cap_elems: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_dst, d_src, row_elems, d_ctl, cap_elems, stream };
         return stubNoCudaKernels();
     }
-    fn kv_quant(g: backend.StepCtx, d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn kv_quant(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, d_out, nblocks, kind, stream };
         return stubNoCudaKernels();
     }
-    fn attn_chunk_dyn(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_slot0: ?[*]const c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn attn_chunk_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_slot0: ?[*]const c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_gout, d_slot0, rows, heads, gqa, hd, kv_dim, scale, kv_kind, stream };
         return stubNoCudaKernels();
     }
@@ -627,81 +465,66 @@ const Launch = if (cuda_linked) struct {
         _ = .{ hd, kv_kind };
         return 0;
     }
-    fn kv_quant_dslot(g: backend.StepCtx, d_x: ?[*]const f32, d_out_base: ?*anyopaque, d_slot: ?*const c_int, nblocks_per_row: c_int, rows_this: c_int, row_bytes: c_int, kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn kv_quant_dslot(d_x: ?[*]const f32, d_out_base: ?*anyopaque, d_slot: ?*const c_int, nblocks_per_row: c_int, rows_this: c_int, row_bytes: c_int, kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, d_out_base, d_slot, nblocks_per_row, rows_this, row_bytes, kind, stream };
         return stubNoCudaKernels();
     }
     fn func_kv_quant_dslot() callconv(.c) ?*anyopaque {
         return null;
     }
-    fn deinterleave_qg(g: backend.StepCtx, d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn deinterleave_qg(d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_src, heads, hd, stream };
         return stubNoCudaKernels();
     }
-    fn zero_buf(g: backend.StepCtx, d_buf: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn zero_buf(d_buf: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_buf, n, stream };
         return stubNoCudaKernels();
     }
-    fn rmsnorm(g: backend.StepCtx, d_out: ?[*]f32, d_x: ?[*]const f32, d_w: ?[*]const f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn rmsnorm(d_out: ?[*]f32, d_x: ?[*]const f32, d_w: ?[*]const f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) c_int {
         _ = .{ d_out, d_x, d_w, rows, n, eps, stream };
         return stubNoCudaKernels();
     }
-    fn l2norm(g: backend.StepCtx, d_x: ?[*]f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn l2norm(d_x: ?[*]f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) c_int {
         _ = .{ d_x, rows, n, eps, stream };
         return stubNoCudaKernels();
     }
-    fn silu(g: backend.StepCtx, d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn silu(d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, n, stream };
         return stubNoCudaKernels();
     }
-    fn mul_silu(g: backend.StepCtx, d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn mul_silu(d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_out, d_gate, n, stream };
         return stubNoCudaKernels();
     }
-    fn mul_sigmoid(g: backend.StepCtx, d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn mul_sigmoid(d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_out, d_gate, n, stream };
         return stubNoCudaKernels();
     }
-    fn swiglu(g: backend.StepCtx, d_gate: ?[*]f32, d_up: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn swiglu(d_gate: ?[*]f32, d_up: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_gate, d_up, n, stream };
         return stubNoCudaKernels();
     }
-    fn softmax(g: backend.StepCtx, d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn softmax(d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, n, stream };
         return stubNoCudaKernels();
     }
-    fn conv_step(g: backend.StepCtx, d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn conv_step(d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_conv, d_y, d_wconv, n, stream };
         return stubNoCudaKernels();
     }
-    fn argmax_batch(g: backend.StepCtx, d_x: ?[*]const f32, n: c_int, rows: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn argmax_batch(d_x: ?[*]const f32, n: c_int, rows: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, n, rows, d_out, stream };
         return stubNoCudaKernels();
     }
-    fn argmax(g: backend.StepCtx, d_x: ?[*]const f32, n: c_int, d_out: ?*c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn argmax(d_x: ?[*]const f32, n: c_int, d_out: ?*c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, n, d_out, stream };
         return stubNoCudaKernels();
     }
-    fn argmax_conf(g: backend.StepCtx, d_x: ?[*]const f32, n: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn argmax_conf(d_x: ?[*]const f32, n: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, n, d_out, stream };
         return stubNoCudaKernels();
     }
-    fn sample(g: backend.StepCtx, d_logits: ?[*]const f32, n: c_int, d_ctl: ?*c_int, d_scratch: ?*anyopaque, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn sample(d_logits: ?[*]const f32, n: c_int, d_ctl: ?*c_int, d_scratch: ?*anyopaque, stream: ?*anyopaque) c_int {
         _ = .{ d_logits, n, d_ctl, d_scratch, stream };
         return stubNoCudaKernels();
     }
@@ -718,13 +541,11 @@ const Launch = if (cuda_linked) struct {
     fn sample_ctl_ints() callconv(.c) c_int {
         return 0;
     }
-    fn attn_decode(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn attn_decode(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, slot, heads, gqa, hd, kv_dim, scale, kv_kind, stream };
         return stubNoCudaKernels();
     }
-    fn attn_chunk(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn attn_chunk(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_gout, slot0, rows, heads, gqa, hd, kv_dim, scale, kv_kind, stream };
         return stubNoCudaKernels();
     }
@@ -735,8 +556,7 @@ const Launch = if (cuda_linked) struct {
         _ = .{ slot0, hd, kv_kind };
         return 0;
     }
-    fn deinterleave_qg_strided(g: backend.StepCtx, d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, tokens: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn deinterleave_qg_strided(d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, tokens: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_src, heads, hd, tokens, stream };
         return stubNoCudaKernels();
     }
@@ -744,23 +564,19 @@ const Launch = if (cuda_linked) struct {
     // 这里都必须有对应成员，否则以后新加的调用点会让 `zig build`（不带 -Dcuda）
     // 报 `no member named ...` —— `set_int1` 和三个 `attn_decode_*` 变体正是这样
     // 漏过去的：它们被起了别名、被调用，而这个结构体已经很久没人读了。
-    fn attn_decode_dyn(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn attn_decode_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_slot, heads, gqa, hd, kv_dim, scale, kv_kind, stream };
         return stubNoCudaKernels();
     }
-    fn attn_decode_coal(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn attn_decode_coal(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, slot, heads, gqa, hd, kv_dim, scale, kv_kind, stream };
         return stubNoCudaKernels();
     }
-    fn attn_decode_split2(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn attn_decode_split2(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part, slot, heads, gqa, hd, kv_dim, scale, split, kv_kind, stream };
         return stubNoCudaKernels();
     }
-    fn attn_decode_split_dyn(g: backend.StepCtx, d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn attn_decode_split_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind, stream };
         return stubNoCudaKernels();
     }
@@ -776,65 +592,53 @@ const Launch = if (cuda_linked) struct {
         _ = .{ d_ctl, pos, base_bits, kv_slot, attn_slot, rows, stream };
         return stubNoCudaKernels();
     }
-    fn gdn_step(g: backend.StepCtx, d_state: ?[*]f32, d_k: ?[*]const f32, d_v: ?[*]const f32, d_q: ?[*]const f32, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, gamma: f32, beta: f32, vd: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn gdn_step(d_state: ?[*]f32, d_k: ?[*]const f32, d_v: ?[*]const f32, d_q: ?[*]const f32, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, gamma: f32, beta: f32, vd: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_state, d_k, d_v, d_q, d_km, d_delta, d_out, gamma, beta, vd, stream };
         return stubNoCudaKernels();
     }
-    fn gdn_step_rows(g: backend.StepCtx, d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, d_gamma: ?[*]const f32, d_beta: ?[*]const f32, heads: c_int, nk: c_int, kd: c_int, vd: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn gdn_step_rows(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, d_gamma: ?[*]const f32, d_beta: ?[*]const f32, heads: c_int, nk: c_int, kd: c_int, vd: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, d_delta, d_out, d_gamma, d_beta, heads, nk, kd, vd, stream };
         return stubNoCudaKernels();
     }
-    fn gdn_step_rows_chunk(g: backend.StepCtx, d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn gdn_step_rows_chunk(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, km_stride, d_delta, delta_stride, d_out, out_stride, d_gamma, gamma_stride, d_beta, beta_stride, heads, nk, kd, vd, rows, stream };
         return stubNoCudaKernels();
     }
-    fn gdn_step_rows_snap(g: backend.StepCtx, d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, d_snap: ?[*]f32, nsnap: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn gdn_step_rows_snap(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, d_snap: ?[*]f32, nsnap: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, km_stride, d_delta, delta_stride, d_out, out_stride, d_gamma, gamma_stride, d_beta, beta_stride, d_snap, nsnap, heads, nk, kd, vd, rows, stream };
         return stubNoCudaKernels();
     }
-    fn gdn_step_wy(g: backend.StepCtx, d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn gdn_step_wy(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, km_stride, d_delta, delta_stride, d_out, out_stride, d_gamma, gamma_stride, d_beta, beta_stride, heads, nk, kd, vd, rows, stream };
         return stubNoCudaKernels();
     }
-    fn gdn_gamma(g: backend.StepCtx, d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn gdn_gamma(d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_a_raw, d_b_raw, d_ssm_a, d_dt_bias, d_gamma, nv, stream };
         return stubNoCudaKernels();
     }
     // 仅 prefill 使用的孪生版本，现在和其它 launcher 一样经 `Launch` 到达
     // （见 CUDA 分支里的说明：它们曾绕过这条接缝）。
-    fn conv_step_rows(g: backend.StepCtx, d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, tokens: c_int, y_stride: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn conv_step_rows(d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, tokens: c_int, y_stride: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_conv, d_y, d_wconv, n, tokens, y_stride, stream };
         return stubNoCudaKernels();
     }
-    fn gdn_gamma_rows(g: backend.StepCtx, d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, tokens: c_int, a_stride: c_int, b_stride: c_int, gamma_stride: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn gdn_gamma_rows(d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, tokens: c_int, a_stride: c_int, b_stride: c_int, gamma_stride: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_a_raw, d_b_raw, d_ssm_a, d_dt_bias, d_gamma, nv, tokens, a_stride, b_stride, gamma_stride, stream };
         return stubNoCudaKernels();
     }
-    fn l2norm_strided(g: backend.StepCtx, d_x: ?[*]f32, row_offset: c_int, rows: c_int, n: c_int, eps: f32, tokens: c_int, row_stride: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn l2norm_strided(d_x: ?[*]f32, row_offset: c_int, rows: c_int, n: c_int, eps: f32, tokens: c_int, row_stride: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, row_offset, rows, n, eps, tokens, row_stride, stream };
         return stubNoCudaKernels();
     }
-    fn scale_vec_strided(g: backend.StepCtx, d_x: ?[*]f32, offset: c_int, s: f32, n: c_int, tokens: c_int, stride: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn scale_vec_strided(d_x: ?[*]f32, offset: c_int, s: f32, n: c_int, tokens: c_int, stride: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, offset, s, n, tokens, stride, stream };
         return stubNoCudaKernels();
     }
-    fn rope64(g: backend.StepCtx, d_x: ?[*]f32, heads: c_int, hd: c_int, pos: c_int, base: f32, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn rope64(d_x: ?[*]f32, heads: c_int, hd: c_int, pos: c_int, base: f32, stream: ?*anyopaque) c_int {
         _ = .{ d_x, heads, hd, pos, base, stream };
         return stubNoCudaKernels();
     }
-    fn rope64_dpos(g: backend.StepCtx, d_x: ?[*]f32, heads: c_int, hd: c_int, d_ctl: ?*const anyopaque, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn rope64_dpos(d_x: ?[*]f32, heads: c_int, hd: c_int, d_ctl: ?*const anyopaque, stream: ?*anyopaque) c_int {
         _ = .{ d_x, heads, hd, d_ctl, stream };
         return stubNoCudaKernels();
     }
@@ -842,23 +646,19 @@ const Launch = if (cuda_linked) struct {
         _ = .{ d_dyn, pos, base, stream };
         return stubNoCudaKernels();
     }
-    fn rope64_rows(g: backend.StepCtx, d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn rope64_rows(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, stream: ?*anyopaque) c_int {
         _ = .{ d_x, rows, heads, hd, pos0, base, stream };
         return stubNoCudaKernels();
     }
-    fn rope_rows_dim(g: backend.StepCtx, d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn rope_rows_dim(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, rows, heads, hd, pos0, base, rotary_dim, stream };
         return stubNoCudaKernels();
     }
-    fn rope64_rows_dpos(g: backend.StepCtx, d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, d_ctl: ?*const anyopaque, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn rope64_rows_dpos(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, d_ctl: ?*const anyopaque, stream: ?*anyopaque) c_int {
         _ = .{ d_x, rows, heads, hd, d_ctl, stream };
         return stubNoCudaKernels();
     }
-    fn l2norm_qk_scale(g: backend.StepCtx, d_x: ?[*]f32, nk: c_int, kd: c_int, k_offset: c_int, eps: f32, qscale: f32, stream: ?*anyopaque) c_int {
-        _ = g;
+    fn l2norm_qk_scale(d_x: ?[*]f32, nk: c_int, kd: c_int, k_offset: c_int, eps: f32, qscale: f32, stream: ?*anyopaque) c_int {
         _ = .{ d_x, nk, kd, k_offset, eps, qscale, stream };
         return stubNoCudaKernels();
     }
@@ -2748,9 +2548,10 @@ pub const CudaBackend = struct {
     fn launchW16(self: *CudaBackend, g: backend.StepCtx, d_w: ?*const anyopaque, d_x: ?[*]const f32,
                  ttype: gguf.TensorType, rows: usize, cols: usize, tokens: usize,
                  outBuf: backend.Buf) c_int {
+                     _ = g;
         const n = tokens * rows;
         if (dBufPtr(outBuf)) |pd| {
-            return Launch.mul_mat_vec_w16(g, d_w, d_x, pd, @intCast(rows), @intCast(cols),
+            return Launch.mul_mat_vec_w16(d_w, d_x, pd, @intCast(rows), @intCast(cols),
                                           @intCast(tokens), @intCast(@backingInt(ttype)),
                                           self.launchStream());
         }
@@ -2760,7 +2561,7 @@ pub const CudaBackend = struct {
             // (the same shape `stubNoCudaKernels` uses).
             return -1;
         };
-        const rc = Launch.mul_mat_vec_w16(g, d_w, d_x, @ptrCast(@alignCast(self.d_out)),
+        const rc = Launch.mul_mat_vec_w16(d_w, d_x, @ptrCast(@alignCast(self.d_out)),
                                           @intCast(rows), @intCast(cols), @intCast(tokens),
                                           @intCast(@backingInt(ttype)), self.launchStream());
         // The staging branch must download (same contract as the f32 branch: a
@@ -3085,7 +2886,6 @@ pub const CudaBackend = struct {
                     return;
                 };
                 break :blk Launch.dequantize_rows_ctl(
-                    g,
                     @intCast(@backingInt(w.ttype)),
                     @ptrCast(e.dev),
                     d_out,
@@ -3099,7 +2899,7 @@ pub const CudaBackend = struct {
                 );
             }
             const d_row = src + row * row_bytes;
-            break :blk kern.dequantize_row(g,
+            break :blk kern.dequantize_row(
                 @intCast(@backingInt(w.ttype)),
                 d_row,
                 d_out,
@@ -3236,8 +3036,7 @@ pub const CudaBackend = struct {
                 const cols = e.cols;
                 std.debug.assert(xBuf.len >= cols and outBuf.len >= rows);
                 if (dBufPtr(outBuf)) |pd| {
-                    const rc = Launch.mul_mat_vec_f32(g, 
-                        @ptrCast(@alignCast(e.dev)),
+                    const rc = Launch.mul_mat_vec_f32(@ptrCast(@alignCast(e.dev)),
                         d_x,
                         pd,
                         @intCast(rows),
@@ -3257,8 +3056,7 @@ pub const CudaBackend = struct {
                         self.clearDevBuf(outBuf);
                         return;
                     };
-                    const rc = Launch.mul_mat_vec_f32(g, 
-                        @ptrCast(@alignCast(e.dev)),
+                    const rc = Launch.mul_mat_vec_f32(@ptrCast(@alignCast(e.dev)),
                         d_x,
                         @ptrCast(@alignCast(self.d_out)),
                         @intCast(rows),
@@ -3350,8 +3148,7 @@ pub const CudaBackend = struct {
                 }
                 if (dBufPtr(outBuf)) |pd| {
                     // 实参顺序照 api.h：(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream)。
-                    const rc = Launch.mul_mat_vec(g, 
-                        e.dev,
+                    const rc = Launch.mul_mat_vec(e.dev,
                         self.d_xq,
                         pd,
                         @intCast(rows),
@@ -3374,8 +3171,7 @@ pub const CudaBackend = struct {
                         self.clearDevBuf(outBuf);
                         return;
                     };
-                    const rc = Launch.mul_mat_vec(g, 
-                        e.dev,
+                    const rc = Launch.mul_mat_vec(e.dev,
                         self.d_xq,
                         @ptrCast(@alignCast(self.d_out)),
                         @intCast(rows),
@@ -3529,6 +3325,7 @@ pub const CudaBackend = struct {
     /// (`d_xq`, group `j` at `j * actBytes(ttype, cols)`), then a single launch
     /// computes `K*rows` outputs and one download returns them.
     fn vMatvecBatchK_body(g: backend.StepCtx, ctx: *anyopaque, outBuf: backend.Buf, w: backend.LinearW, xKBuf: backend.Buf, k: usize) void {
+        _ = g;
         const self = self_(ctx);
         if (!self.gpuReady()) {
             std.debug.print("cuda backend: matvecBatchK: {s}\n", .{self.needHelp()});
@@ -3578,8 +3375,7 @@ pub const CudaBackend = struct {
                     ensureBuf(&cu.lib, &self.d_out, &self.d_out_bytes, k * rows * @sizeOf(f32)) catch return oomMsg("batchK output");
                     d_out = @ptrCast(@alignCast(self.d_out.?));
                 }
-                const rc = Launch.mul_mat_vec_f32(g, 
-                    @ptrCast(@alignCast(e.dev)),
+                const rc = Launch.mul_mat_vec_f32(@ptrCast(@alignCast(e.dev)),
                     d_x,
                     d_out,
                     @intCast(rows),
@@ -3652,8 +3448,7 @@ pub const CudaBackend = struct {
                         ensureBuf(&cu.lib, &self.d_out, &self.d_out_bytes, k * rows * @sizeOf(f32)) catch return oomMsg("batchK output");
                         d_out_w = @ptrCast(@alignCast(self.d_out.?));
                     }
-                    const rcw = Launch.mul_mat_vec_w16(g, 
-                        e.dev,
+                    const rcw = Launch.mul_mat_vec_w16(e.dev,
                         base_act,
                         d_out_w,
                         @intCast(rows),
@@ -3751,8 +3546,7 @@ pub const CudaBackend = struct {
                 // is `ensureBuf`'d right there), and `q35_mmq_dp4a_wants` is the
                 // same predicate the kernel uses to pick its branch, so the two
                 // cannot disagree.
-                const rc_mm = kern_mm.mul_mat_vec(g,
-                    e.dev,
+                const rc_mm = kern_mm.mul_mat_vec(                    e.dev,
                     if (wants_mmq) self.d_xqm else self.d_xq,
                     d_out,
                     @intCast(rows),
@@ -4070,13 +3864,13 @@ pub const CudaBackend = struct {
         // 同上：无条件走设备行号。`out_ptr`（主机侧算的行地址）只作 CPU 回退的路标。
         if (self.ctl_dev) |ctl| {
             const nbp = @as(c_int, @intCast(kv_dim / 32));
-            const rc0 = Launch.kv_quant_dslot(g, src.ptr, @ptrCast(dst_bytes),
+            const rc0 = Launch.kv_quant_dslot(src.ptr, @ptrCast(dst_bytes),
                 @ptrCast(@alignCast(ctl)), nbp, @intCast(rows),
                 @intCast(row_bytes), kind, self.launchStream());
             if (rc0 == cudart.cudaSuccess) return;
             self.ewLaunchFail("kv_quant_dslot", rc0);
         }
-        const rc = Launch.kv_quant(g, src.ptr, @ptrCast(out_ptr), @intCast(nblocks), kind, self.launchStream());
+        const rc = Launch.kv_quant(src.ptr, @ptrCast(out_ptr), @intCast(nblocks), kind, self.launchStream());
         if (rc == cudart.cudaSuccess) return;
         if (self.capturing(g)) self.graphAbandon(g, "kv_quant launch failed");
         self.ewLaunchFail("kv_quant", rc);
@@ -4197,6 +3991,7 @@ pub const CudaBackend = struct {
     const gdn_l2_eps: f32 = 1e-6;
 
     fn dL2normQkScale_body(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, nk: usize, kd: usize, k_offset: usize, qscale: f32) void {
+        _ = g;
         const self = self_(ctx);
         const nb = nk * kd;
         if (nk != 0 and kd != 0 and k_offset >= nb and x.len >= k_offset + nb) {
@@ -4217,7 +4012,7 @@ pub const CudaBackend = struct {
                             }
                         }
                     }
-                    const rc = Launch.l2norm_qk_scale(g, px, @intCast(nk), @intCast(kd), @intCast(k_offset), gdn_l2_eps, qscale, self.launchStream());
+                    const rc = Launch.l2norm_qk_scale(px, @intCast(nk), @intCast(kd), @intCast(k_offset), gdn_l2_eps, qscale, self.launchStream());
                     if (rc == cudart.cudaSuccess) return;
                     self.ewLaunchFail("l2norm_qk_scale", rc);
                 } else return;
@@ -4246,7 +4041,7 @@ pub const CudaBackend = struct {
         cpu_mod.CpuBackend.vtable.l2normQkScale(.{}, @ptrCast(&l2qk_cpu), cpu_buf, nk, kd, k_offset, qscale);
         // Device side: run the kernel on `px` itself, then read it back.
         // `$QWEN35_L2QK_CHECK` 是同步的逐元素对拍，永远不参与图，所以传直通图。
-        _ = Launch.l2norm_qk_scale(backend.StepCtx.direct, px, @intCast(nk), @intCast(kd), @intCast(k_offset), gdn_l2_eps, qscale, null);
+        _ = Launch.l2norm_qk_scale(px, @intCast(nk), @intCast(kd), @intCast(k_offset), gdn_l2_eps, qscale, null);
         _ = lib.DeviceSynchronize();
         _ = lib.Memcpy(host.ptr, px, bytes, cudart.MemcpyDeviceToHost);
         var worst: f32 = 0;
@@ -4266,10 +4061,11 @@ pub const CudaBackend = struct {
     }
 
     fn dScaleVec_body(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, s: f32) void {
+        _ = g;
         const self = self_(ctx);
         if (self.cu != null) {
             if (dBufPtr(x)) |px| {
-                const rc = Launch.scale_vec(g, px, s, @intCast(x.len), self.launchStream());
+                const rc = Launch.scale_vec(px, s, @intCast(x.len), self.launchStream());
                 if (rc == cudart.cudaSuccess) return;
                 self.ewLaunchFail("scale_vec", rc);
             } else return;
@@ -4278,6 +4074,7 @@ pub const CudaBackend = struct {
     }
 
     fn dAddResid_body(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf) void {
+        _ = g;
         const self = self_(ctx);
         // Equal lengths are the engine's contract (`elementwise.bufAddResid`
         // zips the two slices).  A mismatch is an engine bug, so refuse to guess
@@ -4290,7 +4087,7 @@ pub const CudaBackend = struct {
         if (self.cu != null) {
             if (dBufPtr(dst)) |pd| {
                 if (dBufPtr(src)) |ps| {
-                    const rc = Launch.add_resid(g, pd, ps, @intCast(dst.len), self.launchStream());
+                    const rc = Launch.add_resid(pd, ps, @intCast(dst.len), self.launchStream());
                     if (rc == cudart.cudaSuccess) return;
                     self.ewLaunchFail("add_resid", rc);
                 } else return;
@@ -4337,6 +4134,7 @@ pub const CudaBackend = struct {
     }
 
     fn dCopyRange_body(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf) void {
+        _ = g;
         const self = self_(ctx);
         // Same contract as `addResid`: `elementwise.bufCopyRange` is a plain
         // `@memcpy`, which requires equal lengths.  Mismatch = engine bug ->
@@ -4351,7 +4149,7 @@ pub const CudaBackend = struct {
                 if (self.isDevBuf(src)) {
                     if (dBufPtr(src)) |ps| {
                         // Both device-resident: a pure device-to-device move.
-                        const rc = Launch.copy_range(g, pd, ps, @intCast(dst.len), self.launchStream());
+                        const rc = Launch.copy_range(pd, ps, @intCast(dst.len), self.launchStream());
                         if (rc == cudart.cudaSuccess) return;
                         self.ewLaunchFail("copy_range", rc);
                     } else return;
@@ -4367,10 +4165,11 @@ pub const CudaBackend = struct {
     }
 
     fn dZeroBuf_body(g: backend.StepCtx, ctx: *anyopaque, buf: backend.Buf) void {
+        _ = g;
         const self = self_(ctx);
         if (self.cu != null) {
             if (dBufPtr(buf)) |p| {
-                const rc = Launch.zero_buf(g, p, @intCast(buf.len), self.launchStream());
+                const rc = Launch.zero_buf(p, @intCast(buf.len), self.launchStream());
                 if (rc == cudart.cudaSuccess) return;
                 self.ewLaunchFail("zero_buf", rc);
             } else return;
@@ -4479,6 +4278,7 @@ pub const CudaBackend = struct {
     //     the resident device pointer -- no per-token upload.
 
     fn dRmsnorm_body(g: backend.StepCtx, ctx: *anyopaque, out: backend.Buf, x: backend.Buf, w: backend.Buf, eps: f32) void {
+        _ = g;
         const self = self_(ctx);
         // The CPU reference asserts out.len == x.len == w.len (one row).  The
         // kernel supports several rows (w reused per row) for the shape the
@@ -4489,7 +4289,7 @@ pub const CudaBackend = struct {
                 if (dBufPtr(out)) |po| {
                     if (dBufPtr(w)) |pw| {
                         const rows: c_int = @intCast(x.len / w.len);
-                        const rc = Launch.rmsnorm(g, po, px, pw, rows, @intCast(w.len), eps, self.launchStream());
+                        const rc = Launch.rmsnorm(po, px, pw, rows, @intCast(w.len), eps, self.launchStream());
                         if (rc == cudart.cudaSuccess) return;
                         self.ewLaunchFail("rmsnorm", rc);
                     } else return;
@@ -4508,13 +4308,14 @@ pub const CudaBackend = struct {
     /// Falls back to the per-row loop (`rmsnormRows` semantics) whenever the
     /// geometry does not hold, which is what the CPU side does anyway.
     fn dRmsnormRows_body(g: backend.StepCtx, ctx: *anyopaque, out: backend.Buf, x: backend.Buf, w: backend.Buf, rows_in: usize, eps: f32) void {
+        _ = g;
         const self = self_(ctx);
         const n = w.len;
         if (rows_in != 0 and n != 0 and x.len == rows_in * n and out.len == rows_in * n and self.cu != null) {
             if (dBufPtr(x)) |px| {
                 if (dBufPtr(out)) |po| {
                     if (dBufPtr(w)) |pw| {
-                        const rc = Launch.rmsnorm(g, po, px, pw, @intCast(rows_in), @intCast(n), eps, self.launchStream());
+                        const rc = Launch.rmsnorm(po, px, pw, @intCast(rows_in), @intCast(n), eps, self.launchStream());
                         if (rc == cudart.cudaSuccess) {
                             return;
                         }
@@ -4527,12 +4328,13 @@ pub const CudaBackend = struct {
     }
 
     fn dL2norm_body(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf) void {
+        _ = g;
         const self = self_(ctx);
         if (self.cu != null) {
             if (dBufPtr(x)) |px| {
                 // eps 1e-6 is elementwise.zig `l2norm`'s constant; it is passed
                 // explicitly so the CPU reference stays the single definition.
-                const rc = Launch.l2norm(g, px, 1, @intCast(x.len), 1e-6, self.launchStream());
+                const rc = Launch.l2norm(px, 1, @intCast(x.len), 1e-6, self.launchStream());
                 if (rc == cudart.cudaSuccess) return;
                 self.ewLaunchFail("l2norm", rc);
             } else return;
@@ -4545,12 +4347,13 @@ pub const CudaBackend = struct {
     /// reduction.  `k_l2norm` already strides by `blockIdx.x * n`, so this is
     /// the same arithmetic as `x.len / n` single-row launches.
     fn dL2normRows_body(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, n_in: usize) void {
+        _ = g;
         const self = self_(ctx);
         const n = n_in;
         if (n != 0 and x.len % n == 0 and self.cu != null) {
             if (dBufPtr(x)) |px| {
                 const rows: c_int = @intCast(x.len / n);
-                const rc = Launch.l2norm(g, px, rows, @intCast(n), 1e-6, self.launchStream());
+                const rc = Launch.l2norm(px, rows, @intCast(n), 1e-6, self.launchStream());
                 if (rc == cudart.cudaSuccess) return;
                 self.ewLaunchFail("l2norm_rows", rc);
             } else return;
@@ -4561,10 +4364,11 @@ pub const CudaBackend = struct {
     }
 
     fn dSiluInPlace_body(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf) void {
+        _ = g;
         const self = self_(ctx);
         if (self.cu != null) {
             if (dBufPtr(x)) |px| {
-                const rc = Launch.silu(g, px, @intCast(x.len), self.launchStream());
+                const rc = Launch.silu(px, @intCast(x.len), self.launchStream());
                 if (rc == cudart.cudaSuccess) return;
                 self.ewLaunchFail("silu", rc);
             } else return;
@@ -4573,6 +4377,7 @@ pub const CudaBackend = struct {
     }
 
     fn dMulSilu_body(g: backend.StepCtx, ctx: *anyopaque, out: backend.Buf, gate: backend.Buf) void {
+        _ = g;
         const self = self_(ctx);
         if (gate.len != out.len) {
             std.debug.print("cuda backend: mulSilu length mismatch (out={d} gate={d}); using the CPU path\n", .{ out.len, gate.len });
@@ -4582,7 +4387,7 @@ pub const CudaBackend = struct {
         if (self.cu != null) {
             if (dBufPtr(out)) |po| {
                 if (dBufPtr(gate)) |pg| {
-                    const rc = Launch.mul_silu(g, po, pg, @intCast(out.len), self.launchStream());
+                    const rc = Launch.mul_silu(po, pg, @intCast(out.len), self.launchStream());
                     if (rc == cudart.cudaSuccess) return;
                     self.ewLaunchFail("mul_silu", rc);
                 } else return;
@@ -4592,6 +4397,7 @@ pub const CudaBackend = struct {
     }
 
     fn dMulSigmoid_body(g: backend.StepCtx, ctx: *anyopaque, out: backend.Buf, gate: backend.Buf) void {
+        _ = g;
         const self = self_(ctx);
         if (gate.len != out.len) {
             std.debug.print("cuda backend: mulSigmoid length mismatch (out={d} gate={d}); using the CPU path\n", .{ out.len, gate.len });
@@ -4601,7 +4407,7 @@ pub const CudaBackend = struct {
         if (self.cu != null) {
             if (dBufPtr(out)) |po| {
                 if (dBufPtr(gate)) |pg| {
-                    const rc = Launch.mul_sigmoid(g, po, pg, @intCast(out.len), self.launchStream());
+                    const rc = Launch.mul_sigmoid(po, pg, @intCast(out.len), self.launchStream());
                     if (rc == cudart.cudaSuccess) return;
                     self.ewLaunchFail("mul_sigmoid", rc);
                 } else return;
@@ -4611,6 +4417,7 @@ pub const CudaBackend = struct {
     }
 
     fn dSwiglu_body(g: backend.StepCtx, ctx: *anyopaque, gate: backend.Buf, up: backend.Buf) void {
+        _ = g;
         const self = self_(ctx);
         if (up.len != gate.len) {
             std.debug.print("cuda backend: swiglu length mismatch (gate={d} up={d}); using the CPU path\n", .{ gate.len, up.len });
@@ -4620,7 +4427,7 @@ pub const CudaBackend = struct {
         if (self.cu != null) {
             if (dBufPtr(gate)) |pg| {
                 if (dBufPtr(up)) |pu| {
-                    const rc = Launch.swiglu(g, pg, pu, @intCast(gate.len), self.launchStream());
+                    const rc = Launch.swiglu(pg, pu, @intCast(gate.len), self.launchStream());
                     if (rc == cudart.cudaSuccess) return;
                     self.ewLaunchFail("swiglu", rc);
                 } else return;
@@ -4630,10 +4437,11 @@ pub const CudaBackend = struct {
     }
 
     fn dSoftmax_body(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf) void {
+        _ = g;
         const self = self_(ctx);
         if (self.cu != null) {
             if (dBufPtr(x)) |px| {
-                const rc = Launch.softmax(g, px, @intCast(x.len), self.launchStream());
+                const rc = Launch.softmax(px, @intCast(x.len), self.launchStream());
                 if (rc == cudart.cudaSuccess) return;
                 self.ewLaunchFail("softmax", rc);
             } else return;
@@ -4684,7 +4492,7 @@ pub const CudaBackend = struct {
             cpu_mod.CpuBackend.vtable.argmaxRows(.{}, @ptrCast(&self.cpu), logits, rows, out);
             return;
         };
-        const rc = Launch.argmax_batch(g, px, @intCast(vocab), @intCast(rows), @ptrCast(@alignCast(self.d_idx)), null);
+        const rc = Launch.argmax_batch(px, @intCast(vocab), @intCast(rows), @ptrCast(@alignCast(self.d_idx)), null);
         if (rc != cudart.cudaSuccess) {
             self.ewLaunchFail("argmax_batch", rc);
             cpu_mod.CpuBackend.vtable.argmaxRows(.{}, @ptrCast(&self.cpu), logits, rows, out);
@@ -4717,7 +4525,7 @@ pub const CudaBackend = struct {
         const cu = &self.cu.?;
         ensureBuf(&cu.lib, &self.d_conf, &self.d_conf_bytes, 3 * @sizeOf(c_int)) catch return 0;
         // 直通图：本函数紧跟一次阻塞 D2H（读回 12 字节），不可能被捕获。
-        const rc = Launch.argmax_conf(backend.StepCtx.direct, px, @intCast(logits.len), @ptrCast(@alignCast(self.d_conf)), null);
+        const rc = Launch.argmax_conf(px, @intCast(logits.len), @ptrCast(@alignCast(self.d_conf)), null);
         if (rc != cudart.cudaSuccess) {
             self.ewLaunchFail("argmax_conf", rc);
             return cpuConfFallback(self, logits, out_p);
@@ -4761,6 +4569,7 @@ pub const CudaBackend = struct {
     }
 
     fn dArgmax_body(g: backend.StepCtx, ctx: *anyopaque, logits: backend.Buf) u32 {
+        _ = g;
         const self = self_(ctx);
         if (self.cu != null and logits.len != 0) {
             if (dBufPtr(logits)) |px| {
@@ -4790,7 +4599,7 @@ pub const CudaBackend = struct {
                         }
                     }
                 }
-                const rc = Launch.argmax(g, px, @intCast(logits.len), @ptrCast(@alignCast(self.d_idx)), null);
+                const rc = Launch.argmax(px, @intCast(logits.len), @ptrCast(@alignCast(self.d_idx)), null);
                 if (rc != cudart.cudaSuccess) {
                     self.ewLaunchFail("argmax", rc);
                     return 0;
@@ -5049,8 +4858,7 @@ pub const CudaBackend = struct {
                 return cpu_mod.CpuBackend.vtable.sample(.{}, @ptrCast(&self.cpu), logits, scratch, sp);
             }
         }
-        const rc = Launch.sample(g,
-            px, @intCast(logits.len), @ptrCast(@alignCast(self.ctl_dev.?)), self.d_sample_scratch, stream,
+        const rc = Launch.sample(px, @intCast(logits.len), @ptrCast(@alignCast(self.ctl_dev.?)), self.d_sample_scratch, stream,
         );
         if (rc != cudart.cudaSuccess) {
             self.ewLaunchFail("sample", rc);
@@ -5084,6 +4892,7 @@ pub const CudaBackend = struct {
     fn dGdnStep_body(g: backend.StepCtx, ctx: *anyopaque, state: backend.Buf, k: backend.Buf, v: backend.Buf,
                 q: backend.Buf, km: backend.Buf, delta: backend.Buf, out: backend.Buf,
                 gamma: f32, beta: f32, vd: usize) void {
+                    _ = g;
         const self = self_(ctx);
         // vd != 128 is the CPU `gdnFused`'s slow path (four separate kernels);
         // the device kernel is written for the fast path only, so route the odd
@@ -5099,7 +4908,7 @@ pub const CudaBackend = struct {
                             if (dBufPtr(km)) |pkm| {
                                 if (dBufPtr(delta)) |pdelta| {
                                     if (dBufPtr(out)) |pout| {
-                                        const rc = Launch.gdn_step(g, pstate, pk, pv, pq, pkm, pdelta, pout, gamma, beta, @intCast(vd), self.launchStream());
+                                        const rc = Launch.gdn_step(pstate, pk, pv, pq, pkm, pdelta, pout, gamma, beta, @intCast(vd), self.launchStream());
                                         if (rc == cudart.cudaSuccess) return;
                                         self.ewLaunchFail("gdn_step", rc);
                                     } else return;
@@ -5154,8 +4963,7 @@ pub const CudaBackend = struct {
                                         // layer 0's coefficients for the run.
                                         if (dBufPtr(gamma)) |pgamma| {
                                             if (dBufPtr(beta)) |pbeta| {
-                                                const rc = Launch.gdn_step_rows(g, 
-                                                    pstate, @intCast(kd * vd),
+                                                const rc = Launch.gdn_step_rows(pstate, @intCast(kd * vd),
                                                     pk, @intCast(kd),
                                                     pv, @intCast(vd),
                                                     pq, @intCast(kd),
@@ -5182,6 +4990,7 @@ pub const CudaBackend = struct {
 
     fn dGdnGamma_body(g: backend.StepCtx, ctx: *anyopaque, a_raw: backend.Buf, b_raw: backend.Buf, ssm_a: backend.Buf,
                  dt_bias: backend.Buf, gamma: backend.Buf, nv: usize) void {
+                     _ = g;
         const self = self_(ctx);
         // Every operand here is a backend region.  The two weight rows
         // (`ssm_a`, `dt_bias`) are per-layer constants and, like the norm
@@ -5196,7 +5005,7 @@ pub const CudaBackend = struct {
                     if (dBufPtr(gamma)) |pg| {
                         if (dBufPtr(ssm_a)) |sa| {
                             if (dBufPtr(dt_bias)) |db| {
-                                const rc = Launch.gdn_gamma(g, pa, pb, sa, db, pg, @intCast(nv), self.launchStream());
+                                const rc = Launch.gdn_gamma(pa, pb, sa, db, pg, @intCast(nv), self.launchStream());
                                 if (rc == cudart.cudaSuccess) return;
                                 self.ewLaunchFail("gdn_gamma", rc);
                             } else return;
@@ -5227,6 +5036,7 @@ pub const CudaBackend = struct {
                             conv_dim: usize, ab_a_offset: usize, ab_b_offset: usize,
                             ab_stride: usize, gamma_stride: usize, kq_dim: usize,
                             nv: usize, nk: usize, kd: usize, conv_k: usize, eps: f32) void {
+                                _ = g;
         const self = self_(ctx);
         const stream = self.launchStream();
         const nk_reps = if (nk != 0) nv / nk else 0;
@@ -5251,16 +5061,14 @@ pub const CudaBackend = struct {
                                 if (dBufPtr(dt_bias)) |db| {
                                     if (dBufPtr(gamma)) |pg| {
                                         // 1. conv + silu for every token, one shared history.
-                                        var rc = Launch.conv_step_rows(g, 
-                                            pc, pq, pw, @intCast(conv_dim), @intCast(tokens),
+                                        var rc = Launch.conv_step_rows(pc, pq, pw, @intCast(conv_dim), @intCast(tokens),
                                             @intCast(conv_dim), stream);
                                         if (rc != cudart.cudaSuccess) {
                                             self.ewLaunchFail("conv_step_rows", rc);
                                             return;
                                         }
                                         // 2. beta (in place) + gamma, one row per token.
-                                        rc = Launch.gdn_gamma_rows(g, 
-                                            pab + ab_a_offset, pab + ab_b_offset, sa, db, pg,
+                                        rc = Launch.gdn_gamma_rows(pab + ab_a_offset, pab + ab_b_offset, sa, db, pg,
                                             @intCast(nv), @intCast(tokens),
                                             @intCast(ab_stride), @intCast(ab_stride),
                                             @intCast(gamma_stride), stream);
@@ -5283,22 +5091,19 @@ pub const CudaBackend = struct {
                                         // (llama.cpp `qwen3next.cpp:503-528`), which
                                         // is what the CPU oracle models.
                                         {
-                                            rc = Launch.l2norm_strided(g, 
-                                                pq, 0, @intCast(nk), @intCast(kd), eps,
+                                            rc = Launch.l2norm_strided(pq, 0, @intCast(nk), @intCast(kd), eps,
                                                 @intCast(tokens), @intCast(conv_dim), stream);
                                             if (rc != cudart.cudaSuccess) {
                                                 self.ewLaunchFail("l2norm_strided_q", rc);
                                                 return;
                                             }
-                                            rc = Launch.l2norm_strided(g, 
-                                                pq, @intCast(kq_dim), @intCast(nk), @intCast(kd),
+                                            rc = Launch.l2norm_strided(pq, @intCast(kq_dim), @intCast(nk), @intCast(kd),
                                                 eps, @intCast(tokens), @intCast(conv_dim), stream);
                                             if (rc != cudart.cudaSuccess) {
                                                 self.ewLaunchFail("l2norm_strided_k", rc);
                                                 return;
                                             }
-                                            rc = Launch.scale_vec_strided(g, 
-                                                pq, 0, qscale, @intCast(kq_dim),
+                                            rc = Launch.scale_vec_strided(pq, 0, qscale, @intCast(kq_dim),
                                                 @intCast(tokens), @intCast(conv_dim), stream);
                                             if (rc != cudart.cudaSuccess) {
                                                 self.ewLaunchFail("scale_vec_strided", rc);
@@ -5395,7 +5200,7 @@ pub const CudaBackend = struct {
                                                 if (self.d_att_part) |ppart| {
                                                     const s2 = @as([*]f32, @ptrCast(@alignCast(ppart)));
                                                     const pprob = if (self.d_att_prob) |pp| @as([*]f32, @ptrCast(@alignCast(pp))) else patt;
-                                                    const rcs = Launch.attn_decode_split_dyn(g, pq, pgate, pk, pv, pprob, pgout, s2, sslot, @intCast(heads), @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, @intCast(self.attn_split), self.kvKind(), self.launchStream());
+                                                    const rcs = Launch.attn_decode_split_dyn(pq, pgate, pk, pv, pprob, pgout, s2, sslot, @intCast(heads), @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, @intCast(self.attn_split), self.kvKind(), self.launchStream());
                                                     if (rcs == cudart.cudaSuccess) {
                                                         // 四个节点（score、softmax、
                                                         // PV、reduce+gate），都属于
@@ -5408,7 +5213,7 @@ pub const CudaBackend = struct {
                                                     self.ewLaunchFail("attn_decode_split_dyn", rcs);
                                                 }
                                             }
-                                            const rc = Launch.attn_decode_dyn(g, pq, pgate, pk, pv, patt, pgout, sslot, @intCast(heads), @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, self.kvKind(), self.launchStream());
+                                            const rc = Launch.attn_decode_dyn(pq, pgate, pk, pv, patt, pgout, sslot, @intCast(heads), @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, self.kvKind(), self.launchStream());
                                             if (rc == cudart.cudaSuccess) {
                                                 // 只计数、不记录：该节点被归为
                                                 // `.attn_dyn` 且从不重定向，但节点普查
@@ -5435,12 +5240,12 @@ pub const CudaBackend = struct {
                                             // 用 `d_att_prob` 而**不是** `patt`：见该
                                             // 字段的说明。
                                             const pprob = if (self.d_att_prob) |pp| @as([*]f32, @ptrCast(@alignCast(pp))) else patt;
-                                            const rc2 = Launch.attn_decode_split2(g, pq, pgate, pk, pv, pprob, pgout, s2, @intCast(slot), @intCast(heads), @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, @intCast(self.attn_split), self.kvKind(), self.launchStream());
+                                            const rc2 = Launch.attn_decode_split2(pq, pgate, pk, pv, pprob, pgout, s2, @intCast(slot), @intCast(heads), @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, @intCast(self.attn_split), self.kvKind(), self.launchStream());
                                             if (rc2 == cudart.cudaSuccess) return;
                                             self.ewLaunchFail("attn_decode split", rc2);
                                         }
                                     }
-                                    const rc = Launch.attn_decode(g, pq, pgate, pk, pv, patt, pgout, @intCast(slot), @intCast(heads), @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, self.kvKind(), self.launchStream());
+                                    const rc = Launch.attn_decode(pq, pgate, pk, pv, patt, pgout, @intCast(slot), @intCast(heads), @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, self.kvKind(), self.launchStream());
                                     if (rc == cudart.cudaSuccess) {
                                         return;
                                     }
@@ -5578,7 +5383,7 @@ pub const CudaBackend = struct {
                     rope_ctl.pos = pos;
                     rope_ctl.rope_base_bits = @bitCast(base);
                     _ = self.publishCtl(rope_ctl, self.launchStream(), false);
-                    const rc = Launch.rope64_dpos(g, px, 1, @intCast(n), ctl_dev, self.launchStream());
+                    const rc = Launch.rope64_dpos(px, 1, @intCast(n), ctl_dev, self.launchStream());
                     if (rc == cudart.cudaSuccess) {
                         self.stat_rope_devices += 1;
                         return;
@@ -5586,7 +5391,7 @@ pub const CudaBackend = struct {
                     if (self.capturing(g)) self.graphAbandon(g, "rope64_dpos launch failed");
                     self.ewLaunchFail("rope64_dpos", rc);
                 }
-                const rc = Launch.rope64(g, px, 1, @intCast(n), @bitCast(pos), base, self.launchStream());
+                const rc = Launch.rope64(px, 1, @intCast(n), @bitCast(pos), base, self.launchStream());
                 if (rc == cudart.cudaSuccess) {
                     self.stat_rope_devices += 1;
                     return;
@@ -5653,7 +5458,7 @@ pub const CudaBackend = struct {
                     _ = self.publishCtl(rope_ctl, self.launchStream(), false);
                 }
                 if (dBufPtr(x)) |px| {
-                    const rc = Launch.rope64_rows_dpos(g, px, @intCast(rows_in), @intCast(heads_in), @intCast(hd_in), ctl_dev, self.launchStream());
+                    const rc = Launch.rope64_rows_dpos(px, @intCast(rows_in), @intCast(heads_in), @intCast(hd_in), ctl_dev, self.launchStream());
                     if (rc == cudart.cudaSuccess) {
                         return;
                     }
@@ -5665,7 +5470,7 @@ pub const CudaBackend = struct {
             return;
         }
         if (dBufPtr(x)) |px| {
-            const rc = Launch.rope64_rows(g, px, @intCast(rows_in), @intCast(heads_in), @intCast(hd_in), @bitCast(pos), base, self.launchStream());
+            const rc = Launch.rope64_rows(px, @intCast(rows_in), @intCast(heads_in), @intCast(hd_in), @bitCast(pos), base, self.launchStream());
             if (rc == cudart.cudaSuccess) return;
             self.ewLaunchFail("rope64_rows", rc);
         }
@@ -5673,6 +5478,7 @@ pub const CudaBackend = struct {
     }
 
     fn dConvStep_body(g: backend.StepCtx, ctx: *anyopaque, conv: backend.Buf, y: backend.Buf, wconv: backend.Buf, k: usize) void {
+        _ = g;
         const self = self_(ctx);
         // `conv` is the GDN sliding window and is BOTH read and written (the
         // kernel shifts it in place); `y` likewise (read as the 4th tap, then
@@ -5690,7 +5496,7 @@ pub const CudaBackend = struct {
             if (dBufPtr(conv)) |pc| {
                 if (dBufPtr(y)) |py| {
                     if (dBufPtr(wconv)) |pw| {
-                        const rc = Launch.conv_step(g, pc, py, pw, @intCast(y.len), self.launchStream());
+                        const rc = Launch.conv_step(pc, py, pw, @intCast(y.len), self.launchStream());
                         if (rc == cudart.cudaSuccess) return;
                         self.ewLaunchFail("conv_step", rc);
                     } else return;
@@ -6913,7 +6719,7 @@ pub const CudaBackend = struct {
         if (self.gpuReady() and self.ctl_dev != null) {
             if (dBufPtr(dst)) |pd| {
                 if (dBufPtr(src)) |ps| {
-                    const rc = Launch.copy_range_rows_ctl(g, pd, ps, @intCast(row_elems),
+                    const rc = Launch.copy_range_rows_ctl(pd, ps, @intCast(row_elems),
                         self.ctl_dev.?, @intCast(cap), self.launchStream());
                     if (rc == cudart.cudaSuccess) return;
                     if (self.capturing(g)) self.graphAbandon(g, "copy_range_rows_ctl launch failed");
@@ -6980,7 +6786,6 @@ pub const CudaBackend = struct {
         };
         const scratch: [*]c_int = @ptrCast(@alignCast(self.d_row_off.?));
         const rc = Launch.dequantize_rows_ctl(
-            g,
             @intCast(@backingInt(w.ttype)),
             @ptrCast(e.dev),
             out,
@@ -7148,7 +6953,7 @@ pub const CudaBackend = struct {
             if (dBufPtr(dst_q)) |pq| {
                 if (dBufPtr(dst_gate)) |pg| {
                     if (dBufPtr(src)) |ps| {
-                        const rc = Launch.deinterleave_qg(g, pq, pg, ps, @intCast(heads), @intCast(hd), self.launchStream());
+                        const rc = Launch.deinterleave_qg(pq, pg, ps, @intCast(heads), @intCast(hd), self.launchStream());
                         if (rc == cudart.cudaSuccess) return;
                         self.ewLaunchFail("deinterleave_qg", rc);
                     }
@@ -7165,6 +6970,7 @@ pub const CudaBackend = struct {
     /// cost 940 launches per 525-token prefill (1.2% of device time at 6 us).
     fn dDeinterleaveQGStrided(g: backend.StepCtx, ctx: *anyopaque, dst_q: backend.Buf, dst_gate: backend.Buf,
                               src: backend.Buf, heads: usize, hd: usize, tokens: usize) void {
+                                  _ = g;
         const self = self_(ctx);
         const t0 = self.slotEnter();
         defer self.slotExit(.deinterleave_qg, t0);
@@ -7177,7 +6983,7 @@ pub const CudaBackend = struct {
             if (dBufPtr(dst_q)) |pq| {
                 if (dBufPtr(dst_gate)) |pg| {
                     if (dBufPtr(src)) |ps| {
-                        const rc = Launch.deinterleave_qg_strided(g, pq, pg, ps,
+                        const rc = Launch.deinterleave_qg_strided(pq, pg, ps,
                             @intCast(heads), @intCast(hd), @intCast(tokens), self.launchStream());
                         if (rc == cudart.cudaSuccess) return;
                         self.ewLaunchFail("deinterleave_qg_strided", rc);
@@ -7381,6 +7187,7 @@ pub const CudaBackend = struct {
                               gamma: backend.Buf, beta: backend.Buf,
                               heads: usize, nk: usize, kd: usize, vd: usize, rows: usize,
                               k_stride: usize, v_stride: usize, q_stride: usize) void {
+                                  _ = g;
         const self = self_(ctx);
         // Same shape gate as the per-row body, plus the strides the chunk form
         // needs.  The last row must be fully inside each buffer, so the length
@@ -7419,8 +7226,7 @@ pub const CudaBackend = struct {
                                                 // against).
                                                 const use_wy = gdnWyEnabled();
                                                 const rc = if (use_wy)
-                                                    Launch.gdn_step_wy(g, 
-                                                        pstate, @intCast(kd * vd),
+                                                    Launch.gdn_step_wy(pstate, @intCast(kd * vd),
                                                         pk, @intCast(k_stride),
                                                         pv, @intCast(v_stride),
                                                         pq, @intCast(q_stride),
@@ -7434,8 +7240,7 @@ pub const CudaBackend = struct {
                                                         self.launchStream(),
                                                     )
                                                 else
-                                                    Launch.gdn_step_rows_chunk(g, 
-                                                        pstate, @intCast(kd * vd),
+                                                    Launch.gdn_step_rows_chunk(pstate, @intCast(kd * vd),
                                                         pk, @intCast(k_stride),
                                                         pv, @intCast(v_stride),
                                                         pq, @intCast(q_stride),
@@ -7456,8 +7261,7 @@ pub const CudaBackend = struct {
                                                     if (rc == cudart.cudaSuccess) return;
                                                     self.ewLaunchFail("gdn_step_rows_chunk", rc);
                                                 }
-                                                const rc2 = Launch.gdn_step_rows_chunk(g, 
-                                                    pstate, @intCast(kd * vd),
+                                                const rc2 = Launch.gdn_step_rows_chunk(pstate, @intCast(kd * vd),
                                                     pk, @intCast(k_stride),
                                                     pv, @intCast(v_stride),
                                                     pq, @intCast(q_stride),
@@ -7500,6 +7304,7 @@ pub const CudaBackend = struct {
                              gamma: backend.Buf, beta: backend.Buf, snap: backend.Buf,
                              heads: usize, nk: usize, kd: usize, vd: usize, rows: usize,
                              k_stride: usize, v_stride: usize, q_stride: usize) void {
+                                 _ = g;
         const self = self_(ctx);
         const per = heads * kd * vd;
         if (vd == 128 and kd == 128 and heads != 0 and nk != 0 and nk <= heads and rows != 0 and
@@ -7519,8 +7324,7 @@ pub const CudaBackend = struct {
                                         if (dBufPtr(gamma)) |pgamma| {
                                             if (dBufPtr(beta)) |pbeta| {
                                                 if (dBufPtr(snap)) |psnap| {
-                                                    const rc = Launch.gdn_step_rows_snap(g, 
-                                                        pstate, @intCast(kd * vd),
+                                                    const rc = Launch.gdn_step_rows_snap(pstate, @intCast(kd * vd),
                                                         pk, @intCast(k_stride),
                                                         pv, @intCast(v_stride),
                                                         pq, @intCast(q_stride),
@@ -7680,7 +7484,6 @@ pub const CudaBackend = struct {
                                     // `d_slot0` 指向控制块的第 KV_SLOT 个 int。
                                     const ctl_base: [*]const c_int = @ptrCast(@alignCast(self.ctl_dev.?));
                                     const rc = Launch.attn_chunk_dyn(
-                                        g,
                                         pq, pgate, pk, pv, pgout,
                                         @ptrCast(ctl_base + ctl_kv_slot),
                                         @intCast(rows), @intCast(heads), @intCast(gqa),
@@ -7708,8 +7511,7 @@ pub const CudaBackend = struct {
                                     const m2 = Launch.attn_chunk_max_rows(@intCast(slot0 + done), @intCast(hd), self.kvKind());
                                     if (m2 <= 0) break;
                                     const take = @min(rows - done, @as(usize, @intCast(m2)));
-                                    const rc = Launch.attn_chunk(g, 
-                                        pq + done * row_len, pgate + done * row_len,
+                                    const rc = Launch.attn_chunk(pq + done * row_len, pgate + done * row_len,
                                         pk, pv,
                                         pgout + done * row_len,
                                         @intCast(slot0 + done), @intCast(take),
@@ -7819,7 +7621,7 @@ pub const CudaBackend = struct {
             self.graphAbandon(g, "ropeRows (variable rotary_dim) is not capture-safe");
         }
         if (dBufPtr(x)) |px| {
-            const rc = Launch.rope_rows_dim(g, px, @intCast(rows), @intCast(heads), @intCast(hd), @bitCast(pos), base, @intCast(rotary_dim), self.launchStream());
+            const rc = Launch.rope_rows_dim(px, @intCast(rows), @intCast(heads), @intCast(hd), @bitCast(pos), base, @intCast(rotary_dim), self.launchStream());
             if (rc == cudart.cudaSuccess) return;
             self.ewLaunchFail("rope_rows_dim", rc);
         }
