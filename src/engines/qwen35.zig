@@ -1853,15 +1853,15 @@ pub const Engine = struct {
         // 断言是唯一的表达方式；调用方必须自己分流。
         std.debug.assert(k > 1 and k <= self.nbatch);
 
-        // 位置**不从这里传**：每一层的位置都来自 `self.gctx.ctl` 的设备控制块
-        // （`pos` / `kv_slot` / `attn_slot` / `rows`），由开 span 的那一方发布。
-        // 块内第 t 行的位置是 `pos + t`，由 kernel 从控制块推导。
-        //
-        // 这个参数因此没有消费者 —— 它保留有两个原因：调用方（prefill 循环、
-        // `forwardChunkVerify`）本来就持有它、传出去更便于阅读；而 `step` /
-        // `verify` / `nextn` 三者的 `pos0` 各自不同，签名一致才好对照。
-        // 一旦确认没有读者，可以连同调用点一起删掉。
-        _ = pos0;
+        // **发布本块的 ctl。** 块内每一层的位置/槽号/行号都从 `gctx.ctl` 的
+        // 设备控制块读（第 t 行是 `pos0 + t`，由 kernel 推导）。prefill 不开图，
+        // 这里是安全的一次 H2D；`verify` 在开 capture 之前已经发布过同样的值，
+        // 这次会被 `publishCtl` 的主机镜像短路掉。
+        if (self.gctx.phase != .record) {
+            const ctl = GraphCtlBuilder.rows(&self.cfg, tokens, pos0, &self.sampler);
+            self.exec.publishCtl(self.gctx.slot, ctl);
+            if (self.gctx.phase == .direct) self.gctx = .{ .kind = .verify, .slot = self.gctx.slot, .ctl = ctl };
+        }
 
         const c = self.cfg;
         const hidden: usize = c.hidden;

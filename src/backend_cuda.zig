@@ -4010,13 +4010,15 @@ pub const CudaBackend = struct {
         // that a replayed/recorded step takes its ROW from the control block so
         // the captured destination pointer stays a constant region base.
         if (self.kv_type == .f32) {
-            if (self.graphActive(g) and self.ctl_dev != null) {
+            // **永远走设备行号**（`XD_CTL_KV_SLOT`），不再区分直通/录制：两边的
+            // 代码路径完全一样，节点实参全是常量，控制块每步由主机刷新。
+            if (self.ctl_dev) |ctl| {
                 if (dBufPtr(dst)) |pd| {
                     if (dBufPtr(src)) |ps| {
                         const n = rows * kv_dim;
                         const rc0 = Launch.copy_range_dslot(pd, @intCast(kv_dim), ps,
                             @intCast(rows), @intCast(n),
-                            @ptrCast(@alignCast(self.ctl_dev.?)), self.launchStream());
+                            @ptrCast(@alignCast(ctl)), self.launchStream());
                         if (rc0 == cudart.cudaSuccess) return;
                         if (self.capturing(g)) self.graphAbandon(g, "copy_range_dslot launch failed");
                         self.ewLaunchFail("copy_range_dslot", rc0);
@@ -4065,10 +4067,11 @@ pub const CudaBackend = struct {
         // `out_ptr` —— 那条路径把"基址 + 录制那一行的偏移"烘进图里，重放时
         // 每一轮都往同一段 KV 覆盖写。实测（verify、k=2）：两行 argmax 完全
         // 相同、anchor 不推进、MTP 接受率 60% → 0%。
-        if (self.graphActive(g) and self.ctl_dev != null) {
+        // 同上：无条件走设备行号。`out_ptr`（主机侧算的行地址）只作 CPU 回退的路标。
+        if (self.ctl_dev) |ctl| {
             const nbp = @as(c_int, @intCast(kv_dim / 32));
             const rc0 = Launch.kv_quant_dslot(g, src.ptr, @ptrCast(dst_bytes),
-                @ptrCast(@alignCast(self.ctl_dev.?)), nbp, @intCast(rows),
+                @ptrCast(@alignCast(ctl)), nbp, @intCast(rows),
                 @intCast(row_bytes), kind, self.launchStream());
             if (rc0 == cudart.cudaSuccess) return;
             self.ewLaunchFail("kv_quant_dslot", rc0);
@@ -5634,13 +5637,21 @@ pub const CudaBackend = struct {
         // `pos`/`base` are published into the same device channel the per-head
         // path uses (`ropeSetEnv` runs once per token, not once per call), so
         // the captured node reads them fresh on every replay.
-        if (self.graphActive(g)) {
-            if (self.ensureCtl()) |ctl_dev| {
-                // 同上：整块更新，别把 `tok[]` 与采样字段清零。
-                var rope_ctl = self.ctl_host;
-                rope_ctl.pos = pos;
-                rope_ctl.rope_base_bits = @bitCast(base);
-                _ = self.publishCtl(rope_ctl, self.launchStream(), false);
+        // **永远走设备位置版本。** `pos` 已经在 ctl 里（引擎每步发布），这里只
+        // 兜底一次：若这一步的 ctl 还没更新到 `pos`（直通路径下调用方可能只
+        // 发布了块起始位置），补发一次。节点实参因此恒为常量。
+        if (self.ensureCtl()) |ctl_dev| {
+            {
+                // 只有当 ctl 里的 `pos` 与本次调用不一致时才补发。rope 每层要
+                // 被调 q/k 两次、每块 k 行各自一次 —— 全量比较 148 B 在这里是
+                // 可观测的主机开销（实测统一路径后 decode 51.1 → 50.4 tok/s）。
+                if (self.ctl_host.pos != pos) {
+                    // 整块更新，别把 `tok[]` 与采样字段清零。
+                    var rope_ctl = self.ctl_host;
+                    rope_ctl.pos = pos;
+                    rope_ctl.rope_base_bits = @bitCast(base);
+                    _ = self.publishCtl(rope_ctl, self.launchStream(), false);
+                }
                 if (dBufPtr(x)) |px| {
                     const rc = Launch.rope64_rows_dpos(g, px, @intCast(rows_in), @intCast(heads_in), @intCast(hd_in), ctl_dev, self.launchStream());
                     if (rc == cudart.cudaSuccess) {
