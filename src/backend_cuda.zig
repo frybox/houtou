@@ -5174,13 +5174,19 @@ pub const CudaBackend = struct {
                                     // 里的 14.3 ms（43%），而 kernel 实际只跑 1.4 ms。
                                     // 标量 `slot` 形态留给直接发射路径 —— 那里没有
                                     // 节点可重定向，较小的 shared 块是白拿的。
-                                    // 判定必须覆盖**两套**机制：旧的 `state` 与
-                                    // XG 的 `xd_phase`。重放时若落进标量 `slot`
-                                    // 分支，图里会把 slot 当 kernel 实参，每次重放
-                                    // 都按录制那一步的 KV 长度算 attention。
-                                    const want_dyn = graphWanted() and self.graphActive(g);
-                                    if (want_dyn) {
-                                        if (self.ensureCtl()) |pdyn| {
+                                    // **永远走设备 slot 版本。** `slot` 从控制块读，
+                                    // 节点实参全是常量 —— 直通和录制是同一条代码，
+                                    // 重放时不需要为这个节点调
+                                    // `GraphExecKernelNodeSetParams`。
+                                    //
+                                    // 代价是 dyn 版用固定最大 shared
+                                    // （`Q35_ATTN_SMEM_DYNSLOT` = 32 KB），标量版按
+                                    // 实际 KV 长度分配。**实测为零**（27B IQ3_XXS）：
+                                    // decode 51.10-51.23（统一前 51.1）、prefill
+                                    // 1554.8 tok/s（统一前 1555）。decode 的 grid 只有
+                                    // 40 个 block（head 数）、114 个 SM，每 SM 本来
+                                    // 就只放 1 个 block，shared 不是限制。
+                                    if (self.ensureCtl()) |pdyn| {
                                             // **不要**在这里发布 `slot`。capture 期间
                                             // `launchStream()` 就是 capture 流，此时
                                             // 发出的发布会变成一个图节点，把这个 token
@@ -5222,7 +5228,6 @@ pub const CudaBackend = struct {
                                             }
                                             if (self.capturing(g)) self.graphAbandon(g, "attn_decode dyn launch failed");
                                             self.ewLaunchFail("attn_decode_dyn", rc);
-                                        }
                                     }
                                     // 逐 token 变化的只有 `slot`：cache 的**指针**是固定
                                     // 区域，引擎只是交出一个更长的前缀，所以只要把新
@@ -7473,6 +7478,15 @@ pub const CudaBackend = struct {
             // 1 行，且每轮别的地方会重录，问题不明显；verify 的 k 行起始行每轮
             // 都在前进，于是每一轮都读到录制那一行（实测：两行 argmax 完全
             // 相同、anchor 不推进、接受率 0%）。
+            // **这一处保留图分支，不统一。** dyn 版用固定最大 shared
+            // （`Q35_ATTN_SMEM_DYNSLOT` = 32 KB），而 prefill 的 `attn_chunk`
+            // grid 远大于 decode 的 40 个 block —— 统一后每 SM 能驻留的 block
+            // 变少。**实测 1555 → 1479.6 tok/s（−5%）**，所以这里只在图里走
+            // dyn、直通路径仍按实际 KV 长度分配。
+            //
+            // 对照：`attn_decode`（decode 每层一次）统一是**零代价**的
+            // （51.1 → 51.0-51.2），因为它的 grid 只有 head 数那么多，每 SM
+            // 本来就只放 1 个 block。两个 kernel 的结论相反，原因是 grid 规模。
             if (self.graphActive(g) and self.ensureCtl() != null and
                 rows <= maxrows and self.kvKind() == 0 and n_tot <= 12288)
             {
