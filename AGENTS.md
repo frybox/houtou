@@ -602,6 +602,12 @@ engine.zig        Qwen3.5 架构本身（不再接触任何硬件细节）
 ### 5.y 推测解码（MTP）的实测结论：不要重走这些弯路
 
 **现状：MTP 在 27B IQ3_XXS 上 46.4 tok/s，plain 解码 53.4 tok/s（78%）。**
+
+**本项目的草稿器只有 MTP（nextn 头）一种。** 外部草稿器（DSpine / DFlash2）
+的代码已于 2026-11 全部删除（`src/draft.zig`、`src/serial.zig`、
+`src/dspine_bridge.zig`、两处 kernel、`scripts/dspine_*`、`docs/dspine-*.md`）；
+后续若要接 DFlash2，按 `DraftFn` 接口重新接入即可。温度 > 0 时的验证在本轮之后改为概率拒绝采样。
+
 免重放回滚落地后从 25.6 提到 46.4（+81%），且 token 流与回滚参照逐位一致（§5.z）。
 
 逐项都是实测，不是推断：

@@ -119,7 +119,7 @@ pub const Engine = struct {
     max_ctx: u32 = 0,
     n_batch: u32 = 0,
 
-    // ---- speculative-decoding taps (DSpine draft) ----
+    // ---- speculative-decoding taps ----
     //
     // The draft consumes the target's hidden state at a fixed set of layer
     // indices (`dflash_config.target_layer_ids`, `[1,9,17,25,33]` for this
@@ -379,7 +379,7 @@ pub const Engine = struct {
     }
 
     // -----------------------------------------------------------------------
-    // Speculative-decoding support (DSpine draft)
+    // Speculative-decoding support
     // -----------------------------------------------------------------------
 
     /// Enable the tap planes the draft's `fc` projection reads.
@@ -412,46 +412,6 @@ pub const Engine = struct {
         std.debug.assert(i < self.tap_layers.len);
         std.debug.assert(rows <= self.n_batch);
         return self.tap_hidden.span(i * self.n_batch * self.cfg.hidden, rows * self.cfg.hidden);
-    }
-
-    /// Copy tap plane `i`'s first `rows` rows into HOST slice `dst`.
-    ///
-    /// `copyOut`, not `copyRange`: the destination is host memory and
-    /// `copyRange` infers direction from the source alone, so a device source
-    /// with a host destination would be issued as a device-to-device move.
-    pub fn specTapPlaneToHost(self: *Engine, dst: []f32, i: usize, rows: usize) void {
-        const hidden: usize = self.cfg.hidden;
-        std.debug.assert(dst.len >= rows * hidden);
-        self.exec.copyOut(self.gctx, dst[0 .. rows * hidden], self.specTapPlane(i, rows));
-    }
-
-    /// Sequence length the draft's own KV may use (it shares the target's
-    /// caps: a draft row never outlives the target row it predicts).
-    pub fn maxSeqForSpec(self: *const Engine) usize {
-        return self.max_ctx;
-    }
-
-    /// The target's lm_head as a `LinearW`, for the draft's candidate scoring.
-    /// The draft carries no copy of the vocabulary projection.
-    pub fn lmHead(self: *const Engine) LinearW {
-        return self.output_weight orelse self.token_embd;
-    }
-
-    /// `lm_head @ x` where `x` is a HOST row (the draft's candidate scorer
-    /// works on host activations).  Same contract as the Qwen3.5 engine's.
-    pub fn lmHeadFromHostRow(self: *Engine, out: []f32, x: []const f32) void {
-        const hidden: usize = self.cfg.hidden;
-        std.debug.assert(x.len == hidden);
-        std.debug.assert(out.len >= self.cfg.vocab);
-        // `x1` is engine scratch at least `hidden` wide and is rewritten by
-        // every forward anyway, so borrowing it needs no new allocation.
-        const row = self.x1.span(0, hidden);
-        self.exec.copyFromHost(self.gctx, row, x[0..hidden]);
-        switch (self.output_weight orelse self.token_embd) {
-            .quant => |qrow| self.exec.matvec(self.gctx, self.logits, .{ .quant = qrow }, row),
-            .f32 => |m| self.exec.matvec(self.gctx, self.logits, .{ .f32 = m }, row),
-        }
-        self.exec.copyOut(self.gctx, out[0..self.cfg.vocab], self.logits);
     }
 
     // ---- spec snapshot / rollback ----
@@ -667,8 +627,8 @@ pub const Engine = struct {
 
         // Speculative-decoding tap: this layer's OUTPUT hidden state, written
         // after BOTH residual adds so it is the value the next layer's norm
-        // consumes -- the same point the Qwen3.5 engine taps, and what DSpine's
-        // `fc` projection was trained on.
+        // consumes -- the same point the Qwen3.5 engine taps, and what a drafter
+        // trained on the target's hidden states expects.
         if (self.tap_hidden.len != 0) {
             for (self.tap_layers, 0..) |tl, ti| {
                 if (tl == @as(u32, @intCast(li))) {

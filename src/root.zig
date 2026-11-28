@@ -25,10 +25,7 @@ pub const engines = struct {
 pub const engine = engines.qwen35;
 pub const quant_dequant = @import("quant_dequant.zig");
 pub const pool = @import("pool.zig");
-pub const dspine_bridge = @import("dspine_bridge.zig");
-pub const draft = @import("draft.zig");
 pub const spec_rollback = @import("spec_rollback.zig");
-pub const serial = @import("serial.zig");
 /// 显式计算图（XG）：宿主侧的图状态机与 `xd.cu` op 表的 Zig 声明。
 /// 见 docs/cuda-backend-brief.md 的「显式计算图」一节与 plan §1。
 pub const xd = @import("xd.zig");
@@ -77,16 +74,12 @@ test {
     _ = @import("chunk_slot_tests.zig");
 }
 
-// Speculative-decoding rollback (DSpine port, stage 2): the GDN/conv snapshot +
-// replay primitive, pinned to "restore + replay(committed) is bit-identical to a
-// fresh run of only those rows".  That equivalence is the entire contract the
-// engine relies on, and an off-by-one in `committed` is its failure mode.
+// Speculative-decoding rollback: the GDN/conv snapshot + replay primitive,
+// pinned to "restore + replay(committed) is bit-identical to a fresh run of only
+// those rows".  That equivalence is the entire contract the engine relies on,
+// and an off-by-one in `committed` is its failure mode.
 test {
     _ = @import("spec_rollback.zig");
-    _ = @import("draft.zig");
-    _ = @import("spec_ref.zig");
-    _ = @import("dspine_tests.zig");
-    _ = @import("serial_tests.zig");
     // The Qwen3 engine's own checks: the architecture gate, the full-head
     // rotary span, and that `applyRope` really rotates past 64 dims (the one
     // difference from Qwen3.5 that `rope64Rows` cannot express).

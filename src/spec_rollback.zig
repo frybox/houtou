@@ -1,4 +1,4 @@
-//! GDN / KV rollback for speculative decoding (DSpine port, stage 2).
+//! GDN / KV rollback for speculative decoding (MTP).
 //!
 //! WHY THIS EXISTS
 //! ---------------
@@ -19,7 +19,7 @@
 //! -------------------------------------------------
 //! A conv history and a delta-rule matrix are both *non-linearly* consumed by
 //! each step (the conv shifts, the delta rule divides by a running norm), so
-//! there is no cheap inverse.  Instead -- following `dspine_mlx/hybrid.py`
+//! there is no cheap inverse.  Instead -- following the block-wise scheme
 //! `rollback()` -- we keep ONE pre-verify copy of the state per GDN layer,
 //! and when fewer than `block` rows are accepted we restore that copy and
 //! replay only the accepted prefix.
@@ -62,7 +62,8 @@ pub const LayerSnapshot = struct {
 /// `accepted` counts the DRAFTS that matched, so the committed row count is
 /// `accepted + 1` (the anchor, or the bonus token that replaces the first
 /// mismatch).  Keeping the two separate is what stops the classic off-by-one:
-/// `dspine` computes `gamma = block - 1` drafts and commits `accepted + 1`.
+/// A block of `gamma` drafts commits `accepted + 1` tokens (the accepted
+/// prefix plus the target's own token).
 pub const Rollback = struct {
     /// Number of draft tokens that matched the target's prediction.
     accepted: u32,

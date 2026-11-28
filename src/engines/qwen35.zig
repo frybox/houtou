@@ -607,7 +607,7 @@ pub const Engine = struct {
     /// 推测解码（第 1 阶段）：nextn 块是一个完整的 decoder 层，外加一个
     /// `eh_proj` 把 (embedding, hidden) 折回 `hidden`，它共享主模型的
     /// `output_norm` / lm_head。这是最便宜的一种草稿头 —— 权重随目标模型一起
-    /// 发布，没有东西要下载，一次 forward 给出一个投机 token，而不是 DSpine
+    /// 发布，没有东西要下载，一次 forward 给出一个投机 token，而不是外部草稿
     /// 那类块级草稿头一次提 15 个。
     nextn: ?Nextn = null,
     /// worker count (1 = serial); set by load from `n_threads`
@@ -700,16 +700,16 @@ pub const Engine = struct {
     sampler: Sampler = Sampler.init(.{}),
     prefill_ms: f64 = 0,
 
-    // ---- 推测解码的抽头（DSpine 移植，第 0 阶段）----
+    // ---- 推测解码的抽头（MTP 草稿头读取最后一层）----
     //
-    // DSpine 草稿头只消费目标模型在**固定**一组层索引上的 hidden state
-    // （`dflash_config.target_layers`，27B 是 `[2,17,32,47,62]`），其它层一概不
-    // 看。于是 `forwardChunk` 可以把这些层的**输出** hidden state 拷进
-    // `tap_hidden`，草稿头的 `fc` 投影再把它变成 5H -> H 的上下文。
+    // 草稿头只消费目标模型在**固定**一组层索引上的 hidden state（MTP 头读
+    // 最后一层，外部草稿器可能读多层的 `target_layers`），其它层一概不看。
+    // 于是 `forwardChunk` 可以把这些层的**输出** hidden state 拷进
+    // `tap_hidden`，草稿头再把它变成自己的输入。
     //
     // 布局：`tap_hidden` 是 `taps.len * nbatch * hidden`，即每个抽头一片
     // `nbatch * hidden`，抽头优先。抽头 `i` 对应层 `tap_layers[i]`，片内第 `t` 行
-    // 就是块内第 `t` 个 token —— 与 `dspine_mlx` 的 `_LayerHook` 一致：它存的是该
+    // 就是块内第 `t` 个 token —— 与草稿侧历史实现一致：它存的是该
     // 层**整张**输出张量（`mx.concatenate(storage, axis=-1)` 保留每个位置；草稿
     // 头需要块内所有行的特征，不只是最后一行）。用 `nbatch` 而不是 `k` 做步长，
     // 是为了让较短的末块仍落在固定偏移上，读者不必知道 `k`。
@@ -733,15 +733,6 @@ pub const Engine = struct {
     /// verifier accepted (`0..max_draft`).
     spec_posstat: bool = false,
     spec_pos_reached: [64]usize = @splat(0),
-    /// `$QWEN35_SPEC_RECALL`: the draft's `selector_top_k`.  Sized by the caller
-    /// (`main.zig`) before `generateSpec`, because the engine must not import
-    /// the draft module.
-    spec_recall_k: usize = 0,
-    /// `$QWEN35_SPEC_RECALL`: failures split by cause.  `miss_select` = the
-    /// target's token WAS in the candidate set but stage 4 picked another lane;
-    /// `miss_forward` = it was not in the set at all.
-    recall_miss_select: usize = 0,
-    recall_miss_forward: usize = 0,
     /// Which backend `exec` drives.  Only consulted by the CPU-only debug
     /// helpers (`allocHiddenRow`), which must refuse a device buffer.
     backend_kind: backend.Kind = .cpu,
@@ -1983,7 +1974,7 @@ pub const Engine = struct {
             // state into row `ti` of `tap_hidden`.  Placed after the second
             // `addResid` so it sees the same value the next layer's
             // `rmsnormRows` will consume -- i.e. the layer's output, which is
-            // what DSpine's `fc` projection was trained on.
+            // what a drafter trained on the target's hidden states expects.
             //
             // Guarded by `tap_hidden.len != 0` (disabled by default).  `ti` is
             // found by a linear scan over `tap_layers`, which is at most 5
@@ -3133,7 +3124,7 @@ pub const Engine = struct {
         }
     }
 
-    /// Enable speculative-decoding hidden-state taps (DSpine port, stage 0).
+    /// Enable speculative-decoding hidden-state taps.
     ///
     /// Allocates `layers.len * nbatch * hidden` floats and makes `forwardChunk`
     /// copy layer `layers[i]`'s output hidden state into plane `i`.  Must be
@@ -3156,29 +3147,6 @@ pub const Engine = struct {
     /// table.  Same selection `forwardLogits` makes; exposed because the
     /// speculative drafter scores candidates with it (stage 4's
     /// `build_serial_tables` and `topk_ids`).
-    /// `lm_head @ x` for a HOST row `x` (`hidden` floats), logits into `out`
-    /// (`vocab`).
-    ///
-    /// This is the DSpine draft's `topk_ids` scoring: the head lives in the
-    /// target's backend, so the draft has to borrow it.  The row is uploaded
-    /// into engine scratch, projected, and the logits come back -- one H2D, one
-    /// launch, one D2H per candidate row (`block_size - 1` = 15 of them per spec
-    /// round), against 248320 host-side dequant+dot calls if the draft did it
-    /// itself (measured 28 s per round).
-    pub fn lmHeadFromHostRow(self: *Engine, out: []f32, x: []const f32) void {
-        const hidden: usize = self.cfg.hidden;
-        std.debug.assert(x.len == hidden);
-        std.debug.assert(out.len >= self.cfg.vocab);
-        // `x1` is engine scratch exactly `hidden` wide and is rewritten by every
-        // forward anyway, so borrowing it here needs no new allocation.
-        const row = self.x1;
-        self.exec.copyFromHost(self.gctx, row, x[0..hidden]);
-        switch (self.output_weight orelse self.token_embd) {
-            .quant => |qrow| self.exec.matvec(self.gctx, self.logits, .{ .quant = qrow }, row),
-            .f32 => |m| self.exec.matvec(self.gctx, self.logits, .{ .f32 = m }, row),
-        }
-        self.exec.copyOut(self.gctx, out[0..self.cfg.vocab], self.logits);
-    }
 
     pub fn lmHead(self: *const Engine) LinearW {
         if (self.output_weight) |ow| return ow;
@@ -3286,7 +3254,7 @@ pub const Engine = struct {
 
     /// Read-back accessor for tests: the tap plane of `layers[i]`.
     /// `rows * hidden` floats starting at plane `i`, where `rows <= nbatch`.
-    /// The target's embedding table as a row view.  The DSpine draft has no
+    /// The target's embedding table as a row view.  A drafter has no
     /// embedding of its own (the reference calls the target's
     /// `embed_tokens`), so `draft.load` needs this rather than a copy.
     /// `max_seq` the engine sized its KV caches for; a draft attached to this
@@ -3411,15 +3379,6 @@ pub const Engine = struct {
     /// x 5 = 3.4 MB), which is the price of the two models not sharing a
     /// device; the kernel-level A/B that would avoid it is not worth it while
     /// stage 4 is still a host loop.
-    pub fn specTapPlaneToHost(self: *Engine, dst: []f32, i: usize, rows: usize) void {
-        const hidden: usize = self.cfg.hidden;
-        std.debug.assert(dst.len >= rows * hidden);
-        // `copyOut`, not `copyRange`: the destination is HOST memory, and
-        // `copyRange` decides the direction from the source alone (a device
-        // source + a host destination is a device-to-device move as far as it
-        // can tell, which writes through a host address).
-        self.exec.copyOut(self.gctx, dst[0 .. rows * hidden], self.specTapPlane(i, rows));
-    }
 
     /// Tap plane `i`, first `rows` rows, each passed through `output_norm` --
     /// the exact value llama.cpp exports as `t_h_nextn` and feeds to the
@@ -3427,26 +3386,6 @@ pub const Engine = struct {
     /// `output_norm` before the MTP block sees it).
     /// Returns host memory (`rows * hidden`), so it is CPU-BACKEND ONLY: on CUDA
     /// the plane lives in device memory.  Debug/self-check use only.
-    /// `out = lm_head @ h` for one already-normed `[hidden]` row.
-    ///
-    /// Exposed for the drafter's self-check, which has to tell two failures
-    /// apart that give the same acceptance rate: a broken draft forward pass
-    /// and a broken candidate scoring path.  Uses the same `matvec` as
-    /// `logitsFromHidden`, MINUS its terminal rmsnorm -- callers hand in a row
-    /// that has already been normed (see `specTapNormedPlane`), so norming
-    /// twice here would be a silent difference from the engine's own path.
-    pub fn selfCheckLogits(self: *Engine, out: []f32, h: []const f32) void {
-        const c = self.cfg;
-        const dst = self.exec.allocBuf(c.vocab) catch unreachable;
-        defer self.exec.freeScratch();
-        _ = dst;
-        const src = self.exec.allocBuf(c.hidden) catch unreachable;
-        @memcpy(src.slice()[0..c.hidden], h[0..c.hidden]);
-        const lw = self.lmHead();
-        const tmp = self.exec.allocBuf(c.vocab) catch unreachable;
-        self.exec.matvec(self.gctx, tmp, lw, src);
-        @memcpy(out[0..c.vocab], tmp.slice()[0..c.vocab]);
-    }
 
     pub fn specTapNormedPlane(self: *const Engine, i: usize, rows: usize) ![]f32 {
         const hidden: usize = self.cfg.hidden;
@@ -3501,14 +3440,6 @@ pub const Engine = struct {
         /// "chain[0] always right, chain[1] never" is distinguishable from
         /// "uniformly weak".
         spec_pos_reached: [64]usize = @splat(0),
-        /// Per-row candidate recall (`$QWEN35_SPEC_RECALL`): entry `r` is
-        /// `recall_hit[r] / recall_tries[r]`, the share of rounds that reached
-        /// block row `r+1` whose candidate set contained the target's own pick.
-        spec_recall_hit: [64]usize = @splat(0),
-        spec_recall_tries: [64]usize = @splat(0),
-        /// `$QWEN35_SPEC_RECALL`: how each rejected row failed.
-        spec_miss_select: usize = 0,
-        spec_miss_forward: usize = 0,
     };
 
     /// Prefill prompt (forward-only, no PRNG draws), then generate up to
@@ -3665,22 +3596,9 @@ pub const Engine = struct {
         out: []u32,
     ) usize;
 
-    /// `QWEN35_SPEC_RECALL`: the draft's candidate sets for the round it just
-    /// proposed, `[row][k]` with row 0 = block row 1 (the anchor row is never
-    /// predicted).  Called right after `draft_fn` returns, before verification,
-    /// so the caller can test each row's candidates against the token the target
-    /// actually picks.  Separate from `DraftFn` because the candidate table is a
-    /// diagnostic, not part of the proposal contract.
-    pub const CandFn = *const fn (
-        ctx: *anyopaque,
-        /// Filled with `rows * cfg.spec_recall_k` ids, row-major.
-        cand: []u32,
-        rows: usize,
-    ) void;
-
     /// Speculative decoding: draft proposes, this loop verifies.
     ///
-    /// SHAPE OF A ROUND (DSpine / dspine_mlx `generate.py`):
+    /// SHAPE OF A ROUND:
     ///   1. the draft proposes up to `draft.len` ids for positions
     ///      `pos+1 .. pos+draft.len`, conditioned on the committed context;
     ///   2. the target runs them through ONE verify pass -- here literally
@@ -3714,10 +3632,6 @@ pub const Engine = struct {
         ctx_rows: usize,
         progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
         progress_ctx: ?*anyopaque,
-        /// `QWEN35_SPEC_RECALL` only: reports the round's candidate table so
-        /// the caller can score recall.  Null (the default) costs nothing.
-        cand_fn: ?CandFn,
-        cand_ctx: ?*anyopaque,
     ) !GenResult {
         self.sampler.reseed();
         self.reset();
@@ -3791,24 +3705,9 @@ pub const Engine = struct {
         var proposed_total: usize = 0;
         var accepted_total: usize = 0;
         var rounds: usize = 0;
-        // `QWEN35_SPEC_RECALL` bookkeeping: per block-row position (0 = block
-        // row 1), how often the target's own pick was among that row's
-        // candidates.  Row position `r` is reached in a round only when rows
-        // 0..r-1 were accepted, so a low count at `r` also reflects the
-        // rounds that never got there -- `recall_tries` records that.
-        var recall_hit: [64]usize = @splat(0);
-        var recall_tries: [64]usize = @splat(0);
-        const recall_k = self.spec_recall_k;
 
         const draft_buf = try alloc.alloc(u32, max_draft);
         defer alloc.free(draft_buf);
-        // `QWEN35_SPEC_RECALL` scratch: `max_draft * k` candidate ids, `k` being
-        // the draft's `selector_top_k`.  Allocated lazily on the first round
-        // (the callback reports `k`, which the engine does not otherwise know).
-        var cand_buf: []u32 = &.{};
-        if (cand_fn != null and self.spec_recall_k > 0) {
-            cand_buf = try alloc.alloc(u32, max_draft * self.spec_recall_k);
-        }
 
         while (generated < n_predict) {
             if (pos >= max_seq) {
@@ -3880,39 +3779,8 @@ pub const Engine = struct {
                         for (0..n_verify) |r| std.debug.print(" {d}", .{vpicks[r]});
                         std.debug.print("\n", .{});
                     }
-                    // `QWEN35_SPEC_RECALL`: fetch this round's candidate table.
-                    // It is scored inside the verify loop below, where the
-                    // target's own pick for each row is actually available.
-                    const have_cand = cand_fn != null;
-                    if (cand_fn) |cf| cf(cand_ctx.?, cand_buf[0 .. n_draft * recall_k], n_draft);
                     while (committed < n_draft) : (committed += 1) {
                         const cand = draft_buf[committed];
-                        // `QWEN35_SPEC_RECALL`: `pending` is now the target's
-                        // own pick for row `committed`, and the draft's candidate
-                        // set for that row is `cand_buf[committed]`.  Recall =
-                        // "was the target's token even OFFERED", which is the
-                        // gate that separates a scoring defect from a forward
-                        // defect: high recall + wrong pick means stage 4 picked
-                        // badly; low recall means the block forward never
-                        // produced the right hidden state.
-                        if (have_cand and committed < recall_hit.len) {
-                            recall_tries[committed] += 1;
-                            var offered = false;
-                            for (cand_buf[committed * recall_k ..][0..recall_k]) |c| {
-                                if (c == pending) {
-                                    recall_hit[committed] += 1;
-                                    offered = true;
-                                    break;
-                                }
-                            }
-                            // `QWEN35_SPEC_RECALL` split: an offered-but-rejected
-                            // token is a *selection* loss (stage 4 scored it below
-                            // another candidate); a token that was never offered
-                            // is a *forward* loss (the block never produced it).
-                            if (pending != cand) {
-                                if (offered) self.recall_miss_select += 1 else self.recall_miss_forward += 1;
-                            }
-                        }
                         if (pending != cand) break;
                         if (generated + 1 + committed >= n_predict) break;
                         try out.append(alloc, cand);
@@ -3981,10 +3849,6 @@ pub const Engine = struct {
             .spec_accepted = accepted_total,
             .spec_rounds = rounds,
             .spec_pos_reached = self.spec_pos_reached,
-            .spec_recall_hit = recall_hit,
-            .spec_recall_tries = recall_tries,
-            .spec_miss_select = self.recall_miss_select,
-            .spec_miss_forward = self.recall_miss_forward,
         };
     }
 
