@@ -969,39 +969,45 @@ comptime {
     std.debug.assert(graph_slot_verify_max == backend.ctl_tokens);
 }
 
-/// One graph's captured state.
+/// **一张可重放的图。** 与 `backend.StepCtx` 相对：那个是每步一份的上下文，
+/// 这个跨步存活，一张图一个。
 ///
-/// Three instances exist:
-///   * slot 0 -- the DECODE graph: one `forwardLogitsSampled` (1 row).
-///   * slot 1 -- the VERIFY graph: one `forwardChunkVerify` (k rows).
-///   * slot 2 -- the NEXTN graph: one MTP draft block (1 row).
+/// `g_slots` 里共 `graph_slot_count` = 18 个实例：
+///   * slot 0                 decode（1 行）
+///   * slot 1 .. 16           verify（k = 2..16，一种 k 一张，懒加载）
+///   * slot 17                nextn（MTP 草稿块，1 行）
 ///
-/// They cannot share one graph: the node set differs between a 1-row and a
-/// k-row forward, so a shared slot would re-capture on every switch.  The stream
-/// and the two ordering events ARE shared (`g_stream`/`g_ev`/`g_ev_out`):
-/// capture and replay on one stream is legal for any number of graphs.
-const GraphSlot = struct {
+/// 形状不同就必须各占一张：`matvecBatchK` 的批宽、`rmsnormRows` 的行数、
+/// `attn_chunk` 的窗口全都在录制那一刻烘死进节点实参。流与两个排序事件是
+/// 共用的（`g_stream` / `g_ev` / `g_ev_out`）—— 同一条流上录/放任意多张图
+/// 都是合法的。
+const Graph = struct {
     // ---- 显式计算图（XG）-------------------------------------------------
     //
     // 没有 op 表、没有节点列表：capture 期间 op 照常发射，CUDA 自己记录，
     // 重放就是一次 `GraphLaunch`。这是 llama.cpp / ds4 / Strata 三者共同的
     // 结构，也是唯一能覆盖 `matvec` 那种几何由运行时分发决定的 op 的做法。
-    xd_phase: XdPhase = .off,
-    xd_gexec: ?*anyopaque = null,
-    xd_graph: ?*anyopaque = null,
+    phase: GraphPhase = .off,
+    gexec: ?*anyopaque = null,
     /// 本次重放是否已经把图交给 GPU：只有越过 launch 的失败才意味着
     /// "状态已推进、不能再重跑本步"。
-    xd_launched: bool = false,
+    launched: bool = false,
     /// 这一槽的图是按多少行录的（`GraphCtl.rows` 的原值）。只有 `.verify`
     /// 需要它：它的行数是草稿块长度，逐轮会变，而一张图的节点数和 buffer
     /// 行数都烘死在录制那一刻。
-    xd_rows: u32 = 0,
+    rows: u32 = 0,
 };
 
-/// XG 一张图的状态。`warm` 是"下一步录制"（`absent → warm → live`），
-/// 一张图从"没有"到"可重放"只有两步（引擎显式驱动，见 `dBeginRecord` /
-/// `dEndRecord`），所以这里不需要更细的状态。
-const XdPhase = enum { off, rec, live };
+/// 一张图的状态。从"没有"到"可重放"只有两步，由引擎显式驱动
+/// （`dBeginRecord` / `dEndRecord`）：
+///
+///   off   这个槽里没有可用的图（从未录过、已销毁、或录制失败）。
+///   rec   capture 正开着，这一轮的 op 被 CUDA 记录、**不执行**。
+///   live  `endRecord` 已经 instantiate 过，之后每轮只 `GraphLaunch`。
+///
+/// 早期还有一个 `warm`（"先直发一轮再录"）—— 那是旧机制里后端自己判断
+/// 该不该录时的产物，改成显式 `beginRecord` 之后没有对应物了。
+const GraphPhase = enum { off, rec, live };
 
 pub const CudaBackend = struct {
     /// Ring size for the per-call timing events; see `ev_pool`.
@@ -1465,9 +1471,9 @@ pub const CudaBackend = struct {
     /// 0 = decode（1 行）、1 = verify（k 行）、2 = nextn（草稿块）。
     /// 形状不同就不能共用一槽：节点集合一变，每步都要重捕，等于没有图。
     ///
-    /// 三个槽内联：`GraphSlot` 现在只有 3 个指针 + 一个枚举 + 两个标量
+    /// 三个槽内联：`Graph` 现在只有 3 个指针 + 一个枚举 + 两个标量
     /// （约 32 B），三个不到 100 B，不会重演"上百 KB 的槽撑爆线程栈"。
-    g_slots: [graph_slot_count]GraphSlot = @splat(.{}),
+    g_slots: [graph_slot_count]Graph = @splat(.{}),
     /// `sample` 的结果。图活跃时由 `dSample` 留空（只有 kernel 进图），
     /// token 在 `graphEnd` 之后由 `dSampledToken` 读回时填入。
     sampled: u32 = 0,
@@ -1973,13 +1979,13 @@ pub const CudaBackend = struct {
     /// 槽 `i`。**没有"当前槽"这种全局状态**：调用方一律把 `StepCtx.slot` 传进
     /// 来（见 `backend.StepCtx.slot` 的说明 —— 嵌套 span 下全局当前槽会让外层
     /// `graphEnd` 收尾到错误的槽上）。
-    inline fn gs(self: anytype, slot: u8) if (@TypeOf(self) == *CudaBackend) *GraphSlot else *const GraphSlot {
+    inline fn gs(self: anytype, slot: u8) if (@TypeOf(self) == *CudaBackend) *Graph else *const Graph {
         std.debug.assert(slot < self.g_slots.len);
         return &self.g_slots[slot];
     }
 
     /// XG（显式计算图）的开关，**默认开启**。`$QWEN35_XD=0` 退回旧机制
-    /// （`GraphSlot` 的 `rec`/`live` + `GraphExecKernelNodeSetParams`），
+    /// （`Graph` 的 `rec`/`live` + `GraphExecKernelNodeSetParams`），
     /// 那是 A/B 与排障用的对照路径，S6 会删掉。
     ///
     /// 默认值是怎么定的（2026-11 实测，27B IQ3_XXS / 0.8B Q8_0，64 token）：
@@ -2083,7 +2089,7 @@ pub const CudaBackend = struct {
         // 这里保持"任何槽在录就用图流"：capture 只有一条流，且同一时刻只
         // 允许一个槽进 `.rec`。真正需要区分"哪张图"的判断在 `capturing(g)`。
         for (self.g_slots) |s| {
-            if (s.xd_phase == .rec) {
+            if (s.phase == .rec) {
                 if (cudart.getenv("QWEN35_XD_STREAMDBG") != null) {
                     std.debug.print("[stream] rec -> g_stream (slot.phase=rec)\n", .{});
                 }
@@ -2104,13 +2110,13 @@ pub const CudaBackend = struct {
     /// 的录制误当成 B 图的（草稿块就嵌在 verify 的调用栈里面）。
     fn capturing(self: *const CudaBackend, g: backend.StepCtx) bool {
         if (g.slot >= self.g_slots.len) return false;
-        return self.g_slots[g.slot].xd_phase == .rec;
+        return self.g_slots[g.slot].phase == .rec;
     }
 
     /// 后端级问题：**有没有任何**槽在录。只给拿不到图的统计路径用。
     fn anySlotCapturing(self: *const CudaBackend) bool {
         for (self.g_slots) |s| {
-            if (s.xd_phase == .rec) return true;
+            if (s.phase == .rec) return true;
         }
         return false;
     }
@@ -2118,12 +2124,12 @@ pub const CudaBackend = struct {
     /// True when this step's work is (or will be) inside a graph, i.e. the op
     /// must take the device-control-block form so a replayed node reads fresh
     /// per-token scalars.  Covers BOTH mechanisms: the old `state` and XG's
-    /// `xd_phase`.  Getting this wrong is silent: a node captured with a
+    /// `phase`.  Getting this wrong is silent: a node captured with a
     /// frozen `pos`/`slot` re-runs the first token's value every replay.
     /// 有没有任何一个槽是 `.live`（诊断路径用；decode 只看槽 0）。
     fn anySlotLive(self: *const CudaBackend) bool {
         for (self.g_slots) |s| {
-            if (s.xd_phase == .live) return true;
+            if (s.phase == .live) return true;
         }
         return false;
     }
@@ -2132,7 +2138,7 @@ pub const CudaBackend = struct {
     /// 形态，好让重放的节点读到当步的标量。同样按图问，理由同 `capturing`。
     fn graphActive(self: *const CudaBackend, g: backend.StepCtx) bool {
         if (g.slot >= self.g_slots.len) return false;
-        const ph = self.g_slots[g.slot].xd_phase;
+        const ph = self.g_slots[g.slot].phase;
         return ph == .rec or ph == .live;
     }
 
@@ -2145,7 +2151,7 @@ pub const CudaBackend = struct {
     fn graphAbandonAny(self: *CudaBackend, why: []const u8) void {
         var i: u8 = 0;
         while (i < self.g_slots.len) : (i += 1) {
-            if (self.g_slots[i].xd_phase != .rec) continue;
+            if (self.g_slots[i].phase != .rec) continue;
             self.graphAbandon(.{ .slot = i }, why);
             return;
         }
@@ -2157,7 +2163,7 @@ pub const CudaBackend = struct {
     /// 关掉外层的 capture 而把内层的留着，结果两个槽的状态都不对。
     fn graphAbandon(self: *CudaBackend, g: backend.StepCtx, why: []const u8) void {
         if (g.slot >= self.g_slots.len) return;
-        if (self.g_slots[g.slot].xd_phase != .rec) return;
+        if (self.g_slots[g.slot].phase != .rec) return;
         self.stat_g_abandon += 1;
         if (self.stat_g_abandon == 1) {
             std.debug.print(
@@ -2168,7 +2174,7 @@ pub const CudaBackend = struct {
         // ORDER MATTERS: the capture has to be CLOSED first, because until
         // `cudaStreamEndCapture` returns the stream is still "capturing" and any
         // subsequent launch on it fails with `cudaErrorStreamCaptureUnsupported`.
-        self.g_slots[g.slot].xd_phase = .off;
+        self.g_slots[g.slot].phase = .off;
         if (self.cu) |*cu| {
             var cap: ?*anyopaque = null;
             _ = cu.lib.StreamEndCapture(self.g_stream, &cap);
@@ -2229,12 +2235,12 @@ pub const CudaBackend = struct {
         // 0.8B step, right after the layer's MLP, with `cudaErrorIllegalAddress`
         // 700 left on the stream).  Turning it on by default would mean the
         // engine silently produced a garbled token stream -- see the "xg: replay"
-        // note on `xd_launched`.  It is armed only when explicitly asked for,
+        // note on `launched`.  It is armed only when explicitly asked for,
         // so `QWEN35_CUDA_GRAPH=0` and the plain path stay the default.
-        if (self.gs(0).xd_phase == .off and xdWanted()) self.gs(0).xd_phase = .rec;
+        if (self.gs(0).phase == .off and xdWanted()) self.gs(0).phase = .rec;
         // `.verify` 槽同样 arm：`forwardChunkVerify` 只在 MTP 下被调用，
         // 不 arm 的话它永远停在 `.off`，第一轮录不到就再也不会重放。
-        if (xdWanted()) self.gs(1).xd_phase = .rec;
+        if (xdWanted()) self.gs(1).phase = .rec;
     }
 
     /// Open the capture.  `pos` and `slot` are this token's values, recorded so
@@ -2285,11 +2291,11 @@ pub const CudaBackend = struct {
     /// `graphEnd` 会嵌套（草稿块在 verify 里面），全局当前槽会让外层的收尾
     /// 落到内层的槽上 —— 实测：草稿槽永远停在 `.off`，草稿的 op 全落到主机侧
     /// 又算一遍，接受率 0%。
-    /// 开 capture。失败返回 false，`xd_phase` 归 `.off`。
-    fn xdStartCapture(self: *CudaBackend, slot: *GraphSlot) bool {
+    /// 开 capture。失败返回 false，`phase` 归 `.off`。
+    fn xdStartCapture(self: *CudaBackend, slot: *Graph) bool {
         const cu = &(self.cu orelse return false);
         if (!self.xdEnsureStream()) {
-            slot.xd_phase = .off;
+            slot.phase = .off;
             return false;
         }
         // 先排空：capture 开始前默认流上的 embedding 拷贝必须已经落定，否则
@@ -2307,7 +2313,7 @@ pub const CudaBackend = struct {
         const rc = cu.lib.StreamBeginCapture(self.g_stream, cudart.StreamCaptureModeGlobal);
         if (rc != cudart.cudaSuccess) {
             self.ewLaunchFail("xg: begin capture", rc);
-            slot.xd_phase = .off;
+            slot.phase = .off;
             return false;
         }
 
@@ -2362,10 +2368,10 @@ pub const CudaBackend = struct {
         }
     }
 
-    fn xdFinishCapture(self: *CudaBackend, s: *GraphSlot) void {
+    fn xdFinishCapture(self: *CudaBackend, s: *Graph) void {
         const cu = &(self.cu orelse return);
         if (cudart.getenv("QWEN35_XD_REPLAYDBG") != null) {
-            std.debug.print("[xg] finish capture, phase={s}\n", .{@tagName(s.xd_phase)});
+            std.debug.print("[xg] finish capture, phase={s}\n", .{@tagName(s.phase)});
         }
         if (cudart.getenv("QWEN35_GATEDBG") != null) {
             std.debug.print("[gate] batchK_calls={d}\n", .{g_bk_stat.calls});
@@ -2376,7 +2382,7 @@ pub const CudaBackend = struct {
         if (erc != cudart.cudaSuccess or graph == null) {
             if (graph) |gr| _ = cu.lib.GraphDestroy(gr);
             self.ewLaunchFail("xg: end capture", erc);
-            s.xd_phase = .off;
+            s.phase = .off;
             return;
         }
         var gexec_new: ?*anyopaque = null;
@@ -2385,7 +2391,7 @@ pub const CudaBackend = struct {
         if (irc != cudart.cudaSuccess or gexec_new == null) {
             _ = cu.lib.GraphDestroy(graph.?);
             self.ewLaunchFail("xg: instantiate", irc);
-            s.xd_phase = .off;
+            s.phase = .off;
             return;
         }
         if (cudart.getenv("QWEN35_XD_NODES") != null) {
@@ -2395,8 +2401,8 @@ pub const CudaBackend = struct {
         // 重放只认 `gexec`。参照项目里只有 ds4 保留 `graph`，那是因为它要用
         // `cudaGraphAddKernelNode` 手工改图。
         _ = cu.lib.GraphDestroy(graph.?);
-        s.xd_gexec = gexec_new;
-        s.xd_phase = .live;
+        s.gexec = gexec_new;
+        s.phase = .live;
         // **不 launch。** capture 只记录不执行，所以这一轮的显式计算由调用方
         // 在 `endRecord` 之后显式 `launch` 一次完成（`Engine.decode` 等）。
         // 早先这里自己 launch 过一次，而调用方又 launch 一次 —— 每步执行两遍。
@@ -2413,9 +2419,9 @@ pub const CudaBackend = struct {
     /// （lm_head matvec、读它结果的 argmax）因此会和图并发，除非显式排序。
     /// 旧机制在这里踩过：`backend_cuda.zig` 的 `graphReplayInner` 注释记录了
     /// "参数全冻结、每次跑出不同 token"，只加这一道 barrier 就逐位一致。
-    fn xdReplay(self: *CudaBackend, s: *GraphSlot) bool {
+    fn xdReplay(self: *CudaBackend, s: *Graph) bool {
         const cu = &(self.cu orelse return false);
-        const gexec_live = s.xd_gexec orelse return false;
+        const gexec_live = s.gexec orelse return false;
         // 没有 `apply`：参照项目（llama.cpp / ds4 / Strata）重放前都不改节点。
         // 逐 token 变化的标量由设备控制块在 kernel 内读取（S3a/S3b），其余
         // 实参在 capture 时就已固化成常量区域。
@@ -2429,7 +2435,7 @@ pub const CudaBackend = struct {
         // kernel launch）。图在 `g_stream` 上读同一个块，两条流之间没有隐式
         // 顺序，所以重放前必须显式对齐；否则图会读到上一 token 的 pos/slot。
         self.graphSyncFromDefault();
-        s.xd_launched = true;
+        s.launched = true;
         const lrc = cu.lib.GraphLaunch(gexec_live, st);
         if (lrc != cudart.cudaSuccess) {
             self.ewLaunchFail("xg: replay launch", lrc);
@@ -2448,7 +2454,7 @@ pub const CudaBackend = struct {
     }
 
     /// 图用的私有流。与旧机制共用 `g_stream`（它们不会同时活着：XG 的
-    /// `xd_phase` 非 `.off` 时旧的 `state` 恒为 `.off`）。
+    /// `phase` 非 `.off` 时旧的 `state` 恒为 `.off`）。
     fn xdEnsureStream(self: *CudaBackend) bool {
         const cu = &(self.cu orelse return false);
         if (self.g_stream == null) {
@@ -2491,15 +2497,15 @@ pub const CudaBackend = struct {
     fn graphDestroy(self: *CudaBackend) void {
         if (self.cu) |*cu| {
             for (&self.g_slots) |*sl| {
-                if (sl.xd_gexec) |e| {
+                if (sl.gexec) |e| {
                     _ = cu.lib.GraphExecDestroy(e);
-                    sl.xd_gexec = null;
+                    sl.gexec = null;
                 }
-                sl.xd_phase = .off;
+                sl.phase = .off;
             }
-            if (self.gs(0).xd_gexec) |e| {
+            if (self.gs(0).gexec) |e| {
                 _ = cu.lib.GraphExecDestroy(e);
-                self.gs(0).xd_gexec = null;
+                self.gs(0).gexec = null;
             }
             if (self.g_ev_out) |ev| {
                 _ = cu.lib.EventDestroy(ev);
@@ -2515,7 +2521,7 @@ pub const CudaBackend = struct {
             }
         }
         for (&self.g_slots) |*sl| {
-            sl.xd_phase = .off;
+            sl.phase = .off;
         }
         if (self.stat_g_replay != 0 or self.stat_g_abandon != 0) {
             std.debug.print("cuda: graph replays={d} abandoned-tokens={d}\n", .{
@@ -5784,7 +5790,7 @@ pub const CudaBackend = struct {
         // -- the pairs would measure empty intervals.  The graph path reports
         // its own totals via `stat_ns_token_dev`; disable the pool instead of
         // printing a table of zeros.
-        if (self.gs(0).xd_phase == .live) return null;
+        if (self.gs(0).phase == .live) return null;
         if (self.slot_depth != 0) return null;
         if (!self.gpuEvEnsure()) {
             self.gpu_ev_on = false;
@@ -6458,7 +6464,7 @@ pub const CudaBackend = struct {
         if (!graphWanted() or !xdWanted()) return false;
         // 调试：强制每次都重录，让"图内容错"与"重放动作错"可分离。
         if (xdNoReplay()) return false;
-        return self.gs(slot).xd_gexec != null;
+        return self.gs(slot).gexec != null;
     }
 
     /// `VTable.beginRecord`：打开 capture。这一轮随后发出的 op 全部被录进图，
@@ -6469,12 +6475,12 @@ pub const CudaBackend = struct {
         if (!self.gpuReady() or slot >= self.g_slots.len) return direct;
         if (!graphWanted() or !xdWanted()) return direct;
         const s = self.gs(slot);
-        if (s.xd_gexec) |e| {
+        if (s.gexec) |e| {
             if (self.cu) |*cu| _ = cu.lib.GraphExecDestroy(e);
-            s.xd_gexec = null;
+            s.gexec = null;
         }
-        s.xd_launched = false;
-        s.xd_phase = .rec;
+        s.launched = false;
+        s.phase = .rec;
         if (!self.xdStartCapture(s)) return direct;
         return .{ .kind = .decode, .slot = slot, .ctl = ctl, .phase = .record };
     }
@@ -6484,7 +6490,7 @@ pub const CudaBackend = struct {
         const self = self_(ctx);
         if (!self.gpuReady() or slot >= self.g_slots.len) return;
         const s = self.gs(slot);
-        if (s.xd_phase != .rec) return;
+        if (s.phase != .rec) return;
         self.xdFinishCapture(s);
     }
 
@@ -6509,7 +6515,7 @@ pub const CudaBackend = struct {
         const self = self_(ctx);
         if (!self.gpuReady() or slot >= self.g_slots.len) return;
         const s = self.gs(slot);
-        if (s.xd_gexec == null) return;
+        if (s.gexec == null) return;
         // 重放路径也要确保流和排序事件都在：`graphSyncFromDefault` 在事件为
         // null 时**静默 return**，那样控制块的 H2D（默认流）与图（g_stream）
         // 之间就没有顺序，图会读到上一步的 pos/tok（实测：第 3 个 token 重复
