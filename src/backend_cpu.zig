@@ -1683,6 +1683,7 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         // 草稿链：CPU 后端没有图，"一步"就是直通构建一遍。构建回调由引擎
         // 登记（见 `VTable.setDraftBuild`），结果由 `vDraftPick` 交回。
         .draftStep = vDraftStep,
+        .draftStepDirect = vDraftStep,
         .draftPick = vDraftPick,
         .setDraftBuild = vSetDraftBuild,
         .hasGraph = vHasGraph,

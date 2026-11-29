@@ -2225,6 +2225,9 @@ pub const CudaBackend = struct {
         try ensureBuf(&cu.lib, &self.d_out, &self.d_out_bytes, max_cols * @sizeOf(f32));
         try ensureBuf(&cu.lib, &self.d_deq, &self.d_deq_bytes, max_cols * @sizeOf(f32));
         try ensureBuf(&cu.lib, &self.d_idx, &self.d_idx_bytes, @sizeOf(c_int));
+        // 草稿单步的 `argmax_conf` 要写 3 个 int，且它在 capture 内发射 ——
+        // 所以必须在这里（capture 之前）就存在，不能在 kernel 路径上首次分配。
+        try ensureBuf(&cu.lib, &self.d_conf, &self.d_conf_bytes, 3 * @sizeOf(c_int));
         // `dequantRows` 的块偏移表：`ctl_tokens` 行 × 该行最多 `max_cols/32`
         // 个块。**必须在这里预留**：capture 期间 `ensureBuf` 会真的
         // `cudaMalloc`，那是非法操作，会让整张图的 capture 失效
@@ -2317,6 +2320,11 @@ pub const CudaBackend = struct {
         // Global 而非 ThreadLocal：本后端在 capture 期间混用了默认流（embed 之后
         // 的 `launchStream()` 在 `.rec` 时是 `g_stream`，但部分路径仍显式传 null），
         // ThreadLocal 会把那些发射当成非法操作。ds4 用的是 Global。
+        // 清掉上一次残留的错误码：`StreamBeginCapture` 成功时不会覆盖它，而
+        // 之后任何一次「先失败后成功」的调用都会让下一个 `GetLastError` 读到
+        // 陈旧消息，把真正的失败点掩盖成 "operation failed due to a previous
+        // error during capture"。排查草稿图时正是这样被误导过一轮。
+        _ = cu.lib.GetLastError();
         const rc = cu.lib.StreamBeginCapture(self.g_stream, cudart.StreamCaptureModeGlobal);
         if (rc != cudart.cudaSuccess) {
             self.ewLaunchFail("xg: begin capture", rc);
@@ -4538,15 +4546,24 @@ pub const CudaBackend = struct {
         }
         const px = dBufPtr(logits) orelse return cpuConfFallback(self, logits, out_p);
         const cu = &self.cu.?;
-        ensureBuf(&cu.lib, &self.d_conf, &self.d_conf_bytes, 3 * @sizeOf(c_int)) catch return 0;
-        // 图里走重放轮的 `draftStep`（launch 之后才读），这里只负责直通：
-        // 就地发射 + 紧跟一次阻塞 D2H（12 字节）。录制期上游 `dArgmaxConf`
-        // 不走到这里。
+        // **录制期必须走这里**，而且只录 kernel、不分配、不读回：
+        // `ensureBuf` 会 `cudaMalloc`、`Memcpy` 是阻塞拷贝，两者在 capture 内
+        // 都被运行时拒绝（实测：`operation not permitted when stream is
+        // capturing`，整张草稿图随即作废、主机侧崩溃）。重放轮由
+        // `dDraftPick` 在 launch 之后读那 12 字节。
+        //
+        // `d_conf` 因此要在 `graphReserve` 里预留：capture 之前它必须已经在
+        // 设备上。
+        if (self.d_conf == null) {
+            ensureBuf(&cu.lib, &self.d_conf, &self.d_conf_bytes, 3 * @sizeOf(c_int)) catch return 0;
+        }
         const rc = Launch.argmax_conf(px, @intCast(logits.len), @ptrCast(@alignCast(self.d_conf)), self.launchStream());
         if (rc != cudart.cudaSuccess) {
             self.ewLaunchFail("argmax_conf", rc);
             return cpuConfFallback(self, logits, out_p);
         }
+        // 录制期到此为止：节点已录下，结果等重放之后的 `draftPick` 读。
+        if (self.anySlotCapturing()) return 0;
         var host: [3]c_int = undefined;
         if (cu.lib.Memcpy(&host, self.d_conf, 3 * @sizeOf(c_int), cudart.MemcpyDeviceToHost) != cudart.cudaSuccess) {
             return cpuConfFallback(self, logits, out_p);
@@ -4618,6 +4635,20 @@ pub const CudaBackend = struct {
             dEndRecord(ctx, slot);
         }
         dLaunch(ctx, slot);
+        _ = dDraftPick(ctx, &self.draft_p);
+    }
+
+    /// `VTable.draftStepDirect`：不进图，发布 + 直通构建 + 就地读回。
+    ///
+    /// 与 `dDraftStep` 的区别只有"没有图"——`beginRecord` 在直通路径上本来就会
+    /// 退回 `.direct`，所以这里直接把 `phase = .direct` 的句柄交给回调，不碰
+    /// capture。草稿图（`$QWEN35_XD_DRAFT=1`）还不正确时这是默认路径。
+    fn dDraftStepDirect(ctx: *anyopaque, slot: u8, ctl: backend.GraphCtl) void {
+        const self = self_(ctx);
+        dPublishCtl(ctx, slot, ctl);
+        const build = self.draft_build orelse return;
+        const g = backend.StepCtx{ .kind = .draft, .slot = slot, .ctl = ctl, .phase = .direct };
+        build(self.draft_build_ctx orelse return, g);
         _ = dDraftPick(ctx, &self.draft_p);
     }
 
@@ -7829,6 +7860,7 @@ pub const vtable = backend.Exec.VTable{
     .sample = CudaBackend.dSample,
     .sampledToken = CudaBackend.dSampledToken,
     .draftStep = CudaBackend.dDraftStep,
+    .draftStepDirect = CudaBackend.dDraftStepDirect,
     .draftPick = CudaBackend.dDraftPick,
     .setDraftBuild = CudaBackend.dSetDraftBuild,
     // The four pure elementwise slots.  Forwarders, NOT aliases: they need

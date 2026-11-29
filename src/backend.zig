@@ -775,6 +775,12 @@ pub const Exec = struct {
         /// 顺序是硬约束：那次读是阻塞 D2H，只能发生在 launch 之后、下一次发布
         /// 之前。所以这三件事必须由后端一次做完，不能让引擎在中间穿插原语。
         draftStep: *const fn (ctx: *anyopaque, slot: u8, ctl: GraphCtl) void,
+        /// 同 `draftStep`，但**不进图**：发布标量 → 直通构建一遍 → 就地读回。
+        ///
+        /// 这是 `$QWEN35_XD_DRAFT` 关着时走的路，也是草稿图还不正确时的默认。
+        /// 与 `draftStep` 分开而不是让后端自己判断"要不要录"：录/放是显式动作，
+        /// 引擎决定用哪条（见 `AGENTS.md` §5.bb）。
+        draftStepDirect: *const fn (ctx: *anyopaque, slot: u8, ctl: GraphCtl) void,
         /// 上一步 `draftStep` 留下的 `(token, p)`；只在 `draftStep` 之后调用。
         draftPick: *const fn (ctx: *anyopaque, p: *f32) u32,
         /// 草稿链单步"录什么"：`draftStep` 首次遇到某个槽时回调它来构建节点。
@@ -1083,6 +1089,10 @@ pub const Exec = struct {
     /// See `VTable.draftStep`.
     pub fn draftStep(self: Exec, slot: u8, ctl: GraphCtl) void {
         self.vtable.draftStep(self.ptr, slot, ctl);
+    }
+    /// 同 `draftStep`，但明确不进图。见 `VTable.draftStepDirect`。
+    pub fn draftStepDirect(self: Exec, slot: u8, ctl: GraphCtl) void {
+        self.vtable.draftStepDirect(self.ptr, slot, ctl);
     }
     /// 上一步 `draftStep` 的 `(argmax, p)`。见 `VTable.draftPick`。
     pub fn draftPick(self: Exec, p: *f32) u32 {

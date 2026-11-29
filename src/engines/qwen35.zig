@@ -2725,6 +2725,7 @@ pub const Engine = struct {
         p_min: f32,
     ) !usize {
         _ = self.nextn orelse return error.NoNextn;
+        const env = @import("../cudart.zig").environ_map;
         // 链的载体是 `draft_src`，单独一块可写行：`hidden_buf` 是调用方的
         // 锚点行，链内每一步会把它覆盖成"下一步的输入"，两者不能共用。
         if (self.draft_work.len != self.cfg.hidden) {
@@ -2742,7 +2743,32 @@ pub const Engine = struct {
             // 链的 ping-pong：入参是上一步的 `shared_head_norm` 输出（首步是
             // 锚点的 normed hidden），出参把这一步的写回同一个缓冲。
             const ctl = self.draftCtl(tok, pos);
-            self.exec.draftStep(graph_slot_draft, ctl);
+            // `$QWEN35_XD_DRAFT=1` 才把草稿链录成图，**默认关**。
+            //
+            // 图本身现在是可录可放的（`argmax_conf` 已按 capture 安全的方式
+            // 发射，`d_conf` 也在 capture 之前预分配），重放时主机侧只发标量。
+            // 但它**还不对**：开图后草稿链的重放结果与直通结果不同 —— 27B
+            // IQ3_XXS、draft=1 实测接受率 66.7%(XD=0) vs 15.4%(XD=1)，token 流
+            // 从第 3 个 token 起分叉。`QWEN35_XD_NOREPLAY=1`（每轮重录）复现
+            // 同样的数字，说明是"图里读到的某个缓冲在重放时是陈旧的"，不是
+            // 重放动作本身的问题；具体是哪一个还没定位。
+            //
+            // 与 `.verify` 图（`$QWEN35_XD_VERIFY`）同一个处理方式：结构就位、
+            // 默认不建，等缺口补上再翻默认值。
+            // 按**值**解析：`QWEN35_XD_DRAFT=0` 必须是"关"，不能只看变量在不在
+            // （实测：写成"存在即开"时 `=0` 也开了图，A/B 直接失效）。
+            const draft_graphs = blk: {
+                const raw = if (env) |m| m.get("QWEN35_XD_DRAFT") else null;
+                const v = raw orelse break :blk false;
+                const t = std.mem.trim(u8, v, " \t\r\n");
+                break :blk !(t.len == 0 or std.mem.eql(u8, t, "0") or
+                    std.mem.eql(u8, t, "false") or std.mem.eql(u8, t, "off"));
+            };
+            if (draft_graphs) {
+                self.exec.draftStep(graph_slot_draft, ctl);
+            } else {
+                self.exec.draftStepDirect(graph_slot_draft, ctl);
+            }
             var p: f32 = 1.0;
             tok = self.exec.draftPick(&p);
             if (produced > 0 and p < p_min) return produced;
