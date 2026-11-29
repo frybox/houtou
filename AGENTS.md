@@ -1001,11 +1001,37 @@ Strata 的 `docs/BATCHING.md` 记录串行窗口是 **2.0 行/轮**、批量 `--
 否则 `setDraftBuild` 没登记、草稿恒为 0）在 CPU 上报首步命中 **79.6%**（39/49）。
 所以瓶颈不在 drafted 的质量，在 verify 的单价。
 
+**`--kv-type q8_0` 对 MTP 有实测收益**（27B IQ3_XXS，64 token，其余条件相同）：
+
+| KV | tok/s | 接受率 |
+|---|---|---|
+| f16（默认） | 40.8 | 53.7% |
+| q8_0 | **42.6** | **61.5%** |
+
+KV 更省显存也让接受率更高（草稿头的 attention 读到的是量化后的行，与目标一致
+的量化误差反而让 argmax 更稳）。**注意这一条只对 MTP 测过**；纯 decode 已排在
+§5.aa 的 1.27× 账里，未单独 A/B。
+
 **如果要继续，只有两条路**（都不在本轮范围内）：
 - 把 verify 的 k 行做成真正的 GEMM 摊薄，且要压住 tile kernel 在 k=2 时的固定
   开销 —— 需要改 `q35_k_mmq_mma_iq` 的 tile 形状，预期收益上限 1.6×。
 - Strata 的 `--batch-mtp` 是**多流**特性（单流 decode 开关前后相同：81.7/82.0
   tok/s），追它需要先有多流，不是单流的优化。
+
+**llama.cpp 有而我们没有的两处，实测都不解释差距**
+
+| 差异 | 实测 |
+|---|---|
+| `mul_mat_q_fusion`（MLP 的 gate+up 合成一次发射，写回时算 swiglu） | 按字节只占 MTP 流量的 1.7%，收益上限 1% |
+| 按 ncols 调 warp 数（`calc_nwarps`：k≤4 → 4 warps，我们默认 2） | `QWEN35_CUDA_COOP_WARPS=2/4` → 40.75 / 40.88 tok/s |
+
+kernel 选择本身也已经对齐：`mmvq.cu` 的 `q35_coop_max_tokens(ttype)` 就是按类型
+的 crossover（IQ3_XXS=5），k=2 时我们和 llama.cpp 一样走 warp-per-row，不走 mma
+tile。`QWEN35_COOPDBG=1` 可以直接看到这个判定。
+
+排除以上之后，同口径（都用 q8_0 KV）仍是 42.6 vs 78.4 = **1.84×**，差距来源未
+定位。**不要再从 kernel 层面找**：循环重排、tile 接入、warp 扫描、关闭 mma
+四条都试过且都无效，理由与数字见本节前文。
 
 **调试方法学（本轮踩到的）**
 - `PROF` 的 `bk_gpu_ms` 是坏的：`-n 16` 与 `-n 64` 都报 88，只覆盖第一个 token。
