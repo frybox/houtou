@@ -384,11 +384,31 @@ __global__ void q35_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
         const unsigned char *pb = w + (size_t)row * row_stride +
                                   (size_t)(live ? b : 0) * (size_t)info.block_bytes;
         float acc[TOK];
-        #pragma unroll
-        for (int t = 0; t < TOK; ++t) {
-            const unsigned char *ab = xq + ((size_t)t * (size_t)nblk +
-                                            (size_t)(live ? b : 0)) * (size_t)info.act_bytes;
-            acc[t] = live ? q35_dot_blk_part(ttype, pb, ab, part, SPLIT) : 0.0f;
+        // WEIGHT DECODE ONCE, NOT TOK TIMES (see dotq.cuh's note on
+        // `q35_dot_blk_part_tok_iq3_xxs`): the grid lookups and the sign
+        // expansion depend only on `pb`.  Measured on 27B IQ3_XXS ffn down:
+        // k=4 149.6 -> 99.9 us, bit-identical.
+        constexpr int PER = 8 / SPLIT;
+        const bool reuse = TOK > 1 && SPLIT >= 2 && PER > 0 && q35_has_tok_reuse(ttype);
+        if (reuse) {
+            Q35W32 wd[PER];
+            const int lo = part * PER;
+            #pragma unroll
+            for (int k = 0; k < PER; ++k) wd[k] = q35_decode_iq3_xxs_32(pb, lo + k);
+            #pragma unroll
+            for (int t = 0; t < TOK; ++t) {
+                const unsigned char *ab = xq + ((size_t)t * (size_t)nblk +
+                                                (size_t)(live ? b : 0)) * (size_t)info.act_bytes;
+                acc[t] = live ? q35_dot_blk_part_tok_iq3_xxs<PER>(wd, pb, ab,
+                                                                 (const unsigned char *)q35_q8k_qs(ab) + 32 * lo) : 0.0f;
+            }
+        } else {
+            #pragma unroll
+            for (int t = 0; t < TOK; ++t) {
+                const unsigned char *ab = xq + ((size_t)t * (size_t)nblk +
+                                                (size_t)(live ? b : 0)) * (size_t)info.act_bytes;
+                acc[t] = live ? q35_dot_blk_part(ttype, pb, ab, part, SPLIT) : 0.0f;
+            }
         }
         // ONE butterfly for all tokens of this block: the shuffle is warp
         // (full-mask) work and must not be nested inside a per-token loop.

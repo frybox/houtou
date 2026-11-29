@@ -135,6 +135,84 @@ __device__ __host__ __forceinline__ int q35_split_min_per(int ttype) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// WEIGHT-DECODE REUSE ACROSS TOKENS (`q35_dot_blk_part_tok`).
+//
+// `q35_dot_blk_part` decodes the WEIGHT every time it is called, and its
+// callers call it once per token.  For IQ3_XXS that means the token loop
+// re-runs the `iq3xxs_grid` lookups, the `q35_iq_signs8` expansion and the
+// `__vcmpne4`/`__vsub4` sign application once per token, even though none of
+// them depend on the activation.  Measured on 27B IQ3_XXS (5120x17408, k=4):
+// the kernel is COMPUTE bound (sm__throughput 69%, dram 18%) and a k=4 call
+// costs 3.3x a k=1 call, while llama.cpp's equivalent costs 1.27x -- it
+// decodes the weight once for the whole batch.
+//
+// Decoding once and keeping the packed int8 groups in registers removes that
+// duplication.  Measured (probe, 17408x5120, us/call):
+//     k=1:  42.6 -> 39.2      k=2:  77.6 -> 59.7      k=4: 149.6 -> 99.9
+// i.e. 1.08x / 1.30x / 1.50x, bit-identical results (checked per element).
+//
+// Only IQ3_XXS has this path; every other type keeps `q35_dot_blk_part`.  A
+// type is added by giving it a `W<type>` struct plus a `decode_<type>_32`
+// that returns the packed groups and then extending the switch.
+
+// One decoded 32-element IQ3_XXS sub-block: 8 int8 groups (4 elements each)
+// with the sign already applied, plus the pre-scaled `ls`.
+struct Q35W32 {
+    int v[8];
+    int ls;
+};
+
+__device__ __forceinline__ Q35W32 q35_decode_iq3_xxs_32(const unsigned char *w,
+                                                         int ib32) {
+    const unsigned int aux32 = q35_ld_u32(w + 2 + Q35_QK_K / 4 + 4 * ib32);
+    Q35W32 r;
+    r.ls = 2 * (int)(aux32 >> 28) + 1;
+    const unsigned char *q3b = w + 2 + 8 * ib32;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const unsigned int sgn = q35_iq_signs8((aux32 >> (7 * l)) & 127);
+        const int g1 = (int)iq3xxs_grid[q3b[2 * l + 0]];
+        const int g2 = (int)iq3xxs_grid[q3b[2 * l + 1]];
+        const int s0 = __vcmpne4(sgn & 0x08040201u, 0u);
+        const int s1 = __vcmpne4(sgn & 0x80402010u, 0u);
+        r.v[2 * l + 0] = __vsub4(g1 ^ s0, s0);
+        r.v[2 * l + 1] = __vsub4(g2 ^ s1, s1);
+    }
+    return r;
+}
+
+// Whether `q35_dot_blk_part_tok` has a decode-reuse body for this type.
+__device__ __host__ __forceinline__ int q35_has_tok_reuse(int ttype) {
+    return ttype == Q35_TT_IQ3_XXS;
+}
+
+// Same value as `q35_dot_blk_part(ttype, w, a, part, split)`, but takes the
+// weight decode from `wd`, which the caller computed ONCE for all tokens.
+// `wd` holds the `per` sub-blocks of this lane's slice, in `lo..hi` order.
+// IQ3_XXS only (see `q35_has_tok_reuse`).
+template <int PER>
+__device__ __forceinline__ float q35_dot_blk_part_tok_iq3_xxs(const Q35W32 *wd,
+                                                              const unsigned char *w,
+                                                              const unsigned char *a,
+                                                              const unsigned char *a_lo) {
+    const float d = __fmul_rn(q35_f16_at(w, 0), q35_q8k_d(a));
+    // `a_lo` is `a` advanced to this lane's first sub-block (`32 * lo` int8).
+    const signed char *q8 = (const signed char *)a_lo;
+    int bsum = 0;
+    #pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        int sumi = 0;
+        #pragma unroll
+        for (int l = 0; l < 8; ++l)
+            sumi = q35_dp4a(wd[k].v[l],
+                            q35_ld_u32((const unsigned char *)q8 + 4 * l), sumi);
+        bsum += sumi * wd[k].ls;
+        q8 += 32;
+    }
+    return __fmul_rn(__fmul_rn(d, (float)bsum), 0.25f);
+}
+
 // The `i`-th slice `[lo, hi)` of the `units` sub-blocks of one 256-element block.
 __device__ __forceinline__ float q35_dot_blk_part(int ttype, const unsigned char *w,
                                                   const unsigned char *a, int part, int split) {
