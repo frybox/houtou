@@ -3291,6 +3291,12 @@ pub const Engine = struct {
             prev = l;
         }
         self.tap_hidden = try self.exec.allocBuf(layers.len * self.nbatch * self.cfg.hidden);
+        // **必须清零。** `allocBuf` 给的是未初始化内存（CUDA 上是 `cudaMalloc`），
+        // 而 prefill 只写它真正跑过的行数（`k * hidden`），其余行保持垃圾值。
+        // 任何读到未写行的路径都会拿到取决于分配器布局的数 —— 本仓库在
+        // `LayerWeights` 上踩过同一个坑（`layers` 的未初始化字段导致退出时
+        // `free` 越界）。这里清零的代价是启动时一次 memset。
+        self.exec.zeroBuf(self.gctx, self.tap_hidden);
         // Copy the indices: the caller's slice may be a temporary.
         const owned = try self.alloc.dupe(u32, layers);
         self.tap_layers = owned;
