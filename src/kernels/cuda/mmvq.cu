@@ -315,21 +315,33 @@ __global__ void q35_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
 // blocks stride by `WARPS*Q35_WARP/SPLIT` so the warp group covers the row in
 // `nblk / (WARPS * Q35_WARP / SPLIT)` rounds and each lane's reads for a block
 // stay contiguous.
-template <int WARPS, int SPLIT>
+// Upper bound on `tokens` for the split kernel's per-token register
+// accumulators.  Must match `q35_coop_max_tokens`'s largest value with margin;
+// the launcher asserts it (a larger batch would index past `acc[]`).
+#define Q35_SPLIT_MAX_TOKENS 16
+
+// `TOK` is a COMPILE-TIME token count, exactly like llama.cpp's `ncols_dst`
+// template parameter, because a runtime trip count makes `float acc[TOK]`
+// un-indexable by the compiler: it placed the array in local memory (ptxas
+// `STACK:80`) and every token's accumulate became a local load/store, which
+// erased the whole point of reusing the weight block.  The launcher switches
+// on `tokens` (1..Q35_SPLIT_MAX_TOKENS) and instantiates each value once.
+template <int WARPS, int SPLIT, int TOK>
 __global__ void q35_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
                                             const unsigned char *__restrict__ xq,
                                             float *__restrict__ out,
-                                            int rows, int cols, int tokens, int ttype) {
+                                            int rows, int cols, int ttype) {
     const Q35QuantInfo info = q35_quant_info(ttype);
     const int nblk = cols / info.block_elems;
     const int lane = threadIdx.x & (Q35_WARP - 1);
     const int warp = threadIdx.x / Q35_WARP;
 
-    // One float per block for the whole warp group: each block's FULL sum lands
-    // here, so the lane-0 fold below is the same strict b = 0..nblk-1 order the
-    // coop kernel uses (bit-identical reduction order, checked by MVCHECK).
+    // One float per (token, block) for the whole warp group: each block's FULL
+    // sum lands in its own token row, so the lane-0 fold below keeps the same
+    // strict b = 0..nblk-1 order the coop kernel uses for EVERY token
+    // (bit-identical reduction order, checked by MVCHECK).
     extern __shared__ float part_dyn[];
-    float *part_w = part_dyn;
+    float *part_all = part_dyn;
 
     const int row = blockIdx.x;
     if (row >= rows) return;
@@ -355,40 +367,61 @@ __global__ void q35_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
     // in-range test inside the loop is pure overhead on the hot path.
     const bool even = (nblk % kGroupStep) == 0;
 
-    for (int t = 0; t < tokens; ++t) {
-        const unsigned char *arow = xq + (size_t)t * (size_t)nblk * (size_t)info.act_bytes;
-        for (int r = 0; r < rounds; ++r) {
-            const int b = lblock + warp * kBlocksPerStep + r * kGroupStep;
-            float v = 0.0f;
-            if (even || b < nblk) {
-                const unsigned char *pb = w + (size_t)row * row_stride +
-                                          (size_t)b * (size_t)info.block_bytes;
-                const unsigned char *ab = arow + (size_t)b * (size_t)info.act_bytes;
-                v = q35_dot_blk_part(ttype, pb, ab, part, SPLIT);
-            }
-            // Butterfly within the SPLIT-lane subgroup.  Lanes 0..SPLIT-1 of
-            // each group all end up with the same value; only `part == 0` keeps
-            // it (the store below).  Executed by EVERY lane, including the ones
-            // whose `b` is out of range, to stay converged.
-            #pragma unroll
-            for (int o = 1; o < SPLIT; o <<= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-            if (part == 0 && (even || b < nblk)) part_w[b] = v;
+    // The partial for block `b` and token `t` goes to its own shared slot, so
+    // every lane group's result survives until the fold.
+    //
+    // The butterfly uses a FULL mask, so it must run when the whole warp is
+    // converged: the body therefore always executes and only the STORE is
+    // predicated on `b < nblk`.  (Running the shuffle inside `if (b < nblk)`
+    // deadlocks: a padded round leaves some lanes at the reconvergence point
+    // while the others enter `__shfl_down_sync(0xffffffff)`, which never
+    // completes.  Measured as a hard hang of the whole device on the first
+    // 2-token verify of a Q4_K projection, where nblk=20 does not divide the
+    // 16-block group stride.)
+    for (int r = 0; r < rounds; ++r) {
+        const int b = lblock + warp * kBlocksPerStep + r * kGroupStep;
+        const bool live = even || b < nblk;
+        const unsigned char *pb = w + (size_t)row * row_stride +
+                                  (size_t)(live ? b : 0) * (size_t)info.block_bytes;
+        float acc[TOK];
+        #pragma unroll
+        for (int t = 0; t < TOK; ++t) {
+            const unsigned char *ab = xq + ((size_t)t * (size_t)nblk +
+                                            (size_t)(live ? b : 0)) * (size_t)info.act_bytes;
+            acc[t] = live ? q35_dot_blk_part(ttype, pb, ab, part, SPLIT) : 0.0f;
         }
-        // Block-wide barrier, NOT `__syncwarp()`: the WARPS warps of this block
-        // all write into the shared `part_w`, so the fold has to wait for every
-        // warp, not just this one.  It must be reached by ALL threads
-        // unconditionally -- a `__syncthreads()` inside the `warp == 0` branch
-        // deadlocks the block.
-        __syncthreads();
-        // Strict left-to-right fold, matching q35_dot_row's order, on one lane.
-        if (warp == 0 && lane == 0) {
-            float acc = 0.0f;
-            for (int b = 0; b < nblk; ++b) acc = __fadd_rn(acc, part_w[b]);
-            out[(size_t)t * rows + row] = acc;
+        // ONE butterfly for all tokens of this block: the shuffle is warp
+        // (full-mask) work and must not be nested inside a per-token loop.
+        // Nesting it made ptxas emit `BRA.DIV` convergence points between the
+        // shuffles and the device deadlocked on the first 2-token verify.
+        #pragma unroll
+        for (int o = 1; o < SPLIT; o <<= 1) {
+            #pragma unroll
+            for (int t = 0; t < TOK; ++t) acc[t] += __shfl_down_sync(0xffffffffu, acc[t], o);
+        }
+        if (live && part == 0) {
+            #pragma unroll
+            for (int t = 0; t < TOK; ++t) part_all[(size_t)t * (size_t)nblk + b] = acc[t];
+        }
+    }
+    // Block-wide barrier, NOT `__syncwarp()`: the WARPS warps of this block all
+    // write `part_all`, so the fold has to wait for every warp, not just this
+    // one.  It must be reached by ALL threads unconditionally -- a
+    // `__syncthreads()` inside the `warp == 0` branch deadlocks the block.
+    __syncthreads();
+    // Strict left-to-right fold per token, matching q35_dot_row's order, on one
+    // lane: b = 0..nblk-1 with __fadd_rn, so the value is bit-identical to the
+    // single-token path.
+    if (warp == 0 && lane == 0) {
+        #pragma unroll
+        for (int t = 0; t < TOK; ++t) {
+            const float *slot = part_all + (size_t)t * (size_t)nblk;
+            float sum = 0.0f;
+            for (int b = 0; b < nblk; ++b) sum = __fadd_rn(sum, slot[b]);
+            out[(size_t)t * rows + row] = sum;
         }
     }
 }
-
 // ---------------------------------------------------------------------------
 // f16 / bf16 weights x f32 activation (the "w16" family).
 //
@@ -982,7 +1015,7 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
             }
             if (split >= 2 && q35_memonly() == 0) {
                 const int warps_s = q35_coop_warps(nblk);
-                const size_t shmem_s = (size_t)nblk * sizeof(float);
+                const size_t shmem_s = (size_t)tokens * (size_t)nblk * sizeof(float);
                 if (shmem_s > 48u * 1024u) {
                     static size_t max_set_s = 0;
                     if (shmem_s > max_set_s) {
@@ -1000,18 +1033,32 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                                 cudaGetLastError();
                             }
                         };
-                        opt(q35_k_mul_mat_vec_q_split_t<1, 2>);
-                        opt(q35_k_mul_mat_vec_q_split_t<1, 4>);
-                        opt(q35_k_mul_mat_vec_q_split_t<1, 8>);
-                        opt(q35_k_mul_mat_vec_q_split_t<2, 2>);
-                        opt(q35_k_mul_mat_vec_q_split_t<2, 4>);
-                        opt(q35_k_mul_mat_vec_q_split_t<2, 8>);
-                        opt(q35_k_mul_mat_vec_q_split_t<4, 2>);
-                        opt(q35_k_mul_mat_vec_q_split_t<4, 4>);
-                        opt(q35_k_mul_mat_vec_q_split_t<4, 8>);
-                        opt(q35_k_mul_mat_vec_q_split_t<8, 2>);
-                        opt(q35_k_mul_mat_vec_q_split_t<8, 4>);
-                        opt(q35_k_mul_mat_vec_q_split_t<8, 8>);
+                        // Every (W, S, TOK) the launcher can select: the
+                        // attribute is per template instance, so a missed one
+                        // means the launch asking for more dynamic shared than
+                        // that instance was granted (immediate crash).
+                        #define Q35_SPLIT_ATTR(W, S) \
+                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 1>); \
+                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 2>); \
+                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 3>); \
+                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 4>); \
+                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 5>); \
+                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 6>); \
+                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 7>); \
+                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 8>);
+                        Q35_SPLIT_ATTR(1, 2)
+                        Q35_SPLIT_ATTR(1, 4)
+                        Q35_SPLIT_ATTR(1, 8)
+                        Q35_SPLIT_ATTR(2, 2)
+                        Q35_SPLIT_ATTR(2, 4)
+                        Q35_SPLIT_ATTR(2, 8)
+                        Q35_SPLIT_ATTR(4, 2)
+                        Q35_SPLIT_ATTR(4, 4)
+                        Q35_SPLIT_ATTR(4, 8)
+                        Q35_SPLIT_ATTR(8, 2)
+                        Q35_SPLIT_ATTR(8, 4)
+                        Q35_SPLIT_ATTR(8, 8)
+                        #undef Q35_SPLIT_ATTR
                         max_set_s = shmem_s;
                     }
                 }
@@ -1019,15 +1066,35 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                 // row's K dimension between them (see the kernel header), so
                 // the shared buffer is one `nblk`-float row, not WARPS of them.
                 const int blocks_s = rows;
-                #define Q35_SPLIT_LAUNCH(W, S) \
-                    q35_k_mul_mat_vec_q_split_t<W, S><<<blocks_s, W * Q35_WARP, shmem_s, stream>>>( \
-                        d_w, d_xq, d_out, rows, cols, tokens, ttype)
+                // Kernel hands out (W, S) x TOK instantiations: TOK is the
+                // compile-time token count.  A runtime `tokens` would put
+                // `acc[TOK]` in local memory (measured: `STACK:80`) and every
+                // token's accumulate became a local load/store, which cancelled
+                // the weight reuse entirely.  `tokens > Q35_SPLIT_MAX_TOKENS`
+                // cannot reach here: the caller only enters the split path when
+                // `tokens <= q35_coop_max_tokens(ttype)`, whose largest value
+                // is 6.
+                #define Q35_SPLIT_LAUNCH(W, S, T) \
+                    q35_k_mul_mat_vec_q_split_t<W, S, T><<<blocks_s, W * Q35_WARP, shmem_s, stream>>>( \
+                        d_w, d_xq, d_out, rows, cols, ttype)
+                #define Q35_SPLIT_W(W, S) \
+                    switch (tokens) { \
+                    case 1:  Q35_SPLIT_LAUNCH(W, S, 1); break; \
+                    case 2:  Q35_SPLIT_LAUNCH(W, S, 2); break; \
+                    case 3:  Q35_SPLIT_LAUNCH(W, S, 3); break; \
+                    case 4:  Q35_SPLIT_LAUNCH(W, S, 4); break; \
+                    case 5:  Q35_SPLIT_LAUNCH(W, S, 5); break; \
+                    case 6:  Q35_SPLIT_LAUNCH(W, S, 6); break; \
+                    case 7:  Q35_SPLIT_LAUNCH(W, S, 7); break; \
+                    case 8:  Q35_SPLIT_LAUNCH(W, S, 8); break; \
+                    default: return (int)cudaErrorInvalidValue; /* > 8 never reaches here */ \
+                    }
                 #define Q35_SPLIT_SW(S) \
                     switch (warps_s) { \
-                    case 1:  Q35_SPLIT_LAUNCH(1, S); break; \
-                    case 2:  Q35_SPLIT_LAUNCH(2, S); break; \
-                    case 4:  Q35_SPLIT_LAUNCH(4, S); break; \
-                    default: Q35_SPLIT_LAUNCH(8, S); break; \
+                    case 1:  Q35_SPLIT_W(1, S); break; \
+                    case 2:  Q35_SPLIT_W(2, S); break; \
+                    case 4:  Q35_SPLIT_W(4, S); break; \
+                    default: Q35_SPLIT_W(8, S); break; \
                     }
                 if (getenv("QWEN35_SPLITDBG")) {
                     fprintf(stderr, "[split] ttype=%d rows=%d cols=%d nblk=%d split=%d warps=%d shmem=%zu\n",

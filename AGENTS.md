@@ -1018,6 +1018,47 @@ KV 更省显存也让接受率更高（草稿头的 attention 读到的是量化
 - Strata 的 `--batch-mtp` 是**多流**特性（单流 decode 开关前后相同：81.7/82.0
   tok/s），追它需要先有多流，不是单流的优化。
 
+### 5.dd split kernel 的 token 维复用（2026-11，已落地）
+
+**上面"零摊薄"的一半根因已经修掉**：`q35_k_mul_mat_vec_q_split_t` 原来的循环是
+`for t { for b { dot } }` —— 每个 token 把整行权重**重读一遍**。改成 llama.cpp
+`mul_mat_vec_q` 的形状 `for b { for t { dot } }` 之后，一个权重块只读一次、喂给
+批次里所有 token。实测（27B IQ3_XXS，`-n 64`，q8_0 KV）：
+
+| | 改前 | 改后 |
+|---|---|---|
+| MTP draft=1 tok/s | 40.64 | **43.53** |
+| `bk_gpu_ms`（`-n 32`） | 665 | **602（−9.5%）** |
+| 纯 decode tok/s | 53.7 | 54.1（不回归） |
+
+**只到 −9.5% 而不是 k 倍**：权重读取摊薄了，但 dp4a 计算量仍是 k 倍，而 decode
+级形状本来就被算术链和延迟掩盖了读取。要拿剩下的部分需要 §5.cc 结尾那条
+GEMM 摊薄路。
+
+**过程中踩到并修掉的两个坑（都会重犯）**：
+
+1. **`splits` 的 `rounds` 填充轮里，`__shfl_down_sync(0xffffffff)` 不能在
+   `if (b < nblk)` 里执行**。填充轮有些 lane 的 `b >= nblk`，它们不进分支，
+   别的 lane 却进 `__shfl_down_sync` 全掩码 —— 设备**硬挂死**（进程不退出，
+   main 线程在 `cuLaunchKernel` 的 `sched_yield` 自旋，GPU 100% 但无进展）。
+   症状极具误导性：`cudaGetLastError()` 永远是 0。修法是把 body 无条件展开、
+   只对**存储**加 `if (live)`，且把 butterfly 提到 token 循环之外。
+   **触发条件**：`nblk % (WARPS * Q35_WARP / SPLIT) != 0`。27B 的 ffn down
+   (`nblk=68`, split=8, warps=2 → group stride 16, 68%16=4) 和 Q4_K
+   (`nblk=20`, split=4, warps=2 → stride 16) 都会命中。
+2. **`tokens` 必须是编译期模板参数**，这是 llama.cpp `ncols_dst` 的真正原因。
+   写成运行期 `float acc[MAX_TOKENS]` 时 ptxas 把它放进局部内存
+   （`STACK:80`），每个 token 的累加变成局部 load/store，
+   `gpu__time_duration` 反而比改前更高（619→665 ms）。改成
+   `template <int WARPS, int SPLIT, int TOK>` 按 `tokens` 分派 1..8 之后
+   `STACK:0`、REG 54，才真正拿到收益。**新增实例化必须同时改
+   `cudaFuncSetAttribute` 的 `Q35_SPLIT_ATTR` 列表**，漏一个就是首次启动崩溃。
+
+**验证手段**：`/tmp/splitshim` 的独立探针（直接调 `q35_launch_mul_mat_vec`，
+自带真实 IQ 表与合法 q8_K/q8_0 激活），8 种 split 类型 × k=1/2 逐位一致；
+主程序用 `QWEN35_SPEC_MTP` 端到端 + `make test` 139/139。**探针里复现死锁是
+关键**——引擎复现要 60 s 超时，探针 1 s 出结果，而且能单独指定形状与类型。
+
 **llama.cpp 有而我们没有的两处，实测都不解释差距**
 
 | 差异 | 实测 |
