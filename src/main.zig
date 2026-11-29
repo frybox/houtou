@@ -13,10 +13,11 @@ const gguf = houtou.gguf;
 /// 随目标模型一起发布、与它联合训练，所以首步命中率（实测 79.6%）远高于外部
 /// 草稿器能达到的水平。
 ///
-/// CHAINING: one `nextnPredict` call proposes ONE token and hands back the
-/// normed hidden state it derived, so passing the same buffer as both `hidden`
-/// argument and `out_hidden` turns it into a block.  That is the whole loop;
-/// the head has no "predict k tokens" mode.
+/// CHAINING: `Engine.draft` produces the whole block; internally each step is
+/// one `draftStep` (publish ctl → record once → launch → read back 12 bytes),
+/// and the hidden row it derives is fed back as the next step's input, so the
+/// chain ping-pongs through the same buffer.  The head has no "predict k
+/// tokens" kernel of its own.
 ///
 /// INPUT: the head consumes the target's `output_norm`-ed hidden row for the
 /// token at `pos`, which is `specTapNormedPlane(last_tap)` after the verify
@@ -39,41 +40,15 @@ const MtpRunner = struct {
     fn draft(ctx: *anyopaque, context: []const u32, anchor: u32, block_pos: u32, out: []u32) usize {
         _ = context;
         const self: *MtpRunner = @ptrCast(@alignCast(ctx));
+        // 锚点的 normed hidden 行来自本轮 verify 前向的抽头（`output_norm`
+        // 之后）。`specTapNormedRowInto` 是设备安全的孪生体：一次 rmsnorm，
+        // 没有主机往返。
+        self.e.specTapNormedRowInto(self.h, self.tap_index, 0);
         const e = self.e;
-
-        // The anchor's normed hidden state came out of this round's verify
-        // forward.  `specTapNormedRowInto` is the device-safe twin of the
-        // host-plane helper: one `rmsnorm` launch, no host round trip, so this
-        // works on CUDA as well.
-        e.specTapNormedRowInto(self.h, self.tap_index, 0);
-
-        const n = @min(out.len, self.max_draft);
-        var tok = anchor;
-        var produced: usize = 0;
-        while (produced < n) : (produced += 1) {
-            // `h` in == `h` out: the head reads the previous row's hidden state
-            // and leaves this row's, which is what makes the chain work.
-            e.nextnPredict(self.h, tok, block_pos + @as(u32, @intCast(produced)), self.h) catch return produced;
-            // `argmaxConfLogits` goes through the backend, so on CUDA the vocab
-            // never crosses PCIe -- only the index and one probability come back.
-            var p: f32 = 1.0;
-            tok = e.argmaxConfLogits(&p);
-            // CONFIDENCE EARLY STOP (llama.cpp's `p_min`,
-            // `common/speculative.cpp:1789`).  A drafted token costs a full
-            // verify row whether or not it is accepted, so once the head is no
-            // longer confident the rest of the chain is pure waste.  Measured on
-            // 27B IQ3_XXS: the accept rate falls 79% -> 39% between the 2nd and
-            // 3rd draft, and capping the chain at 2 already recovers 21% of
-            // throughput; this stops even earlier when the head itself says so.
-            //
-            // `p < p_min` leaves `produced` unchanged, i.e. the token that was
-            // just sampled is NOT added.  A round that drafts nothing is not a
-            // loss: `generateSpec` falls back to one ordinary decode step.
-            if (produced > 0 and p < self.p_min) return produced;
-            out[produced] = tok;
-        }
-        self.rounds += 1;
-        return produced;
+        const hb = self.h;
+        const md = self.max_draft;
+        const pm = self.p_min;
+        return e.draft(hb, anchor, block_pos, out, md, pm) catch 0;
     }
 };
 
@@ -474,7 +449,8 @@ fn runInference(
         },
     }
 
-    var e = engine.Engine.load(arena, path, io, n_threads, backend_kind, kv_type, spec_mtp) catch |e2| {
+    var e: engine.Engine = undefined;
+    engine.Engine.load(&e, arena, path, io, n_threads, backend_kind, kv_type, spec_mtp) catch |e2| {
         try err_out.print("error: failed to load '{s}': {s}\n", .{ path, @errorName(e2) });
         try err_out.flush();
         return e2;
@@ -704,18 +680,14 @@ fn runInference(
             // comparing against token p+2 is the correct target.  Getting the
             // index wrong does not crash -- it just looks like a broken drafter.
             for (1..n - 2) |si| {
+                // 单步草稿：`out` 只有一个槽位，`p_min` 0 关掉早停。
+                // `Engine.draft` 要的是 `output_norm` 之后的锚点行，而
+                // `hiddens[si]` 来自 `specTapNormedPlane` —— 已经是了。
+                var one: [1]u32 = undefined;
                 e.copyHiddenRowIn(hbuf, hiddens[si]);
-                try e.nextnPredict(hbuf, seq[si + 1], @intCast(si), null);
-                var dbest: u32 = 0;
-                var dbestv: f32 = -std.math.inf(f32);
-                for (e.logits.slice(), 0..) |v, vi| {
-                    if (v > dbestv) {
-                        dbestv = v;
-                        dbest = @intCast(vi);
-                    }
-                }
+                _ = e.draft(hbuf, seq[si + 1], @intCast(si), &one, 1, 0.0) catch continue;
                 tries += 1;
-                if (dbest == seq[si + 2]) hits += 1;
+                if (one[0] == seq[si + 2]) hits += 1;
             }
 
             // ---- CHAINED multi-step draft (what an actual spec round does) ----
@@ -747,15 +719,12 @@ fn runInference(
                     // produce obviously wrong output -- it just rotates the
                     // drafter's q/k by the wrong angle, so every draft is
                     // slightly wrong and the hit rate sags for no visible reason.
-                    try e.nextnPredict(hbuf, seq[rd + 1 + step], @intCast(rd + 1 + step), hbuf);
-                    var dbest: u32 = 0;
-                    var dbestv: f32 = -std.math.inf(f32);
-                    for (e.logits.slice(), 0..) |v, vi| {
-                        if (v > dbestv) {
-                            dbestv = v;
-                            dbest = @intCast(vi);
-                        }
-                    }
+                    //
+                    // 一步一个 `draft`（`max_draft` 1、`p_min` 0），带的是本步
+                    // 的绝对位置；链的 ping-pong 在 `hbuf` 里完成。
+                    var one: [1]u32 = undefined;
+                    _ = e.draft(hbuf, seq[rd + 1 + step], @intCast(rd + 1 + step), &one, 1, 0.0) catch break;
+                    const dbest = one[0];
                     chain_tries[step] += 1;
                     const want = seq[rd + 2 + step];
                     if (dbest == want) {

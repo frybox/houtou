@@ -596,6 +596,18 @@ pub const Engine = struct {
     /// `step` 产出的 token。在图的范围之内写出，好让后端能在设备上采样
     /// （`Exec.sample`），随后由 `step` 读取。
     sampled: u32 = 0,
+    /// 草稿链单步的 `argmax_conf` 结果暂存。`buildDraftStep` 把结果位置交给
+    /// 后端（`argmaxConf` 的 `p` 实参是主机指针，在图里只被录下、不执行）；
+    /// 真正的值由 `exec.draftPick` 在 launch 之后填进来。
+    draft_tok: u32 = 0,
+    draft_p: f32 = 1.0,
+    /// 草稿链当前的工作行（本步要喂给 `hnorm` 的那一行 hidden）。首步是
+    /// 调用方锚点行的副本，之后每步由 `buildDraft` 就地覆盖。只存句柄。
+    draft_src: backend.Buf = backend.Buf.empty,
+    /// `draft_src` 真正指向的后端区域。与锚点行分开：链内每一步都会覆盖
+    /// 工作行，而 `hidden_buf` 是调用方的、只读。首次 `draft` 时按
+    /// `cfg.hidden` 分配一次，之后复用。
+    draft_work: backend.Buf = backend.Buf.empty,
     layers: []LayerWeights,
     kv: []KvCache,
     gdn: []GdnState,
@@ -891,7 +903,8 @@ pub const Engine = struct {
     /// 只有真正出现过的 k 才会占用图。上界 `spec_verify_rows` 与后端
     /// `graph_slot_verify_max` 由两边的 comptime 断言对齐。
     pub const graph_slot_verify_base: u8 = 1;
-    pub const graph_slot_nextn: u8 = graph_slot_verify_base + spec_verify_rows;
+    /// MTP 草稿链的图槽（`draft`）。放在 verify 槽之后。
+    pub const graph_slot_draft: u8 = graph_slot_verify_base + spec_verify_rows;
 
     /// k 行 verify 用哪个槽。
     pub fn graphSlotVerify(k: usize) u8 {
@@ -1029,7 +1042,13 @@ pub const Engine = struct {
     /// 完全不付这块显存（27B 上 6 MB 缓存 + 31 MB 状态快照）。加载时就能
     /// 确定的事（模型有 nextn 块 + 用户开了开关）不应该拖到第一次
     /// `generateSpec` 才去分配。
-    pub fn load(alloc: std.mem.Allocator, path: []const u8, io: std.Io, n_threads: usize, backend_kind: backend.Kind, kv_type: backend.KvType, spec: bool) !Engine {
+    /// 把模型装进 `out` 并返回它的指针。
+    ///
+    /// **必须由调用方提供存放位置**：`Exec` 里登记了指向引擎自身地址的回调
+    /// （草稿链的 `setDraftBuild`），所以引擎不能先"按值返回"再被拷走 ——
+    /// 那样指针指向的是 `load` 的栈帧，第一帧就被复用（实测：草稿链第一步
+    /// 拿到的引擎地址与真实引擎不同，`draft_src.len` 读到 0，段错误）。
+    pub fn load(out: *Engine, alloc: std.mem.Allocator, path: []const u8, io: std.Io, n_threads: usize, backend_kind: backend.Kind, kv_type: backend.KvType, spec: bool) !void {
         var nt = n_threads;
         if (nt == 0) {
             const ncpu = std.Thread.getCpuCount() catch 1;
@@ -1126,7 +1145,8 @@ pub const Engine = struct {
         if (g.getUint("tokenizer.ggml.eos_token_id")) |v| cfg.eos_token_id = @intCast(v);
         if (g.getUint("tokenizer.ggml.vocab_size")) |v| cfg.vocab = @intCast(v);
 
-        var e = Engine{
+        const e = out;
+        e.* = Engine{
             .alloc = alloc,
             .cfg = cfg,
             .backend_kind = backend_kind,
@@ -1493,12 +1513,17 @@ pub const Engine = struct {
         // 更远，也让 `specSnapshotAlloc` 混着做两件不相干的事。
         try e.allocGdnIn(alloc, spec);
         try e.exec.allocScratchK(max_q8_cols, K);
+        // 草稿链单步的构建回调：只有引擎知道草稿头的结构，后端负责录/放/读。
+        // 与 `gdn_in`/`spec_snap` 同一条原则 —— 要不要跑 speculative decoding
+        // 在 `spec` 参数里已定，不跑就连回调都不登记。
+        if (spec and e.nextn != null) {
+            e.exec.setDraftBuild(draftBuildCallback, @ptrCast(e));
+        }
         // 推测解码的状态快照（`spec_snap`）。与 `gdn_in` 同一原则：要不要跑
         // 推测解码在加载时就已确定，快照尺寸（`gdn[i].conv/state` 的长度）也
         // 在逐层分配时定下来了，所以一起在这里分配。普通运行两者都不分配。
         try e.allocSpecSnapshot(alloc, spec);
         prof_io = io;
-        return e;
     }
 
     fn tname(buf: []u8, comptime fmt: []const u8, idx: u32) []const u8 {
@@ -1836,7 +1861,7 @@ pub const Engine = struct {
         const k = tokens.len;
         // `forwardChunk` 与 `forwardLogits` 是**并列**的两种形状：前者 k 行块、
         // 后者单行 decode。二者互不调用 —— 谁被用由调用方（prefill 循环 /
-        // `step` / `forwardChunkVerify` / `nextnPredict`）按行数决定。
+        // `step` / `forwardChunkVerify`）按行数决定。
         //
         // 这里不做 `k == 1` 的转发：让一个函数在内部改换成另一种形状，正是
         // "同一个槽里出现两次 `graphBegin`"那类问题的来源（第二次
@@ -2650,9 +2675,109 @@ pub const Engine = struct {
         self.exec.addResid(self.gctx, self.x.span(0, hidden), self.x2.span(0, hidden));
     }
 
-    // ------------- nextn / MTP drafter (SPECULATIVE DECODING, stage 1) ------
+    // ------------ draft：MTP 草稿头 (SPECULATIVE DECODING, stage 1) ----------
 
-    /// Run the nextn block once and leave ONE token's logits in `self.logits`.
+    /// 草稿链走图的形态（CUDA）：链里每一步是同一张图的一次 `GraphLaunch`。
+    ///
+    /// 与 `decode` 同一个形态、不同槽（`graph_slot_draft`），区别只在**链的
+    /// 调度**：`decode` 每步都由主机驱动，草稿链却是"上一个 token 的结果决定
+    /// 下一个 token"，所以主机必须在每一步之间读回一个置信度与一个 token id。
+    ///
+    /// 主机侧只剩两块工作：链首的 `output_norm`（`specTapNormedRowInto`，
+    /// 一次直通 kernel），和每步一次 `draftStep` —— 后者把 `publishCtl` +
+    /// `launch` + 读回 `(argmax, p)` 收成一个原语，因为中间那次阻塞 D2H 只能
+    /// 发生在 launch 之后、下一次发布之前。
+    ///
+    /// 图内是完整的一步（enorm/hnorm/eh_proj/attention/MLP/shared_head/
+    /// lm_head/**argmax_conf**），所以重放时主机侧只发标量。
+    ///
+    /// 为什么 `argmax_conf` 必须在图里：`p_min` 早停要看这一步的最高概率，而
+    /// 概率是整行 logits 的函数。放在图里就把"扫 vocab 求 argmax 与 exp 和"
+    /// 折进同一次重放；主机侧只剩 12 字节 D2H。
+    ///
+    /// `$QWEN35_XD=0`（图关闭）或 CPU 后端时 `hasGraph` 为假，本函数逐次重录、
+    /// 每次 `beginRecord` 都退回直通，行为与改动前一致。
+    ///
+    /// 返回写入 `out[0..n)` 的草稿 token 数（`n = @min(out.len, max_draft)`）。
+    /// 高置信度早停（`p < p_min` 且已产出至少一个）会提前返回。
+    ///
+    /// `hidden_buf` 是链的**输入**，进来时必须已经是 `output_norm` 之后的
+    /// 锚点行 —— 也就是 `specTapNormedRowInto` / `specTapNormedPlane` 的产物。
+    /// 这里**不做**那次 norm：调用方各有各的来源（`MtpRunner` 从 tap 平面
+    /// 第 0 行取，`QWEN35_SPEC_NEXTN` 自检从 `specTapNormedPlane` 取），
+    /// 归一化只能做一次。
+    ///
+    /// 踩过的坑：一度改成"这里自己做 norm、调用方传原始行"，结果草稿头的
+    /// `hnorm` 收到的输入整体差一个 `output_norm`（目标模型的最后一层残差
+    /// 而不是归一化值），`argmax_conf` 的分布跟着偏，接受率从 ~50% 掉到 0%
+    /// 且不报任何错。判断依据：`XD=0` 下 `Spec:` 行的 `accepted` 全 0。
+    ///
+    /// 链内**不等于** `hidden_buf`：每一步 `shared_head_norm` 的输出要回灌给
+    /// 下一步，但那是 `draft_src`（一个可写的工作行），不能覆盖调用方给的
+    /// 只读锚点行。
+    pub fn draft(
+        self: *Engine,
+        hidden_buf: backend.Buf,
+        anchor: u32,
+        block_pos: u32,
+        out: []u32,
+        max_draft: usize,
+        p_min: f32,
+    ) !usize {
+        _ = self.nextn orelse return error.NoNextn;
+        // 链的载体是 `draft_src`，单独一块可写行：`hidden_buf` 是调用方的
+        // 锚点行，链内每一步会把它覆盖成"下一步的输入"，两者不能共用。
+        if (self.draft_work.len != self.cfg.hidden) {
+            self.draft_work = self.exec.allocBuf(self.cfg.hidden) catch |e| {
+                return e;
+            };
+        }
+        self.exec.copyRange(self.gctx, self.draft_work.span(0, self.cfg.hidden), hidden_buf.span(0, self.cfg.hidden));
+        self.draft_src = self.draft_work;
+        const n: usize = @min(out.len, max_draft);
+        var tok = anchor;
+        var produced: usize = 0;
+        while (produced < n) : (produced += 1) {
+            const pos = block_pos + @as(u32, @intCast(produced));
+            // 链的 ping-pong：入参是上一步的 `shared_head_norm` 输出（首步是
+            // 锚点的 normed hidden），出参把这一步的写回同一个缓冲。
+            const ctl = self.draftCtl(tok, pos);
+            self.exec.draftStep(graph_slot_draft, ctl);
+            var p: f32 = 1.0;
+            tok = self.exec.draftPick(&p);
+            if (produced > 0 and p < p_min) return produced;
+            out[produced] = tok;
+        }
+        return produced;
+    }
+
+    /// 草稿链单步的控制块：位置字段 + 采样器（不进采样段，草稿不需要）。
+    fn draftCtl(self: *Engine, token: u32, pos: u32) backend.GraphCtl {
+        var tt: [backend.ctl_tokens]u32 = @splat(0);
+        tt[0] = token;
+        return .{
+            .pos = pos,
+            .rope_base_bits = @bitCast(self.cfg.rope_freq_base),
+            .kv_slot = pos,
+            .attn_slot = pos,
+            .rows = 1,
+            .tok = tt,
+        };
+    }
+
+    /// 草稿链单步的**构建**回调（`VTable.setDraftBuild` 登记的就是它）。
+    ///
+    /// 后端负责时序（发布 → 首次录制 → 重放 → 读回 12 字节），这里只把"这一步
+    /// 有哪些节点"摆出来：`g.ctl` 已由后端按本步发布，`tok[0]` 是本步要嵌入的
+    /// token，`pos` 是本步在草稿头自己的 KV 里的位置。
+    fn draftBuildCallback(opctx: *anyopaque, g: backend.StepCtx) void {
+        const self: *Engine = @ptrCast(@alignCast(opctx));
+        const nn = self.nextn orelse return;
+        self.buildDraftStep(g, nn, self.draft_src, g.ctl.tok[0], g.ctl.pos);
+    }
+
+    /// 草稿链单步的**构建**部分：eh_proj + 一层 decoder + shared head +
+    /// lm_head + `argmax_conf`。由 `exec.draftStep` 在首次录制时调用。
     ///
     /// Inputs:
     ///   * `hidden_buf` -- the target's `output_norm`-ed hidden state for the
@@ -2668,7 +2793,7 @@ pub const Engine = struct {
     ///     therefore predicts the token after it (position p+2), which is what
     ///     `common/speculative.cpp`'s draft driver does: it pairs each batch
     ///     token `t.id` with `h_tgt + (k-1)*n_embd`, the target embedding
-    ///     shifted right by one position.
+    ///     shifted right by one position.  图里它从 `ctl.tok[0]` 取。
     ///   * `draft_pos` -- KV position for the drafter's OWN cache.
     ///
     /// The block is a full-attention layer, so this reuses `forwardFull` /
@@ -2681,68 +2806,36 @@ pub const Engine = struct {
     /// produces a plausible-looking but wrong draft, so it is asserted by
     /// construction here (`input[0..hidden]` = enorm(e)).
     ///
-    /// Returns error.NoNextn when the model has no drafter.
-    ///
-    /// CHAINING (the reason `out_hidden` exists): a single MTP head drafts
+    /// CHAINING (the reason the buffer is both in and out): a single MTP head drafts
     /// several tokens by feeding its OWN output back in, one step at a time --
     /// `common/speculative.cpp`'s non-`chain_heads` path re-runs this graph per
-    /// draft token with `h_row` taken from the drafter's previous step.  Pass
-    /// the same buffer as `hidden_buf` and `out_hidden` to chain in place
-    /// (`null` skips the copy).  `self.x1` holds exactly the value to carry:
-    /// `shared_head_norm` of this step's output, which is the drafter's
-    /// counterpart of the trunk's `t_h_nextn`.
-    pub fn nextnPredict(
+    /// draft token with `h_row` taken from the drafter's previous step.  The
+    /// same buffer is read and written, so the chain ping-pongs in place.
+    /// `self.x1` holds exactly the value to carry: `shared_head_norm` of this
+    /// step's output, which is the drafter's counterpart of the trunk's
+    /// `t_h_nextn`.
+    ///
+    /// 整条链的入口是 `draft`；单个链步由它经 `exec.draftStep` 驱动，本函数
+    /// 只负责"这一步的节点长什么样"。
+    pub fn buildDraftStep(
         self: *Engine,
+        g: backend.StepCtx,
+        nn: Nextn,
         hidden_buf: backend.Buf,
         next_token: u32,
         draft_pos: u32,
-        out_hidden: ?backend.Buf,
-    ) !void {
-        const nn = self.nextn orelse return error.NoNextn;
-        const c = self.cfg;
-        _ = c.hidden;
-
-        // 草稿块这一趟自己的图。它是**独立的一槽**（`GraphKind.nextn`）：
-        // 节点集合与 decode 不同（反量化的是嵌入行、下一层是 nextn 层），
-        // 共用会让两边每步都失配重捕。
-        //
-        // 逐轮变化的量只有嵌入 token（`tok`，设备控制块里读）和位置
-        // （`pos`/`kv_slot`/`attn_slot` 三个标量，同样走控制块），所以第一次
-        // 之后每轮就是一次 `GraphLaunch`。
-        //
-        // 草稿块的算子本身 capture 安全：嵌入走 `dequantize_rows_ctl`（行号从
-        // 控制块读，`tok[0]` 就是本轮要嵌的 token），其余是 matvec / rmsnorm /
-        // attention 的设备位置形态。
-        //
-        // **串行，不嵌套**：`generateSpec` 先 `draft_fn`（本函数）再
-        // `forwardChunkVerify`，两者在时间上分开；另外两个调用点
-        // （`main.zig` 的 SPEC-NEXTN 自检）也都在任何 span 之外。所以这里
-        // 不需要保存/恢复外层句柄 —— 那正是 `ctl_host` 只按后端存一份、
-        // 恢复时漏掉一半状态的来源（实测：草稿槽覆盖 pos 后 verify 的 rope
-        // 读到别人的 pos，MTP 接受率 0%）。
-        // **draft：有图、单行，与 `decode` 同一形态、不同槽。**
-        //
-        // 草稿头只需要一步预测；调用方（`MtpRunner.draft`）循环调它来成链，
-        // 每步只换 `pos` 与 `tok[0]`，所以同一张图能覆盖整条链。
-        const ctl = GraphCtlBuilder.decode(&c, next_token, draft_pos, &self.sampler);
-        const recorded = self.exec.hasGraph(graph_slot_nextn);
+    ) void {
+        self.gctx = g;
         defer {
             // 回到直通句柄，而不是某个"外层"图：调用方进来时 `self.gctx`
-            // 只可能是直通（见上面的串行约定）。
+            // 只可能是直通（`generateSpec` 先草稿链、再 verify，两者时间上分开）。
             self.gctx = .{ .kind = .decode, .slot = graph_slot_decode, .ctl = self.directCtl(draft_pos, next_token, 1) };
         }
-        self.exec.publishCtl(graph_slot_nextn, ctl);
-        if (!recorded) {
-            self.gctx = self.exec.beginRecord(graph_slot_nextn, ctl);
-            self.buildDraft(nn, hidden_buf, next_token, draft_pos, out_hidden);
-            self.exec.endRecord(graph_slot_nextn);
-        }
-        self.exec.launch(graph_slot_nextn);
-        // 有图时 launch 已经算完；直通（CPU / 图关闭）时上面的 build 算的。
-        if (recorded) return;
-
-        // 直通（CPU / 图关闭）或首次录制：在这里构建。
-        self.buildDraft(nn, hidden_buf, next_token, draft_pos, out_hidden);
+        self.buildDraft(nn, hidden_buf, next_token, draft_pos, hidden_buf);
+        // 图里的最后一个节点：`MtpRunner` 的早停要看这一步的最高概率。
+        // 录进图之后，`draftStep` 只在 launch 之后读那 12 字节。
+        _ = self.exec.argmaxConf(g, self.logits, &self.draft_p);
+        self.draft_tok = 0;
     }
 
     /// `draft` 的构建部分：eh_proj + 一层 decoder + shared head + lm_head。
@@ -3189,7 +3282,7 @@ pub const Engine = struct {
     /// observed as a core dump with `QWEN35_SPEC_TAPS=1 --backend cuda`).
     pub fn allocHiddenRow(self: *Engine) !backend.Buf {
         // Backend-agnostic: on CUDA this is a device region and the caller must
-        // only hand it to backend slots (`copyRange`/`rmsnorm`/`nextnPredict`),
+        // only hand it to backend slots (`copyRange`/`rmsnorm`/`draft`),
         // never to `slice()`.  The host-readback helpers below still refuse a
         // device backend.
         return self.exec.allocBuf(self.cfg.hidden);
@@ -3242,9 +3335,9 @@ pub const Engine = struct {
     }
 
     /// Copy the engine's current `logits` into HOST slice `dst` (`vocab` wide).
-    /// Debug/verification helper: the MTP drafter scores its own proposals from
-    /// `nextnPredict`, which leaves them in `logits` (`self.logits`), and the
-    /// spec loop needs them on the host to argmax.  CPU-only, like the other
+    /// Debug/verification helper: leaves the drafter's logits on the host for
+    /// the self-checks that argmax them there (the production loop reads only
+    /// 4 bytes back through `Exec.draftPick`).  CPU-only, like the other
     /// host-readback helpers here.
     pub fn copyLogitsToHost(self: *Engine, dst: []f32) !void {
         if (self.backend_kind != .cpu) return error.HostOnly;
@@ -3609,12 +3702,12 @@ pub const Engine = struct {
     /// `specRollbackFast` 会失去可恢复的逐行状态；而且再跑一轮前向会把
     /// `gdn_in` 缓存的前投影覆盖成第二轮的值（实测：第一轮后立刻 EOS）。
     ///
-    /// 行 `r` 判的是 `draft[r]`：行 `r` 的 logits 正是「输入草稿第 `r` 个 token
+    /// 行 `r` 判的是 `drafted[r]`：行 `r` 的 logits 正是「输入草稿第 `r` 个 token
     /// 之后」的分布。全部接受时链尾用第 `n_draft` 行（锚点行）按 `p` 抽样。
     fn specVerifySampled(
         self: *Engine,
         alloc: std.mem.Allocator,
-        draft: []const u32,
+        drafted: []const u32,
         vlogits: Buf,
         n_verify: usize,
         pos: u32,
@@ -3626,7 +3719,7 @@ pub const Engine = struct {
         pending: *u32,
     ) !usize {
         const vocab: usize = self.cfg.vocab;
-        const n_draft = draft.len;
+        const n_draft = drafted.len;
         // `n_verify` 行完整 logits，一次 D2H（贪心路径只读 argmax，不分配）。
         const host = try alloc.alloc(f32, n_verify * vocab);
         defer alloc.free(host);
@@ -3641,16 +3734,16 @@ pub const Engine = struct {
             // `candidates` 的 scratch 与 logits 同长，原地复用。
             const pdist = self.sampler.candidates(row, row, tbl);
             // MTP 草稿是 argmax 点质量：不给 `q`。
-            const r = self.sampler.acceptRow(.{ .token = draft[committed] }, pdist);
+            const r = self.sampler.acceptRow(.{ .token = drafted[committed] }, pdist);
             if (!r.ok) {
                 // 拒绝：这一行提交重抽结果，链到此为止。
                 pending.* = r.tok;
                 committed += 1;
                 break;
             }
-            try out.append(alloc, draft[committed]);
-            try history.append(alloc, draft[committed]);
-            if (progress) |f| f(progress_ctx, draft[committed]);
+            try out.append(alloc, drafted[committed]);
+            try history.append(alloc, drafted[committed]);
+            if (progress) |f| f(progress_ctx, drafted[committed]);
         }
         if (committed == n_draft and 1 + committed < budget) {
             // 全部接受：链尾是锚点行（第 `n_draft` 行）按 `p` 的抽样。

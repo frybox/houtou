@@ -782,6 +782,11 @@ pub const CpuBackend = struct {
     /// `vSample` 存下结果、`vSampledToken` 原样交回（`backend.zig` 的
     /// `VTable.sampledToken` 说明了这个拆分存在的理由）。
     sampled: u32 = 0,
+    /// 草稿链单步：构建回调（由引擎登记）+ 最近一次的 `(argmax, p)`。
+    draft_build: ?*const fn (opctx: *anyopaque, g: backend.StepCtx) void = null,
+    draft_build_ctx: ?*anyopaque = null,
+    draft_tok: u32 = 0,
+    draft_p: f32 = 1.0,
     pool: ?*pool_mod.Pool = null,
     /// Q8_0 activation scratch for one token.
     q8: []u8 = &.{},
@@ -1514,7 +1519,6 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
     /// the CPU is a genuine reference for it rather than a "1.0, disabled"
     /// placeholder.
     fn vArgmaxConf(g: backend.StepCtx, ctx: *anyopaque, logits: Buf, p: *f32) u32 {
-        _ = ctx;
         _ = g;
         const row = logits.slice();
         if (row.len == 0) {
@@ -1532,6 +1536,13 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         var sum: f64 = 0;
         for (row) |v| sum += @exp(@as(f64, v - best));
         p.* = if (sum > 0) @floatCast(1.0 / sum) else 1.0;
+        // 草稿链的结果要从这里交回去：`vDraftPick` 读的是这两个字段，而
+        // `vDraftStep` 只是把构建跑一遍。CUDA 侧是 `dArgmaxConf` 写的，两边
+        // 对称 —— 少写一边的表现就是草稿 token 恒 0、置信度恒 1.0（实测：
+        // CPU 后端上 MTP 接受率 0%，而 CUDA 正常）。
+        const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        self.draft_tok = bi;
+        self.draft_p = p.*;
         return bi;
     }
 
@@ -1557,6 +1568,26 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         _ = sp;
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
         return self.sampled;
+    }
+
+    /// 草稿链一步（CPU 没有图）：直通构建一遍，`argmaxConf` 就地算出结果。
+    fn vDraftStep(ctx: *anyopaque, slot: u8, ctl: backend.GraphCtl) void {
+        _ = slot;
+        const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        const build = self.draft_build orelse return;
+        build(self.draft_build_ctx orelse return, .{ .kind = .draft, .ctl = ctl });
+    }
+
+    fn vDraftPick(ctx: *anyopaque, p: *f32) u32 {
+        const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        p.* = self.draft_p;
+        return self.draft_tok;
+    }
+
+    fn vSetDraftBuild(ctx: *anyopaque, build: ?*const fn (opctx: *anyopaque, g: backend.StepCtx) void, opctx: *anyopaque) void {
+        const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        self.draft_build = build;
+        self.draft_build_ctx = opctx;
     }
 
     /// Load a 1-D f32 weight vector by name and hand back a `Buf` over the
@@ -1649,6 +1680,11 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .argmaxRows = vArgmaxRows,
         .sample = vSample,
         .sampledToken = vSampledToken,
+        // 草稿链：CPU 后端没有图，"一步"就是直通构建一遍。构建回调由引擎
+        // 登记（见 `VTable.setDraftBuild`），结果由 `vDraftPick` 交回。
+        .draftStep = vDraftStep,
+        .draftPick = vDraftPick,
+        .setDraftBuild = vSetDraftBuild,
         .hasGraph = vHasGraph,
         .beginRecord = vBeginRecord,
         .endRecord = vEndRecord,

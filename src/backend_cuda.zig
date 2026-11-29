@@ -1403,6 +1403,13 @@ pub const CudaBackend = struct {
     /// exactly 4 bytes and pre-allocated in `allocScratch`.
     d_conf: ?*anyopaque = null,
     d_conf_bytes: usize = 0,
+    /// `draftStep` 要录的那一段节点由引擎给出（只有引擎知道草稿头的结构）。
+    /// 见 `VTable.draftStep`：后端负责"录/放/读"的时序，引擎负责"录什么"。
+    draft_build: ?*const fn (ctx: *anyopaque, g: backend.StepCtx) void = null,
+    draft_build_ctx: ?*anyopaque = null,
+    /// 上一次 `draftStep` 的 `(argmax, p)`，由 `draftPick` 从设备读回。
+    draft_tok: u32 = 0,
+    draft_p: f32 = 1.0,
 
     // ---- device sampler (src/kernels/cuda/sample.cu) ------------------------
     //
@@ -4494,7 +4501,9 @@ pub const CudaBackend = struct {
         const cu = &self.cu.?;
         const vocab: usize = logits.len / rows;
         const bytes = rows * @sizeOf(c_int);
-        ensureBuf(&cu.lib, &self.d_idx, &self.d_idx_bytes, bytes) catch {
+        // 行数缓冲固定为上限：`ensureBuf` 缩容会 `cudaFree`，而本函数也可能在
+        // capture 内被调用（草稿步的 `argmax` 就是图里的节点）。
+        ensureBuf(&cu.lib, &self.d_idx, &self.d_idx_bytes, spec_argmax_rows * @sizeOf(c_int)) catch {
             cpu_mod.CpuBackend.vtable.argmaxRows(.{}, @ptrCast(&self.cpu), logits, rows, out);
             return;
         };
@@ -4530,8 +4539,10 @@ pub const CudaBackend = struct {
         const px = dBufPtr(logits) orelse return cpuConfFallback(self, logits, out_p);
         const cu = &self.cu.?;
         ensureBuf(&cu.lib, &self.d_conf, &self.d_conf_bytes, 3 * @sizeOf(c_int)) catch return 0;
-        // 直通图：本函数紧跟一次阻塞 D2H（读回 12 字节），不可能被捕获。
-        const rc = Launch.argmax_conf(px, @intCast(logits.len), @ptrCast(@alignCast(self.d_conf)), null);
+        // 图里走重放轮的 `draftStep`（launch 之后才读），这里只负责直通：
+        // 就地发射 + 紧跟一次阻塞 D2H（12 字节）。录制期上游 `dArgmaxConf`
+        // 不走到这里。
+        const rc = Launch.argmax_conf(px, @intCast(logits.len), @ptrCast(@alignCast(self.d_conf)), self.launchStream());
         if (rc != cudart.cudaSuccess) {
             self.ewLaunchFail("argmax_conf", rc);
             return cpuConfFallback(self, logits, out_p);
@@ -4567,11 +4578,79 @@ pub const CudaBackend = struct {
         return bi;
     }
 
+    /// `VTable.argmaxConf`。
+    ///
+    /// 三种调用形态，全部走同一个 kernel：
+    ///   * **直通**（CPU 回退 / 图关闭 / 草稿链首次录制）：就地发射 + 阻塞读回，
+    ///     返回值就是答案；
+    ///   * **录制**：只把节点录进图（capture 期间不执行），返回值无意义，答案
+    ///     等重放之后的 `draftPick` 读；
+    ///   * **重放**（`phase == .replay`）：节点已在图里跑完，这里不再发第二次。
+    ///
+    /// `g` 在重放轮**必须**是 `.replay`：早先只按"任何槽是 live"判断，在
+    /// 直通轮也会跳过发射，导致结果永远是上一次的。
     fn dArgmaxConf(g: backend.StepCtx, ctx: *anyopaque, logits: backend.Buf, p: *f32) u32 {
-        _ = g;
         const self = self_(ctx);
-        if (self.anySlotLive()) p.* = 1.0; // the graph already ran it
-        return self.argmaxConf(logits, p);
+        if (g.phase == .replay) {
+            p.* = self.draft_p;
+            return self.draft_tok;
+        }
+        const tok = self.argmaxConf(logits, p);
+        self.draft_tok = tok;
+        self.draft_p = p.*;
+        return tok;
+    }
+
+    /// `VTable.draftStep`：草稿链的一步 = 发布标量 → 首次则录制 → 重放 → 读回。
+    ///
+    /// 三件事必须在这个函数里连续做完：中间那次读是阻塞 D2H，只能落在 launch
+    /// 之后、下一次 `publishCtl` 之前。图关闭 / CPU 后端时 `hasGraph` 为假，
+    /// 这里就是"发布 + 直通一遍"（`beginRecord` 返回 `.direct`）。
+    fn dDraftStep(ctx: *anyopaque, slot: u8, ctl: backend.GraphCtl) void {
+        const self = self_(ctx);
+        // 先问有没有图，再开录制：`beginRecord` 会把已有图销毁。
+        const recorded = dHasGraph(ctx, slot);
+        dPublishCtl(ctx, slot, ctl);
+        if (!recorded) {
+            const build = self.draft_build orelse return;
+            const g = dBeginRecord(ctx, slot, ctl);
+            build(self.draft_build_ctx orelse return, g);
+            dEndRecord(ctx, slot);
+        }
+        dLaunch(ctx, slot);
+        _ = dDraftPick(ctx, &self.draft_p);
+    }
+
+    /// `VTable.setDraftBuild`：登记草稿链单步的构建回调。
+    fn dSetDraftBuild(ctx: *anyopaque, build: ?*const fn (opctx: *anyopaque, g: backend.StepCtx) void, opctx: *anyopaque) void {
+        const self = self_(ctx);
+        self.draft_build = build;
+        self.draft_build_ctx = opctx;
+    }
+
+    /// `VTable.draftPick`：把上一步 `k_argmax_conf` 写下的 12 字节读回主机。
+    ///
+    /// 图关闭 / CPU 回退时 `d_conf` 不存在，返回 `argmaxConf` 就地算出的值。
+    fn dDraftPick(ctx: *anyopaque, p: *f32) u32 {
+        const self = self_(ctx);
+        const cu = &(self.cu orelse {
+            p.* = self.draft_p;
+            return self.draft_tok;
+        });
+        const d_conf = self.d_conf orelse {
+            p.* = self.draft_p;
+            return self.draft_tok;
+        };
+        var host: [3]c_int = undefined;
+        if (cu.lib.Memcpy(&host, d_conf, 3 * @sizeOf(c_int), cudart.MemcpyDeviceToHost) != cudart.cudaSuccess) {
+            p.* = self.draft_p;
+            return self.draft_tok;
+        }
+        const sum: f32 = @bitCast(host[2]);
+        self.draft_p = if (sum > 0 and std.math.isFinite(sum)) 1.0 / sum else 1.0;
+        self.draft_tok = @intCast(host[0]);
+        p.* = self.draft_p;
+        return self.draft_tok;
     }
 
     fn dArgmax_body(g: backend.StepCtx, ctx: *anyopaque, logits: backend.Buf) u32 {
@@ -4825,9 +4904,9 @@ pub const CudaBackend = struct {
             return 0;
         }
         // 录制期：记下这一步的采样器，`sampledToken` 在图关闭之后要用它推进
-        // PRNG。**只有 `.nextn`（草稿块）才需要 `sample_logits`**：它的采样在
-        // 图里不是 `sample.cu` 的节点（而是 `argmax_batch`），结果得在图外用
-        // CPU 参照从那份 f32 logits 重算。
+        // PRNG。**只有 `.draft`（草稿链）才需要 `sample_logits`**：它的采样在
+        // 图里不是 `sample.cu` 的节点（而是 `argmax_conf`），结果得在图外
+        // 从那份 f32 logits 重算。
         //
         // decode / verify 的采样 kernel 真的在图里，答案为 `d_ctl` 的
         // `token_out`。早先这条没有种类判断，decode 录制轮也会走到
@@ -4836,7 +4915,11 @@ pub const CudaBackend = struct {
         if (self.graphActive(g) and self.capturing(g)) {
             self.sample_sp = sp;
             self.sample_vocab = logits.len;
-            self.sample_logits = if (g.kind == .nextn) (dBufPtr(logits) orelse self.d_deq) else null;
+            // 草稿步走 `draftStep` + `argmax_conf`，**不**走这里（它的
+            // `argmaxConf` 由 `dArgmaxConf` 在 `phase == .replay` 时直接返回
+            // 缓存值）。所以这条分支现在只为 decode / verify 的采样节点服务，
+            // `sample_logits` 恒为 null。
+            self.sample_logits = null;
         }
         if (!self.ensureSampleBufs()) {
             return cpu_mod.CpuBackend.vtable.sample(.{}, @ptrCast(&self.cpu), logits, scratch, sp);
@@ -7745,6 +7828,9 @@ pub const vtable = backend.Exec.VTable{
     .argmaxRows = CudaBackend.dArgmaxRows,
     .sample = CudaBackend.dSample,
     .sampledToken = CudaBackend.dSampledToken,
+    .draftStep = CudaBackend.dDraftStep,
+    .draftPick = CudaBackend.dDraftPick,
+    .setDraftBuild = CudaBackend.dSetDraftBuild,
     // The four pure elementwise slots.  Forwarders, NOT aliases: they need
     // `ctx` to reach the device, and the ctx here is a `*CudaBackend`
     // (aliasing a CPU body would work only because those bodies ignore ctx).

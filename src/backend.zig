@@ -154,12 +154,13 @@ pub const GraphKind = enum {
     /// 推测解码的 K 行验证块（`forwardChunkVerify` 开）。K 是草稿块长度，
     /// 逐轮可能变（2..max_draft+1），所以**每种 K 要各自一槽**。
     verify,
-    /// MTP 草稿块（`nextnPredict`）：一轮/一个链步，1 行。
+    /// MTP 草稿头的**一个链步**（`Engine.draft` 的每一步），1 行。
     ///
     /// 它和 decode 是**两张图**：节点集合不同（草稿块反量化的是嵌入行、
-    /// 走的是 nextn 层），共用一槽会让每步都失配重捕。逐轮变化的只有嵌入
-    /// token（走设备控制块的 `tok` 字段）和几个位置标量（同 decode）。
-    nextn,
+    /// 走的是 drafter 自己的那一层），共用一槽会让每步都失配重捕。逐轮变化的
+    /// 只有嵌入 token（走设备控制块的 `tok` 字段）和几个位置标量（同 decode）。
+    /// 图里比 decode 多一个节点：`argmax_conf`（草稿链的早停要它）。
+    draft,
 };
 
 /// Per-step scalars of one graph.  This is the HOST mirror of the device control
@@ -284,12 +285,11 @@ pub const StepCtx = struct {
     /// Backend-defined slot index for this graph, carried **by the handle**
     /// rather than looked up from a "current graph" global.
     ///
-    /// 为什么要放进句柄：`graphBegin`/`graphEnd` 成对，但会**嵌套**。MTP 的
-    /// 草稿块（`.nextn`）跑在 verify 的 `forwardChunk` span 里面，若槽号存在
-    /// 后端的一个"当前槽"字段里，内层退出时就把外层的当前槽覆盖了 — 外层
-    /// `graphEnd` 于是收尾到错误的槽上（实测：草稿槽永远停在 `.off`，草稿
-    /// 的 op 全落到主机侧又算一遍，接受率 0%）。带上句柄之后嵌套天然正确，
-    /// 后端也不需要 `g_cur`。
+    /// 为什么要放进句柄：开/收 span 会**嵌套**。草稿链与 verify 在
+    /// `generateSpec` 里交替出现，若槽号存在后端的一个"当前槽"字段里，
+    /// 内层退出时就把外层的当前槽覆盖了 — 外层收尾于是落到错误的槽上
+    /// （实测：草稿槽永远停在 `.off`，草稿的 op 全落到主机侧又算一遍，
+    /// 接受率 0%）。带上句柄之后嵌套天然正确，后端也不需要 `g_cur`。
     ///
     /// 直通图（`ptr == null`）不看它。
     slot: u8 = 0,
@@ -769,6 +769,21 @@ pub const Exec = struct {
         /// 指针，正确的代价就是"碰巧同一个对象"，换一个 sampler 就静默读错。
         sampledToken: *const fn (ctx: *anyopaque, sp: *sampler.Sampler) u32,
 
+        /// 草稿链的**一步**：发布本步标量 → 首次则录制 → 重放 → 把
+        /// `(argmax, 最高概率)` 这 12 字节读回主机。
+        ///
+        /// 顺序是硬约束：那次读是阻塞 D2H，只能发生在 launch 之后、下一次发布
+        /// 之前。所以这三件事必须由后端一次做完，不能让引擎在中间穿插原语。
+        draftStep: *const fn (ctx: *anyopaque, slot: u8, ctl: GraphCtl) void,
+        /// 上一步 `draftStep` 留下的 `(token, p)`；只在 `draftStep` 之后调用。
+        draftPick: *const fn (ctx: *anyopaque, p: *f32) u32,
+        /// 草稿链单步"录什么"：`draftStep` 首次遇到某个槽时回调它来构建节点。
+        ///
+        /// 为什么由引擎给：草稿头的层结构、输入缓冲、lm_head 都在引擎里，后端
+        /// 只有"图怎么录、怎么放、怎么读回"的知识。回调里的 `g` 是本次录制的
+        /// 句柄（`phase == .record`，图关闭时为 `.direct`）。
+        setDraftBuild: *const fn (ctx: *anyopaque, build: ?*const fn (opctx: *anyopaque, g: StepCtx) void, opctx: *anyopaque) void,
+
         /// Mark a phase boundary in the pool's timing counters (no-op for a
         /// device backend, which reports its own timings).
         profPhase: *const fn (ctx: *anyopaque, on: bool) void,
@@ -1064,6 +1079,18 @@ pub const Exec = struct {
     /// See `VTable.sampledToken`: valid only after `graphEnd`.
     pub fn sampledToken(self: Exec, sp: *sampler.Sampler) u32 {
         return self.vtable.sampledToken(self.ptr, sp);
+    }
+    /// See `VTable.draftStep`.
+    pub fn draftStep(self: Exec, slot: u8, ctl: GraphCtl) void {
+        self.vtable.draftStep(self.ptr, slot, ctl);
+    }
+    /// 上一步 `draftStep` 的 `(argmax, p)`。见 `VTable.draftPick`。
+    pub fn draftPick(self: Exec, p: *f32) u32 {
+        return self.vtable.draftPick(self.ptr, p);
+    }
+    /// 登记草稿链单步的构建回调。见 `VTable.setDraftBuild`。
+    pub fn setDraftBuild(self: Exec, build: ?*const fn (opctx: *anyopaque, g: StepCtx) void, opctx: *anyopaque) void {
+        self.vtable.setDraftBuild(self.ptr, build, opctx);
     }
     pub fn setThreads(self: Exec, io: std.Io, nt: usize) void {
         self.vtable.setThreads(self.ptr, io, nt);
