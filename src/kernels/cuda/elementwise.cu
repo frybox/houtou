@@ -528,6 +528,30 @@ extern "C" int q35_launch_argmax(const float *d_x, int n, int *d_out, void *stre
 // `cudaMemcpyAsync` issued outside the capture is fine, but it costs a driver
 // round trip; a 1-thread kernel costs ~3 us and composes with the graph's own
 // stream.  (This is the same argument `k_rope64_setenv` records in rope.cu.)
+// ---------------------------------------------------------------------------
+// `QWEN35_TAPDBG`：把一个 float 记进设备侧的探针表。
+//
+// 为什么必须走 kernel：主机侧阻塞 D2H 会打断 `g_stream` 与默认流的同步顺序，
+// 读到的可能是陈旧值 —— 用它排查时得到过自相矛盾的结论（同一个 tap 行在两
+// 个构建里数值不同，而该行由完全相同的 prefill 写）。写进设备表则只是一次
+// 发射，可以出现在 capture 里，最后统一读一次。
+//
+// 槽号是调用方给的序号：同一次运行内按发射顺序累加。
+__global__ void k_probe_record(float *__restrict__ table, int slot, const float *__restrict__ src) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    // `src == nullptr` 表示"值已经在主机上算好"，此时不做任何事（调用方不该
+    // 走到这里）；设备指针则由 kernel 自己读 —— 主机侧解引用设备地址会崩。
+    table[slot & 1023] = (src != nullptr) ? src[0] : 0.0f;
+}
+
+// `d_src` 是**设备**指针（读它的第一个 float）。这是唯一安全的形态：主机侧
+// 不能 `ptr[0]` 去读设备内存，而那正是探针最初写法犯的错。
+extern "C" int q35_launch_probe_record(float *d_table, int slot, const float *d_src, void *stream_v) {
+    if (d_table == nullptr) return (int)cudaErrorInvalidValue;
+    k_probe_record<<<1, 1, 0, (cudaStream_t)stream_v>>>(d_table, slot, d_src);
+    return (int)cudaGetLastError();
+}
+
 __global__ void k_xd_ctl_publish(int *__restrict__ ctl, int pos, int base_bits,
                                  int kv_slot, int attn_slot, int rows) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;

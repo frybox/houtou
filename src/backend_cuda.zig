@@ -125,6 +125,7 @@ const Kernels = struct {
     extern fn q35_launch_deinterleave_qg(d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn q35_launch_deinterleave_qg_strided(d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, tokens: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn q35_launch_zero_buf(d_buf: ?[*]f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn q35_launch_probe_record(d_table: ?[*]f32, slot: c_int, d_src: ?[*]const f32, stream: ?*anyopaque) callconv(.c) c_int;
 
     /// Norm（src/kernels/cuda/norm.cu）、激活 + conv（src/kernels/cuda/act.cu）
     /// 以及 rotary（src/kernels/cuda/rope.cu）。
@@ -332,6 +333,7 @@ const Launch = if (cuda_linked) struct {
     const deinterleave_qg = Kernels.q35_launch_deinterleave_qg;
     const deinterleave_qg_strided = Kernels.q35_launch_deinterleave_qg_strided;
     const zero_buf = Kernels.q35_launch_zero_buf;
+    const probe_record = Kernels.q35_launch_probe_record;
     const rmsnorm = Kernels.q35_launch_rmsnorm;
     const l2norm = Kernels.q35_launch_l2norm;
     const silu = Kernels.q35_launch_silu;
@@ -478,6 +480,10 @@ const Launch = if (cuda_linked) struct {
     }
     fn zero_buf(d_buf: ?[*]f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_buf, n, stream };
+        return stubNoCudaKernels();
+    }
+    fn probe_record(d_table: ?[*]f32, slot: c_int, d_src: ?[*]const f32, stream: ?*anyopaque) c_int {
+        _ = .{ d_table, slot, d_src, stream };
         return stubNoCudaKernels();
     }
     fn rmsnorm(d_out: ?[*]f32, d_x: ?[*]const f32, d_w: ?[*]const f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) c_int {
@@ -1410,6 +1416,12 @@ pub const CudaBackend = struct {
     /// 上一次 `draftStep` 的 `(argmax, p)`，由 `draftPick` 从设备读回。
     draft_tok: u32 = 0,
     draft_p: f32 = 1.0,
+    /// 调试用（`QWEN35_TAPDBG`）：设备侧探针表 + 下一个槽号。
+    ///
+    /// 用 kernel 写入而不是主机 D2H：阻塞拷贝会打断 `g_stream` 与默认流的
+    /// 同步顺序，读到的可能是陈旧值（用它排查时得到过自相矛盾的结论）。
+    probe_tab: ?*anyopaque = null,
+    probe_n: usize = 0,
 
     // ---- device sampler (src/kernels/cuda/sample.cu) ------------------------
     //
@@ -4653,6 +4665,45 @@ pub const CudaBackend = struct {
     }
 
     /// `VTable.setDraftBuild`：登记草稿链单步的构建回调。
+    /// 记录一个探针值：`src` 是**设备**上某个 float 的地址，kernel 读它的首元素。
+    ///
+    /// 不能让主机解引用 `src`：那是设备内存，读它直接崩；也不能先 D2H 再写，
+    /// 那会改变流序。所以记录的是一次 1-thread 发射。
+    pub fn probeRecord(self: *CudaBackend, src: backend.Buf) void {
+        const cu = &(self.cu orelse return);
+        const ps = dBufPtr(src) orelse return;
+        if (self.probe_tab == null) {
+            var p: ?*anyopaque = null;
+            if (cu.lib.Malloc(&p, 1024 * @sizeOf(f32)) != cudart.cudaSuccess or p == null) return;
+            _ = cu.lib.Memset(p, 0, 1024 * @sizeOf(f32));
+            self.probe_tab = p;
+        }
+        _ = Launch.probe_record(@ptrCast(@alignCast(self.probe_tab)), @intCast(self.probe_n & 1023), ps, self.launchStream());
+        self.probe_n += 1;
+    }
+
+    /// 读回探针表的前 `n` 个值（图外调用；调试用）。
+    pub fn probeDump(self: *CudaBackend, out: []f32) usize {
+        const cu = &(self.cu orelse return 0);
+        const p = self.probe_tab orelse return 0;
+        _ = cu.lib.StreamSynchronize(null);
+        if (self.g_stream) |st| _ = cu.lib.StreamSynchronize(st);
+        const n = @min(out.len, self.probe_n);
+        if (n == 0) return 0;
+        _ = cu.lib.Memcpy(out.ptr, p, n * @sizeOf(f32), cudart.MemcpyDeviceToHost);
+        return n;
+    }
+
+    fn dProbeDump(ctx: *anyopaque, out: []f32) usize {
+        const self = self_(ctx);
+        return self.probeDump(out);
+    }
+
+    fn dProbeRecord(ctx: *anyopaque, src: backend.Buf) void {
+        const self = self_(ctx);
+        self.probeRecord(src);
+    }
+
     fn dSetDraftBuild(ctx: *anyopaque, build: ?*const fn (opctx: *anyopaque, g: backend.StepCtx) void, opctx: *anyopaque) void {
         const self = self_(ctx);
         self.draft_build = build;
@@ -7863,6 +7914,8 @@ pub const vtable = backend.Exec.VTable{
     .draftStepDirect = CudaBackend.dDraftStepDirect,
     .draftPick = CudaBackend.dDraftPick,
     .setDraftBuild = CudaBackend.dSetDraftBuild,
+    .probeRecord = CudaBackend.dProbeRecord,
+    .probeDump = CudaBackend.dProbeDump,
     // The four pure elementwise slots.  Forwarders, NOT aliases: they need
     // `ctx` to reach the device, and the ctx here is a `*CudaBackend`
     // (aliasing a CPU body would work only because those bodies ignore ctx).

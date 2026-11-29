@@ -1584,6 +1584,17 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         return self.draft_tok;
     }
 
+    fn vProbeDump(ctx: *anyopaque, out: []f32) usize {
+        _ = ctx;
+        _ = out;
+        return 0;
+    }
+
+    fn vProbeRecord(ctx: *anyopaque, src: backend.Buf) void {
+        _ = ctx;
+        _ = src;
+    }
+
     fn vSetDraftBuild(ctx: *anyopaque, build: ?*const fn (opctx: *anyopaque, g: backend.StepCtx) void, opctx: *anyopaque) void {
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
         self.draft_build = build;
@@ -1686,6 +1697,8 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .draftStepDirect = vDraftStep,
         .draftPick = vDraftPick,
         .setDraftBuild = vSetDraftBuild,
+        .probeRecord = vProbeRecord,
+        .probeDump = vProbeDump,
         .hasGraph = vHasGraph,
         .beginRecord = vBeginRecord,
         .endRecord = vEndRecord,

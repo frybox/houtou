@@ -789,6 +789,9 @@ pub const Exec = struct {
         /// 只有"图怎么录、怎么放、怎么读回"的知识。回调里的 `g` 是本次录制的
         /// 句柄（`phase == .record`，图关闭时为 `.direct`）。
         setDraftBuild: *const fn (ctx: *anyopaque, build: ?*const fn (opctx: *anyopaque, g: StepCtx) void, opctx: *anyopaque) void,
+        /// 调试用（`QWEN35_TAPDBG`）：在设备侧记 `src` 的首元素，不打断流序。
+        probeRecord: *const fn (ctx: *anyopaque, src: Buf) void,
+        probeDump: *const fn (ctx: *anyopaque, out: []f32) usize,
 
         /// Mark a phase boundary in the pool's timing counters (no-op for a
         /// device backend, which reports its own timings).
@@ -1101,6 +1104,14 @@ pub const Exec = struct {
     /// 登记草稿链单步的构建回调。见 `VTable.setDraftBuild`。
     pub fn setDraftBuild(self: Exec, build: ?*const fn (opctx: *anyopaque, g: StepCtx) void, opctx: *anyopaque) void {
         self.vtable.setDraftBuild(self.ptr, build, opctx);
+    }
+    /// 调试用。见 `VTable.probeRecord`。
+    pub fn probeRecord(self: Exec, src: Buf) void {
+        self.vtable.probeRecord(self.ptr, src);
+    }
+    /// 调试用：读回探针表。返回写入的元素个数。
+    pub fn probeDump(self: Exec, out: []f32) usize {
+        return self.vtable.probeDump(self.ptr, out);
     }
     pub fn setThreads(self: Exec, io: std.Io, nt: usize) void {
         self.vtable.setThreads(self.ptr, io, nt);

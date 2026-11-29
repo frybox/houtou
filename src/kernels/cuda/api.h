@@ -169,6 +169,11 @@ int q35_launch_deinterleave_qg_strided(float *d_q, float *d_gate, const float *d
                                        int heads, int hd, int tokens, void *stream);
 int q35_launch_zero_buf(float *d_buf, int n, void *stream);
 
+// Debug only (`QWEN35_TAPDBG`): write one float into a device-side probe table.
+// Used instead of a host read-back so the probe cannot disturb stream ordering
+// (a blocking D2H between two launches reorders what the graph sees).
+int q35_launch_probe_record(float *d_table, int slot, const float *d_src, void *stream);
+
 // Write one int32 from a 1-thread kernel.  The graph-safe way to pass a
 // per-token scalar: the reader takes a device POINTER, so the captured node's
 // argument block never has to be retargeted with GraphExecKernelNodeSetParams.

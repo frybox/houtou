@@ -2735,6 +2735,7 @@ pub const Engine = struct {
         }
         self.exec.copyRange(self.gctx, self.draft_work.span(0, self.cfg.hidden), hidden_buf.span(0, self.cfg.hidden));
         self.draft_src = self.draft_work;
+        self.dbgProbeTap("draft-in");
         const n: usize = @min(out.len, max_draft);
         var tok = anchor;
         var produced: usize = 0;
@@ -3482,6 +3483,21 @@ pub const Engine = struct {
         return self.ring_filled;
     }
 
+    /// `QWEN35_TAPDBG`：把 tap 平面第 0 行的首元素记进设备侧探针表并读回。
+    ///
+    /// 用 kernel 记录而不是主机 `copyToHost`：阻塞 D2H 会打断 `g_stream` 与
+    /// 默认流之间的顺序，读到的可能是陈旧值 —— 用它排查时得到过自相矛盾的
+    /// 结论（同一个 tap 行在两个构建里数值不同，而该行由完全相同的 prefill
+    /// 写到相同的输入上）。`probeRecord` 只是一次 1-thread 发射。
+    fn dbgProbeTap(self: *Engine, label: []const u8) void {
+        if (@import("../cudart.zig").getenv("QWEN35_TAPDBG") == null) return;
+        if (self.tap_hidden.len == 0) return;
+        var buf: [4]f32 = @splat(0);
+        self.exec.probeRecord(self.specTapPlane(0, 1));
+        const n = self.exec.probeDump(&buf);
+        std.debug.print("[tap] {s} n={d} tap0={d:.6} nbatch={d}\n", .{ label, n, buf[0], self.nbatch });
+    }
+
     pub fn specTapPlane(self: *const Engine, i: usize, rows: usize) backend.Buf {
         std.debug.assert(i < self.tap_layers.len);
         std.debug.assert(rows <= self.nbatch);
@@ -3875,6 +3891,9 @@ pub const Engine = struct {
         // without this the first round drafts from a single row (`nctx=1`) and
         // nothing it proposes can be right.
         if (self.nbatch != 0) self.specRingFillFromChunk(prompt.len, 0);
+        // `QWEN35_TAPDBG`：prefill 刚结束时的 tap 首元素。
+        self.dbgProbeTap("prefill");
+
 
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(alloc);
