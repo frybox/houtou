@@ -401,12 +401,68 @@ __global__ void q35_attn_chunk_kernel(
     // would race.  Measured 2026-11: with the racy version q8_0 matched the
     // reference but q4_0 diverged -- its `-8 * sum(Q)` correction amplifies the
     // half-written words.
-    if (int_dot and tid == 0) {
-        q35_kv_prep_q(qs, hd, s_q8, s_qblk, s_qpar);
+    if (int_dot) {
+        if (gridDim.x < 32) {
+            if (tid == 0) q35_kv_prep_q(qs, hd, s_q8, s_qblk, s_qpar);
+        } else {
+            if (tid < 32) {
+                float peak = 0;
+                for (int j = tid; j < hd; j += 32) peak = fmaxf(peak, fabsf(qs[j]));
+                for (int step = 16; step; step /= 2)
+                    peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, step));
+                if (tid == 0) {
+                    s_qpar[0] = peak > 0 ? peak / 127.0f : 1.0f;
+                    s_qpar[1] = peak > 0 ? 1.0f / s_qpar[0] : 0.0f;
+                }
+            }
+            __syncthreads();
+            for (int w = tid; w < hd / 4; w += nt) {
+                unsigned packed = 0;
+                for (int j = 0; j < 4; ++j) {
+                    float x = qs[w * 4 + j] * s_qpar[1];
+                    int v = min(127, max(-128, int(x + (x >= 0 ? 0.5f : -0.5f))));
+                    packed |= (unsigned(v) & 255u) << (8 * j);
+                }
+                s_q8[w] = packed;
+            }
+            __syncthreads();
+            for (int b = tid; b < hd / 32; b += nt) {
+                int sum = 0;
+                for (int w = 0; w < 8; ++w) sum = __dp4a(s_q8[b * 8 + w], 0x01010101, sum);
+                s_qblk[b] = sum;
+            }
+        }
+        __syncthreads();
     }
-    // Only the block formats read shared Q scaffolding.
-    if (int_dot) __syncthreads();
 
+    // 长提示有足够多的独立点积。相邻线程合并读取同一个键向量，减少显存事务。
+    if (gridDim.x >= 32 && hd % 8 == 0) {
+        constexpr int lanes = 8;
+        const int lane = tid % lanes;
+        const unsigned mask = 0xffu << ((tid % 32) & ~7);
+        for (int t = tid / lanes; t < n; t += nt / lanes) {
+            const size_t base = (size_t)t * kv_dim + kvh * hd;
+            float acc = 0;
+            if constexpr (int_dot) {
+                for (int b = lane; b < hd / 32; b += lanes) {
+                    const unsigned char *blk = kcache_b + (base / 32 + b) * stride;
+                    const float d = q35_kv_f16_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+                    const int dot = q35_kv_dot32_q8(blk, s_q8 + b * 8, s_qblk[b], KIND);
+                    acc = __fadd_rn(acc, __fmul_rn(d * s_qpar[0], float(dot)));
+                }
+            } else {
+                for (int j = lane; j < hd; j += lanes) {
+                    const float key = KIND < 0 ? d_kcache[base + j]
+                        : __half2float(((const half *)d_kcache)[base + j]);
+                    acc = __fadd_rn(acc, __fmul_rn(qs[j], key));
+                }
+            }
+#pragma unroll
+            for (int shift = 1; shift < lanes; shift *= 2)
+                acc = __fadd_rn(acc, __shfl_down_sync(mask, acc, shift, lanes));
+            if (lane == 0) s_scores[t] = acc * scale;
+        }
+    } else
     for (int t = tid; t < n; t += nt) {
         float acc = 0.0f;
         if (kv_kind < 0) {
@@ -602,7 +658,7 @@ extern "C" int q35_launch_attn_chunk_dyn(const float *d_q, const float *d_gate,
 {
     if (rows <= 0 || heads <= 0 || hd <= 0) return (int)cudaSuccess;
     // 固定最大值：`slot0 + rows` 最多到 `Q35_ATTN_CHUNK_SMEM_MAX`。
-    const size_t smem = (size_t)Q35_ATTN_CHUNK_SMEM_MAX * sizeof(float) +
+    const size_t smem = (size_t)(Q35_ATTN_MAX_ROWS + 2) * sizeof(float) +
                         q35_attn_chunk_extra_smem(hd, kv_kind);
     dim3 grid((unsigned)rows, (unsigned)heads);
     #define Q35_CHUNK_DYN_LAUNCH(K) \
@@ -622,7 +678,7 @@ extern "C" int q35_launch_attn_chunk_dyn(const float *d_q, const float *d_gate,
 /// `cudaFuncSetAttribute`。与 `q35_attn_chunk_extra_smem` 同源。
 extern "C" unsigned long long q35_attn_chunk_dyn_smem(int hd, int kv_kind)
 {
-    return (unsigned long long)((size_t)Q35_ATTN_CHUNK_SMEM_MAX * sizeof(float) +
+    return (unsigned long long)((size_t)(Q35_ATTN_MAX_ROWS + 2) * sizeof(float) +
                                 q35_attn_chunk_extra_smem(hd, kv_kind));
 }
 
@@ -1223,9 +1279,9 @@ __global__ void q35_attn_score_split_kernel_dyn(
     const int s = blockIdx.x % split;
     const int tid = threadIdx.x;
     if (h >= heads) return;
-    const int n = *d_slot + 1;
+    const int n = *d_slot + blockIdx.y + 1;
     const int kvh = h / gqa;
-    const float *__restrict__ qs = d_q + (size_t)h * hd;
+    const float *__restrict__ qs = d_q + ((size_t)blockIdx.y * heads + h) * hd;
     const unsigned char *kcache_b = (const unsigned char *)d_kcache;
     const size_t stride = (kv_kind == 0) ? 64 : (kv_kind == 1) ? 34 : 18;
     const size_t row_b = (size_t)(kv_dim / 32) * stride;
@@ -1233,7 +1289,7 @@ __global__ void q35_attn_score_split_kernel_dyn(
     const int nwarps = blockDim.x >> 5;
     const int per = (n + split - 1) / split;
     const int t0 = s * per, t1 = min(n, t0 + per);
-    float *__restrict__ mine = d_att + (size_t)h * (size_t)Q35_ATTN_MAX_ROWS;
+    float *__restrict__ mine = d_att + ((size_t)blockIdx.y * heads + h) * Q35_ATTN_MAX_ROWS;
     for (int t = t0 + warp; t < t1; t += nwarps) {
         float acc = 0.0f;
         if (kv_kind < 0) {
@@ -1258,8 +1314,8 @@ __global__ void q35_attn_softmax_kernel_dyn(float *__restrict__ d_att,
 {
     const int h = blockIdx.x;
     if (h >= heads) return;
-    const int n = *d_slot + 1;
-    float *__restrict__ a = d_att + (size_t)h * (size_t)Q35_ATTN_MAX_ROWS;
+    const int n = *d_slot + blockIdx.y + 1;
+    float *__restrict__ a = d_att + ((size_t)blockIdx.y * heads + h) * Q35_ATTN_MAX_ROWS;
     const int tid = threadIdx.x, nt = blockDim.x;
     __shared__ float s_max, s_sum;
     __shared__ float s_w[256];
@@ -1296,7 +1352,7 @@ __global__ void q35_attn_pv_split_kernel_dyn(
     const int s = blockIdx.x % split;
     const int tid = threadIdx.x;
     if (h >= heads) return;
-    const int n = *d_slot + 1;
+    const int n = *d_slot + blockIdx.y + 1;
     const int kvh = h / gqa;
     const unsigned char *vcache_b = (const unsigned char *)d_vcache;
     const size_t stride = (kv_kind == 0) ? 64 : (kv_kind == 1) ? 34 : 18;
@@ -1306,8 +1362,8 @@ __global__ void q35_attn_pv_split_kernel_dyn(
     const int per = (n + split - 1) / split;
     const int t0 = s * per, t1 = min(n, t0 + per);
     const int cnt = t1 > t0 ? t1 - t0 : 0;
-    const float *__restrict__ prob = d_prob + (size_t)h * (size_t)Q35_ATTN_MAX_ROWS + (size_t)t0;
-    float *__restrict__ part = d_part + ((size_t)h * split + s) * (size_t)hd;
+    const float *__restrict__ prob = d_prob + ((size_t)blockIdx.y * heads + h) * Q35_ATTN_MAX_ROWS + (size_t)t0;
+    float *__restrict__ part = d_part + (((size_t)blockIdx.y * heads + h) * split + s) * (size_t)hd;
     for (int j = warp * 32 + lane; j < hd; j += nwarps * 32) {
         float a = 0.0f;
         if (kv_kind < 0) {
@@ -1335,31 +1391,41 @@ extern "C" void *q35_func_attn_reduce(void) { return (void *)&q35_attn_reduce_ke
 
 // Four nodes, all with constant arguments: score-split, softmax, PV-split,
 // reduce+gate.  `split` is a constant so the grid is fixed too.
+extern "C" int q35_launch_attn_rows_split_dyn(
+    const float *d_q, const float *d_gate, const float *d_kcache,
+    const float *d_vcache, float *d_att, float *d_gout, float *d_part,
+    const int *d_slot, int heads, int gqa, int hd, int kv_dim, float scale,
+    int split, int kv_kind, int rows, void *stream)
+{
+    if (heads <= 0 || hd <= 0) return (int)cudaSuccess;
+    if (d_slot == nullptr || d_part == nullptr) return (int)cudaErrorInvalidValue;
+    if (split < 2) split = 2;
+    if (split > Q35_ATTN_SPLIT_MAX) split = Q35_ATTN_SPLIT_MAX;
+    q35_attn_score_split_kernel_dyn<<<dim3(heads * split, rows), 256, 0, (cudaStream_t)stream>>>(
+        d_q, d_kcache, d_att, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind);
+    int rc = (int)cudaGetLastError();
+    if (rc != (int)cudaSuccess) return rc;
+    q35_attn_softmax_kernel_dyn<<<dim3(heads, rows), 256, 0, (cudaStream_t)stream>>>(d_att, d_slot, heads);
+    rc = (int)cudaGetLastError();
+    if (rc != (int)cudaSuccess) return rc;
+    q35_attn_pv_split_kernel_dyn<<<dim3(heads * split, rows), 256, 0, (cudaStream_t)stream>>>(
+        d_vcache, d_part, d_att, d_slot, heads, gqa, hd, kv_dim, split, kv_kind);
+    rc = (int)cudaGetLastError();
+    if (rc != (int)cudaSuccess) return rc;
+    const int total = rows * heads * hd;
+    q35_attn_reduce_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        d_part, d_gate, d_gout, rows * heads, hd, split);
+    return (int)cudaGetLastError();
+}
+
 extern "C" int q35_launch_attn_decode_split_dyn(
     const float *d_q, const float *d_gate, const float *d_kcache,
     const float *d_vcache, float *d_att, float *d_gout, float *d_part,
     const int *d_slot, int heads, int gqa, int hd, int kv_dim, float scale,
     int split, int kv_kind, void *stream)
 {
-    if (heads <= 0 || hd <= 0) return (int)cudaSuccess;
-    if (d_slot == nullptr || d_part == nullptr) return (int)cudaErrorInvalidValue;
-    if (split < 2) split = 2;
-    if (split > Q35_ATTN_SPLIT_MAX) split = Q35_ATTN_SPLIT_MAX;
-    q35_attn_score_split_kernel_dyn<<<heads * split, 256, 0, (cudaStream_t)stream>>>(
-        d_q, d_kcache, d_att, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind);
-    int rc = (int)cudaGetLastError();
-    if (rc != (int)cudaSuccess) return rc;
-    q35_attn_softmax_kernel_dyn<<<heads, 256, 0, (cudaStream_t)stream>>>(d_att, d_slot, heads);
-    rc = (int)cudaGetLastError();
-    if (rc != (int)cudaSuccess) return rc;
-    q35_attn_pv_split_kernel_dyn<<<heads * split, 256, 0, (cudaStream_t)stream>>>(
-        d_vcache, d_part, d_att, d_slot, heads, gqa, hd, kv_dim, split, kv_kind);
-    rc = (int)cudaGetLastError();
-    if (rc != (int)cudaSuccess) return rc;
-    const int total = heads * hd;
-    q35_attn_reduce_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        d_part, d_gate, d_gout, heads, hd, split);
-    return (int)cudaGetLastError();
+    return q35_launch_attn_rows_split_dyn(d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part,
+                                         d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind, 1, stream);
 }
 
 __global__ void q35_attn_score_split_kernel(

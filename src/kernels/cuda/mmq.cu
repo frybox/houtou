@@ -89,7 +89,7 @@
 // at launch time: the launcher returns -1, which mmvq.cu reads as "use the
 // thread-per-row kernel".  A half-idle tile would be slower than the fallback,
 // and a silently wrong tile is worse than either.
-#include "dotq.cuh"
+#include "k_group.cuh"
 #include "mma.cuh"
 
 #define Q35_MMQ_THREADS 256
@@ -400,261 +400,176 @@ __global__ void q35_k_mmq_mma_q32(const unsigned char *__restrict__ w,
 // Tensor-core (mma.sync) prefill kernel, 256-element K-family weight
 // (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K).
 //
-// Same shape as the 32-element kernel, but the dot's scale is per 16 elements
-// (16 groups per 256-element super-block), so the k32 mma result cannot be
-// used: it mixes two scale groups.  k16 mma is used instead -- one mma per
-// group, so D.x[l] is the EXACT int32 dot of one 16-element group, folded into
-// isum[l] with that group's `scv[g]` in ascending g order.  That is precisely
-// q35_dot_scaled16's association (int-domain, exact), so the integer part is
-// bit-identical by construction.
-//
-// Dequant: the per-type aux8/unpack helpers are reused VERBATIM from
-// vecdotq.cuh (q35_q2k_aux8, q35_q3k_aux8 + q35_q3k_unpack_scales,
-// q35_q6k_aux8, q35_unpack_scale_min), so the int8 weights mma multiplies are
-// the same bytes the dp4a path multiplies.  Q5_K needs the +16 high-bit term,
-// and its `sm[]` is the low-nibble scale; Q6_K carries its scales as int8.
-//
-// Float tail: Q2_K/Q4_K/Q5_K add a `- dmin*summs` term (summs from Q8_K bsums);
-// each type's expression and rounding order mirrors its _acc function exactly.
-// ---------------------------------------------------------------------------
-
-// Dequantize a WHOLE 256-element row of the native block at `wb` into w8[256]
-// (int8), reusing the same aux8 helpers the dp4a path multiplies, so the int8
-// values mma sees are the same bytes.  Q5_K's +16 high-bit term and Q6_K's
-// -32 bias live in those helpers.
-__device__ __forceinline__ void q35_mma_k_aux8(int ttype, const unsigned char *wb,
-                                               int8_t *w8) {
-    signed char *s = (signed char *)w8;
-    switch (ttype) {
-    case Q35_TT_Q2_K:
-        q35_q2k_aux8(wb, s);
-        break;
-    case Q35_TT_Q3_K:
-        q35_q3k_aux8(wb, s);
-        break;
-    case Q35_TT_Q4_K: {
-        const unsigned char *q4 = wb + 16;
-        for (int c = 0; c < 4; ++c) {
-            for (int l = 0; l < 32; ++l) s[c * 64 + l] = (signed char)(q4[c * 32 + l] & 0x0F);
-            for (int l = 0; l < 32; ++l) s[c * 64 + 32 + l] = (signed char)(q4[c * 32 + l] >> 4);
-        }
-        break;
-    }
-    case Q35_TT_Q5_K: {
-        const unsigned char *q4 = wb + 48;
-        const unsigned char *hm = wb + 16;
-        int m = 1;
-        for (int c = 0; c < 4; ++c) {
-            for (int l = 0; l < 32; ++l)
-                s[c * 64 + l] = (signed char)((q4[c * 32 + l] & 0x0F) + ((hm[l] & m) ? 16 : 0));
-            for (int l = 0; l < 32; ++l)
-                s[c * 64 + 32 + l] =
-                    (signed char)((q4[c * 32 + l] >> 4) + ((hm[l] & (m << 1)) ? 16 : 0));
-            m <<= 2;
-        }
-        break;
-    }
-    case Q35_TT_Q6_K:
-        q35_q6k_aux8(wb, s);
-        break;
-    default:
-        break;
-    }
-}
-
-// Per-type: unpack the 16 per-16-element scales (scv[g]) and, where the type
-// has a min term, the per-32-element mins (sm[8 + j/2]).
-__device__ __forceinline__ void q35_mma_k_scales(int ttype, const unsigned char *wb,
-                                                 int *scv, unsigned char *smv) {
-    switch (ttype) {
-    case Q35_TT_Q2_K: {
-        const unsigned char *sc = wb;
-        for (int g = 0; g < 16; ++g) scv[g] = (int)(sc[g] & 0x0F);
-        break;
-    }
-    case Q35_TT_Q3_K: {
-        signed char sc[16];
-        q35_q3k_unpack_scales(wb + 96, sc);
-        for (int g = 0; g < 16; ++g) scv[g] = (int)sc[g] - 32;
-        break;
-    }
-    case Q35_TT_Q4_K:
-    case Q35_TT_Q5_K: {
-        unsigned char sm[16];
-        q35_unpack_scale_min(wb + 4, sm);
-        for (int g = 0; g < 16; ++g) scv[g] = (int)sm[g / 2];
-        for (int j = 0; j < 16; ++j) smv[j] = sm[j];
-        break;
-    }
-    case Q35_TT_Q6_K: {
-        const signed char *sc = (const signed char *)(wb + 192);
-        for (int g = 0; g < 16; ++g) scv[g] = (int)sc[g];
-        break;
-    }
-    default:
-        break;
-    }
-}
-
+// 每个线程块复用 64 行权重，计算 64 个提示位置。8 个线程并行解开一行的 256 个权重。
+// Q2_K/Q3_K/Q6_K 每 16 个元素换比例，用 k16 MMA；Q4_K/Q5_K 每 32 个元素换比例，用 k32 MMA。
+// 整数点积和 Q8_K 的分组和保持精确，最后按超块缩放并校正最小值。
+template<int ttype>
 __global__ void q35_k_mmq_mma_k256(const unsigned char *__restrict__ w,
                                    const unsigned char *__restrict__ xq,
                                    float *__restrict__ out,
-                                   int rows, int cols, int tokens, int ttype) {
+                                   int rows, int cols, int tokens) {
     const Q35QuantInfo info = q35_quant_info(ttype);
     const int block_bytes = info.block_bytes;
     const int nblk = cols / 256;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int r0 = blockIdx.x * 128 + warp * 16;
-    const int t0 = blockIdx.y * 8;
+    constexpr int warps = 4, token_tile = 64;
+    const int r0 = blockIdx.x * (warps * 16) + warp * 16;
+    const int tile_begin = blockIdx.y * token_tile;
     // NOTE: no early return here.  This kernel uses __syncthreads() (the
     // activation tile sB is shared by all warps of the block), so every thread
     // must reach the barrier -- a `return` for out-of-range warps would hang
     // the block.  Rows past `rows` are guarded at the store instead.
-    const bool row_live = (r0 < rows);
 
-    // Whole 256-element block staged once per warp (16 rows x 256 int8 = 4 KB)
-    // plus one shared 8-token activation tile (2 KB).  34 KB/block total, so
-    // the block still fits two-per-SM.  The per-16 scale makes a group
-    // self-contained but staging the whole block means ONE __syncwarp() per
-    // block instead of 16, and the per-row scales are unpacked once instead of
-    // once per group -- that was most of the cost in the first version.
-    // Row stride is 256+16, NOT 256: a power-of-two shared stride makes every
-    // lane in a warp hit the same bank when `ldmatrix` walks rows, and the IQ
-    // kernel (which uses the same staging shape) has carried this padding since
-    // it was written -- see SA_STRIDE in q35_k_mmq_mma_iq.  16 B keeps the
-    // ldmatrix alignment requirement (rows start 16 B apart, which is what
-    // `load_ldmatrix` needs) while breaking the bank alias.
+    // 在 256 字节的共享内存行尾填充，减少 ldmatrix 的存储体冲突。
     constexpr int SA_STRIDE = 256 + 16;
-    __shared__ int8_t sA[8 * 16 * SA_STRIDE];
+    __shared__ int8_t sA[warps * 16 * SA_STRIDE];
     // Same bank-alias reasoning as SA_STRIDE above; `sB` is read by
     // `load_generic` walking 8 token rows 256 B apart.
     constexpr int SB_STRIDE = 256 + 16;
-    __shared__ int8_t sB[8 * SB_STRIDE];
+    __shared__ int8_t sB[token_tile * SB_STRIDE];
     int8_t *sAw = sA + warp * 16 * SA_STRIDE;
-    __shared__ int sScv[8 * 16 * 16];    // per-warp, per-row group scales
+    __shared__ int sScv[warps * 16 * 16];    // 每个 warp 所负责各行的分组比例
     int *scv_w = sScv + warp * 16 * 16;
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sums[token_tile / 8][4] = {};
 
     for (int b = 0; b < nblk; ++b) {
         const unsigned char *wb0 =
             w + (size_t)r0 * (size_t)nblk * block_bytes + (size_t)b * block_bytes;
-        // Stage the whole 256-element block for all 16 rows.  Dequantize a
-        // WHOLE row at a time through the same aux8 helper the dp4a path uses
-        // (16 lanes -> 16 rows, one call each) instead of element-by-element
-        // with a per-element type switch: the switch was the bulk of the cost
-        // in the first version (measured 27B Q4_K_XL prefill 21.7 vs 22.5 for
-        // thread-per-row; whole-row aux8 is what the dp4a path already does).
-        if (row_live && lane < 16) {
-            const unsigned char *wb = wb0 + (size_t)lane * (size_t)nblk * block_bytes;
-            q35_mma_k_aux8(ttype, wb, sAw + lane * SA_STRIDE);
-            int scv[16];
-            unsigned char smv[16];
-            q35_mma_k_scales(ttype, wb, scv, smv);
-            for (int g = 0; g < 16; ++g) scv_w[lane * 16 + g] = scv[g];
-        }
-        // Activation: one shared 8-token x 256 int8 tile.  Byte copies, NOT
-        // int4: a Q8_K block is 292 bytes, so 292 % 16 == 4 and neither a token
-        // row nor a block start is 16-byte aligned (an int4 walk faults with
-        // "misaligned address").  This copy is 2 KB next to the weight dequant.
-        // sB is shared by all 8 warps of the block, so the barrier here must be
-        // __syncthreads(): with __syncwarp() a warp could read a tile another
-        // warp was still writing (that was a real bug -- Q6_K had 24 718
-        // mismatched rows until this became a block-wide barrier).
-        // Spread over the whole block, not `warp == 0 && lane < 8`: the old
-        // shape had 8 lanes each byte-copying 256 elements while the other 248
-        // threads waited at the barrier, and it runs once per (super-block,
-        // token-tile), so its cost scaled exactly linearly with `tokens`.  Same
-        // fix and same measurement as the IQ path in
-        // `q35_k_mmq_mma_iq` (tokens 8 -> 128 was 222 us -> 1799 us before it).
-        {
-            const int tid = (int)threadIdx.x;
-            const int trow = tid / 32;      // which of the 8 tokens
-            const int tcol = tid % 32;      // byte column, 8 per step
-            if (trow < 8) {
-                int8_t *dst = sB + trow * SB_STRIDE + tcol * 8;
-                if (t0 + trow < tokens) {
-                    const unsigned char *row =
-                        xq + (size_t)(t0 + trow) * (size_t)nblk * 292 + (size_t)b * 292 + 4;
-                    const unsigned char *src = row + tcol * 8;
-                    for (int k = 0; k < 8; ++k) dst[k] = (int8_t)src[k];
-                } else {
-                    for (int k = 0; k < 8; ++k) dst[k] = 0;
+        // 8 个线程分别解码一行中相邻的 32 权重分组。
+#pragma unroll
+        for (int row = lane / 8; row < 16; row += 4) {
+            if (r0 + row >= rows) continue;
+            const unsigned char *wb = wb0 + (size_t)row * nblk * block_bytes;
+            const int group = lane % 8;
+            unsigned *dst = (unsigned *)(sAw + row * SA_STRIDE + group * 32);
+            if constexpr (ttype == Q35_TT_Q4_K || ttype == Q35_TT_Q5_K) {
+                unsigned char sc, mn;
+                q35_get_scale_min_k4(group, wb + 4, &sc, &mn);
+                scv_w[row * 16 + group * 2] = sc;
+                scv_w[row * 16 + group * 2 + 1] = mn;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    constexpr int off = ttype == Q35_TT_Q5_K ? 48 : 16;
+                    unsigned value = (q35_ld_u32(wb + off + (group / 2) * 32 + w * 4) >> (4 * (group % 2))) & 0x0f0f0f0f;
+                    if constexpr (ttype == Q35_TT_Q5_K)
+                        value |= ((q35_ld_u32(wb + 16 + w * 4) >> group) & 0x01010101) << 4;
+                    dst[w] = value;
                 }
+            } else {
+                for (int half = 0; half < 2; ++half)
+                    scv_w[row * 16 + group * 2 + half] = q35_k_scale16<ttype>(wb, group * 2 + half);
+#pragma unroll
+                for (int w = 0; w < 8; ++w) dst[w] = q35_k_word<ttype>(wb, group, w * 4);
             }
+        }
+        // 4 个 warp 共用同一片激活。Q8_K 的超块步长为 292 字节，每个线程按 4 字节对齐搬运。
+        for (int word = threadIdx.x; word < token_tile * 64; word += blockDim.x) {
+            const int t = word / 64, col = word % 64;
+            int *dst = (int *)(sB + t * SB_STRIDE);
+            if (tile_begin + t < tokens) {
+                const unsigned char *yb = xq + ((size_t)(tile_begin + t) * nblk + b) * 292;
+                dst[col] = ((const int *)(yb + 4))[col];
+            } else dst[col] = 0;
         }
         __syncthreads();
 
-        int isum[4] = {0, 0, 0, 0};
-        for (int g = 0; g < 16; ++g) {
-            q35_tile<16, 4, int> A_frag;
-            q35_tile<8, 4, int> B_frag;
-            q35_tile<16, 8, int> D;
-            q35_mma::load_ldmatrix(A_frag, (const int *)(sAw + g * 16), SA_STRIDE / 4);
-            q35_mma::load_generic(B_frag, (const int *)(sB + g * 16), SB_STRIDE / 4);
-            q35_mma::mma(D, A_frag, B_frag);
-            // Row of each lane's fragment register, so the scale lookup is
-            // scv_w[row][g] (per-row, per-group).
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const int mp = q35_tile<16, 8, int>::get_i(l);
-                isum[l] += scv_w[mp * 16 + g] * D.x[l];
+        for (int panel = 0; panel < token_tile / 8; ++panel) {
+            const int t0 = tile_begin + 8 * panel;
+            float *acc = sums[panel];
+            int isum[4] = {0, 0, 0, 0};
+            if constexpr (ttype == Q35_TT_Q4_K || ttype == Q35_TT_Q5_K) {
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    q35_tile<16, 8, int> A, D;
+                    q35_tile<8, 8, int> B;
+                    q35_mma::load_ldmatrix(A, (const int *)(sAw + g * 32), SA_STRIDE / 4);
+                    q35_mma::load_ldmatrix(B, (const int *)(sB + panel * 8 * SB_STRIDE + g * 32), SB_STRIDE / 4);
+                    q35_mma::mma(D, A, B);
+#pragma unroll
+                    for (int l = 0; l < 4; ++l)
+                        isum[l] += scv_w[q35_tile<16, 8, int>::get_i(l) * 16 + 2 * g] * D.x[l];
+                }
+            } else {
+                for (int g = 0; g < 16; ++g) {
+                    q35_tile<16, 4, int> A_frag;
+                    q35_tile<8, 4, int> B_frag;
+                    q35_tile<16, 8, int> D;
+                    q35_mma::load_ldmatrix(A_frag, (const int *)(sAw + g * 16), SA_STRIDE / 4);
+                    q35_mma::load_generic(B_frag, (const int *)(sB + panel * 8 * SB_STRIDE + g * 16), SB_STRIDE / 4);
+                    q35_mma::mma(D, A_frag, B_frag);
+                    // Row of each lane's fragment register, so the scale lookup is
+                    // scv_w[row][g] (per-row, per-group).
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const int mp = q35_tile<16, 8, int>::get_i(l);
+                        isum[l] += scv_w[mp * 16 + g] * D.x[l];
+                    }
+                }
             }
-        }
 
 #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const int np = q35_tile<16, 8, int>::get_j(l);
-            const int mp = q35_tile<16, 8, int>::get_i(l);
-            if (t0 + np >= tokens || r0 + mp >= rows) continue;
-            const unsigned char *wb = wb0 + (size_t)mp * (size_t)nblk * block_bytes;
-            const unsigned char *yb =
-                xq + (size_t)(t0 + np) * (size_t)nblk * 292 + (size_t)b * 292;
-            const float dy = q35_q8k_d(yb);
-            switch (ttype) {
-            case Q35_TT_Q2_K: {
-                const unsigned char *sc = wb;
-                int sms = 0;
-                for (int j = 0; j < 16; ++j) sms += q35_q8k_bsum(yb, j) * (int)(sc[j] >> 4);
-                const float dall = __fmul_rn(dy, q35_f16_at(wb, 80));
-                const float dmin = __fmul_rn(dy, q35_f16_at(wb, 82));
-                acc[l] = __fadd_rn(acc[l], __fmul_rn(dall, (float)isum[l]));
-                acc[l] = __fadd_rn(acc[l], __fmul_rn(-dmin, (float)sms));
-                break;
-            }
-            case Q35_TT_Q3_K:
-                acc[l] = __fadd_rn(acc[l],
-                    __fmul_rn(__fmul_rn(q35_f16_at(wb, 108), dy), (float)isum[l]));
-                break;
-            case Q35_TT_Q4_K:
-            case Q35_TT_Q5_K: {
-                unsigned char sm[16];
-                q35_unpack_scale_min(wb + 4, sm);
-                int sms = 0;
-                for (int j = 0; j < 16; ++j) sms += q35_q8k_bsum(yb, j) * (int)sm[8 + j / 2];
-                const float d = __fmul_rn(dy, q35_f16_at(wb, 0));
-                const float dmin = __fmul_rn(dy, q35_f16_at(wb, 2));
-                acc[l] = __fadd_rn(acc[l], __fmul_rn(d, (float)isum[l]));
-                acc[l] = __fadd_rn(acc[l], __fmul_rn(-dmin, (float)sms));
-                break;
-            }
-            case Q35_TT_Q6_K:
-                acc[l] = __fadd_rn(acc[l],
-                    __fmul_rn(__fmul_rn(q35_f16_at(wb, 208), dy), (float)isum[l]));
-                break;
-            default:
-                break;
+            for (int l = 0; l < 4; ++l) {
+                const int np = q35_tile<16, 8, int>::get_j(l);
+                const int mp = q35_tile<16, 8, int>::get_i(l);
+                if (t0 + np >= tokens || r0 + mp >= rows) continue;
+                const unsigned char *wb = wb0 + (size_t)mp * (size_t)nblk * block_bytes;
+                const unsigned char *yb =
+                    xq + (size_t)(t0 + np) * (size_t)nblk * 292 + (size_t)b * 292;
+                const float dy = q35_q8k_d(yb);
+                switch (ttype) {
+                case Q35_TT_Q2_K: {
+                    const unsigned char *sc = wb;
+                    int sms = 0;
+                    for (int j = 0; j < 16; ++j) sms += q35_q8k_bsum(yb, j) * (int)(sc[j] >> 4);
+                    const float dall = __fmul_rn(dy, q35_f16_at(wb, 80));
+                    const float dmin = __fmul_rn(dy, q35_f16_at(wb, 82));
+                    acc[l] = __fadd_rn(acc[l], __fmul_rn(dall, (float)isum[l]));
+                    acc[l] = __fadd_rn(acc[l], __fmul_rn(-dmin, (float)sms));
+                    break;
+                }
+                case Q35_TT_Q3_K:
+                    acc[l] = __fadd_rn(acc[l],
+                        __fmul_rn(__fmul_rn(q35_f16_at(wb, 108), dy), (float)isum[l]));
+                    break;
+                case Q35_TT_Q4_K:
+                case Q35_TT_Q5_K: {
+                    int sms = 0;
+#pragma unroll
+                    for (int g = 0; g < 8; ++g)
+                        sms += (q35_q8k_bsum(yb, 2 * g) + q35_q8k_bsum(yb, 2 * g + 1)) * scv_w[mp * 16 + 2 * g + 1];
+                    const float d = __fmul_rn(dy, q35_f16_at(wb, 0));
+                    const float dmin = __fmul_rn(dy, q35_f16_at(wb, 2));
+                    acc[l] = __fadd_rn(acc[l], __fmul_rn(d, (float)isum[l]));
+                    acc[l] = __fadd_rn(acc[l], __fmul_rn(-dmin, (float)sms));
+                    break;
+                }
+                case Q35_TT_Q6_K:
+                    acc[l] = __fadd_rn(acc[l],
+                        __fmul_rn(__fmul_rn(q35_f16_at(wb, 208), dy), (float)isum[l]));
+                    break;
+                default:
+                    break;
+                }
             }
         }
+        __syncthreads(); // 等待所有 warp 读完 sB 才能覆盖这片共享内存。
     }
 
 #pragma unroll
-    for (int l = 0; l < 4; ++l) {
-        const int mp = q35_tile<16, 8, int>::get_i(l);
-        const int np = q35_tile<16, 8, int>::get_j(l);
-        if (t0 + np < tokens && r0 + mp < rows)
-            out[(size_t)(t0 + np) * (size_t)rows + (size_t)(r0 + mp)] = acc[l];
+    for (int panel = 0; panel < token_tile / 8; ++panel) {
+        const int t0 = tile_begin + 8 * panel;
+        const float *acc = sums[panel];
+
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int mp = q35_tile<16, 8, int>::get_i(l);
+            const int np = q35_tile<16, 8, int>::get_j(l);
+            if (t0 + np < tokens && r0 + mp < rows)
+                out[(size_t)(t0 + np) * (size_t)rows + (size_t)(r0 + mp)] = acc[l];
+        }
     }
 }
 
@@ -669,8 +584,17 @@ static cudaError_t mmq_mma_launch(const unsigned char *d_w, const unsigned char 
 static cudaError_t mmq_mma_k_launch(const unsigned char *d_w, const unsigned char *d_xq,
                                     float *d_out, int rows, int cols, int tokens, int ttype,
                                     cudaStream_t stream) {
-    const dim3 grid((unsigned)((rows + 127) / 128), (unsigned)((tokens + 7) / 8));
-    q35_k_mmq_mma_k256<<<grid, Q35_MMQ_THREADS, 0, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype);
+    const dim3 grid((rows + 63) / 64, (tokens + 63) / 64);
+    #define LAUNCH_K(type) case type: q35_k_mmq_mma_k256<type><<<grid, 128, 0, stream>>>(d_w, d_xq, d_out, rows, cols, tokens); break
+    switch (ttype) {
+        LAUNCH_K(Q35_TT_Q2_K);
+        LAUNCH_K(Q35_TT_Q3_K);
+        LAUNCH_K(Q35_TT_Q4_K);
+        LAUNCH_K(Q35_TT_Q5_K);
+        LAUNCH_K(Q35_TT_Q6_K);
+        default: return cudaErrorInvalidValue;
+    }
+    #undef LAUNCH_K
     return cudaGetLastError();
 }
 
@@ -1109,7 +1033,7 @@ __device__ float Q35Iq1M::d_of(const unsigned char *wb) {
 }
 
 __device__ void Q35Iq1M::group(const unsigned char *wb, int g, int p[8], int ls[2]) {
-    // Group g owns qs + 4*g and the TWO qh bytes at 32 + 2*g (one per 16
+    // Group g owns qs + 4*g and the TWO qh bytes at 32 + 2 * g (one per 16
     // elements).  Element order is l*8 + j, so the grid's low uint32 is p[2l]
     // and its high uint32 p[2l+1] -- the same shape as IQ1_S.
     // delta is +-0.125 PER EIGHT ELEMENTS here (one sign per l), so all eight
@@ -1153,7 +1077,7 @@ __device__ void Q35Iq1M::group(const unsigned char *wb, int g, int p[8], int ls[
 
 __device__ void Q35Iq1S::group(const unsigned char *wb, int g, int p[8], int ls[2]) {
     // 50 B = d@0 (f16) | qs[32]@2 | qh[16]@34.  Group g owns qs + 4*g and the
-    // u16 at qh + 2*g.  Element order is l*8 + j, so the grid's two uint32
+    // u16 at qh + 2 * g.  Element order is l*8 + j, so the grid's two uint32
     // halves land in p[2l] and p[2l+1] -- same shape as IQ2_XXS, except the
     // table is already int8 so there is no sign expansion to do.
     const unsigned int qh = (unsigned int)wb[34 + 2 * g]
@@ -1201,20 +1125,9 @@ __device__ void Q35Iq1S::group(const unsigned char *wb, int g, int p[8], int ls[
 // reordered the float sums, so the token stream diverged from the --MMQ=0
 // reference even though MVCHECK passed.  Warp count is the lever that does not
 // touch the summation order.)
-template <class T, int NWARPS>
-__global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
-                                 const unsigned char *__restrict__ xq,
-                                 float *__restrict__ out,
-                                 int rows, int cols, int tokens, int njsplit) {
-    // grid.y splits the TOKEN dimension: block y owns token tiles
-    // [y*tpt, (y+1)*tpt), so each block covers fewer tokens and the weight slice
-    // is re-read njsplit times.  njsplit == 1 is exactly the old grid.y == 1
-    // shape.  `tokens` stays the global count -- xq and out are indexed by
-    // global token id, only the loop bounds use the slice.
-    //
-    // This re-reads weights on purpose and it is a 15% win; the launcher's
-    // q35_iq_warps-adjacent comment explains why (latency-bound, needs streams
-    // in flight, not bytes saved).
+template <class T, int NWARPS, bool full_panel>
+__device__ __forceinline__ void q35_iq_panel(const unsigned char *w, const unsigned char *xq, float *out,
+                                             int rows, int cols, int tokens, int tpt) {
     constexpr int block_bytes = T::block_bytes;
     constexpr int OUT_SCALE_Q = T::out_scale_q;
     constexpr int OUT_SCALE_DEN = T::out_scale_den;
@@ -1253,13 +1166,6 @@ __global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
     // 18 still rotates consecutive rows 2 ints (8 B) apart, which is what
     // breaks the all-rows-on-one-bank alias.
     constexpr int LS_STRIDE = 16 + 2;         // int per row, padded
-    // sB is the activation tile: Q35_MMQ_TILE_TOKENS rows x 256 int8, read by
-    // load_generic as (token * SBT_STRIDE + col).  It was the one stride left at
-    // a power of two: 256 B == 64 banks * 4 B, so 256 % 128 == 0 and ALL rows
-    // started on the same bank -- a conflict on every one of the 16 loads per
-    // super-block, per token tile.  Same fix as sA: pad so consecutive rows
-    // rotate banks apart.
-    constexpr int SB_STRIDE = 256 + 16;       // int8 per row, padded
     // DYNAMIC, not static: the 48 KiB static cap (0xc000) is what pins
     // Q35_MMQ_TILE_TOKENS at 16 and forces a re-staging of sB every 16 tokens
     // -- 16 barriers per super-block against llama.cpp's 4 (see the barrier
@@ -1297,7 +1203,6 @@ __global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
     constexpr int NACC = 4 * NT;                  // D registers per tile
     constexpr int MAX_TILES = Q35_MMQ_MAX_TILES;
     const int ntiles = (tokens + TT - 1) / TT;
-    const int tpt = (ntiles + njsplit - 1) / njsplit;
     const int t_lo = (int)blockIdx.y * tpt;
     const int t_hi = min(ntiles, t_lo + tpt);
     // The launcher guarantees tpt <= MAX_TILES (it raises njsplit until it is),
@@ -1341,13 +1246,15 @@ __global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
         for (int pass = 0; pass < 2; ++pass) {
             const int row = ((lane >> 2) + 8 * pass);          // 0..15
             const int gp = lane & 3;                           // 0..3
-            const bool live = row_live && (r0 + row < rows);
+            const bool live = full_panel || (row_live && r0 + row < rows);
             if (live) {
                 const unsigned char *wb = wb0 + (size_t)row * (size_t)nblk * block_bytes;
                 int *dst = (int *)(sAw + row * SA_STRIDE);
+                // 权重行末已有对齐填充，借用这 4 个字节存比例因子。
+                if (gp == 0) *(float *)(sAw + row * SA_STRIDE + 256) = T::d_of(wb);
 #pragma unroll
                 for (int k = 0; k < 2; ++k) {
-                    // 4 lanes x 2 groups = groups 0..7 with NO gaps: 2*gp+k.
+                    // 4 lanes x 2 groups = groups 0..7 with NO gaps: 2 * gp+k.
                     // (4*gp+k with only k<2 covers 0,1,4,5 and silently drops
                     // the other half -- MVCHECK caught exactly that.)
                     const int g = 2 * gp + k;
@@ -1407,6 +1314,7 @@ __global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
         // tokens; only the sB buffer gets deeper (NSTG*TT rows).
 #pragma unroll
         for (int ts = 0; ts < MAX_TILES; ts += NSTG) {
+            if (!full_panel && t_lo + ts >= t_end) break;
             const int tb_s = (t_lo + ts) * TT;
             // Activation tile: Q8_K qs[256] at byte 4 (292-byte block).
             // Byte copies, not int4: 292 % 16 == 4, so neither a token row nor a
@@ -1455,9 +1363,11 @@ __global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
                     const int trow = i >> 8;               // which of the 8 tokens
                     const int tcol = i & 255;              // byte offset in the row
                     int *dst = (int *)(sB + trow * SBT_STRIDE + tcol);
-                    if (tb_s + trow < tokens) {
+                    if (full_panel || tb_s + trow < tokens) {
                         const unsigned char *row =
                             xq + (size_t)(tb_s + trow) * (size_t)nblk * 292 + (size_t)b * 292 + 4;
+                        // 把激活的比例因子放在行尾，供所有输出行复用。
+                        if (tcol == 0) *(float *)(sB + trow * SBT_STRIDE + 256) = q35_q8k_d(row - 4);
                         const int *src = (const int *)(row + tcol);
                         dst[0] = src[0];
                         dst[1] = src[1];
@@ -1472,7 +1382,7 @@ __global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
 #pragma unroll
             for (int su = 0; su < NSTG; ++su) {
                 const int ti = ts + su;
-                if (ti >= t_end - t_lo) break;
+                if (!full_panel && ti >= t_end - t_lo) break;
                 const int tb = (t_lo + ti) * TT;
                 // Row offset into the deeper sB: sub-tile su starts at su*TT rows.
                 int8_t *sBs = sB + (size_t)(su * TT) * SBT_STRIDE;
@@ -1552,11 +1462,10 @@ __global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
                         const int mp = q35_tile<16, 8, int>::get_i(l);
                         const int np = q35_tile<16, 8, int>::get_j(l);
                         const int tkn = n * 8 + np;
-                        if (tb + tkn >= tokens || r0 + mp >= rows) continue;
-                        const unsigned char *wb = wb0 + (size_t)mp * (size_t)nblk * block_bytes;
-                        const unsigned char *yb =
-                            xq + (size_t)(tb + tkn) * (size_t)nblk * 292 + (size_t)b * 292;
-                        const float d = __fmul_rn(T::d_of(wb), q35_q8k_d(yb));
+                        if (!full_panel && (tb + tkn >= tokens || r0 + mp >= rows)) continue;
+                        const float dx = *(const float *)(sAw + mp * SA_STRIDE + 256);
+                        const float dy = *(const float *)(sBs + tkn * SBT_STRIDE + 256);
+                        const float d = __fmul_rn(dx, dy);
                         // T::out_scale_q * OUT_SCALE_DEN: an integer template argument
                         // times a power-of-two denominator, because C++ forbids a
                         // floating-point template parameter.  Both factors are exact.
@@ -1574,7 +1483,7 @@ __global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
 #pragma unroll
     for (int ti = 0; ti < MAX_TILES; ++ti) {
         const int t = t_lo + ti;
-        if (t >= t_end) break;
+        if (!full_panel && t >= t_end) break;
         const int tb = t * TT;
 #pragma unroll
         for (int n = 0; n < NT; ++n)
@@ -1582,13 +1491,27 @@ __global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w,
             for (int l = 0; l < 4; ++l) {
                 const int mp = q35_tile<16, 8, int>::get_i(l);
                 const int np = q35_tile<16, 8, int>::get_j(l);
-                if (tb + n * 8 + np < tokens && r0 + mp < rows) {
+                if (full_panel || (tb + n * 8 + np < tokens && r0 + mp < rows)) {
                     out[(size_t)(tb + n * 8 + np) * (size_t)rows + (size_t)(r0 + mp)] = acc[ti][n * 4 + l];
                 }
             }
     }
 }
 
+template <class T, int NWARPS>
+__global__ void q35_k_mmq_mma_iq(const unsigned char *__restrict__ w, const unsigned char *__restrict__ xq,
+                                 float *__restrict__ out, int rows, int cols, int tokens, int tiles_per_cta) {
+    constexpr int max_tiles = Q35_MMQ_MAX_TILES;
+    constexpr int panel_width = max_tiles * Q35_MMQ_TILE_TOKENS;
+    if constexpr (NWARPS == 8) {
+        if (tiles_per_cta == max_tiles && (blockIdx.y + 1) * panel_width <= tokens &&
+            (blockIdx.x + 1) * NWARPS * 16 <= rows) {
+            q35_iq_panel<T, NWARPS, true>(w, xq, out, rows, cols, tokens, max_tiles);
+            return;
+        }
+    }
+    q35_iq_panel<T, NWARPS, false>(w, xq, out, rows, cols, tokens, tiles_per_cta);
+}
 
 // ---------------------------------------------------------------------------
 // IQ prefill kernel, llama.cpp's dp4a shape (NOT the tensor-core one above).
@@ -2055,29 +1978,10 @@ static cudaError_t mmq_mma_iq_launch(const unsigned char *d_w, const unsigned ch
     // computed tiles at 8/tile would hand out twice the tpt the kernel
     // expects and silently leave half of every block's token range uncomputed.
     constexpr int TPT = Q35_MMQ_TILE_TOKENS;
-    int njsplit = 1;
-    if (j_env > 0) {
-        const int ntiles = (tokens + TPT - 1) / TPT;
-        const int jtiles = j_env / TPT;                   // j_env is tokens/block
-        njsplit = jtiles > 0 ? (ntiles + jtiles - 1) / jtiles : 1;
-        if (njsplit < 1) njsplit = 1;
-    }
-    // HARD FLOOR, not a preference: `acc[MAX_TILES][NACC]` is a compile-time-sized
-    // array indexed by LOCAL tile (t_hi - t_lo == tpt), so a tpt above
-    // MAX_TILES writes past it with no diagnostic.  The kernel used to hard-code
-    // MAX_TILES = Q35_MMQ_MAX_TOKENS/8 = 128, which made that impossible and
-    // simultaneously put 2 KB of accumulator per thread in local memory (ptxas:
-    // `2048 bytes stack frame`) -- that spill is what held IQ3_XXS at 37 TFLOPS
-    // against llama.cpp's 127 on the same m=4096 n=512 k=14336 shape.  Dropping
-    // MAX_TILES to 16 shrank the frame to 128 B, and this floor keeps the
-    // smaller array safe for ANY token count by raising njsplit (the token
-    // split) until tpt fits.
-    {
-        const int ntiles = (tokens + TPT - 1) / TPT;
-        const int need = (ntiles + Q35_MMQ_MAX_TILES - 1) / Q35_MMQ_MAX_TILES;
-        if (njsplit < need) njsplit = need;
-    }
-    const dim3 grid((unsigned)((rows + rowtile - 1) / rowtile), (unsigned)njsplit);
+    const int ntiles = (tokens + TPT - 1) / TPT;
+    int tiles_per_cta = j_env > 0 && j_env >= TPT ? j_env / TPT : ntiles;
+    tiles_per_cta = min(tiles_per_cta, Q35_MMQ_MAX_TILES);
+    const dim3 grid((rows + rowtile - 1) / rowtile, (ntiles + tiles_per_cta - 1) / tiles_per_cta);
     const int threads = nw * Q35_WARP;
     // Dynamic shared-memory size, mirroring the kernel's own three arrays:
     //   sA  = NWARPS*16*SA_STRIDE int8
@@ -2104,13 +2008,13 @@ static cudaError_t mmq_mma_iq_launch(const unsigned char *d_w, const unsigned ch
             Q35_IQ_ATTR(TP, 4); Q35_IQ_ATTR(TP, 8);                             \
             switch (nw) {                                                       \
             case 1: q35_k_mmq_mma_iq<TP, 1><<<grid, threads, shmem, stream>>>(  \
-                        d_w, d_xq, d_out, rows, cols, tokens, njsplit); break;           \
+                        d_w, d_xq, d_out, rows, cols, tokens, tiles_per_cta); break;           \
             case 2: q35_k_mmq_mma_iq<TP, 2><<<grid, threads, shmem, stream>>>(  \
-                        d_w, d_xq, d_out, rows, cols, tokens, njsplit); break;           \
+                        d_w, d_xq, d_out, rows, cols, tokens, tiles_per_cta); break;           \
             case 4: q35_k_mmq_mma_iq<TP, 4><<<grid, threads, shmem, stream>>>(  \
-                        d_w, d_xq, d_out, rows, cols, tokens, njsplit); break;           \
+                        d_w, d_xq, d_out, rows, cols, tokens, tiles_per_cta); break;           \
             default: q35_k_mmq_mma_iq<TP, 8><<<grid, threads, shmem, stream>>>( \
-                        d_w, d_xq, d_out, rows, cols, tokens, njsplit); break;           \
+                        d_w, d_xq, d_out, rows, cols, tokens, tiles_per_cta); break;           \
             }                                                                   \
         } while (0)
     switch (ttype) {
@@ -2222,8 +2126,8 @@ static bool q35_mma_iq_enabled(int ttype) {
 
 
 // See api.h.  `q35_dp4a_enabled` is the single source of truth for the switch.
-extern "C" int q35_mmq_dp4a_wants(int ttype) {
-    return (ttype == Q35_TT_IQ3_XXS && q35_dp4a_enabled(ttype)) ? 1 : 0;
+extern "C" int q35_mmq_dp4a_wants(int ttype, int tokens) {
+    return ttype == Q35_TT_IQ3_XXS && q35_dp4a_enabled(ttype) && tokens <= Q35_MMQ_MAX_TOKENS && q35_uses_mmq_tile(ttype, tokens);
 }
 
 // 2 mmq blocks per 256-element super-block, 144 B each.

@@ -79,7 +79,7 @@ const Kernels = struct {
     extern fn q35_launch_quantize_q8_K_mmq(d_x: ?[*]const f32, d_out: ?*anyopaque, d_mmq: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 该类型在 prefill 下的 matvec 走 dp4a kernel 时返回 1 —— 那条路需要 mmq
     /// 激活布局，而不是 q8_K。
-    extern fn q35_mmq_dp4a_wants(ttype: c_int) c_int;
+    extern fn q35_mmq_dp4a_wants(ttype: c_int, tokens: c_int) c_int;
     /// mmq 激活布局下每个 256 元素块的字节数（288）。
     extern fn q35_mmq_act_block_bytes() c_int;
 
@@ -396,8 +396,8 @@ const Launch = if (cuda_linked) struct {
     }
     /// 没有 CUDA kernel 也就没有 dp4a kernel，所以调用方保持普通 q8_K 路径。
     /// 返回 0 是不需要第二块缓冲的那个答案。
-    fn mmq_dp4a_wants(ttype: c_int) c_int {
-        _ = ttype;
+    fn mmq_dp4a_wants(ttype: c_int, tokens: c_int) c_int {
+        _ = .{ ttype, tokens };
         return 0;
     }
     /// 从不使用（这里 `mmq_dp4a_wants` 恒为 0），保留是为了让 `Launch` 在两个
@@ -3543,7 +3543,7 @@ pub const CudaBackend = struct {
                 // having quantize_mmq_q8_1 write the layout directly.  q8_K is
                 // still produced because other types in the same chunk and the
                 // decode path consume it.
-                const wants_mmq = !q8_0_act and Launch.mmq_dp4a_wants(@intCast(@backingInt(q.ttype))) != 0;
+                const wants_mmq = !q8_0_act and Launch.mmq_dp4a_wants(@intCast(@backingInt(q.ttype)), @intCast(k)) != 0;
                 if (wants_mmq) {
                     ensureBuf(&cu.lib, &self.d_xqm, &self.d_xqm_bytes, @as(usize, @intCast(total_blocks)) * @as(usize, @intCast(Launch.mmq_act_block_bytes()))) catch return oomMsg("batchK mmq activations");
                 }

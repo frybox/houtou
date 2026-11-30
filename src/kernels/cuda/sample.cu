@@ -150,7 +150,10 @@ constexpr int OFF_HIST = OFF_MAXV + 2;           // int[kHistBlocks * kRadixBuck
 // alignment for 64-bit types).  Do not "save" the padding int.
 constexpr int OFF_SUM = OFF_HIST + kHistBlocks * kRadixBuckets;  // double
 constexpr int OFF_COIN = OFF_SUM + 2;            // float (a double's worth)
-constexpr int SCRATCH_INTS = OFF_COIN + 2;
+constexpr int OFF_CAND_COUNT = OFF_COIN + 2;
+constexpr int OFF_CAND_IDS = OFF_CAND_COUNT + 1;
+constexpr int kCompactMax = 256;
+constexpr int SCRATCH_INTS = OFF_CAND_IDS + kCompactMax;
 static_assert(OFF_SUM % 2 == 0, "double must be 8-byte aligned in the scratch block");
 static_assert(OFF_HIST % 2 == 0, "everything after the histogram inherits this alignment");
 
@@ -293,7 +296,8 @@ __global__ void k_hist_clear(int *__restrict__ hist, int count) {
 // `CTL_SEL_RANK <= 0` additionally turns the radix select into a no-op, so the
 // unconditional four-pass loop below costs one shared-memory clear per pass when
 // top-k is off -- microseconds, and it keeps the graph shape constant.
-__global__ void k_plan(int *__restrict__ ctl, int n) {
+__global__ void k_plan(int *__restrict__ ctl, int n, int *candidate_count) {
+    *candidate_count = 0;
     if (blockIdx.x != 0 or threadIdx.x != 0) return;
     const float temperature = ctlF(ctl, CTL_TEMPERATURE);
     const int top_k = ctl[CTL_TOP_K];
@@ -368,8 +372,20 @@ __global__ void k_radix_pick(int *__restrict__ ctl, const int *__restrict__ hist
 // `flags` reports what was actually applied, so `keep` never filters on a
 // threshold that was not computed.  top_p's own cutoff is produced by
 // `k_top_p`, which runs between the radix select and this kernel.
+// top-k 的截断位置遇到并列值时，候选数可能超过 k。缓冲区装不下时，
+// 继续用全词表的 top-p 路径计算采样分布。
+__global__ void k_compact_ids(const float *x, int n, const int *ctl, int *count, int *ids) {
+    if (ctl[CTL_FLAGS] != (PLAN_TOP_K | PLAN_TOP_P) || ctl[CTL_TOP_K] > kCompactMax) return;
+    float cutoff = ctlF(ctl, CTL_THRESH);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
+        if (!keep(x[i], cutoff, PLAN_TOP_K)) continue;
+        int slot = atomicAdd(count, 1);
+        if (slot < kCompactMax) ids[slot] = i;
+    }
+}
+
 __global__ void k_top_p(const float *__restrict__ x, int n,
-                        const float *__restrict__ d_max, int *__restrict__ ctl) {
+                        const float *__restrict__ d_max, int *__restrict__ ctl, const int *count, int *ids) {
     if (blockIdx.x != 0 or threadIdx.x != 0) return;
     const int plan = ctl[CTL_FLAGS];
     const int greedy = plan & 1;
@@ -387,9 +403,20 @@ __global__ void k_top_p(const float *__restrict__ x, int n,
     // silently drop every negative logit, which on real logits is most of them.
     const int flags_in = use_k ? PLAN_TOP_K : 0;
     const float thresh = use_k ? ctlF(ctl, CTL_THRESH) : -CUDART_INF_F;
+    const bool compact = use_k && ctl[CTL_TOP_K] <= kCompactMax && *count <= kCompactMax;
+    const int candidates = compact ? *count : n;
+    if (compact) {
+        // 按原始下标顺序累加 f64，消除原子操作到达顺序对结果的影响。
+        for (int i = 1; i < candidates; ++i) {
+            const int id = ids[i];
+            int j = i;
+            while (j && ids[j - 1] > id) { ids[j] = ids[j - 1]; --j; }
+            ids[j] = id;
+        }
+    }
     double total = 0.0;
-    for (int i = 0; i < n; ++i) {
-        const float v = x[i];
+    for (int i = 0; i < candidates; ++i) {
+        const float v = x[compact ? ids[i] : i];
         if (!keep(v, thresh, flags_in)) continue;
         total += (double)expf((v - maxv) / temperature);
     }
@@ -401,8 +428,8 @@ __global__ void k_top_p(const float *__restrict__ x, int n,
         const uint32_t mid = lo + (uint32_t)(((uint64_t)hi - lo + 1) >> 1);
         const float t = orderedToFloat(mid);
         double m = 0.0;
-        for (int i = 0; i < n; ++i) {
-            const float v = x[i];
+        for (int i = 0; i < candidates; ++i) {
+            const float v = x[compact ? ids[i] : i];
             if (!keep(v, thresh, flags_in)) continue;
             if (v < t) continue;
             m += (double)expf((v - maxv) / temperature);
@@ -416,6 +443,56 @@ __global__ void k_top_p(const float *__restrict__ x, int n,
     if (!(use_k && p_thresh < thresh)) {
         ctl[CTL_THRESH] = __float_as_int(p_thresh);
     }
+}
+
+// 各项指数可以并行计算，再按词表顺序累加。
+// 每块保留一个 f64 前缀和供最终采样定位。
+__global__ void k_sample_weights(const float *x, int n, const float *maxv, const int *ctl, float *weights) {
+    if (ctl[CTL_FLAGS] & PLAN_GREEDY) return;
+    const float cutoff = ctlF(ctl, CTL_THRESH), temp = ctlF(ctl, CTL_TEMPERATURE);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x)
+        weights[i] = x[i] < cutoff ? 0.f : expf((x[i] - *maxv) / temp);
+}
+
+__global__ void k_ordered_mass(const float *weights, int n, const int *ctl, double *ends) {
+    if (ctl[CTL_FLAGS] & PLAN_GREEDY) return;
+    __shared__ float tile[kThreads];
+    double sum = 0.0;
+    for (int base = 0; base < n; base += kThreads) {
+        int i = base + threadIdx.x;
+        tile[threadIdx.x] = i < n ? weights[i] : 0.f;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (int j = 0; j < kThreads; ++j) sum += (double)tile[j];
+            ends[base / kThreads] = sum;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void k_ordered_draw(const float *x, const float *weights, int n, const double *ends,
+                               const float *coin, int *ctl) {
+    if (ctl[CTL_FLAGS] & PLAN_GREEDY) return;
+    const int tiles = (n + kThreads - 1) / kThreads;
+    const double total = ends[tiles - 1];
+    int lo = 0, hi = tiles;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if ((double)*coin < ends[mid] / total) hi = mid; else lo = mid + 1;
+    }
+    if (lo < tiles) {
+        double sum = lo ? ends[lo - 1] : 0.0;
+        const int end = min(n, (lo + 1) * kThreads);
+        for (int i = lo * kThreads; i < end; ++i) {
+            sum += (double)weights[i];
+            if ((double)*coin < sum / total) { ctl[CTL_TOKEN_OUT] = i; return; }
+        }
+    }
+    const float cutoff = ctlF(ctl, CTL_THRESH);
+    for (int i = n - 1; i >= 0; --i) {
+        if (!(x[i] < cutoff)) { ctl[CTL_TOKEN_OUT] = i; return; }
+    }
+    ctl[CTL_TOKEN_OUT] = 0;
 }
 
 // Total surviving mass, f64, index order.
@@ -634,8 +711,8 @@ void q35_launch_sample_deinit(void **d_ctl, void **d_scratch) {
 // it decides the grid shape, so the host has to know it, and it is constant for
 // the whole run (the lm_head row length never changes).  Everything that varies
 // per token stays in `d_ctl`, which this function never dereferences.
-int q35_launch_sample(const float *d_logits, int n, int *d_ctl, void *d_scratch,
-                      void *stream_v) {
+int q35_launch_sample_with_weights(const float *d_logits, int n, int *d_ctl, void *d_scratch,
+                                   float *weights, void *stream_v) {
     if (d_logits == nullptr || d_ctl == nullptr || d_scratch == nullptr) {
         return (int)cudaErrorInvalidValue;
     }
@@ -660,7 +737,7 @@ int q35_launch_sample(const float *d_logits, int n, int *d_ctl, void *d_scratch,
     // the greedy answer is in place before anything else touches the token.  It
     // is not wasted work when sampling: it is the same `vocab`-element stream the
     // running max does, and the two share the L2-resident logits row.
-    k_plan<<<1, 1, 0, stream>>>(d_ctl, n);
+    k_plan<<<1, 1, 0, stream>>>(d_ctl, n, si + OFF_CAND_COUNT);
     k_amax_partial<<<nblocks, kThreads, 0, stream>>>(d_logits, n, pv, pi, nblocks);
     k_amax_final<<<1, kThreads, 0, stream>>>(pv, pi, nblocks, d_tok);
 
@@ -679,11 +756,24 @@ int q35_launch_sample(const float *d_logits, int n, int *d_ctl, void *d_scratch,
     }
 
     // ---- top-p refine, mass, coin, draw -----------------------------------
-    k_top_p<<<1, 1, 0, stream>>>(d_logits, n, d_max, d_ctl);
-    k_mass_sum<<<1, 1, 0, stream>>>(d_logits, n, d_max, d_ctl, d_sum);
+    k_compact_ids<<<nblocks, kThreads, 0, stream>>>(d_logits, n, d_ctl, si + OFF_CAND_COUNT, si + OFF_CAND_IDS);
+    k_top_p<<<1, 1, 0, stream>>>(d_logits, n, d_max, d_ctl, si + OFF_CAND_COUNT, si + OFF_CAND_IDS);
     k_coin<<<1, 1, 0, stream>>>(d_ctl, d_coin);
-    k_draw<<<1, 1, 0, stream>>>(d_logits, n, d_max, d_ctl, d_sum, d_coin, d_tok);
+    // 筛选结束后复用基数直方图的存储，容纳 8192 个双精度前缀和。
+    if (weights && (n - 1) / kThreads < kHistBlocks * kRadixBuckets / 2) {
+        double *ends = (double *)d_hist;
+        k_sample_weights<<<nblocks, kThreads, 0, stream>>>(d_logits, n, d_max, d_ctl, weights);
+        k_ordered_mass<<<1, kThreads, 0, stream>>>(weights, n, d_ctl, ends);
+        k_ordered_draw<<<1, 1, 0, stream>>>(d_logits, weights, n, ends, d_coin, d_ctl);
+    } else {
+        k_mass_sum<<<1, 1, 0, stream>>>(d_logits, n, d_max, d_ctl, d_sum);
+        k_draw<<<1, 1, 0, stream>>>(d_logits, n, d_max, d_ctl, d_sum, d_coin, d_tok);
+    }
     return (int)cudaGetLastError();
+}
+
+int q35_launch_sample(const float *logits, int n, int *ctl, void *scratch, void *stream) {
+    return q35_launch_sample_with_weights(logits, n, ctl, scratch, nullptr, stream);
 }
 
 } // extern "C"

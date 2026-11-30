@@ -960,6 +960,14 @@ static int q35_split() {
     return cached;
 }
 
+extern "C" int q35_launch_small_matvec(const unsigned char *, const unsigned char *, float *,
+                                      int, int, int, int, cudaStream_t);
+
+// 后端按同一个分派条件选择激活布局：只有真正走 MMQ tile 才能传入重排缓冲。
+extern "C" int q35_uses_mmq_tile(int type, int tokens) {
+    return tokens > q35_coop_max_tokens(type) && q35_mmq_enabled() && q35_launch_mul_mat_vec_tile != nullptr;
+}
+
 extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                                       float *d_out, int rows, int cols,
                                       int tokens, int ttype, void *stream_v) {
@@ -980,10 +988,11 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
     // two cross is a measurement and it is NOT the same for every type — see
     // `q35_coop_max_tokens(ttype)`, which carries the numbers.  Sizes at or below
     // that per-type crossover go to the cooperative warp-per-row kernels below.
-    if (tokens > q35_coop_max_tokens(ttype) && q35_mmq_enabled() && q35_launch_mul_mat_vec_tile != 0) {
+    if (q35_uses_mmq_tile(ttype, tokens)) {
         const int rc = q35_launch_mul_mat_vec_tile(d_w, d_xq, d_out, rows, cols,
                                                    tokens, ttype, stream_v);
         if (rc == (int)cudaSuccess) return rc;   // the tile kernel owns the output
+        if (rc != -1 && q35_mmq_dp4a_wants(ttype, tokens)) return rc; // 重排布局不能交给普通 kernel。
         if (rc != -1) {
             // A real launch failure: nothing was written, so report it and run
             // the old kernel below, which is correct for every shape.
@@ -1004,6 +1013,14 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
     // (measured: 27B IQ3_XXS prefill 11.3 -> 10.1 t/s when it was forced to stay
     // on this kernel at k=525).
     if (tokens <= q35_coop_max_tokens(ttype)) {
+        // 保留显式内核调优开关；新布局仅在实测的 Ada 架构上默认启用。
+        static const bool use_small = !getenv("QWEN35_CUDA_NOSPLIT") && !getenv("QWEN35_CUDA_SPLIT_TT") &&
+            !getenv("QWEN35_CUDA_SPLIT") && !getenv("QWEN35_CUDA_COOP_WARPS") &&
+            !getenv("QWEN35_CUDA_RPB") && !getenv("QWEN35_CUDA_MEMONLY") && !getenv("QWEN35_SPLITDBG");
+        if (tokens <= 4 && use_small && q35_gpu_cc() == 809) {
+            const int rc = q35_launch_small_matvec(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
+            if (rc != -1) return rc;
+        }
         // K-split kernel first: it needs a type with a `_part` body and a block
         // whose sub-block count divides `SPLIT` evenly.  `q35_split()` returns
         // the wanted lane count; clamp to the largest divisor of the type's unit

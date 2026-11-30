@@ -377,6 +377,7 @@ __global__ void k_argmax_partial(const float *__restrict__ d_x, int n,
     if (tid == 0) { d_pv[blockIdx.x] = s_val[0]; d_pi[blockIdx.x] = s_idx[0]; }
 }
 
+template <bool store_top = false>
 __global__ void k_argmax_final(const float *__restrict__ d_pv, const int *__restrict__ d_pi,
                                int m, int *__restrict__ d_out) {
     __shared__ float s_val[kArgmaxThreads];
@@ -388,7 +389,10 @@ __global__ void k_argmax_final(const float *__restrict__ d_pv, const int *__rest
     s_val[tid] = best;
     s_idx[tid] = best_i;
     argmax_block_reduce(s_val, s_idx, tid);
-    if (tid == 0) *d_out = s_idx[0];
+    if (tid == 0) {
+        d_out[0] = s_idx[0];
+        if constexpr (store_top) d_out[1] = __float_as_int(s_val[0]);
+    }
 }
 
 // One block per row: blockIdx.y picks the row, the block strides that row's `n`
@@ -483,6 +487,48 @@ extern "C" int q35_launch_argmax_conf(const float *d_x, int n, int *d_out, void 
     return (int)cudaGetLastError();
 }
 
+// 草稿头既要知道最可能的 token，也需要归一化因子来计算置信度。
+// 短行用上面的单块实现即可。词表很大时，两次整行扫描都分给多个块，
+// 由后端提供临时缓冲以免调用间互相覆盖。
+template <bool final_sum>
+__global__ void k_conf_sum(const float *x, int n, int *result, double *partials) {
+    __shared__ double sums[kArgmaxThreads];
+    const int tid = threadIdx.x;
+    const float top = __int_as_float(result[1]);
+    double sum = 0;
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += gridDim.x * blockDim.x) {
+        if constexpr (final_sum) sum += partials[i];
+        else sum += (double)__expf(x[i] - top);
+    }
+    sums[tid] = sum;
+    __syncthreads();
+    for (int stride = kArgmaxThreads / 2; stride; stride /= 2) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if constexpr (final_sum) result[2] = __float_as_int((float)sums[0]);
+        else partials[blockIdx.x] = sums[0];
+    }
+}
+
+extern "C" int q35_launch_argmax_conf_buffered(const float *x, int n, int *out, int words, void *stream_v) {
+    // 头部预留四个字以保存结果并保证对齐，随后每个块占两个字。
+    // 两次遍历复用这片缓冲，依次保存最大值及下标、双精度部分和。
+    const int capacity = (words - 4) / 2;
+    if (n <= kArgmaxThreads * 8 || capacity < 2) return q35_launch_argmax_conf(x, n, out, stream_v);
+    const int blocks = min(min((n - 1) / (kArgmaxThreads * 4) + 1, capacity), kArgmaxMaxBlocks);
+    cudaStream_t stream = (cudaStream_t)stream_v;
+    float *values = reinterpret_cast<float *>(out + 4);
+    int *indices = out + 4 + blocks;
+    double *partials = reinterpret_cast<double *>(out + 4);
+    k_argmax_partial<<<blocks, kArgmaxThreads, 0, stream>>>(x, n, values, indices, blocks);
+    k_argmax_final<true><<<1, kArgmaxThreads, 0, stream>>>(values, indices, blocks, out);
+    k_conf_sum<false><<<blocks, kArgmaxThreads, 0, stream>>>(x, n, out, partials);
+    k_conf_sum<true><<<1, kArgmaxThreads, 0, stream>>>(nullptr, blocks, out, partials);
+    return (int)cudaGetLastError();
+}
+
 extern "C" int q35_launch_argmax(const float *d_x, int n, int *d_out, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -512,7 +558,7 @@ extern "C" int q35_launch_argmax(const float *d_x, int n, int *d_out, void *stre
     if (blocks > kArgmaxMaxBlocks) blocks = kArgmaxMaxBlocks;
     if (blocks < 1) blocks = 1;
     k_argmax_partial<<<blocks, kArgmaxThreads, 0, stream>>>(d_x, n, s_pv, s_pi, blocks);
-    k_argmax_final<<<1, kArgmaxThreads, 0, stream>>>(s_pv, s_pi, blocks, d_out);
+    k_argmax_final<><<<1, kArgmaxThreads, 0, stream>>>(s_pv, s_pi, blocks, d_out);
     return (int)cudaGetLastError();
 }
 

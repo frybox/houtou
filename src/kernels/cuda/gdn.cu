@@ -347,6 +347,56 @@ extern "C" int q35_launch_gdn_step_rows_chunk(float *d_state, int state_stride,
     return (int)cudaGetLastError();
 }
 
+// 每个线程独立负责一列状态，把 128 个分量留在寄存器中，
+// 在处理短批次时逐行写出所需的前缀快照。
+__global__ void q35_gdn_verify_columns(
+    float *__restrict__ d_state, int state_stride,
+    const float *__restrict__ d_k, int k_stride,
+    const float *__restrict__ d_v, int v_stride,
+    const float *__restrict__ d_q, int q_stride,
+    float *__restrict__ d_km, int km_stride,
+    float *__restrict__ d_delta, int delta_stride,
+    float *__restrict__ d_out, int out_stride,
+    const float *__restrict__ d_gamma, int gamma_stride,
+    const float *__restrict__ d_beta, int beta_stride,
+    float *__restrict__ d_snap, int nsnap,
+    int nk, int rows)
+{
+    const int h = blockIdx.y, j = 32 * blockIdx.x + threadIdx.x;
+    float *column = d_state + (size_t)h * state_stride + j;
+    float state[128];
+#pragma unroll
+    for (int i = 0; i < 128; ++i) state[i] = column[128 * i];
+    for (int t = 0; t < rows; ++t) {
+        const float *k = d_k + (size_t)t * k_stride + (h % nk) * 128;
+        const float *q = d_q + (size_t)t * q_stride + (h % nk) * 128;
+        const float gamma = d_gamma[(size_t)t * gamma_stride + h];
+        const float beta = d_beta[(size_t)t * beta_stride + h];
+        const int idx = h * 128 + j;
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 128; ++i) acc = __fadd_rn(acc, __fmul_rn(state[i], k[i]));
+        const float km = __fmul_rn(acc, gamma);
+        const float delta = __fmul_rn(__fsub_rn(d_v[(size_t)t * v_stride + idx], km), beta);
+        d_km[(size_t)t * km_stride + idx] = km;
+        d_delta[(size_t)t * delta_stride + idx] = delta;
+        float out = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 128; ++i) {
+            state[i] = __fadd_rn(__fmul_rn(state[i], gamma), __fmul_rn(k[i], delta));
+            out = __fadd_rn(out, __fmul_rn(state[i], q[i]));
+        }
+        d_out[(size_t)t * out_stride + idx] = out;
+        if (t < nsnap) {
+            float *dst = d_snap + ((size_t)t * gridDim.y + h) * state_stride + j;
+#pragma unroll
+            for (int i = 0; i < 128; ++i) dst[128 * i] = state[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 128; ++i) column[128 * i] = state[i];
+}
+
 // 与上面同一个内核，额外把每行结束后的状态写进 `d_snap` 的第 t 个槽
 // （`d_snap` 是 `nsnap * heads * kd * vd`）。推测解码的回滚靠它把"重跑 rows
 // 行递推"换成"改一个索引"。`d_snap == nullptr` 或 `nsnap == 0` 时行为与上一个
@@ -367,6 +417,15 @@ extern "C" int q35_launch_gdn_step_rows_snap(float *d_state, int state_stride,
     if (heads <= 0 || rows <= 0) return (int)cudaSuccess;
     if (vd != 128 || kd != 128) return cudaErrorInvalidValue;
     if (nk <= 0 || nk > heads) return cudaErrorInvalidValue;
+    // 一个 warp 负责 32 列。短批次验证期间把各列保存在寄存器里，
+    // 沿用普通解码的规约顺序，在每个前缀末尾直接写出快照。
+    if (rows <= 4 && d_snap && nsnap > 0) {
+        q35_gdn_verify_columns<<<dim3(4, heads), 32, 0, (cudaStream_t)stream>>>(
+            d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride,
+            d_km, km_stride, d_delta, delta_stride, d_out, out_stride,
+            d_gamma, gamma_stride, d_beta, beta_stride, d_snap, nsnap, nk, rows);
+        return (int)cudaGetLastError();
+    }
     q35_gdn_step_rows_chunk_kernel<<<heads, Q35_GDN_THREADS, 0, (cudaStream_t)stream>>>(
         d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride,
         d_km, km_stride, d_delta, delta_stride, d_out, out_stride,
@@ -496,7 +555,7 @@ extern "C" int q35_launch_gdn_gamma_rows(const float *d_a_raw, float *d_b_raw,
 #define Q35_GDN_V   64      // value columns per block
 #define Q35_GDN_WY_THREADS 1024
 
-__global__ void q35_gdn_step_wy_kernel(
+__global__ __launch_bounds__(Q35_GDN_WY_THREADS) void q35_gdn_step_wy_kernel(
     float *__restrict__ d_state, int state_stride,
     const float *__restrict__ d_k, int k_stride,
     const float *__restrict__ d_v, int v_stride,
@@ -635,6 +694,66 @@ __global__ void q35_gdn_step_wy_kernel(
     }
 }
 
+// 8 个线程共同持有一列递归状态，连续处理整块提示词。
+// K^T S 和 Q^T S 仅在组内规约，线程块之间无需交换状态。
+__global__ void q35_gdn_prefill_columns(
+    float *__restrict__ d_state, int state_stride,
+    const float *__restrict__ d_k, int k_stride,
+    const float *__restrict__ d_v, int v_stride,
+    const float *__restrict__ d_q, int q_stride,
+    float *__restrict__ d_km, int km_stride,
+    float *__restrict__ d_delta, int delta_stride,
+    float *__restrict__ d_out, int out_stride,
+    const float *__restrict__ d_gamma, int gamma_stride,
+    const float *__restrict__ d_beta, int beta_stride,
+
+    int nk, int rows)
+{
+    constexpr int lanes = 8, dims = 128 / lanes;
+    const int h = blockIdx.y;
+    const int j = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
+    const int lane = threadIdx.x % lanes;
+    float *col = d_state + (size_t)h * state_stride + j;
+    float state[dims];
+#pragma unroll
+    for (int i = 0; i < dims; ++i) state[i] = col[(lane + i * lanes) * 128];
+    for (int t = 0; t < rows; ++t) {
+        const int offset = (h % nk) * 128 + lane;
+        const float *key = d_k + (size_t)t * k_stride + offset;
+        const float *query = d_q + (size_t)t * q_stride + offset;
+        const int idx = h * 128 + j;
+        const float decay = d_gamma[(size_t)t * gamma_stride + h];
+        const float beta = d_beta[(size_t)t * beta_stride + h];
+        const float value = d_v[(size_t)t * v_stride + idx];
+        float dot = 0, out = 0;
+        float k[dims], q[dims];
+#pragma unroll
+        for (int i = 0; i < dims; ++i) {
+            k[i] = key[i * lanes];
+            q[i] = query[i * lanes];
+            dot = fmaf(k[i], state[i], dot);
+        }
+#pragma unroll
+        for (int n = lanes / 2; n; n /= 2) dot += __shfl_xor_sync(~0u, dot, n, lanes);
+        const float km = dot * decay;
+        const float delta = (value - km) * beta;
+#pragma unroll
+        for (int i = 0; i < dims; ++i) {
+            state[i] = fmaf(k[i], delta, decay * state[i]);
+            out = fmaf(q[i], state[i], out);
+        }
+#pragma unroll
+        for (int n = lanes / 2; n; n /= 2) out += __shfl_down_sync(~0u, out, n, lanes);
+        if (lane == 0) {
+            d_km[(size_t)t * km_stride + idx] = km;
+            d_delta[(size_t)t * delta_stride + idx] = delta;
+            d_out[(size_t)t * out_stride + idx] = out;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < dims; ++i) col[(lane + i * lanes) * 128] = state[i];
+}
+
 extern "C" int q35_launch_gdn_step_wy(float *d_state, int state_stride,
                                       const float *d_k, int k_stride,
                                       const float *d_v, int v_stride,
@@ -647,6 +766,13 @@ extern "C" int q35_launch_gdn_step_wy(float *d_state, int state_stride,
                                       int heads, int nk, int kd, int vd,
                                       int rows, void *stream)
 {
+    if (kd == 128 && vd == 128 && nk > 0 && nk <= heads && heads > 0 && rows >= 32) {
+        constexpr int threads = 128;
+        q35_gdn_prefill_columns<<<dim3(128 * 8 / threads, heads), threads, 0, (cudaStream_t)stream>>>(
+            d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, km_stride,
+            d_delta, delta_stride, d_out, out_stride, d_gamma, gamma_stride, d_beta, beta_stride, nk, rows);
+        return cudaGetLastError();
+    }
     constexpr int C = Q35_GDN_BLK, V = Q35_GDN_V;
     if (heads <= 0 || rows <= 0) return (int)cudaSuccess;
     // The kernel's fast path is the 128-wide k/q head this model family uses.

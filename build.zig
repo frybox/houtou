@@ -103,6 +103,7 @@ const cuda_sources = [_][]const u8{
     "iq_tables.cu",
     // mat-vec launchers (q35_launch_mul_mat_vec_q8_0, q35_launch_mul_mat_vec_f32)
     "mmvq.cu",
+    "mmvq_small.cu",
     // prefill (tokens > 1) mat-mul with K-dimension reuse + coalesced loads:
     // q35_launch_mul_mat_vec_tile, dispatched from mmvq.cu behind
     // $QWEN35_CUDA_MMQ; see that file's header for the tile and why the

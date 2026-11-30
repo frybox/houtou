@@ -244,6 +244,8 @@ int q35_launch_argmax_batch(const float *d_x, int n, int rows, int *d_out, void 
 // `d_out` is `[index, value_bits, sum_bits]` (3 ints); `sum` is exp-shifted by
 // `value` (the standard max-subtraction) and accumulated in double on device.
 int q35_launch_argmax_conf(const float *d_x, int n, int *d_out, void *stream);
+// 前三个输出字的布局与原接口一致，d_out 的其余空间供本次调用暂存部分结果。
+int q35_launch_argmax_conf_buffered(const float *d_x, int n, int *d_out, int words, void *stream);
 
 // --- rotary embedding (src/kernels/cuda/rope.cu) ---------------------------
 //
@@ -344,13 +346,9 @@ int q35_launch_gdn_step_rows_chunk(float *d_state, int state_stride,
                                    int heads, int nk, int kd, int vd,
                                    int rows, void *stream);
 
-// Same call signature and semantics, but the WY / UT-transform form: it solves
-// the recurrence in blocks of C tokens instead of one token at a time, and it
-// slices the value axis so the grid is heads*(vd/64) blocks.  Numerically equal
-// to the per-token kernel to f32 rounding (state 1.6e-07, km 1.8e-06, delta
-// 6.9e-08, out 3.3e-07 relative at rows=525), ~2.4x faster at prefill sizes.
-// See gdn.cu for the derivation; `q35_launch_gdn_step_rows_chunk` stays as the
-// reference implementation and the fallback for shapes this one rejects.
+// 128×128 的长提示路径由 8 个线程共同持有一列递归状态。其余支持的形状走 WY / UT 变换，
+// 按 C 个 token 求解递归，并沿 value 轴切为 heads*(vd/64) 个块。WY 的推导见 gdn.cu。
+// q35_launch_gdn_step_rows_chunk 提供逐行参考值，并接管本接口不支持的形状。
 int q35_launch_gdn_step_wy(float *d_state, int state_stride,
                            const float *d_k, int k_stride,
                            const float *d_v, int v_stride,
@@ -526,6 +524,14 @@ int q35_launch_attn_decode_split_dyn(const float *d_q, const float *d_gate,
                                      const int *d_slot, int heads, int gqa, int hd,
                                      int kv_dim, float scale, int split,
                                      int kv_kind, void *stream);
+// 每个验证位置独立使用单 token 解码的分段规约顺序；
+// d_att 和 d_part 按行分配，避免不同因果位置覆盖彼此的结果。
+int q35_launch_attn_rows_split_dyn(const float *d_q, const float *d_gate,
+                                   const float *d_kcache, const float *d_vcache,
+                                   float *d_att, float *d_gout, float *d_part,
+                                   const int *d_slot, int heads, int gqa, int hd,
+                                   int kv_dim, float scale, int split,
+                                   int kv_kind, int rows, void *stream);
 int q35_launch_attn_decode_split2(const float *d_q, const float *d_gate,
                                   const float *d_kcache, const float *d_vcache,
                                   float *d_att, float *d_gout, float *d_part,
@@ -576,7 +582,8 @@ int q35_quant_geom(int ttype, int *block_elems, int *block_bytes);
 // Must be consulted BEFORE the quantize launch of each chunk: the env var is
 // read on every call (no caching), so the answer is stable within a run unless
 // the harness flips it, which is exactly what the A/B harness does.
-int q35_mmq_dp4a_wants(int ttype);
+int q35_uses_mmq_tile(int ttype, int tokens);
+int q35_mmq_dp4a_wants(int ttype, int tokens);
 
 // Bytes per 256-element super-block of the mmq activation layout: 288
 // (2 x (4 float scales + 128 int8)).  Callers sizing the second buffer use
