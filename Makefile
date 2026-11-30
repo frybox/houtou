@@ -133,6 +133,23 @@ cuda-check:
 test:
 	$(ZIG) build test $(ZIGCACHE) --summary all
 
+.PHONY: test-cuda-small test-cuda-prefill
+test-cuda-prefill: PREFILL_TEST_FLAGS := -DQ35_TEST_PREFILL src/kernels/cuda/mmq.cu src/kernels/cuda/mmvq.cu src/kernels/cuda/convert.cu src/kernels/cuda/caps.cu
+test-cuda-small test-cuda-prefill:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	$(ZIG) build-obj -O ReleaseFast -fPIC --dep houtou -Mroot=tools/verify_cuda_small_ref.zig -Mhoutou=src/root.zig -femit-bin="$$tmp/ref.o"; \
+	$(CC) -c src/kernels/cuda/iq_tables_host.c -o "$$tmp/host.o"; \
+	nvcc -arch=native -rdc=true -O3 -std=c++17 -Isrc/kernels/cuda tools/verify_cuda_small.cu $(PREFILL_TEST_FLAGS) \
+	  src/kernels/cuda/mmvq_small.cu src/kernels/cuda/iq_tables.cu "$$tmp/ref.o" "$$tmp/host.o" -o "$$tmp/verify"; \
+	"$$tmp/verify"
+
+.PHONY: test-cuda-mtp
+test-cuda-mtp:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	nvcc -arch=native -O3 -std=c++17 -Isrc/kernels/cuda tools/verify_cuda_mtp.cu \
+	  src/kernels/cuda/gdn.cu src/kernels/cuda/attn.cu src/kernels/cuda/elementwise.cu -o "$$tmp/verify"; \
+	"$$tmp/verify"
+
 run0.8b: run0.8bq80 run0.8bbf16 run0.8biq4nl run0.8biq4xs run0.8bq3km run0.8bq3ks run0.8bq40 run0.8bq41 run0.8bq4km run0.8bq4ks run0.8bq5km run0.8bq5ks run0.8bq6k run0.8biq2m run0.8biq2xxs run0.8biq3xxs run0.8bq2kxl run0.8bq3kxl run0.8bq4kxl run0.8bq5kxl run0.8bq6kxl run0.8bq8kxl
 
 run0.8b-cuda: run0.8bq80-cuda run0.8bbf16-cuda run0.8biq4nl-cuda run0.8biq4xs-cuda run0.8bq3km-cuda run0.8bq3ks-cuda run0.8bq40-cuda run0.8bq41-cuda run0.8bq4km-cuda run0.8bq4ks-cuda run0.8bq5km-cuda run0.8bq5ks-cuda run0.8bq6k-cuda run0.8biq2m-cuda run0.8biq2xxs-cuda run0.8biq3xxs-cuda run0.8bq2kxl-cuda run0.8bq3kxl-cuda run0.8bq4kxl-cuda run0.8bq5kxl-cuda run0.8bq6kxl-cuda run0.8bq8kxl-cuda
