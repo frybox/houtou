@@ -1118,7 +1118,7 @@ pub fn rowDotIQ1M(row: []const u8, x: []const f32) f32 {
 const DequantFn = *const fn (row: []const u8, out: []f32) void;
 const RowDotFn = *const fn (row: []const u8, x: []const f32) f32;
 
-const TESTDATA = "/mnt/llm-dev/qwen35/testdata/udtest/";
+const TESTDATA = "testdata/udtest/";
 
 fn readFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, std.Io.Limit.unlimited);

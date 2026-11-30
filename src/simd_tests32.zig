@@ -13,7 +13,7 @@ const quant = @import("quant_dequant.zig");
 const simd_c = @import("simd_c.zig");
 const simd_ref = @import("simd_ref.zig");
 
-const TESTDATA = "/mnt/llm-dev/qwen35/testdata/udtest/";
+const TESTDATA = "testdata/udtest/";
 const q8_bytes = 34;
 const DotFn = *const fn (n: usize, vx: [*]const u8, vy: [*]const u8) callconv(.c) f32;
 
