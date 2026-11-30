@@ -676,6 +676,10 @@ pub const Engine = struct {
     /// 当前 chunk 是否是推测解码的 verify。只有 verify 需要 GDN 状态快照；
     /// prefill 与普通 decode 恒为 false，走不带快照的 chunk 内核。
     in_spec_verify: bool = false,
+    verify_width: usize = 0,
+    verify_graphs: bool = false,
+    /// 对齐目标与草稿的历史：位置 p 的输入使用目标在 p-1 的隐藏状态。
+    mtp_history: ?struct { hidden: Buf, tap: usize } = null,
     /// `$QWEN35_SPEC_RBDBG` 用的常驻比对缓冲（两份 GDN `state` 的 HOST 副本）。
     /// 只在打开诊断时由 `allocSpecSnapshot` 分配一次。`copyOut` 的目标是
     /// HOST 内存，所以这两个是普通切片，不是 `Buf`（设备地址）。
@@ -912,6 +916,19 @@ pub const Engine = struct {
         return graph_slot_verify_base + @as(u8, @intCast(k - 2));
     }
 
+    fn advanceTargetKv(self: *Engine, len: u32) void {
+        for (self.kv[0..self.cfg.n_layers], 0..) |*cache, li| {
+            if (self.cfg.isFullAttention(@intCast(li))) cache.len = len;
+        }
+    }
+
+    fn graphFlag(name: []const u8, default: bool) bool {
+        const env = @import("../cudart.zig").environ_map orelse return default;
+        const raw = env.get(name) orelse return default;
+        const v = std.mem.trim(u8, raw, " \t\r\n");
+        return v.len != 0 and !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") and !std.mem.eql(u8, v, "off");
+    }
+
     /// `forwardLogits` 在**没有 span** 时用的控制块。
     ///
     /// 嵌入的行号在图活跃时取自 `ctl.tok[0]`（见 `embedTo`）。prefill 的尾巴
@@ -952,7 +969,7 @@ pub const Engine = struct {
         /// k 行（verify）：`tok[0..k]` 是这一块要嵌的 token。
         fn rows(c: *const Config, tokens: []const u32, pos0: u32, sp: *const Sampler) backend.GraphCtl {
             var tt: [backend.ctl_tokens]u32 = @splat(0);
-            for (tokens, 0..) |t, i| tt[i] = t;
+            for (tokens[0..@min(tokens.len, tt.len)], 0..) |t, i| tt[i] = t;
             var ctl = backend.GraphCtl{
                 .pos = pos0,
                 .rope_base_bits = @bitCast(c.rope_freq_base),
@@ -1771,6 +1788,7 @@ pub const Engine = struct {
         // 先取结果，再收尾：`sampledToken` 要的是**本步**的采样器（显式传入），
         // 而不是 `gctx`。
         const out = self.exec.sampledToken(&self.sampler);
+        if (recorded and self.mtp_history != null) self.advanceTargetKv(pos + 1);
         // 收尾：换回直通上下文。`gctx` **不持有图** —— 图在后端按槽号索引的
         // `g_slots[slot]` 里，下一次 `decode` 由 `hasGraph(slot)` 从槽里取，
         // 所以这次重置与重放无关；它只保证 `decode` 返回之后，调用方
@@ -1795,6 +1813,7 @@ pub const Engine = struct {
     /// 句柄 —— 见 `directCtl`。
     pub fn forwardTokenEmbedded(self: *Engine, token: u32, pos: u32) Buf {
         self.gctx = .{ .kind = .decode, .slot = graph_slot_decode, .ctl = self.directCtl(pos, token, 1) };
+        self.exec.publishCtl(self.gctx.slot, self.gctx.ctl);
         self.embedTo(token, self.x.span(0, self.cfg.hidden));
         return self.forwardLogits(token, pos);
     }
@@ -1818,17 +1837,15 @@ pub const Engine = struct {
 
     /// 把 `tokens` 的 embedding 行展开进 `xK` 的前 `k` 行。
     ///
-    /// **必须在开 capture 之前调用。** capture 期间 op 不执行，`dequantRow`
-    /// 会被录成节点而 `xK` 停在上一轮的内容，于是整块前向算在旧输入上。
-    /// `forwardLogits` 的 anchor 也是同样的道理（放在 embedding 之后）。
+    /// 录图时量化嵌入按行读取控制块中的 token。较长的提示块由直通路径逐行展开。
     fn embedChunk(self: *Engine, tokens: []const u32) void {
         const hidden: usize = self.cfg.hidden;
         // `$QWEN35_EMB_ROWS=1`（A/B）：走多行设备端路径。只对 `tokens.len <=
         // ctl_tokens` 成立（控制块的行号数组只有那么长）；prefill 的 k 可达
         // 1024，那里只能逐行。
-        const use_rows = @import("../cudart.zig").environ_map != null and
-            @import("../cudart.zig").environ_map.?.get("QWEN35_EMB_ROWS") != null and
-            tokens.len <= backend.ctl_tokens;
+        const env = @import("../cudart.zig").environ_map;
+        const use_rows = tokens.len <= backend.ctl_tokens and
+            (self.gctx.phase == .record or (env != null and env.?.get("QWEN35_EMB_ROWS") != null));
         if (use_rows) {
             switch (self.token_embd) {
                 .quant => |qrow| {
@@ -1858,6 +1875,27 @@ pub const Engine = struct {
     /// 完全串行的顺序逐 token 跑，所以 KV cache 与 GDN 状态与串行 prefill 逐位
     /// 相同。
     pub fn forwardChunk(self: *Engine, tokens: []const u32, pos0: u32) Buf {
+        self.forwardChunkHidden(tokens, pos0);
+        const k = tokens.len;
+        const c = self.cfg;
+        const hidden: usize = c.hidden;
+        // 最后一个 token 单独运行 RMSNorm 和 lm_head，
+        // 沿用串行路径的计算顺序，使首次采样的 logits 逐位相同。
+        self.exec.rmsnorm(self.gctx, self.x1, self.xK.span((k - 1) * hidden, hidden), self.output_norm, c.rms_eps);
+        if (self.output_weight) |ow| {
+            switch (ow) {
+                .quant, .f32 => self.exec.matvec(self.gctx, self.logits, ow, self.x1),
+            }
+        } else {
+            switch (self.token_embd) {
+                .quant => |qrow| self.exec.matvec(self.gctx, self.logits, .{ .quant = qrow }, self.x1),
+                .f32 => |m| self.exec.matvec(self.gctx, self.logits, .{ .f32 = m }, self.x1),
+            }
+        }
+        return self.logits;
+    }
+
+    fn forwardChunkHidden(self: *Engine, tokens: []const u32, pos0: u32) void {
         const k = tokens.len;
         // `forwardChunk` 与 `forwardLogits` 是**并列**的两种形状：前者 k 行块、
         // 后者单行 decode。二者互不调用 —— 谁被用由调用方（prefill 循环 /
@@ -1946,7 +1984,7 @@ pub const Engine = struct {
                 // 历史并就地重写 `qkv`/`ab`——这两样都无法从 POST-prelude 的
                 // 字节恢复（实测：缓存那些字节会让 conv 停在 `k` 深，而 state
                 // 已退到 `rows`）。
-                if (li < self.gdn_in.len) {
+                if (self.in_spec_verify and li < self.gdn_in.len) {
                     const gi = &self.gdn_in[li];
                     if (gi.qkv.len >= k * conv_dim and gi.gamma.len >= k * 2 * nv) {
                         // 长度同样不能是主机实参（见 tap 那段）：图活跃时按
@@ -2032,21 +2070,6 @@ pub const Engine = struct {
                 }
             }
         }
-
-        // ---- last token: final RMSNorm + lm_head on a single token (serial
-        // path, so the first sampled logits are bit-identical) ----
-        self.exec.rmsnorm(self.gctx, self.x1, self.xK.span((k - 1) * hidden, hidden), self.output_norm, c.rms_eps);
-        if (self.output_weight) |ow| {
-            switch (ow) {
-                .quant, .f32 => self.exec.matvec(self.gctx, self.logits, ow, self.x1),
-            }
-        } else {
-            switch (self.token_embd) {
-                .quant => |qrow| self.exec.matvec(self.gctx, self.logits, .{ .quant = qrow }, self.x1),
-                .f32 => |m| self.exec.matvec(self.gctx, self.logits, .{ .f32 = m }, self.x1),
-            }
-        }
-        return self.logits;
     }
 
     /// Batched speculative verify: every row's lm_head output, `k * vocab`.
@@ -2075,18 +2098,11 @@ pub const Engine = struct {
         // 一张图只对一种 k 成立，于是第一次见到某个 k 就录一张，之后每轮只
         // launch。`$QWEN35_VERIFY_NOSPAN=1` 仍是调试开关，让这条路径完全不碰图。
         const slot = graphSlotVerify(k);
+        self.verify_width = k;
         const ctl = GraphCtlBuilder.rows(&c, tokens, pos0, &self.sampler);
-        // `$QWEN35_VERIFY_NOSPAN=1` 让本路径完全不碰图（调试 A/B）。
-        //
-        // 另外，`.verify` 的图**默认不建**（`$QWEN35_XD_VERIFY=1` 才建）：
-        // 把 k 行前向录成一张可重放的图，要求它的每一个逐轮标量都走设备控制块，
-        // 而 `matvecBatchK` 的激活/输出 scratch 仍按录制那一次固化 —— 实测
-        // （27B IQ3_XXS，MTP draft=2）：开启后接受率从 56.5% 掉到个位数。
-        // 这是既存缺口，不是本次重构引入的；懒加载的槽结构已经就位，等补齐
-        // 那几个标量之后把这条默认打开即可。
         const env = @import("../cudart.zig").environ_map;
         const nospan = env != null and env.?.get("QWEN35_VERIFY_NOSPAN") != null;
-        const verify_graphs = !nospan and env != null and env.?.get("QWEN35_XD_VERIFY") != null;
+        const verify_graphs = !nospan and graphFlag("QWEN35_XD_VERIFY", self.verify_graphs and k <= 4);
         const recorded = verify_graphs and self.exec.hasGraph(slot);
         defer {
             // 回到直通句柄并带上本块末行的 ctl：调用方（`generateSpec` 的
@@ -2103,6 +2119,8 @@ pub const Engine = struct {
                 self.exec.endRecord(slot);
             }
             self.exec.launch(slot);
+            // 重放时设备端已追加 KV，主机跳过 forwardFullChunk，需自行推进长度。
+            self.advanceTargetKv(pos0 + @as(u32, @intCast(k)));
             // 两条分支都到此为止：录制轮由 launch 执行刚录下的图，重放轮由
             // launch 执行已有的图。**不能**再往下走一次 `buildVerify` —— 那会在
             // 主机上把这一块再算一遍（实测：MTP 只出 3 个 token）。
@@ -2120,7 +2138,7 @@ pub const Engine = struct {
         // 让 GDN 分支写每行的状态快照；`specRollbackAndReplay` 据此只改视图。
         self.in_spec_verify = true;
         defer self.in_spec_verify = false;
-        _ = self.forwardChunk(tokens, pos0);
+        self.forwardChunkHidden(tokens, pos0);
         // Normalise every row and project them all through lm_head.
         self.exec.rmsnormRows(self.gctx, self.x1K.span(0, k * hidden), self.xK.span(0, k * hidden), self.output_norm, k, c.rms_eps);
         const w = self.output_weight orelse self.token_embd;
@@ -2724,8 +2742,8 @@ pub const Engine = struct {
         max_draft: usize,
         p_min: f32,
     ) !usize {
-        _ = self.nextn orelse return error.NoNextn;
-        const env = @import("../cudart.zig").environ_map;
+        const nn = self.nextn orelse return error.NoNextn;
+        const draft_graphs = graphFlag("QWEN35_XD_DRAFT", false);
         // 链的载体是 `draft_src`，单独一块可写行：`hidden_buf` 是调用方的
         // 锚点行，链内每一步会把它覆盖成"下一步的输入"，两者不能共用。
         if (self.draft_work.len != self.cfg.hidden) {
@@ -2744,36 +2762,25 @@ pub const Engine = struct {
             // 链的 ping-pong：入参是上一步的 `shared_head_norm` 输出（首步是
             // 锚点的 normed hidden），出参把这一步的写回同一个缓冲。
             const ctl = self.draftCtl(tok, pos);
-            // `$QWEN35_XD_DRAFT=1` 才把草稿链录成图，**默认关**。
-            //
-            // 图本身现在是可录可放的（`argmax_conf` 已按 capture 安全的方式
-            // 发射，`d_conf` 也在 capture 之前预分配），重放时主机侧只发标量。
-            // 但它**还不对**：开图后草稿链的重放结果与直通结果不同 —— 27B
-            // IQ3_XXS、draft=1 实测接受率 66.7%(XD=0) vs 15.4%(XD=1)，token 流
-            // 从第 3 个 token 起分叉。`QWEN35_XD_NOREPLAY=1`（每轮重录）复现
-            // 同样的数字，说明是"图里读到的某个缓冲在重放时是陈旧的"，不是
-            // 重放动作本身的问题；具体是哪一个还没定位。
-            //
-            // 与 `.verify` 图（`$QWEN35_XD_VERIFY`）同一个处理方式：结构就位、
-            // 默认不建，等缺口补上再翻默认值。
-            // 按**值**解析：`QWEN35_XD_DRAFT=0` 必须是"关"，不能只看变量在不在
-            // （实测：写成"存在即开"时 `=0` 也开了图，A/B 直接失效）。
-            const draft_graphs = blk: {
-                const raw = if (env) |m| m.get("QWEN35_XD_DRAFT") else null;
-                const v = raw orelse break :blk false;
-                const t = std.mem.trim(u8, v, " \t\r\n");
-                break :blk !(t.len == 0 or std.mem.eql(u8, t, "0") or
-                    std.mem.eql(u8, t, "false") or std.mem.eql(u8, t, "off"));
-            };
+            var p: f32 = 1.0;
             if (draft_graphs) {
                 self.exec.draftStep(graph_slot_draft, ctl);
+                tok = self.exec.draftPick(&p);
+                self.kv[nn.li].len = pos + 1;
             } else {
-                self.exec.draftStepDirect(graph_slot_draft, ctl);
+                const saved = self.gctx;
+                defer self.gctx = saved;
+                self.gctx = .{ .kind = .draft, .slot = graph_slot_draft, .ctl = ctl };
+                self.exec.publishCtl(graph_slot_draft, ctl);
+                self.buildDraft(nn, self.draft_work, tok, pos, self.draft_work);
+                tok = if (p_min > 0 and n > 1)
+                    self.exec.argmaxConf(self.gctx, self.logits, &p)
+                else
+                    self.exec.argmax(self.gctx, self.logits);
             }
-            var p: f32 = 1.0;
-            tok = self.exec.draftPick(&p);
             if (produced > 0 and p < p_min) return produced;
             out[produced] = tok;
+            if (p < p_min) return produced + 1;
         }
         return produced;
     }
@@ -2861,8 +2868,7 @@ pub const Engine = struct {
         self.buildDraft(nn, hidden_buf, next_token, draft_pos, hidden_buf);
         // 图里的最后一个节点：`MtpRunner` 的早停要看这一步的最高概率。
         // 录进图之后，`draftStep` 只在 launch 之后读那 12 字节。
-        _ = self.exec.argmaxConf(g, self.logits, &self.draft_p);
-        self.draft_tok = 0;
+        self.draft_tok = self.exec.argmaxConf(g, self.logits, &self.draft_p);
     }
 
     /// `draft` 的构建部分：eh_proj + 一层 decoder + shared head + lm_head。
@@ -2870,22 +2876,8 @@ pub const Engine = struct {
         const c = self.cfg;
         const hidden: usize = c.hidden;
         const li = nn.li;
-        const lw = &self.layers[nn.li];
-        // h = eh_proj([enorm(e); hnorm(h)])  -- one matvec over a 2*hidden input.
-        //
-        // `enorm`/`hnorm` are RMSNorms, and they are applied to the two halves
-        // INDEPENDENTLY (each over its own `hidden` values), not jointly over
-        // the concatenation: GGUF ships them as two separate [hidden] weights,
-        // and `pre_fc_norm_embedding` / `pre_fc_norm_hidden` are two distinct
-        // modules in the reference.
-        self.embedTo(next_token, self.x1.span(0, hidden));
-        self.exec.rmsnorm(self.gctx, self.x1.span(0, hidden), self.x1.span(0, hidden), nn.enorm, c.rms_eps);
-        self.exec.copyRange(self.gctx, nn.input.span(0, hidden), self.x1.span(0, hidden));
-        self.exec.rmsnorm(self.gctx, self.x1.span(0, hidden), hidden_buf.span(0, hidden), nn.hnorm, c.rms_eps);
-        self.exec.copyRange(self.gctx, nn.input.span(hidden, hidden), self.x1.span(0, hidden));
-
-        // The projected value becomes the residual stream for the block.
-        self.exec.matvec(self.gctx, self.x.span(0, hidden), nn.eh_proj, nn.input.span(0, 2 * hidden));
+        const lw = &self.layers[li];
+        self.projectDraftInput(nn, hidden_buf, next_token);
 
         // Full-attention layer + MLP, over the drafter's OWN KV cache.
         //
@@ -2914,6 +2906,91 @@ pub const Engine = struct {
                 .quant => |qrow| self.exec.matvec(self.gctx, self.logits, .{ .quant = qrow }, self.x1.span(0, hidden)),
                 .f32 => |m| self.exec.matvec(self.gctx, self.logits, .{ .f32 = m }, self.x1.span(0, hidden)),
             }
+        }
+    }
+
+    fn projectDraftInput(self: *Engine, nn: Nextn, hidden_buf: Buf, next_token: u32) void {
+        const c = self.cfg;
+        const hidden: usize = c.hidden;
+        // 先对嵌入 e 和隐藏状态 h 各自做 RMSNorm，再拼接为 2*hidden 维输入。
+        //
+        // 参考实现的 pre_fc_norm_embedding 处理 e，
+        // pre_fc_norm_hidden 处理 h。
+        // GGUF 为两者分别保存长度为 hidden 的权重。
+        // 每次归一化只覆盖本行自己的 hidden 个分量，
+        // 最后用 eh_proj 对拼接结果做一次矩阵向量乘。
+        self.embedTo(next_token, self.x1.span(0, hidden));
+        self.exec.rmsnorm(self.gctx, self.x1.span(0, hidden), self.x1.span(0, hidden), nn.enorm, c.rms_eps);
+        self.exec.copyRange(self.gctx, nn.input.span(0, hidden), self.x1.span(0, hidden));
+        self.exec.rmsnorm(self.gctx, self.x1.span(0, hidden), hidden_buf.span(0, hidden), nn.hnorm, c.rms_eps);
+        self.exec.copyRange(self.gctx, nn.input.span(hidden, hidden), self.x1.span(0, hidden));
+
+        // 投影结果作为本块的残差输入。
+        self.exec.matvec(self.gctx, self.x.span(0, hidden), nn.eh_proj, nn.input.span(0, 2 * hidden));
+    }
+
+    /// 根据已提交的目标行补齐草稿层 KV。后续位置只读取 K/V，此处可以跳过 Q、MLP 和词表投影。
+    fn appendMtpHistory(self: *Engine, tokens: []const u32, pos0: u32, first_row: usize) void {
+        const history = self.mtp_history orelse return;
+        if (tokens.len == 0) return;
+        const nn = self.nextn orelse return;
+        const lw = &self.layers[nn.li];
+        const c = self.cfg;
+        const heads: usize = c.n_kv_heads;
+        const width = heads * c.head_dim;
+        const k = self.k.span(0, width);
+        const v = self.v.span(0, width);
+        const saved = self.gctx;
+        defer self.gctx = saved;
+        const n = tokens.len;
+        const h: usize = c.hidden;
+        if (n > 1 and self.qkvK.len >= n * 2 * h) {
+            const ctl = GraphCtlBuilder.rows(&c, tokens, pos0, &self.sampler);
+            self.gctx = .{ .kind = .draft, .slot = graph_slot_draft, .ctl = ctl };
+            self.exec.publishCtl(graph_slot_draft, ctl);
+            self.embedChunk(tokens);
+            const x = self.xK.span(0, n * h);
+            const normed = self.x1K.span(0, n * h);
+            self.exec.rmsnormRows(self.gctx, x, x, nn.enorm, n, c.rms_eps);
+            self.exec.copyRange(self.gctx, normed.span(0, h), history.hidden);
+            const plane = self.specTapPlane(history.tap, first_row + n).span(first_row * h, n * h);
+            self.exec.rmsnormRows(self.gctx, normed.span(h, (n - 1) * h),
+                plane.span(0, (n - 1) * h), self.output_norm, n - 1, c.rms_eps);
+            self.exec.rmsnormRows(self.gctx, normed, normed, nn.hnorm, n, c.rms_eps);
+            const pairs = self.qkvK.span(0, n * 2 * h);
+            for (0..n) |row| {
+                self.exec.copyRange(self.gctx, pairs.span(row * 2 * h, h), x.span(row * h, h));
+                self.exec.copyRange(self.gctx, pairs.span(row * 2 * h + h, h), normed.span(row * h, h));
+            }
+            self.exec.matvecBatchK(self.gctx, x, nn.eh_proj, pairs, n);
+            self.exec.rmsnormRows(self.gctx, normed, x, lw.attn_norm, n, c.rms_eps);
+            const keys = self.kK.span(0, n * width);
+            const values = self.vK.span(0, n * width);
+            self.exec.matvecBatchK(self.gctx, keys, lw.attn_k.?, normed, n);
+            self.exec.matvecBatchK(self.gctx, values, lw.attn_v.?, normed, n);
+            self.exec.rmsnormRows(self.gctx, keys, keys, lw.attn_k_norm, n * heads, c.rms_eps);
+            self.exec.rope64Rows(self.gctx, keys, pos0, c.rope_freq_base, n, heads, c.head_dim);
+            self.exec.kvAppend(self.gctx, self.kv[nn.li].k, keys, pos0, width, n);
+            self.exec.kvAppend(self.gctx, self.kv[nn.li].v, values, pos0, width, n);
+            self.kv[nn.li].len = pos0 + @as(u32, @intCast(n));
+            self.specTapNormedRowInto(history.hidden, history.tap, first_row + n - 1);
+            return;
+        }
+        for (tokens, 0..) |tok, i| {
+            const pos = pos0 + @as(u32, @intCast(i));
+            const ctl = self.draftCtl(tok, pos);
+            self.gctx = .{ .kind = .draft, .slot = graph_slot_draft, .ctl = ctl };
+            self.exec.publishCtl(graph_slot_draft, ctl);
+            self.projectDraftInput(nn, history.hidden, tok);
+            self.exec.rmsnorm(self.gctx, self.x1, self.x, lw.attn_norm, c.rms_eps);
+            self.exec.matvec(self.gctx, k, lw.attn_k.?, self.x1);
+            self.exec.matvec(self.gctx, v, lw.attn_v.?, self.x1);
+            self.exec.rmsnormRows(self.gctx, k, k, lw.attn_k_norm, heads, c.rms_eps);
+            self.exec.rope64Rows(self.gctx, k, pos, c.rope_freq_base, 1, heads, c.head_dim);
+            self.exec.kvAppend(self.gctx, self.kv[nn.li].k, k, pos, width, 1);
+            self.exec.kvAppend(self.gctx, self.kv[nn.li].v, v, pos, width, 1);
+            self.kv[nn.li].len = pos + 1;
+            self.specTapNormedRowInto(history.hidden, history.tap, first_row + i);
         }
     }
 
@@ -3031,6 +3108,10 @@ pub const Engine = struct {
 
     /// Copy the live per-token state into the snapshot.
     pub fn specSnapshotTake(self: *Engine) void {
+        self.takeVerifySnapshot(false);
+    }
+
+    fn takeVerifySnapshot(self: *Engine, fast: bool) void {
         for (self.spec_snap, 0..) |*s, i| {
             if (i < self.kv.len) s.kv_len = self.kv[i].len;
             if (i < self.gdn.len) {
@@ -3040,7 +3121,9 @@ pub const Engine = struct {
                 // `copyOut` into a HOST slice, which is what made every
                 // speculative round push ~230 MB over PCIe.
                 if (g.conv.len > 0) self.exec.copyRange(self.gctx, s.conv, g.conv);
-                if (g.state.len > 0) self.exec.copyRange(self.gctx, s.state, g.state);
+                // 快速回滚直接读取验证期间写下的前缀状态，仅参照重放需要块前的状态矩阵。
+                const prefix_states = fast and g.state_all.len >= (snap_slab_base + spec_rs_seq) * g.state.len;
+                if (g.state.len > 0 and !prefix_states) self.exec.copyRange(self.gctx, s.state, g.state);
                 s.conv_len = g.conv_len;
             }
         }
@@ -3071,9 +3154,7 @@ pub const Engine = struct {
                 }
             }
             for (tokens, 0..) |t, r| {
-                self.gctx = .{ .kind = .decode, .slot = graph_slot_decode, .ctl = self.directCtl(pos + @as(u32, @intCast(r)), t, 1) };
-                self.embedTo(t, self.x.span(0, self.cfg.hidden));
-                _ = self.forwardLogits(t, pos + @as(u32, @intCast(r)));
+                _ = self.forwardTokenEmbedded(t, pos + @as(u32, @intCast(r)));
             }
             return;
         }
@@ -3095,9 +3176,7 @@ pub const Engine = struct {
             self.exec.copyOut(self.gctx, self.spec_dbg_a, self.gdn[0].state);
             self.specRestoreSnapshot();
             for (tokens, 0..) |t, r| {
-                self.gctx = .{ .kind = .decode, .slot = graph_slot_decode, .ctl = self.directCtl(pos + @as(u32, @intCast(r)), t, 1) };
-                self.embedTo(t, self.x.span(0, self.cfg.hidden));
-                _ = self.forwardLogits(t, pos + @as(u32, @intCast(r)));
+                _ = self.forwardTokenEmbedded(t, pos + @as(u32, @intCast(r)));
             }
             self.exec.copyOut(self.gctx, self.spec_dbg_b, self.gdn[0].state);
             var nd: usize = 0;
@@ -3197,7 +3276,15 @@ pub const Engine = struct {
             //    conv 前进 `rows` 步（而不是 verify 的 `k` 步），并就地重算
             //    gamma/beta。
             self.exec.copyRange(self.gctx, self.qkvK.span(0, rows * conv_dim), gi.qkv.span(0, rows * conv_dim));
-            self.exec.copyRange(self.gctx, self.abK.span(0, rows * 2 * nv), gi.gamma.span(0, rows * 2 * nv));
+            if (used_snap) {
+                // 状态矩阵已恢复。卷积历史只依赖原始 QKV，跳过 gamma/beta、归一化和状态投影。
+                for (0..rows) |r| {
+                    self.exec.convStep(self.gctx, g.conv, self.qkvK.span(r * conv_dim, conv_dim), lw.ssm_conv1d, c.conv_kernel);
+                }
+                continue;
+            }
+            self.exec.copyRange(self.gctx, self.abK.span(0, rows * nv), gi.gamma.span(0, rows * nv));
+            self.exec.copyRange(self.gctx, self.abK.span(rows * nv, rows * nv), gi.gamma.span(self.verify_width * nv, rows * nv));
             self.exec.gdnPrefillCore(self.gctx, 
                 self.qkvK.span(0, rows * conv_dim),
                 g.conv,
@@ -3219,9 +3306,7 @@ pub const Engine = struct {
                 c.conv_kernel,
                 1e-6,
             );
-            // 2. 状态递推只在快照分支没命中时才需要：那时 `g.state` 就是
-            //    verify 前的快照，要重新推进 `rows` 行。用了快照就不做。
-            if (used_snap) continue;
+            // 无前缀快照时，从块前的状态重算接受的行。
             self.exec.gdnStepRowsChunk(self.gctx, 
                 g.state,
                 self.qkvK.span(kq_dim, rows * conv_dim - kq_dim),
@@ -3614,6 +3699,7 @@ pub const Engine = struct {
         // The KV cache is `Engine.max_seq` slots; the prompt must fit and leave
         // room for at least the sampled-but-not-yet-appended token, otherwise
         // the prefill loop would run past the end of the cache.
+        if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= max_seq) {
             std.debug.print(
                 "generate: prompt is {d} tokens, but the context holds {d}\n",
@@ -3632,9 +3718,7 @@ pub const Engine = struct {
         var last_logits: Buf = Buf.empty;
         if (self.nbatch == 0) {
             for (prompt, 0..) |t, i| {
-                self.gctx = .{ .kind = .decode, .slot = graph_slot_decode, .ctl = self.directCtl(@intCast(i), t, 1) };
-                self.embedTo(t, self.x.span(0, self.cfg.hidden));
-                last_logits = self.forwardLogits(t, @intCast(i));
+                last_logits = self.forwardTokenEmbedded(t, @intCast(i));
             }
         } else {
             // K-token batched prefill: every layer's weights are read once per
@@ -3648,25 +3732,14 @@ pub const Engine = struct {
                 // 尾巴块可能只有 1 个 token（`prompt.len % nbatch == 1`）。两种
                 // 形状是**并列**的：`forwardChunk` 只断言 k > 1、内部不转发，
                 // 单行一律由调用方走 `forwardLogits`。
-                // embedding 归调用方：`forwardLogits` 和 `forwardChunk` 都
-                // 不开 span、也不选行。
                 if (n == 1) {
-                    last_logits = blk: {
-                        self.gctx = .{ .kind = .decode, .slot = graph_slot_decode, .ctl = self.directCtl(@intCast(i), prompt[i], 1) };
-                        self.embedTo(prompt[i], self.x.span(0, self.cfg.hidden));
-                        break :blk self.forwardLogits(prompt[i], @intCast(i));
-                    };
+                    last_logits = self.forwardTokenEmbedded(prompt[i], @intCast(i));
                 } else {
-                    last_logits = blk: {
-                        self.embedChunk(prompt[i .. i + n]);
-                        break :blk self.forwardChunk(prompt[i .. i + n], @intCast(i));
-                    };
+                    last_logits = self.forwardChunk(prompt[i .. i + n], @intCast(i));
                 }
                 i += n;
             }
         }
-        const t_after = Io.Clock.Timestamp.now(io, .awake);
-        self.prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(t_after).raw.nanoseconds)) / 1e6;
         // Same boundary for the backend's own accounting.  A CPU backend ignores
         // it; the CUDA backend closes its GPU-side prefill window here instead of
         // at `profPhase(false)`, which only fires after the decode loop and would
@@ -3682,8 +3755,9 @@ pub const Engine = struct {
         var hit_context_limit = false;
         // prof_phase stays on across prefill and decode (set above); do not
         // reset here or the prefill samples are thrown away.
-        _ = self.exec.sample(self.gctx, last_logits, self.sample_scratch, &self.sampler);
-        var next: u32 = self.exec.sampledToken(&self.sampler);
+        var next = self.sampleTargetRow(last_logits, 0, pos - 1, prompt[pos - 1]);
+        // 读回第一个 token 时，异步提交的预填充内核已全部完成。
+        self.prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
         // Two independent limits: how many tokens the caller asked for, and how
         // many slots the KV cache has left.  `pos` advances regardless.
         while (generated < n_predict) {
@@ -3697,6 +3771,13 @@ pub const Engine = struct {
             }
             try out.append(alloc, next);
             if (progress) |f| f(progress_ctx, next);
+            // 已经得到请求的最后一个 token，可以结束本轮；
+            // 再做前向只会预测多余的 token，还可能触发首次录图。
+            if (generated + 1 == n_predict) break;
+            if (pos + 1 == max_seq) {
+                hit_context_limit = true;
+                break;
+            }
             const t0 = Io.Clock.Timestamp.now(io, .awake);
             next = self.step(next, pos);
             gen_ns += t0.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
@@ -3737,101 +3818,23 @@ pub const Engine = struct {
         out: []u32,
     ) usize;
 
-    /// 采样模式（温度 > 0）的验证：逐行概率拒绝采样，返回接受的草稿前缀长度，
-    /// 并把「下一个 token」（拒绝行的重抽，或全接受时链尾的抽样）写进 `pending`。
-    ///
-    /// **独立成方法而不是内联**：Zig 0.17 对「同一函数里两个形状相同的计数循环
-    /// + 运行期浮点比较」会生成错位代码（实测提交序列混进未初始化值
-    /// `0xAAAAAAAA`、计数器与输出长度不符）。抽出来之后 `generateSpec` 的贪心
-    /// 循环保持原样，两边各自一个计数器。
-    ///
-    /// 用块前向的 `vlogits`（**不**另跑逐行 `forwardLogits`）：GDN 的逐行状态
-    /// 快照只在 `buildVerify` 置位的 `in_spec_verify` 期间写，逐行前向不写，
-    /// `specRollbackFast` 会失去可恢复的逐行状态；而且再跑一轮前向会把
-    /// `gdn_in` 缓存的前投影覆盖成第二轮的值（实测：第一轮后立刻 EOS）。
-    ///
-    /// 行 `r` 判的是 `drafted[r]`：行 `r` 的 logits 正是「输入草稿第 `r` 个 token
-    /// 之后」的分布。全部接受时链尾用第 `n_draft` 行（锚点行）按 `p` 抽样。
-    fn specVerifySampled(
-        self: *Engine,
-        alloc: std.mem.Allocator,
-        drafted: []const u32,
-        vlogits: Buf,
-        n_verify: usize,
-        pos: u32,
-        budget: usize,
-        out: *std.ArrayList(u32),
-        history: *std.ArrayList(u32),
-        progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
-        progress_ctx: ?*anyopaque,
-        pending: *u32,
-    ) !usize {
-        const vocab: usize = self.cfg.vocab;
-        const n_draft = drafted.len;
-        // `n_verify` 行完整 logits，一次 D2H（贪心路径只读 argmax，不分配）。
-        const host = try alloc.alloc(f32, n_verify * vocab);
-        defer alloc.free(host);
-        self.exec.copyOut(self.gctx, host, vlogits);
-        const tbl = try alloc.alloc(sampler.Sampler.Cand, sampler.Sampler.max_cands);
-        defer alloc.free(tbl);
-
-        var committed: usize = 0;
-        while (committed < n_draft) : (committed += 1) {
-            if (1 + committed >= budget) break;
-            const row = host[committed * vocab ..][0..vocab];
-            // `candidates` 的 scratch 与 logits 同长，原地复用。
-            const pdist = self.sampler.candidates(row, row, tbl);
-            // MTP 草稿是 argmax 点质量：不给 `q`。
-            const r = self.sampler.acceptRow(.{ .token = drafted[committed] }, pdist);
-            if (!r.ok) {
-                // 拒绝：这一行提交重抽结果，链到此为止。
-                pending.* = r.tok;
-                committed += 1;
-                break;
-            }
-            try out.append(alloc, drafted[committed]);
-            try history.append(alloc, drafted[committed]);
-            if (progress) |f| f(progress_ctx, drafted[committed]);
-        }
-        if (committed == n_draft and 1 + committed < budget) {
-            // 全部接受：链尾是锚点行（第 `n_draft` 行）按 `p` 的抽样。
-            const tail = host[n_draft * vocab ..][0..vocab];
-            const tdist = self.sampler.candidates(tail, tail, tbl);
-            pending.* = self.sampler.drawFrom(tdist);
-        }
-        if (self.spec_trace_dbg) {
-            std.debug.print("ROUND(pos={d}) sampling accept={d}/{d} pending={d}\n", .{
-                pos, committed, n_draft, pending.*,
-            });
-        }
-        return committed;
+    /// 草稿是确定性的点提议 d。直接从目标分布抽 y，y=d 即接受，否则用 y 替换。
+    /// 接受概率为 p(d)，拒绝后 y 的条件分布正是去掉 d 后重新归一化的目标分布。
+    /// 每个真正用到的目标行仅采样一次，沿用普通解码的截断规则和随机数状态。
+    fn sampleTargetRow(self: *Engine, logits: Buf, row: usize, pos: u32, token: u32) u32 {
+        const ctl = GraphCtlBuilder.decode(&self.cfg, token, pos + @as(u32, @intCast(row)), &self.sampler);
+        const g = backend.StepCtx{ .kind = .verify, .slot = self.gctx.slot, .ctl = ctl };
+        self.exec.publishCtl(g.slot, ctl);
+        _ = self.exec.sample(g, logits.span(row * self.cfg.vocab, self.cfg.vocab), self.sample_scratch, &self.sampler);
+        return self.exec.sampledToken(&self.sampler);
     }
 
-    /// Speculative decoding: draft proposes, this loop verifies.
+    /// 推测解码由草稿头提议，目标模型逐行验证。
     ///
-    /// SHAPE OF A ROUND:
-    ///   1. the draft proposes up to `draft.len` ids for positions
-    ///      `pos+1 .. pos+draft.len`, conditioned on the committed context;
-    ///   2. the target runs them through ONE verify pass -- here literally
-    ///      `draft.len` `forwardLogits` calls, so every state kernel sees the
-    ///      same per-token order the plain loop would give it and the resulting
-    ///      logits are identical to a serial run (which is why acceptance is
-    ///      meaningful: the target is not approximating itself);
-    ///   3. the accepted prefix is the longest one where the target's own
-    ///      greedy pick matches the proposal.  One extra token (the target's own
-    ///      choice at the first mismatch, or at the end of an all-accepted
-    ///      block) is committed too -- that is the `accepted + 1` of the
-    ///      reference;
-    ///   4. the state is wound back to `accepted` rows (`specRollbackAndReplay`)
-    ///      because the verify already pushed all `draft.len` of them.
-    ///
-    /// WHY THE VERIFY IS PER-TOKEN AND NOT BATCHED: `forwardChunk` would compute
-    /// the same logits from the same weights, but its GDN/attention state update
-    /// is the thing the rollback has to undo, and a batched verify makes that
-    /// state a function of the CHUNK LENGTH rather than of the accepted prefix.
-    /// The replay in `specRollbackAndReplay` already handles the per-token case
-    /// exactly, so batching would trade a measurable risk for a launch count.
-    /// It is also not the current bottleneck: the draft forward is.
+    /// 每一行验证紧随该行输入的 token。按顺序提交相符的候选，
+    /// 第一次分歧时把目标模型选出的 token 留作下一轮的起点。
+    /// 拒绝后缀后，递归状态与 KV 长度都要恢复到
+    /// 最后一个已提交位置。
     pub fn generateSpec(
         self: *Engine,
         alloc: std.mem.Allocator,
@@ -3847,6 +3850,7 @@ pub const Engine = struct {
         self.sampler.reseed();
         self.reset();
 
+        if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= max_seq) {
             std.debug.print(
                 "generateSpec: prompt is {d} tokens, but the context holds {d}\n",
@@ -3859,11 +3863,10 @@ pub const Engine = struct {
         self.exec.profPhase(true);
         const t_start = Io.Clock.Timestamp.now(io, .awake);
         var last_logits: Buf = Buf.empty;
+        if (self.mtp_history) |h| self.exec.zeroBuf(self.gctx, h.hidden);
         if (self.nbatch == 0) {
             for (prompt, 0..) |t, i| {
-                self.gctx = .{ .kind = .decode, .slot = graph_slot_decode, .ctl = self.directCtl(@intCast(i), t, 1) };
-                self.embedTo(t, self.x.span(0, self.cfg.hidden));
-                last_logits = self.forwardLogits(t, @intCast(i));
+                last_logits = self.forwardTokenEmbedded(t, @intCast(i));
             }
         } else {
             var i: usize = 0;
@@ -3872,34 +3875,22 @@ pub const Engine = struct {
                 // 尾巴块可能只有 1 个 token（`prompt.len % nbatch == 1`）。两种
                 // 形状是**并列**的：`forwardChunk` 只断言 k > 1、内部不转发，
                 // 单行一律由调用方走 `forwardLogits`。
-                // embedding 归调用方：`forwardLogits` 和 `forwardChunk` 都
-                // 不开 span、也不选行。
                 if (n == 1) {
-                    last_logits = blk: {
-                        self.gctx = .{ .kind = .decode, .slot = graph_slot_decode, .ctl = self.directCtl(@intCast(i), prompt[i], 1) };
-                        self.embedTo(prompt[i], self.x.span(0, self.cfg.hidden));
-                        break :blk self.forwardLogits(prompt[i], @intCast(i));
-                    };
+                    last_logits = self.forwardTokenEmbedded(prompt[i], @intCast(i));
                 } else {
-                    last_logits = blk: {
-                        self.embedChunk(prompt[i .. i + n]);
-                        break :blk self.forwardChunk(prompt[i .. i + n], @intCast(i));
-                    };
+                    last_logits = self.forwardChunk(prompt[i .. i + n], @intCast(i));
                 }
+                self.appendMtpHistory(prompt[i .. i + n], @intCast(i), 0);
                 i += n;
             }
         }
-        const t_after = Io.Clock.Timestamp.now(io, .awake);
-        self.prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(t_after).raw.nanoseconds)) / 1e6;
         self.exec.profPrefillEnd();
 
         // The prompt's own hidden states are the draft's first context window;
         // without this the first round drafts from a single row (`nctx=1`) and
         // nothing it proposes can be right.
         if (self.nbatch != 0) self.specRingFillFromChunk(prompt.len, 0);
-        // `QWEN35_TAPDBG`：prefill 刚结束时的 tap 首元素。
         self.dbgProbeTap("prefill");
-
 
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(alloc);
@@ -3914,8 +3905,9 @@ pub const Engine = struct {
         var gen_ns: i96 = 0;
         var hit_eos = false;
         var hit_context_limit = false;
-        _ = self.exec.sample(self.gctx, last_logits, self.sample_scratch, &self.sampler);
-        var next: u32 = self.exec.sampledToken(&self.sampler);
+        var next = self.sampleTargetRow(last_logits, 0, pos - 1, prompt[pos - 1]);
+        // 读回第一个 token 时，异步提交的预填充内核已全部完成。
+        self.prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
         var proposed_total: usize = 0;
         var accepted_total: usize = 0;
         var rounds: usize = 0;
@@ -3935,12 +3927,19 @@ pub const Engine = struct {
             try out.append(alloc, next);
             try history.append(alloc, next);
             if (progress) |f| f(progress_ctx, next);
+            // 已经得到请求的最后一个 token，可以结束本轮；
+            // 再做前向只会预测多余的 token，还可能触发首次录图。
+            if (generated + 1 == n_predict) break;
+            if (pos + 1 == max_seq) {
+                hit_context_limit = true;
+                break;
+            }
 
             const t0 = Io.Clock.Timestamp.now(io, .awake);
             // `next` sits at `pos` and is already committed.  The block the
             // draft may fill occupies positions `pos+1 ..`.
             const block_pos = pos + 1;
-            const room = @min(max_draft, @min(n_predict - generated - 1, max_seq - block_pos));
+            const room = @min(@min(max_draft, @min(self.nbatch, spec_verify_rows) -| 1), @min(n_predict - generated - 1, max_seq - block_pos));
 
             var advanced: usize = 1;
             // Set when the verify block already advanced the target over this
@@ -3954,14 +3953,7 @@ pub const Engine = struct {
                     rounds += 1;
                     proposed_total += n_draft;
                     verified = true;
-                    // ---- verification uses the ORDINARY step ----
-                    // The first draft id is scored by target's own `step` for
-                    // position `pos`; every further one by the step for the
-                    // position before it.  Reusing `step` (rather than a bespoke
-                    // argmax walk) keeps the accepted path bit-identical to plain
-                    // decode, which is the whole point: an accepted block must
-                    // produce exactly the tokens greedy decode would have.
-                    self.specSnapshotTake();
+                    self.takeVerifySnapshot(spec_fast_rollback and !cudart_debug_rollback and self.gdn_in.len == self.gdn.len);
                     // ---- BATCHED VERIFY: one forward for the whole block ----
                     // Rows are `[next, draft[0], draft[1], ...]`, so row r's
                     // logits are the prediction that FOLLOWS row r's input --
@@ -3980,29 +3972,24 @@ pub const Engine = struct {
                     // round's launches (measured: 6.5 ms of host wait per 9 us
                     // kernel).
                     var vpicks: [spec_verify_rows]u32 = undefined;
-                    self.exec.argmaxRows(self.gctx, vlogits, n_verify, vpicks[0..n_verify]);
+                    const greedy = self.sampler.temperature <= 0;
+                    if (greedy) self.exec.argmaxRows(self.gctx, vlogits, n_verify, vpicks[0..n_verify]);
                     self.specRingPush();
-                    // ---- 按温度路由 ----
-                    //
-                    // 采样模式（温度 > 0）要目标的**分布**而不只是 argmax，所以
-                    // 它走独立的方法 `specVerifySampled`：那段逻辑一旦内联进
-                    // 这个循环，Zig 0.17 会把两个同形状的计数循环生成错位的
-                    // 代码（实测提交序列里出现未初始化值 `0xAAAAAAAA`）。贪心
-                    // 模式仍是精确匹配，且逐位等价于 plain greedy decode。
                     var committed: usize = 0;
-                    var pending: u32 = vpicks[0];
-                    if (self.sampler.temperature > 0) {
-                        committed = try self.specVerifySampled(alloc, draft_buf[0..n_draft], vlogits, n_verify, pos, n_predict - generated - 1, &out, &history, progress, progress_ctx, &pending);
-                    } else while (committed < n_draft) : (committed += 1) {
+                    var pending = if (greedy) vpicks[0] else self.sampleTargetRow(vlogits, 0, pos, next);
+                    while (committed < n_draft) {
                         const cand = draft_buf[committed];
-                        if (pending != cand) break;
-                        if (generated + 1 + committed >= n_predict) break;
+                        if (pending != cand or cand == self.cfg.eos_token_id) break;
                         try out.append(alloc, cand);
                         try history.append(alloc, cand);
                         if (progress) |f| f(progress_ctx, cand);
-                        pending = vpicks[committed + 1];
+                        committed += 1;
+                        if (generated + 1 + committed >= n_predict) break;
+                        pending = if (greedy) vpicks[committed] else self.sampleTargetRow(vlogits, committed, pos, cand);
                     }
-
+                    if (self.spec_trace_dbg) {
+                        std.debug.print("ROUND(pos={d}) accept={d}/{d} pending={d}\n", .{ pos, committed, n_draft, pending });
+                    }
                     accepted_total += committed;
                     // `QWEN35_SPEC_POSSTAT`: how far down the chain each round
                     // gets.  A chain whose first element is right and whose
@@ -4012,25 +3999,19 @@ pub const Engine = struct {
                     if (self.spec_posstat) {
                         self.spec_pos_reached[committed] += 1;
                     }
-                    // ALWAYS wind the state back, including the all-rejected
-                    // case (`committed == 0`).  The batched verify pushes the
-                    // whole `[next, draft...]` block into the KV cache, so
-                    // leaving it there when nothing was accepted puts `pos +
-                    // n_verify` rows in the cache while `pos` advances by one --
-                    // every later round's `slot0` is then past the end of the
-                    // real prefix.  (The per-token verify this replaced fed only
-                    // `next` at `pos` and stopped there when `draft[0]` was
-                    // rejected, so it never had to undo anything.)
-                    //
-                    // The replay starts at `next` (position `pos`), not at the
-                    // first drafted token: that is the row the next round's
-                    // chunk expects to find already in the cache.
-                    {
+                    // 验证已推进到块末；只有拒绝后缀才需要恢复前缀状态。
+                    if (self.mtp_history) |h| {
+                        self.specTapNormedRowInto(h.hidden, h.tap, 0);
+                        self.appendMtpHistory(draft_buf[0..committed], pos + 1, 1);
+                    }
+                    if (committed + 1 < n_verify or !spec_fast_rollback or cudart_debug_rollback) {
                         var replay_buf: [spec_verify_rows]u32 = undefined;
                         replay_buf[0] = next;
                         @memcpy(replay_buf[1 .. committed + 1], draft_buf[0..committed]);
                         self.specRollbackAndReplay(replay_buf[0 .. committed + 1], pos);
                     }
+                    // 草稿层只保留实际写入且属于接受前缀的 KV 行。
+                    if (self.mtp_history != null) self.kv[self.nextn.?.li].len = pos + @as(u32, @intCast(committed + 1));
                     advanced = committed + 1;
                     next = pending;
                 }
@@ -4038,7 +4019,9 @@ pub const Engine = struct {
             if (advanced == 1 and !verified) {
                 // Nothing was drafted this round: one ordinary step, exactly as
                 // plain decode would do.
+                const anchor = next;
                 next = self.step(next, pos);
+                self.appendMtpHistory(&.{anchor}, pos, 0);
                 self.specRingPush();
             }
             pos += @as(u32, @intCast(advanced));

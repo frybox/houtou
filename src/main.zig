@@ -24,31 +24,45 @@ const gguf = houtou.gguf;
 /// forward `generateSpec` runs each round.
 const MtpRunner = struct {
     e: *houtou.engine.Engine,
-    /// Tap plane holding the last decoder layer (the only tap enabled here).
-    tap_index: usize,
-    /// Hidden row the chain ping-pongs through (device-side on CUDA).
+    /// 最近一个已提交的目标 hidden 行，供下一轮草稿作为锚点。
     h: houtou.backend.Buf,
     /// How many tokens one block may propose.
     max_draft: usize,
-    /// Stop drafting once the head's top-1 probability drops below this
-    /// (`$QWEN35_SPEC_PMIN`, default 0.5; 0 disables the stop).  Only the first
-    /// drafted token is exempt, so a chain never ends up empty merely because
-    /// the head is unsure about the anchor.
-    p_min: f32 = 0.5,
-    rounds: usize = 0,
+    adaptive: bool = false,
+    adaptive_confidence: bool = false,
+    prev_position: u32 = 0,
+    prev_proposed: usize = 0,
+    acceptance: f32 = 0.75,
+    /// 当草稿头的最高概率低于此阈值时停止延长草稿链。
+    /// 可用 QWEN35_SPEC_PMIN 调整，设为 0 时关闭提前停止。
+    /// 首枚提议即使置信度低也予以保留，
+    /// 让目标模型验证这枚候选。
+    p_min: f32,
 
     fn draft(ctx: *anyopaque, context: []const u32, anchor: u32, block_pos: u32, out: []u32) usize {
         _ = context;
         const self: *MtpRunner = @ptrCast(@alignCast(ctx));
-        // 锚点的 normed hidden 行来自本轮 verify 前向的抽头（`output_norm`
-        // 之后）。`specTapNormedRowInto` 是设备安全的孪生体：一次 rmsnorm，
-        // 没有主机往返。
-        self.e.specTapNormedRowInto(self.h, self.tap_index, 0);
-        const e = self.e;
-        const hb = self.h;
-        const md = self.max_draft;
-        const pm = self.p_min;
-        return e.draft(hb, anchor, block_pos, out, md, pm) catch 0;
+        var limit = self.max_draft;
+        var p_min = self.p_min;
+        if (self.adaptive) {
+            // 每轮按锚点加已接受前缀的长度推进位置。
+            if (self.prev_proposed > 0) {
+                const accepted = block_pos - self.prev_position - 1;
+                // 用首枚提议的命中率衡量近期表现，草稿长度变化时仍可比较。
+                const first_hit: f32 = if (accepted > 0) 1 else 0;
+                self.acceptance += 0.0625 * (first_hit - self.acceptance);
+            }
+            if (self.acceptance < 0.76) {
+                limit = @min(limit, 2);
+            } else if (self.adaptive_confidence) {
+                // 近期的首枚提议命中率较高，允许继续尝试第三枚草稿，
+                // 让一次目标模型前向有机会确认更多 token。
+                p_min = 0;
+            }
+        }
+        self.prev_position = block_pos;
+        self.prev_proposed = self.e.draft(self.h, anchor, block_pos - 1, out, limit, p_min) catch 0;
+        return self.prev_proposed;
     }
 };
 
@@ -826,29 +840,20 @@ fn runInference(
             try out.print("\n[spec-mtp: tap enable failed; falling back to plain decode]\n", .{});
             break :blk try e.generate(arena, prompt, n_predict, StreamCtx.onToken, &stream_ctx);
         };
-        // 每轮的草稿链长度。
-        //
-        // 实测，且之前默认的 4 是错的：它按"最大化**接受长度**"选的，但那不是
-        // 关键量——每个草稿 token 无论是否被接受都要付一整行 verify 的代价，
-        // 所以命中率低的长链纯属浪费。
-        //
-        // 回滚不再重放整个 forward（`specRollbackFast`，2026-11）之后，**最优值
-        // 变了**：一轮的固定开销从"`rows` 次完整 65 层 forward"降到"每层一次
-        // prelude + 一次状态内核"，短轮变便宜了，于是长链多出的 verify 行占了
-        // 主导。27B IQ3_XXS，64 token，`p_min` 0.9（单位 tok/s）：
-        //
-        //   draft   重放回滚   免重放回滚
-        //     1       26.3       46.5
-        //     2       25.7       43.0
-        //     3       20.8       36.6
-        //     4       20.8       36.0
-        //
-        // 所以默认 1。`QWEN35_SPEC_MTP_DRAFT` 可覆盖，用于扫参。
-        var max_draft: usize = 1;
+        // 27B IQ3_XXS 的验证宽度在 2–4 行之间，连续高接受率时扩展到三枚草稿。
+        const gguf_mostly_iq3_xxs = 23;
+        const tune_27b = backend_kind == .cuda and cfg.hidden == 5120 and cfg.n_layers == 64 and
+            e.g.getUint("general.file_type") == gguf_mostly_iq3_xxs;
+        e.verify_graphs = tune_27b and e.token_embd == .quant;
+        var adaptive = tune_27b;
+        var max_draft: usize = if (tune_27b) 3 else 1;
         if (houtou.cudart.environ_map) |em| {
             if (em.get("QWEN35_SPEC_MTP_DRAFT")) |raw| {
                 if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |v| {
-                    if (v >= 1) max_draft = @min(v, 31);
+                    if (v >= 1) {
+                        max_draft = @min(v, 31);
+                        adaptive = false;
+                    }
                 } else |_| {}
             }
         }
@@ -858,24 +863,27 @@ fn runInference(
         };
         e.spec_trace_dbg = spec_trace;
         e.spec_posstat = spec_posstat;
-        // 草稿头的置信度早停阈值（llama.cpp 的 `p_min`）。实测 0.9 最好：
-        // p_min 0/0.3/0.5/0.7/0.9 → 37.7/39.1/40.9/43.0/43.0 tok/s（draft=2）。
-        var p_min: f32 = 0.9;
+        // 第二枚草稿置信度过低时只验证第一枚。
+        var p_min: f32 = if (tune_27b) 0.55 else 0.9;
+        var adaptive_confidence = adaptive;
         if (houtou.cudart.environ_map) |em| {
             if (em.get("QWEN35_SPEC_PMIN")) |raw| {
                 if (std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t\r\n"))) |v| {
                     p_min = v;
+                    adaptive_confidence = false;
                 } else |_| {}
             }
         }
+        e.mtp_history = .{ .hidden = hbuf, .tap = 0 };
         var runner = MtpRunner{
             .e = &e,
-            .tap_index = 0,
             .h = hbuf,
             .max_draft = max_draft,
             .p_min = p_min,
+            .adaptive = adaptive,
+            .adaptive_confidence = adaptive_confidence,
         };
-        try out.print("\n[spec-mtp: draft={d} tokens/round p_min={d:.2}]\n", .{ max_draft, p_min });
+        try out.print("\n[spec-mtp: draft={d} tokens/round p_min={d:.2}{s}]\n", .{ max_draft, p_min, if (adaptive) " adaptive" else "" });
         try out.flush();
         break :blk try e.generateSpec(
             arena,

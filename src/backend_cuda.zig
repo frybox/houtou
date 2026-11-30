@@ -146,13 +146,13 @@ const Kernels = struct {
     extern fn q35_launch_argmax_batch(d_x: ?[*]const f32, n: c_int, rows: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// `argmax` 之外还给出胜出者的 logit 与该行的 `sum(exp(x - max))`，供 MTP
     /// 草稿头的置信度提前停止使用（见 api.h）。
-    extern fn q35_launch_argmax_conf(d_x: ?[*]const f32, n: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn q35_launch_argmax_conf_buffered(d_x: ?[*]const f32, n: c_int, d_out: ?[*]c_int, words: c_int, stream: ?*anyopaque) callconv(.c) c_int;
 
     // 设备采样器（sample.cu）。逐 token 的参数 —— temperature、top_k、top_p、
     // PRNG 状态 —— 经 `d_ctl` 传递：一块**常驻**设备控制块，每次重放之前由一个
     // 64 字节 H2D 重写，所以捕获下来的图节点永远不需要重定向它的参数。
     // `n`（vocab）是发射实参，因为它决定网格形状且从不改变。
-    extern fn q35_launch_sample(d_logits: ?[*]const f32, n: c_int, d_ctl: ?*c_int, d_scratch: ?*anyopaque, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn q35_launch_sample_with_weights(d_logits: ?[*]const f32, n: c_int, d_ctl: ?*c_int, d_scratch: ?*anyopaque, weights: ?[*]f32, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn q35_launch_sample_init(d_ctl: ?*?*anyopaque, d_scratch: ?*?*anyopaque) callconv(.c) c_int;
     extern fn q35_launch_sample_deinit(d_ctl: ?*?*anyopaque, d_scratch: ?*?*anyopaque) callconv(.c) void;
     extern fn q35_sample_scratch_ints() callconv(.c) c_int;
@@ -181,6 +181,7 @@ const Kernels = struct {
     /// warp 分块 / 切分的 decode attention（实测数字见 api.h）。
     extern fn q35_launch_attn_decode_coal(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn q35_launch_attn_decode_split_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn q35_launch_attn_rows_split_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn q35_func_attn_score_split_dyn() callconv(.c) ?*anyopaque;
     extern fn q35_func_attn_pv_split_dyn() callconv(.c) ?*anyopaque;
     extern fn q35_func_attn_softmax_dyn() callconv(.c) ?*anyopaque;
@@ -344,8 +345,8 @@ const Launch = if (cuda_linked) struct {
     const conv_step = Kernels.q35_launch_conv_step;
     const argmax = Kernels.q35_launch_argmax;
     const argmax_batch = Kernels.q35_launch_argmax_batch;
-    const argmax_conf = Kernels.q35_launch_argmax_conf;
-    const sample = Kernels.q35_launch_sample;
+    const argmax_conf = Kernels.q35_launch_argmax_conf_buffered;
+    const sample = Kernels.q35_launch_sample_with_weights;
     const sample_init = Kernels.q35_launch_sample_init;
     const sample_deinit = Kernels.q35_launch_sample_deinit;
     const sample_scratch_ints = Kernels.q35_sample_scratch_ints;
@@ -357,6 +358,7 @@ const Launch = if (cuda_linked) struct {
     const attn_decode_coal = Kernels.q35_launch_attn_decode_coal;
     const attn_decode_split2 = Kernels.q35_launch_attn_decode_split2;
     const attn_decode_split_dyn = Kernels.q35_launch_attn_decode_split_dyn;
+    const attn_rows_split_dyn = Kernels.q35_launch_attn_rows_split_dyn;
     const set_int1 = Kernels.q35_launch_set_int1;
     const copy_range_dslot = Kernels.q35_launch_copy_range_dslot;
     const xd_ctl_publish = Kernels.q35_launch_xd_ctl_publish;
@@ -526,12 +528,12 @@ const Launch = if (cuda_linked) struct {
         _ = .{ d_x, n, d_out, stream };
         return stubNoCudaKernels();
     }
-    fn argmax_conf(d_x: ?[*]const f32, n: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) c_int {
-        _ = .{ d_x, n, d_out, stream };
+    fn argmax_conf(d_x: ?[*]const f32, n: c_int, d_out: ?[*]c_int, words: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_x, n, d_out, words, stream };
         return stubNoCudaKernels();
     }
-    fn sample(d_logits: ?[*]const f32, n: c_int, d_ctl: ?*c_int, d_scratch: ?*anyopaque, stream: ?*anyopaque) c_int {
-        _ = .{ d_logits, n, d_ctl, d_scratch, stream };
+    fn sample(d_logits: ?[*]const f32, n: c_int, d_ctl: ?*c_int, d_scratch: ?*anyopaque, weights: ?[*]f32, stream: ?*anyopaque) c_int {
+        _ = .{ d_logits, n, d_ctl, d_scratch, weights, stream };
         return stubNoCudaKernels();
     }
     fn sample_init(d_ctl: ?*?*anyopaque, d_scratch: ?*?*anyopaque) callconv(.c) c_int {
@@ -584,6 +586,10 @@ const Launch = if (cuda_linked) struct {
     }
     fn attn_decode_split_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind, stream };
+        return stubNoCudaKernels();
+    }
+    fn attn_rows_split_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, rows: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind, rows, stream };
         return stubNoCudaKernels();
     }
     fn set_int1(d: ?[*]c_int, v: c_int, stream: ?*anyopaque) callconv(.c) c_int {
@@ -1016,6 +1022,8 @@ const Graph = struct {
 const GraphPhase = enum { off, rec, live };
 
 pub const CudaBackend = struct {
+    const conf_words = 4 + 2 * 512;
+
     /// Ring size for the per-call timing events; see `ev_pool`.
     ///
     /// Measured: with 256 slots (128 usable pairs) the host lapped the device
@@ -1404,9 +1412,8 @@ pub const CudaBackend = struct {
     /// per-token download the greedy path makes: 4 bytes.
     d_idx: ?*anyopaque = null,
     d_idx_bytes: usize = 0,
-    /// 3 f32-or-int cells `[index, best_logit_bits, exp_sum_bits]` for
-    /// `q35_launch_argmax_conf`.  Separate from `d_idx` because that one is
-    /// exactly 4 bytes and pre-allocated in `allocScratch`.
+    /// 前三个字分别保存 token、最大值与指数和。
+    /// 临时空间从下标 4 开始，以便每个块的 f64 部分和对齐。
     d_conf: ?*anyopaque = null,
     d_conf_bytes: usize = 0,
     /// `draftStep` 要录的那一段节点由引擎给出（只有引擎知道草稿头的结构）。
@@ -1690,6 +1697,9 @@ pub const CudaBackend = struct {
             // released, and each one was created exactly once in
             // `ensureEvents`, so this is the matching destroy.
             self.freeEvents();
+            if (self.d_conf) |p| _ = cu.lib.Free(p);
+            if (self.d_att_part) |p| _ = cu.lib.Free(p);
+            if (self.d_att_prob) |p| _ = cu.lib.Free(p);
             for (self.dev_rows.items) |e| _ = cu.lib.Free(e.dev);
             if (self.d_act) |p| _ = cu.lib.Free(p);
             if (self.d_xq) |p| _ = cu.lib.Free(p);
@@ -2239,7 +2249,7 @@ pub const CudaBackend = struct {
         try ensureBuf(&cu.lib, &self.d_idx, &self.d_idx_bytes, @sizeOf(c_int));
         // 草稿单步的 `argmax_conf` 要写 3 个 int，且它在 capture 内发射 ——
         // 所以必须在这里（capture 之前）就存在，不能在 kernel 路径上首次分配。
-        try ensureBuf(&cu.lib, &self.d_conf, &self.d_conf_bytes, 3 * @sizeOf(c_int));
+        try ensureBuf(&cu.lib, &self.d_conf, &self.d_conf_bytes, conf_words * @sizeOf(c_int));
         // `dequantRows` 的块偏移表：`ctl_tokens` 行 × 该行最多 `max_cols/32`
         // 个块。**必须在这里预留**：capture 期间 `ensureBuf` 会真的
         // `cudaMalloc`，那是非法操作，会让整张图的 capture 失效
@@ -2247,22 +2257,8 @@ pub const CudaBackend = struct {
         // previous error during capture`）。
         try ensureBuf(&cu.lib, &self.d_row_off, &self.d_row_off_bytes,
             backend.ctl_tokens * ((max_cols + 31) / 32) * @sizeOf(c_int));
-        // The reservation is what makes capture safe, so it is also what arms the
-        // feature: before this point the XG phase stays `.off` because a capture
-        // that early would have to allocate scratch inside the graph.
-        //
-        // `$QWEN35_XD=1` gates it, DEFAULT OFF.  The XG path is under
-        // construction: with it on, a decode step currently loses its capture at
-        // the first op that is not in `xd.cu`'s table (measured: op #157 of the
-        // 0.8B step, right after the layer's MLP, with `cudaErrorIllegalAddress`
-        // 700 left on the stream).  Turning it on by default would mean the
-        // engine silently produced a garbled token stream -- see the "xg: replay"
-        // note on `launched`.  It is armed only when explicitly asked for,
-        // so `QWEN35_CUDA_GRAPH=0` and the plain path stay the default.
-        if (self.gs(0).phase == .off and xdWanted()) self.gs(0).phase = .rec;
-        // `.verify` 槽同样 arm：`forwardChunkVerify` 只在 MTP 下被调用，
-        // 不 arm 的话它永远停在 `.off`，第一轮录不到就再也不会重放。
-        if (xdWanted()) self.gs(1).phase = .rec;
+        // 预留缓冲不启动 CUDA capture，只有 dBeginRecord 可以将槽切换到录制状态。
+
     }
 
     /// Open the capture.  `pos` and `slot` are this token's values, recorded so
@@ -3682,6 +3678,11 @@ pub const CudaBackend = struct {
         // which `allocScratch` already provided, but making the requirement
         // explicit here means a future caller that only ever calls
         // `allocScratchK` still cannot allocate inside a capture.
+        if (self.attn_split > 1) {
+            const rows: usize = @min(k, 4);
+            try ensureBuf(&cu.lib, &self.d_att_part, &self.d_att_part_bytes, rows * 64 * self.attn_split * 512 * @sizeOf(f32));
+            try ensureBuf(&cu.lib, &self.d_att_prob, &self.d_att_prob_bytes, rows * 64 * 8192 * @sizeOf(f32));
+        }
         try self.graphReserve(max_cols);
     }
 
@@ -4567,9 +4568,9 @@ pub const CudaBackend = struct {
         // `d_conf` 因此要在 `graphReserve` 里预留：capture 之前它必须已经在
         // 设备上。
         if (self.d_conf == null) {
-            ensureBuf(&cu.lib, &self.d_conf, &self.d_conf_bytes, 3 * @sizeOf(c_int)) catch return 0;
+            ensureBuf(&cu.lib, &self.d_conf, &self.d_conf_bytes, conf_words * @sizeOf(c_int)) catch return 0;
         }
-        const rc = Launch.argmax_conf(px, @intCast(logits.len), @ptrCast(@alignCast(self.d_conf)), self.launchStream());
+        const rc = Launch.argmax_conf(px, @intCast(logits.len), @ptrCast(@alignCast(self.d_conf)), conf_words, self.launchStream());
         if (rc != cudart.cudaSuccess) {
             self.ewLaunchFail("argmax_conf", rc);
             return cpuConfFallback(self, logits, out_p);
@@ -4661,7 +4662,6 @@ pub const CudaBackend = struct {
         const build = self.draft_build orelse return;
         const g = backend.StepCtx{ .kind = .draft, .slot = slot, .ctl = ctl, .phase = .direct };
         build(self.draft_build_ctx orelse return, g);
-        _ = dDraftPick(ctx, &self.draft_p);
     }
 
     /// `VTable.setDraftBuild`：登记草稿链单步的构建回调。
@@ -5029,8 +5029,8 @@ pub const CudaBackend = struct {
                 return cpu_mod.CpuBackend.vtable.sample(.{}, @ptrCast(&self.cpu), logits, scratch, sp);
             }
         }
-        const rc = Launch.sample(px, @intCast(logits.len), @ptrCast(@alignCast(self.ctl_dev.?)), self.d_sample_scratch, stream,
-        );
+        const rc = Launch.sample(px, @intCast(logits.len), @ptrCast(@alignCast(self.ctl_dev.?)), self.d_sample_scratch,
+            if (scratch.len >= logits.len and scratch.ptr != logits.ptr) dBufPtr(scratch) else null, stream);
         if (rc != cudart.cudaSuccess) {
             self.ewLaunchFail("sample", rc);
             return cpu_mod.CpuBackend.vtable.sample(.{}, @ptrCast(&self.cpu), logits, scratch, sp);
@@ -7626,6 +7626,21 @@ pub const CudaBackend = struct {
             gout.len >= rows * row_len and
             kcache.len >= n_tot * cache_row_elems and vcache.len >= n_tot * cache_row_elems;
 
+        // 短验证批次沿用单 token 切分解码的 QK 点积、softmax 和 PV 规约顺序。
+        // 不同位置各有自己的概率与部分输出缓冲区，
+        // 并按各自位置应用因果掩码。
+        if (shapes_ok and self.attn_split > 1 and rows <= 4 and n_tot <= 8192 and
+            rows * heads * 8192 * @sizeOf(f32) <= self.d_att_prob_bytes and
+            rows * heads * self.attn_split * hd * @sizeOf(f32) <= self.d_att_part_bytes and self.ctl_dev != null)
+        {
+            const rc = Launch.attn_rows_split_dyn(q.ptr, gate.ptr, kcache.ptr, vcache.ptr,
+                @ptrCast(@alignCast(self.d_att_prob.?)), gout.ptr, @ptrCast(@alignCast(self.d_att_part.?)),
+                @ptrCast(@alignCast(self.ctl_dev.?)), @intCast(heads), @intCast(gqa), @intCast(hd),
+                @intCast(kv_dim), scale, @intCast(self.attn_split), self.kvKind(), @intCast(rows), self.launchStream());
+            if (rc == cudart.cudaSuccess) return;
+            self.ewLaunchFail("attn_rows_split_dyn", rc);
+        }
+
         // A chunk appended to a long KV cache can need more `s_scores` than the
         // 48 KB dynamic budget allows; `q35_attn_chunk_max_rows` reports the
         // slice size, and slicing is safe because row r depends only on earlier
@@ -7658,19 +7673,18 @@ pub const CudaBackend = struct {
             // 对照：`attn_decode`（decode 每层一次）统一是**零代价**的
             // （51.1 → 51.0-51.2），因为它的 grid 只有 head 数那么多，每 SM
             // 本来就只放 1 个 block。两个 kernel 的结论相反，原因是 grid 规模。
-            if (self.graphActive(g) and self.ensureCtl() != null and
-                rows <= maxrows and self.kvKind() == 0 and n_tot <= 12288)
+            if (g.phase == .record and self.ensureCtl() != null and
+                rows <= maxrows and n_tot <= 8192)
             {
                 if (dBufPtr(q)) |pq| {
                     if (dBufPtr(gate)) |pgate| {
                         if (dBufPtr(kcache)) |pk| {
                             if (dBufPtr(vcache)) |pv| {
                                 if (dBufPtr(gout)) |pgout| {
-                                    // `d_slot0` 指向控制块的第 KV_SLOT 个 int。
-                                    const ctl_base: [*]const c_int = @ptrCast(@alignCast(self.ctl_dev.?));
+                                    // 内核从控制块基址按 XD_CTL_KV_SLOT 取当前 KV 槽。
                                     const rc = Launch.attn_chunk_dyn(
                                         pq, pgate, pk, pv, pgout,
-                                        @ptrCast(ctl_base + ctl_kv_slot),
+                                        @ptrCast(@alignCast(self.ctl_dev.?)),
                                         @intCast(rows), @intCast(heads), @intCast(gqa),
                                         @intCast(hd), @intCast(kv_dim), scale,
                                         self.kvKind(), self.launchStream());
