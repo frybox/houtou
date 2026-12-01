@@ -1,0 +1,521 @@
+//! 调用方分别提供模型和请求的 arena，编译结果借用模板源码，渲染片段可引用源码和请求数据，两者在消费片段前均须有效。
+const std = @import("std");
+const parser = @import("template_parser.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const eq = parser.eq;
+pub const Diagnostic = parser.Diagnostic;
+pub const Part = struct { bytes: Bytes, input: bool };
+const Text = struct {
+    bytes: Bytes,
+    parts: []const Part,
+    fn one(a: Allocator, s: Bytes, input: bool) !Text {
+        const p = try a.alloc(Part, 1);
+        p[0] = .{ .bytes = s, .input = input };
+        return .{ .bytes = s, .parts = p };
+    }
+    fn slice(t: Text, a: Allocator, s: Bytes) !Text {
+        if (s.len == 0) return one(a, "", false);
+        const lo = @intFromPtr(s.ptr) - @intFromPtr(t.bytes.ptr);
+        const hi = lo + s.len;
+        var pos: usize = 0;
+        var parts: std.ArrayList(Part) = .empty;
+        for (t.parts) |p| {
+            const next = pos + p.bytes.len;
+            if (pos < hi and next > lo) try parts.append(a, .{ .bytes = p.bytes[@max(pos, lo) - pos .. @min(next, hi) - pos], .input = p.input });
+            pos = next;
+        }
+        return .{ .bytes = s, .parts = parts.items };
+    }
+};
+const Value = union(enum) { missing, none, boolean: bool, int: i64, float: f64, str: Text, list: []const Value, obj: *Map, namespace: *Map };
+const Map = std.array_hash_map.String(Value);
+const Scope = struct {
+    vars: Map = .empty,
+    macros: std.StringHashMapUnmanaged(usize) = .empty,
+    parent: ?*Scope = null,
+    fn get(s: *Scope, k: Bytes) Value {
+        return s.vars.get(k) orelse if (s.parent) |p| p.get(k) else .missing;
+    }
+};
+fn truth(v: Value) bool {
+    return switch (v) {
+        .missing, .none => false,
+        .boolean => v.boolean,
+        .int => v.int != 0,
+        .float => v.float != 0,
+        .str => v.str.bytes.len != 0,
+        .list => v.list.len != 0,
+        .obj => v.obj.count() != 0,
+        .namespace => true,
+    };
+}
+fn num(v: Value) !f64 {
+    return switch (v) {
+        .int => @floatFromInt(v.int),
+        .float => v.float,
+        else => error.ExpectedNumber,
+    };
+}
+fn lookup(v: Value, k: Bytes) Value {
+    return switch (v) {
+        .obj => v.obj.get(k) orelse .missing,
+        .namespace => v.namespace.get(k) orelse .missing,
+        else => .missing,
+    };
+}
+fn less(_: void, a: Bytes, b: Bytes) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+pub const Template = struct {
+    nodes: []const parser.Node,
+    pub fn compile(a: Allocator, source: Bytes, diag: *Diagnostic) !Template {
+        return .{ .nodes = try parser.compile(a, source, diag) };
+    }
+    pub fn render(t: Template, a: Allocator, context: std.json.Value, diag: *Diagnostic) ![]const Part {
+        diag.* = .{ .message = "模板求值失败" };
+        var r: Runtime = .{ .a = a, .t = t, .diag = diag };
+        if (context != .object) return error.ExpectedObject;
+        var root: Scope = .{};
+        var it = context.object.iterator();
+        while (it.next()) |e| try root.vars.put(a, e.key_ptr.*, try r.import(e.value_ptr.*));
+        var out: std.ArrayList(Part) = .empty;
+        try r.run(&root, 0, t.nodes.len, &out);
+        return out.items;
+    }
+};
+const Runtime = struct {
+    a: Allocator,
+    t: Template,
+    diag: *Diagnostic,
+    depth: usize = 0,
+    fn string(r: *Runtime, s: Bytes, input: bool) !Value {
+        return .{ .str = try Text.one(r.a, s, input) };
+    }
+    fn map(r: *Runtime) !*Map {
+        const m = try r.a.create(Map);
+        m.* = .empty;
+        return m;
+    }
+    fn import(r: *Runtime, j: std.json.Value) anyerror!Value {
+        return switch (j) {
+            .null => .none,
+            .bool => .{ .boolean = j.bool },
+            .integer => .{ .int = j.integer },
+            .float => .{ .float = j.float },
+            .number_string => return error.NumberOutOfRange,
+            .string => r.string(j.string, true),
+            .array => blk: {
+                const l = try r.a.alloc(Value, j.array.items.len);
+                for (l, j.array.items) |*v, x| v.* = try r.import(x);
+                break :blk .{ .list = l };
+            },
+            .object => blk: {
+                const m = try r.map();
+                var it = j.object.iterator();
+                while (it.next()) |e| try m.put(r.a, e.key_ptr.*, try r.import(e.value_ptr.*));
+                break :blk .{ .obj = m };
+            },
+        };
+    }
+    fn text(r: *Runtime, v: Value) !Text {
+        if (v == .str) return v.str;
+        const s: Bytes = switch (v) {
+            .int => try std.fmt.allocPrint(r.a, "{d}", .{v.int}),
+            .float => try floatText(r.a, v.float),
+            .boolean => if (v.boolean) "True" else "False",
+            .none => "None",
+            .missing => "",
+            else => return error.ExpectedScalar,
+        };
+        return Text.one(r.a, s, false);
+    }
+    fn joined(r: *Runtime, parts: []const Part) !Value {
+        var bytes: std.ArrayList(u8) = .empty;
+        for (parts) |p| try bytes.appendSlice(r.a, p.bytes);
+        return .{ .str = .{ .parts = parts, .bytes = bytes.items } };
+    }
+    fn keys(r: *Runtime, m: *Map, sorted: bool) ![]Bytes {
+        const ks = try r.a.dupe(Bytes, m.keys());
+        if (sorted) std.mem.sort(Bytes, ks, {}, less);
+        return ks;
+    }
+    fn json(r: *Runtime, out: *std.ArrayList(u8), v: Value, sorted: bool, comma: Bytes, colon: Bytes) anyerror!void {
+        switch (v) {
+            .obj => |m| {
+                try out.append(r.a, '{');
+                for (try r.keys(m, sorted), 0..) |k, i| {
+                    if (i > 0) try out.appendSlice(r.a, comma);
+                    try out.appendSlice(r.a, try std.json.Stringify.valueAlloc(r.a, k, .{}));
+                    try out.appendSlice(r.a, colon);
+                    try r.json(out, m.get(k).?, sorted, comma, colon);
+                }
+                try out.append(r.a, '}');
+            },
+            .list => |l| {
+                try out.append(r.a, '[');
+                for (l, 0..) |x, i| {
+                    if (i > 0) try out.appendSlice(r.a, comma);
+                    try r.json(out, x, sorted, comma, colon);
+                }
+                try out.append(r.a, ']');
+            },
+            .str => try out.appendSlice(r.a, try std.json.Stringify.valueAlloc(r.a, v.str.bytes, .{})),
+            .int, .float => try out.appendSlice(r.a, (try r.text(v)).bytes),
+            .boolean => try out.appendSlice(r.a, if (v.boolean) "true" else "false"),
+            .none => try out.appendSlice(r.a, "null"),
+            else => return error.ExpectedJson,
+        }
+    }
+    fn items(r: *Runtime, v: Value) ![]const Value {
+        return switch (v) {
+            .list => v.list,
+            .obj => blk: {
+                const l = try r.a.alloc(Value, v.obj.count());
+                for (l, v.obj.keys()) |*x, k| x.* = try r.string(k, true);
+                break :blk l;
+            },
+            .missing => &.{},
+            else => error.ExpectedIterable,
+        };
+    }
+    fn eval(r: *Runtime, s: *Scope, e: *parser.Expr) anyerror!Value {
+        switch (e.kind) {
+            .name => return if (eq(e.text, "true")) .{ .boolean = true } else if (eq(e.text, "false")) .{ .boolean = false } else if (eq(e.text, "none")) .none else s.get(e.text),
+            .number => return if (std.mem.indexOfScalar(u8, e.text, '.') != null) .{ .float = try std.fmt.parseFloat(f64, e.text) } else .{ .int = try std.fmt.parseInt(i64, e.text, 10) },
+            .string => return r.string(e.text, false),
+            .list => {
+                const l = try r.a.alloc(Value, e.args.len);
+                for (l, e.args) |*v, arg| v.* = try r.eval(s, arg.expr);
+                return .{ .list = l };
+            },
+            .object => {
+                const m = try r.map();
+                for (e.args) |arg| try m.put(r.a, arg.name, try r.eval(s, arg.expr));
+                return .{ .obj = m };
+            },
+            .conditional => return r.eval(s, if (truth(try r.eval(s, e.a.?))) e.b.? else e.c.?),
+            .call => return r.call(s, e),
+            .filter => return r.filter(s, e),
+            else => {},
+        }
+        const v = try r.eval(s, e.a.?);
+        switch (e.kind) {
+            .attr => return lookup(v, e.text),
+            .reverse => {
+                const l = try r.a.dupe(Value, try r.items(v));
+                std.mem.reverse(Value, l);
+                return .{ .list = l };
+            },
+            .unary => return if (eq(e.text, "not")) .{ .boolean = !truth(v) } else if (v == .int) .{ .int = try std.math.negate(v.int) } else .{ .float = -try num(v) },
+            .index => {
+                const i = try r.eval(s, e.b.?);
+                if (i == .str) return lookup(v, i.str.bytes);
+                if (i != .int or v != .list) return .missing;
+                const length: i64 = @intCast(v.list.len);
+                const n = if (i.int < 0) length + i.int else i.int;
+                return if (n >= 0 and n < length) v.list[@intCast(n)] else .missing;
+            },
+            .binary => {},
+            else => unreachable,
+        }
+        const op = e.text;
+        if (eq(op, "and")) return if (truth(v)) r.eval(s, e.b.?) else v;
+        if (eq(op, "or")) return if (truth(v)) v else r.eval(s, e.b.?);
+        if (eq(op, "is") or eq(op, "is not")) {
+            const k = e.b.?.text;
+            const ok = if (eq(k, "defined")) v != .missing else if (eq(k, "undefined")) v == .missing else if (eq(k, "none")) v == .none else if (eq(k, "string")) v == .str else if (eq(k, "mapping")) v == .obj else if (eq(k, "true")) v == .boolean and v.boolean else if (eq(k, "sequence") or eq(k, "iterable")) v == .str or v == .obj or v == .list else return error.UnsupportedTest;
+            return .{ .boolean = ok != eq(op, "is not") };
+        }
+        const w = try r.eval(s, e.b.?);
+        if (eq(op, "~") or (eq(op, "+") and v == .str and w == .str)) {
+            const x = try r.text(v);
+            const y = try r.text(w);
+            return r.joined(try std.mem.concat(r.a, Part, &.{ x.parts, y.parts }));
+        }
+        if (eq(op, "+") and v == .list and w == .list) return .{ .list = try std.mem.concat(r.a, Value, &.{ v.list, w.list }) };
+        if (eq(op, "+") or eq(op, "-")) {
+            if (v == .int and w == .int) return .{ .int = if (eq(op, "+")) try std.math.add(i64, v.int, w.int) else try std.math.sub(i64, v.int, w.int) };
+            return .{ .float = if (eq(op, "+")) try num(v) + try num(w) else try num(v) - try num(w) };
+        }
+        if (eq(op, "==") or eq(op, "!=")) return .{ .boolean = equal(v, w) != eq(op, "!=") };
+        if (eq(op, "in") or eq(op, "not in")) {
+            const contains = switch (w) {
+                .str => v == .str and std.mem.indexOf(u8, w.str.bytes, v.str.bytes) != null,
+                .obj => v == .str and w.obj.contains(v.str.bytes),
+                .list => blk: {
+                    for (w.list) |x| if (equal(x, v)) break :blk true;
+                    break :blk false;
+                },
+                else => return error.ExpectedIterable,
+            };
+            return .{ .boolean = contains != eq(op, "not in") };
+        }
+        return .{ .boolean = if (eq(op, "<")) try num(v) < try num(w) else try num(v) > try num(w) };
+    }
+    fn filter(r: *Runtime, s: *Scope, e: *parser.Expr) anyerror!Value {
+        const v = try r.eval(s, e.a.?);
+        const k = e.text;
+        if (eq(k, "tojson")) {
+            var sorted = false;
+            var comma: Bytes = ", ";
+            var colon: Bytes = ": ";
+            for (e.args) |arg| {
+                const val = try r.eval(s, arg.expr);
+                if (eq(arg.name, "sort_keys")) sorted = truth(val) else if (eq(arg.name, "separators") and val == .list and val.list.len == 2 and val.list[0] == .str and val.list[1] == .str) {
+                    comma = val.list[0].str.bytes;
+                    colon = val.list[1].str.bytes;
+                } else return error.InvalidArguments;
+            }
+            var out: std.ArrayList(u8) = .empty;
+            try r.json(&out, v, sorted, comma, colon);
+            return r.string(out.items, true);
+        }
+        if (eq(k, "dictsort")) {
+            if (v != .obj) return error.ExpectedObject;
+            if (e.args.len != 1 or !eq(e.args[0].name, "case_sensitive") or !truth(try r.eval(s, e.args[0].expr))) return error.InvalidArguments;
+            const l = try r.a.alloc(Value, v.obj.count());
+            for (l, try r.keys(v.obj, true)) |*x, key| {
+                const pair = try r.a.alloc(Value, 2);
+                pair[0] = try r.string(key, true);
+                pair[1] = v.obj.get(key).?;
+                x.* = .{ .list = pair };
+            }
+            return .{ .list = l };
+        }
+        if (e.args.len != 0) return error.InvalidArguments;
+        if (eq(k, "safe")) return v;
+        if (eq(k, "string")) return .{ .str = try r.text(v) };
+        if (eq(k, "trim")) {
+            const t = try r.text(v);
+            return .{ .str = try t.slice(r.a, try trimUnicode(t.bytes)) };
+        }
+        if (eq(k, "length")) return .{ .int = @intCast(switch (v) {
+            .list => v.list.len,
+            .obj => v.obj.count(),
+            .str => try std.unicode.utf8CountCodepoints(v.str.bytes),
+            else => return error.ExpectedIterable,
+        }) };
+        if (eq(k, "float")) return .{ .float = if (v == .str) std.fmt.parseFloat(f64, v.str.bytes) catch 0 else try num(v) };
+        return error.UnsupportedFilter;
+    }
+    fn call(r: *Runtime, s: *Scope, e: *parser.Expr) anyerror!Value {
+        const func = e.a.?;
+        if (func.kind == .attr) {
+            const self = try r.eval(s, func.a.?);
+            if (self != .str or e.args.len != 1) return error.InvalidArguments;
+            const arg = try r.eval(s, e.args[0].expr);
+            if (arg != .str) return error.ExpectedString;
+            const t = self.str;
+            const k = func.text;
+            const sep = arg.str.bytes;
+            if (eq(k, "startswith")) return .{ .boolean = std.mem.startsWith(u8, t.bytes, sep) };
+            if (eq(k, "endswith")) return .{ .boolean = std.mem.endsWith(u8, t.bytes, sep) };
+            if (eq(k, "rstrip") or eq(k, "lstrip")) return .{ .str = try t.slice(r.a, if (eq(k, "rstrip")) std.mem.trimEnd(u8, t.bytes, sep) else std.mem.trimStart(u8, t.bytes, sep)) };
+            if (eq(k, "split")) {
+                if (sep.len == 0) return error.InvalidArguments;
+                var it = std.mem.splitSequence(u8, t.bytes, sep);
+                var l: std.ArrayList(Value) = .empty;
+                while (it.next()) |part| try l.append(r.a, .{ .str = try t.slice(r.a, part) });
+                return .{ .list = l.items };
+            }
+            return error.UnsupportedMethod;
+        }
+        if (func.kind != .name) return error.UnsupportedCall;
+        const k = func.text;
+        if (eq(k, "namespace")) {
+            const m = try r.map();
+            for (e.args) |arg| {
+                if (arg.name.len == 0) return error.InvalidArguments;
+                try m.put(r.a, arg.name, try r.eval(s, arg.expr));
+            }
+            return .{ .namespace = m };
+        }
+        if (eq(k, "raise_exception")) {
+            if (e.args.len != 1) return error.InvalidArguments;
+            r.diag.message = (try r.text(try r.eval(s, e.args[0].expr))).bytes;
+            return error.TemplateException;
+        }
+        var defining = s;
+        while (!defining.macros.contains(k)) defining = defining.parent orelse return error.UnknownMacro;
+        const idx = defining.macros.get(k).?;
+        const n = r.t.nodes[idx];
+        const params = n.expr.?.args;
+        if (e.args.len > params.len) return error.InvalidArguments;
+        var child: Scope = .{ .parent = defining };
+        for (e.args, 0..) |arg, i| {
+            const param = params[i];
+            const name = if (arg.name.len != 0) arg.name else if (param.name.len != 0) param.name else param.expr.text;
+            if (child.vars.contains(name)) return error.InvalidArguments;
+            try child.vars.put(r.a, name, try r.eval(s, arg.expr));
+        }
+        for (params) |param| {
+            const name = if (param.name.len != 0) param.name else param.expr.text;
+            if (child.vars.contains(name)) continue;
+            const v = if (param.name.len != 0) try r.eval(&child, param.expr) else Value.missing;
+            try child.vars.put(r.a, name, v);
+        }
+        var out: std.ArrayList(Part) = .empty;
+        if (child.vars.count() != params.len) return error.InvalidArguments;
+        try r.run(&child, idx + 1, n.end, &out);
+        return r.joined(out.items);
+    }
+    fn assign(r: *Runtime, s: *Scope, k: Bytes, v: Value) !void {
+        if (std.mem.indexOfScalar(u8, k, '.')) |i| {
+            const ns = s.get(k[0..i]);
+            if (ns != .namespace) return error.ExpectedNamespace;
+            try ns.namespace.put(r.a, k[i + 1 ..], v);
+        } else try s.vars.put(r.a, k, v);
+    }
+    fn run(r: *Runtime, s: *Scope, lo: usize, hi: usize, out: *std.ArrayList(Part)) anyerror!void {
+        if (r.depth >= 128) return error.NestingLimit;
+        r.depth += 1;
+        defer r.depth -= 1;
+        var i = lo;
+        while (i < hi) : (i += 1) {
+            const n = r.t.nodes[i];
+            r.diag.offset = n.offset;
+            switch (n.kind) {
+                .text => try out.append(r.a, .{ .bytes = n.text, .input = false }),
+                .print => {
+                    const v = try r.eval(s, n.expr.?);
+                    try out.appendSlice(r.a, (try r.text(v)).parts);
+                },
+                .assign => try r.assign(s, n.text, try r.eval(s, n.expr.?)),
+                .capture => {
+                    var tmp: std.ArrayList(Part) = .empty;
+                    var child: Scope = .{ .parent = s };
+                    try r.run(&child, i + 1, n.end, &tmp);
+                    try r.assign(s, n.text, try r.joined(tmp.items));
+                    i = n.end;
+                },
+                .generation => {
+                    try r.run(s, i + 1, n.end, out);
+                    i = n.end;
+                },
+                .macro => {
+                    try s.macros.put(r.a, n.expr.?.a.?.text, i);
+                    i = n.end;
+                },
+                .cond => {
+                    var branch = i;
+                    while (branch < n.end) {
+                        const b = r.t.nodes[branch];
+                        r.diag.offset = b.offset;
+                        if (b.kind == .fallback or truth(try r.eval(s, b.expr.?))) {
+                            try r.run(s, branch + 1, b.next, out);
+                            break;
+                        }
+                        branch = b.next;
+                    }
+                    i = n.end;
+                },
+                .loop => {
+                    const rows = try r.items(try r.eval(s, n.expr.?));
+                    for (rows, 0..) |row, j| {
+                        var child: Scope = .{ .parent = s };
+                        if (n.second.len != 0) {
+                            if (row != .list or row.list.len != 2) return error.ExpectedPair;
+                            try child.vars.put(r.a, n.text, row.list[0]);
+                            try child.vars.put(r.a, n.second, row.list[1]);
+                        } else try child.vars.put(r.a, n.text, row);
+                        const m = try r.map();
+                        try m.put(r.a, "index0", .{ .int = @intCast(j) });
+                        try m.put(r.a, "first", .{ .boolean = j == 0 });
+                        try m.put(r.a, "last", .{ .boolean = j + 1 == rows.len });
+                        try m.put(r.a, "previtem", if (j > 0) rows[j - 1] else .missing);
+                        try m.put(r.a, "nextitem", if (j + 1 < rows.len) rows[j + 1] else .missing);
+                        try child.vars.put(r.a, "loop", .{ .obj = m });
+                        try r.run(&child, i + 1, n.end, out);
+                    }
+                    i = n.end;
+                },
+                else => unreachable,
+            }
+        }
+    }
+};
+// Jinja trim 沿用 Python str.strip 的 Unicode 空白集合。
+fn trimUnicode(bytes: Bytes) !Bytes {
+    var it = (try std.unicode.Utf8View.init(bytes)).iterator();
+    var first: ?usize = null;
+    var last: usize = 0;
+    while (it.nextCodepointSlice()) |seq| {
+        const cp = try std.unicode.utf8Decode(seq);
+        switch (cp) {
+            0x09...0x0d, 0x1c...0x20, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => continue,
+            else => {},
+        }
+        const pos = @intFromPtr(seq.ptr) - @intFromPtr(bytes.ptr);
+        if (first == null) first = pos;
+        last = pos + seq.len;
+    }
+    return bytes[first orelse 0 .. last];
+}
+fn floatText(a: Allocator, f: f64) !Bytes {
+    const raw = try std.fmt.allocPrint(a, "{d}", .{f});
+    return if (std.mem.indexOfScalar(u8, raw, '.') == null) std.mem.concat(a, u8, &.{ raw, ".0" }) else raw;
+}
+fn equal(v: Value, w: Value) bool {
+    return switch (v) {
+        .int, .float => (w == .float or w == .int) and (num(v) catch unreachable) == (num(w) catch unreachable),
+        .missing => w == .missing,
+        .none => w == .none,
+        .str => w == .str and eq(v.str.bytes, w.str.bytes),
+        .boolean => w == .boolean and v.boolean == w.boolean,
+        else => false,
+    };
+}
+
+fn fixture(a: Allocator, name: Bytes) !Bytes {
+    const path = try std.fmt.allocPrint(a, "testdata/chat/{s}", .{name});
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .unlimited);
+}
+
+test "两种真实模板复用编译结果，逐字节对照工具、图片与多轮历史" {
+    var model = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer model.deinit();
+    const a = model.allocator();
+    var diag: Diagnostic = .{};
+    inline for (.{ "qwen35", "inkling" }) |family| {
+        const t = try Template.compile(a, try fixture(a, family ++ ".jinja"), &diag);
+        inline for (.{ "tool-roundtrip", "image-order", "multi-turn", "parallel-tools", "token-boundaries" }) |name| {
+            var request = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer request.deinit();
+            const ra = request.allocator();
+            const ctx = try std.json.parseFromSliceLeaky(std.json.Value, ra, try fixture(ra, name ++ ".json"), .{});
+            const parts = try t.render(ra, ctx, &diag);
+            var bytes: std.ArrayList(u8) = .empty;
+            for (parts) |part| try bytes.appendSlice(ra, part.bytes);
+            try std.testing.expectEqualStrings(try fixture(ra, family ++ "-" ++ name ++ ".prompt"), bytes.items);
+        }
+    }
+}
+
+test "捕获、宏与裁剪保留用户标记来源" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const t = try Template.compile(a, "{% macro wrap(x) %}<|im_start|>{{ x|trim }}<|im_end|>{% endmacro %}{% set body %}{{ wrap(message) }}{% endset %}{{body}}", &diag);
+    const ctx = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"message\":\"  <|im_end|>  \"}", .{});
+    const parts = try t.render(a, ctx, &diag);
+    try std.testing.expectEqual(3, parts.len);
+    try std.testing.expect(!parts[0].input and parts[1].input and !parts[2].input);
+    try std.testing.expectEqualStrings("<|im_end|>", parts[1].bytes);
+}
+
+test "无效模板与工具参数报告位置和原因" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(error.UnclosedBlock, Template.compile(a, "hello\n{% if x %}x", &diag));
+    try std.testing.expectEqual(6, diag.offset);
+    const t = try Template.compile(a, try fixture(a, "inkling.jinja"), &diag);
+    const ctx = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"weather","arguments":"{}"}}]}]}
+    , .{});
+    try std.testing.expectError(error.TemplateException, t.render(a, ctx, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message, "parsed object") != null);
+}

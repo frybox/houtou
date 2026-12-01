@@ -1,0 +1,51 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "　比较结果　"
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "需要查两次",
+      "tool_calls": [
+        {
+          "id": "a",
+          "function": {
+            "name": "find",
+            "arguments": {
+              "z": "带\"引号\"\n换行",
+              "a": {
+                "y": true,
+                "b": [
+                  null,
+                  2.5
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "b",
+          "function": {
+            "name": "lookup",
+            "arguments": {
+              "city": "杭州"
+            }
+          }
+        }
+      ],
+      "content": ""
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "a",
+      "content": "第一项"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "b",
+      "content": "第二项"
+    }
+  ],
+  "add_generation_prompt": true
+}

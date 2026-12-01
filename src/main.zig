@@ -183,15 +183,16 @@ fn run(
 ) !void {
     if (args.len < 2) {
         try err_out.print(
-            \\usage: {s} <file.gguf> [--full]
+            \\usage: {s} <file.gguf> [--full | --chat-template | --render-chat <context.json> | --chat-ids <context.json>]
             \\       {s} run <file.gguf> <prompt> [-n N]
+            \\       {s} chat <file.gguf> <context.json> [-n N]
             \\
-        , .{ args[0], args[0] });
+        , .{ args[0], args[0], args[0] });
         try err_out.flush();
         return error.MissingArgument;
     }
 
-    if (std.mem.eql(u8, args[1], "run")) {
+    if (std.mem.eql(u8, args[1], "run") or std.mem.eql(u8, args[1], "chat")) {
         return runInference(arena, io, args, out, err_out);
     }
 
@@ -450,8 +451,12 @@ fn runInference(
     // 49 fields (spec decoding, tap ring, nextn), and threading an "or the
     // other engine" through it would be the flag-per-difference abstraction
     // `engines/common.zig` deliberately avoided.
+    const structured = std.mem.eql(u8, args[1], "chat");
     switch (probeArchitecture(arena, io, path)) {
-        .qwen3 => return runInferenceQwen3(arena, io, path, prompt_text, n_predict, temp, top_k, top_p, seed, n_threads, backend_kind, out, err_out),
+        .qwen3 => if (structured) {
+            try err_out.writeAll("chat: structured generation currently supports qwen35\n");
+            return error.UnsupportedArchitecture;
+        } else return runInferenceQwen3(arena, io, path, prompt_text, n_predict, temp, top_k, top_p, seed, n_threads, backend_kind, out, err_out),
         .qwen35 => {},
         .unknown => |name| {
             try err_out.print(
@@ -475,8 +480,23 @@ fn runInference(
 
     var tok = try houtou.tokenizer.Tokenizer.initFromGguf(arena, &e.g);
 
-    const rendered = try houtou.tokenizer.Tokenizer.renderChatTurn(arena, prompt_text, false);
-    const prompt = try tok.encode(arena, rendered);
+    if (structured) {
+        runStructuredChat(arena, io, &e, &tok, prompt_text, n_predict, out, err_out) catch |err| {
+            try err_out.print("chat: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        return;
+    }
+    const prompt = if (e.g.getString("tokenizer.chat_template")) |source| blk: {
+        const context = try std.json.Stringify.valueAlloc(arena, .{
+            .messages = .{.{ .role = "user", .content = prompt_text }},
+            .add_generation_prompt = true,
+            .enable_thinking = false,
+        }, .{});
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, context, .{});
+        const parts = try renderChat(arena, source, value, err_out);
+        break :blk try tok.encodeParts(arena, parts);
+    } else try tok.encode(arena, try houtou.tokenizer.Tokenizer.renderChatTurn(arena, prompt_text, false));
     try out.print("[prompt: {d} tokens]\n", .{prompt.len});
 
     // `QWEN35_SPEC_TAPS`: stage-0 self-check for the hidden-state taps the MTP
@@ -973,8 +993,29 @@ fn dumpGguf(
 ) !void {
     const path = args[1];
     var full = false;
-    for (args[2..]) |a| {
+    var chat_template = false;
+    var chat_ids = false;
+    var render_path: ?[]const u8 = null;
+    var ai: usize = 2;
+    while (ai < args.len) : (ai += 1) {
+        const a = args[ai];
+        if (std.mem.eql(u8, a, "--render-chat") or std.mem.eql(u8, a, "--chat-ids")) {
+            if (render_path != null) return error.InvalidArgument;
+            chat_ids = std.mem.eql(u8, a, "--chat-ids");
+            ai += 1;
+            if (ai >= args.len) {
+                try err_out.writeAll("usage: --render-chat <context.json>\n");
+                return error.InvalidArgument;
+            }
+            render_path = args[ai];
+        }
         if (std.mem.eql(u8, a, "--full")) full = true;
+        if (std.mem.eql(u8, a, "--chat-template")) chat_template = true;
+    }
+
+    if ((full and chat_template) or (render_path != null and (full or chat_template))) {
+        try err_out.writeAll("error: choose one of --chat-template, --render-chat, --full\n");
+        return error.InvalidArgument;
     }
 
     // --- open + mmap (never read the whole file into memory) --------------
@@ -1022,6 +1063,33 @@ fn dumpGguf(
     };
     defer g.deinit();
 
+    if (chat_template or render_path != null) {
+        const source = g.getString("tokenizer.chat_template") orelse {
+            try err_out.print("error: {s} has no string tokenizer.chat_template\n", .{path});
+            return error.MissingChatTemplate;
+        };
+        if (render_path) |json_path| {
+            const data = Io.Dir.cwd().readFileAlloc(io, json_path, arena, .unlimited) catch |e| {
+                try err_out.print("error reading {s}: {s}\n", .{ json_path, @errorName(e) });
+                return e;
+            };
+            const context = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |e| {
+                try err_out.print("invalid JSON in {s}: {s}\n", .{ json_path, @errorName(e) });
+                return e;
+            };
+            const parts = try renderChat(arena, source, context, err_out);
+            if (chat_ids) {
+                var tokenizer = try houtou.tokenizer.Tokenizer.initFromGguf(arena, &g);
+                defer tokenizer.deinit();
+                const ids = try tokenizer.encodeParts(arena, parts);
+                try std.json.Stringify.value(ids, .{}, out);
+                try out.writeAll("\n");
+            } else for (parts) |part| try out.writeAll(part.bytes);
+        } else try out.writeAll(source);
+        try out.flush();
+        return;
+    }
+
     // --- dump -------------------------------------------------------------
     // The dump itself lives in `gguf.File.print`, so any tool that already
     // parsed a GGUF can reuse it. The reader only knows its bytes, not the
@@ -1029,5 +1097,70 @@ fn dumpGguf(
     try out.print("file {s}\n", .{path});
     if (full) try g.printFull(out) else try g.print(out);
 
+    try out.flush();
+}
+
+fn reportTemplateError(out: *Io.Writer, source: []const u8, diag: houtou.chat_template.Diagnostic, err: anyerror) !void {
+    const prefix = source[0..diag.offset];
+    const line = 1 + std.mem.count(u8, prefix, "\n");
+    const start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |i| i + 1 else 0;
+    try out.print("chat template {d}:{d}: {s}: {s}\n", .{ line, diag.offset - start + 1, @errorName(err), diag.message });
+    try out.flush();
+}
+
+fn renderChat(arena: std.mem.Allocator, source: []const u8, context: std.json.Value, err_out: *Io.Writer) ![]const houtou.chat_template.Part {
+    var diag: houtou.chat_template.Diagnostic = .{};
+    const template = houtou.chat_template.Template.compile(arena, source, &diag) catch |e| {
+        try reportTemplateError(err_out, source, diag, e);
+        return e;
+    };
+    return template.render(arena, context, &diag) catch |e| {
+        try reportTemplateError(err_out, source, diag, e);
+        return e;
+    };
+}
+
+const ChatStream = struct {
+    parser: houtou.chat_output.Parser,
+    tokenizer: *const houtou.tokenizer.Tokenizer,
+    failure: ?anyerror = null,
+
+    fn consume(ctx: ?*anyopaque, token: u32) void {
+        const self: *ChatStream = @ptrCast(@alignCast(ctx.?));
+        if (self.failure != null) return;
+        self.push(token) catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn push(self: *ChatStream, token: u32) !void {
+        const vocab = self.tokenizer.getToken(token) orelse return error.UnknownToken;
+        if (self.tokenizer.special_map.get(vocab) == token) return self.parser.feed(vocab, true);
+        const bytes = try self.tokenizer.decode(self.parser.arena, &.{token});
+        defer self.parser.arena.free(bytes);
+        try self.parser.feed(bytes, false);
+    }
+};
+
+fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: *houtou.engine.Engine, tok: *houtou.tokenizer.Tokenizer, path: []const u8, n_predict: usize, out: *Io.Writer, err_out: *Io.Writer) !void {
+    const data = try Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+    var context = try std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{});
+    if (context != .object) return error.ExpectedChatContext;
+    try context.object.put(arena, "add_generation_prompt", .{ .bool = true });
+    const tools = context.object.get("tools") orelse std.json.Value.null;
+    if (tools != .array and tools != .null) return error.ExpectedToolArray;
+    const parts = try renderChat(arena, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, context, err_out);
+    const prompt = try tok.encodeParts(arena, parts);
+    const thinking = context.object.get("enable_thinking") orelse std.json.Value.null;
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    const prefix = try std.fmt.allocPrint(arena, "call_{x}", .{&nonce});
+    var stream = ChatStream{ .parser = houtou.chat_output.Parser.init(arena, .qwen35, tools, prefix, thinking == .bool and thinking.bool), .tokenizer = tok };
+    const result = try e.generate(arena, prompt, n_predict, ChatStream.consume, &stream);
+    if (stream.failure) |err| return err;
+    const message = try stream.parser.finish(!result.hit_eos);
+    const reason: []const u8 = if (!result.hit_eos) "length" else if (message.tool_calls.len != 0) "tool_calls" else "stop";
+    try std.json.Stringify.value(.{ .message = message, .finish_reason = reason }, .{}, out);
+    try out.writeByte('\n');
     try out.flush();
 }

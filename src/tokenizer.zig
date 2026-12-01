@@ -62,16 +62,6 @@ const special_tokens = [_]struct { tok: []const u8, id: u32 }{
 var gpt2_table: [256]u21 = undefined;
 var gpt2_table_built = false;
 
-/// Linear lookup of a token string in a vocab array, for the special-token
-/// resolution above.  Runs a few dozen times at load, so the O(n) scan costs
-/// nothing next to building the 150k-entry `token_to_id` map.
-fn findInVocab(vocab: []const []const u8, needle: []const u8) ?u32 {
-    for (vocab, 0..) |tok, i| {
-        if (std.mem.eql(u8, tok, needle)) return @intCast(i);
-    }
-    return null;
-}
-
 fn isGpt2Printable(b: usize) bool {
     // GPT-2 bytes_to_unicode: 0x21..0x7E, 0xA1..0xAC, 0xAE..0xFF (0xAD excluded).
     return (b >= 0x21 and b <= 0x7E) or (b >= 0xA1 and b <= 0xAC) or (b >= 0xAE and b <= 0xFF);
@@ -285,58 +275,39 @@ pub fn nfcNormalize(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 // Pre-tokenization (ported from tokenizer.c:686-913)
 // ---------------------------------------------------------------------------
 
-const CharClass = enum { letter, number, space, newline, other };
-
-fn classifyChar(cp: u21) CharClass {
-    if (cp == '\r' or cp == '\n') return .newline;
-    if (cp == ' ' or cp == '\t' or cp == 0x0B or cp == 0x0C) return .space;
-    if (cp < 0x80) {
-        if ((cp >= 'a' and cp <= 'z') or (cp >= 'A' and cp <= 'Z')) return .letter;
-        if (cp >= '0' and cp <= '9') return .number;
-        return .other;
+const CharClass = enum(u3) {
+    other,
+    upper,
+    lower,
+    uncased,
+    mark,
+    number,
+    newline,
+    space,
+    fn word(c: CharClass) bool {
+        return c == .upper or c == .lower or c == .uncased or c == .mark;
     }
-    // \p{L} ranges (same coverage as ref).
-    if ((cp >= 0x00C0 and cp <= 0x024F) or
-        (cp >= 0x0370 and cp <= 0x04FF) or
-        (cp >= 0x0590 and cp <= 0x06FF) or
-        (cp >= 0x0900 and cp <= 0x0DFF) or
-        (cp >= 0x0E00 and cp <= 0x0EFF) or
-        (cp >= 0x1000 and cp <= 0x109F) or
-        (cp >= 0x1100 and cp <= 0x11FF) or
-        (cp >= 0x1E00 and cp <= 0x1FFF) or
-        (cp >= 0x2C60 and cp <= 0x2CDF) or
-        (cp >= 0x3040 and cp <= 0x30FF) or
-        (cp >= 0x3130 and cp <= 0x318F) or
-        (cp >= 0x3400 and cp <= 0x4DBF) or
-        (cp >= 0x4E00 and cp <= 0x9FFF) or
-        (cp >= 0xA000 and cp <= 0xA4CF) or
-        (cp >= 0xAC00 and cp <= 0xD7AF) or
-        (cp >= 0xF900 and cp <= 0xFAFF) or
-        (cp >= 0x1E000 and cp <= 0x1EFFF) or
-        (cp >= 0x20000 and cp <= 0x2FA1F)) return .letter;
-    // \p{M} combining marks also join letter runs.
-    if (isCombiningMark(cp)) return .letter;
-    // \p{N} digits (incl. fullwidth, roman numerals, CJK counts).
-    if ((cp >= 0x0660 and cp <= 0x0669) or
-        (cp >= 0x2160 and cp <= 0x2182) or // roman numerals I..XIII
-        (cp >= 0x3007 and cp <= 0x3007) or // 〇
-        (cp >= 0x3021 and cp <= 0x3029) or // hangzhou numerals
-        (cp >= 0x3038 and cp <= 0x303A) or
-        (cp >= 0x06F0 and cp <= 0x06F9) or
-        (cp >= 0x0966 and cp <= 0x096F) or
-        (cp >= 0x09E6 and cp <= 0x09EF) or
-        (cp >= 0x0A66 and cp <= 0x0A6F) or
-        (cp >= 0x0BE6 and cp <= 0x0BEF) or
-        (cp >= 0x0C66 and cp <= 0x0C6F) or
-        (cp >= 0x0E50 and cp <= 0x0E59) or
-        (cp >= 0xFF10 and cp <= 0xFF19)) return .number;
-    // Remaining Unicode whitespace.
-    if (cp == 0x00A0 or (cp >= 0x2000 and cp <= 0x200A) or
-        cp == 0x2028 or cp == 0x2029 or cp == 0x202F or cp == 0x205F or
-        cp == 0x3000 or cp == 0x1680) return .space;
-    return .other;
+    fn whitespace(c: CharClass) bool {
+        return c == .space or c == .newline;
+    }
+};
+fn classifyChar(cp: u21) CharClass {
+    const starts = &@import("pretoken_classes.zig").starts;
+    var lo: usize = 0;
+    var hi: usize = starts.len;
+    while (lo + 1 < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (starts[mid] >> 3 <= cp) lo = mid else hi = mid;
+    }
+    return @fromBackingInt(@intCast(@as(u3, @truncate(starts[lo]))));
 }
-
+fn contraction(s: []const u8) usize {
+    if (s.len == 0 or s[0] != '\'') return 0;
+    for ([_][]const u8{ "re", "ve", "ll", "s", "t", "m", "d" }) |suffix| {
+        if (s.len > suffix.len and std.ascii.eqlIgnoreCase(s[1 .. 1 + suffix.len], suffix)) return 1 + suffix.len;
+    }
+    return 0;
+}
 /// Decode the UTF-8 codepoint at `s[i]`; on invalid encoding, treat the byte
 /// as a latin-1 codepoint (matches ref behavior of classifying raw bytes).
 fn decodeAt(s: []const u8, i: usize) struct { cp: u21, len: usize } {
@@ -361,6 +332,7 @@ pub const Tokenizer = struct {
     /// Special token id, or null when not found at this position.
     special_map: std.StringHashMapUnmanaged(u32) = .empty,
     vocab_size: u32,
+    inkling: bool = false,
 
     /// Load vocab + merges + special tokens from a parsed GGUF.
     /// `file` must stay alive (and its data stable) for this Tokenizer's life.
@@ -392,6 +364,7 @@ pub const Tokenizer = struct {
             .allocator = allocator,
             .vocab = vocab,
             .vocab_size = @intCast(tokens_arr.count),
+            .inkling = std.mem.eql(u8, file.getString("tokenizer.ggml.pre") orelse "", "inkling2"),
         };
         errdefer {
             self.merge_rank.deinit(allocator);
@@ -412,28 +385,21 @@ pub const Tokenizer = struct {
             try self.merge_rank.put(allocator, pair, @intCast(i));
         }
 
-        // Special tokens: verify id against vocab when the slot is non-empty,
-        // but trust our pinned table (matches ref behavior).
-        // Special tokens: encode side uses the pinned id table (matches ref).
-        // Decode side needs the string in the vocab at the right slot, so a
-        // GGUF whose vocab is too small for our ids is rejected up front
-        // rather than silently producing holes.
-        //
-        // The ids are NOT universal across Qwen generations: `<|im_end|>` is
-        // 248046 on Qwen3.5/3.8 (248320-token vocab) and 151645 on Qwen3
-        // (151936-token vocab), and Qwen3.5-only tokens such as
-        // `<|object_ref_start|>` do not exist there at all.
-        //
-        // So: prefer the FILE's own id (`findInVocab`), fall back to the
-        // pinned Qwen3.5 id when the vocab does not carry the string (a mini
-        // GGUF in a unit test, say), and skip only when that id would be
-        // outside the vocab -- which is what happens for Qwen3's
-        // `<|object_ref_start|>` and friends, tokens that do not exist there.
-        for (special_tokens) |st| {
-            const id: u32 = findInVocab(vocab, st.tok) orelse st.id;
-            if (id >= self.vocab_size) continue;
-            self.special_map.put(allocator, st.tok, id) catch return error.OutOfMemory;
-            vocab[id] = st.tok;
+        if (file.findKey("tokenizer.ggml.token_type")) |value| {
+            if (value.* != .array or value.array.element_type != .int32 or value.array.count != vocab.len) return error.InvalidVocab;
+            var types = gguf.arrayReader(file, value.array);
+            for (vocab, 0..) |token, id| {
+                const kind = try types.readI32();
+                if ((kind == 3 or kind == 4) and token.len != 0) try self.special_map.put(allocator, token, @intCast(id));
+            }
+        } else {
+            // 早期文件缺少类型数组，保留原有 Qwen 词表回退。
+            for (special_tokens) |st| {
+                const id: u32 = self.token_to_id.get(st.tok) orelse st.id;
+                if (id >= self.vocab_size) continue;
+                try self.special_map.put(allocator, st.tok, id);
+                vocab[id] = st.tok;
+            }
         }
 
         return self;
@@ -468,120 +434,90 @@ pub const Tokenizer = struct {
         return best;
     }
 
-    /// Cut one pre-token starting at s[0]; returns byte length.
-    /// Caller loops until s is exhausted.
+    // 输入已按可信控制符分开，因此预分词期间只考虑普通文本。
     fn nextPretoken(self: *const Tokenizer, s: []const u8) usize {
-        if (s.len == 0) return 0;
-        if (self.specialAt(s)) |sp| return sp;
-
-        const c0 = decodeAt(s, 0);
-        const cls0 = classifyChar(c0.cp);
-
-        // Branch 1: 's|'t|'re|'ve|'m|'ll|'d (case-insensitive).
-        if (c0.cp == '\'' and s.len > c0.len) {
-            const sufs = [_][]const u8{ "s", "t", "re", "ve", "m", "ll", "d" };
-            for (sufs) |suf| {
-                if (s.len >= c0.len + suf.len) {
-                    var match = true;
-                    for (suf, 0..) |sc, j| {
-                        const c = s[c0.len + j];
-                        const lc = if (c >= 'A' and c <= 'Z') c + 32 else c;
-                        if (lc != sc) {
-                            match = false;
-                            break;
-                        }
-                    }
-                    if (match) return c0.len + suf.len;
+        const first = decodeAt(s, 0);
+        const class = classifyChar(first.cp);
+        if (!self.inkling) {
+            const suffix = contraction(s);
+            if (suffix != 0) return suffix;
+        }
+        var pos: usize = 0;
+        if (!class.word() and class != .number and class != .newline) pos = first.len;
+        if (pos < s.len and classifyChar(decodeAt(s, pos).cp).word()) {
+            if (!self.inkling) {
+                while (pos < s.len) {
+                    const d = decodeAt(s, pos);
+                    if (!classifyChar(d.cp).word()) break;
+                    pos += d.len;
+                }
+                return pos;
+            }
+            // o200k 的两个词分支共享 Lo/Lm/M；首分支至少要匹配一个小写或共享字符。
+            var last_shared: ?usize = null;
+            while (pos < s.len) {
+                const d = decodeAt(s, pos);
+                const c = classifyChar(d.cp);
+                if (!c.word() or c == .lower) break;
+                pos += d.len;
+                if (c != .upper) last_shared = pos;
+            }
+            if (pos < s.len and classifyChar(decodeAt(s, pos).cp) == .lower) {
+                while (pos < s.len) {
+                    const d = decodeAt(s, pos);
+                    const c = classifyChar(d.cp);
+                    if (!c.word() or c == .upper) break;
+                    pos += d.len;
+                }
+            } else if (last_shared) |end| pos = end;
+            return pos + contraction(s[pos..]);
+        }
+        if (class == .number) {
+            pos = first.len;
+            if (self.inkling) {
+                for (0..2) |_| {
+                    if (pos == s.len) break;
+                    const d = decodeAt(s, pos);
+                    if (classifyChar(d.cp) != .number) break;
+                    pos += d.len;
                 }
             }
+            return pos;
         }
-
-        // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
-        if (cls0 != .letter and cls0 != .number and cls0 != .newline) {
-            if (s.len > c0.len) {
-                const c1 = decodeAt(s, c0.len);
-                if (classifyChar(c1.cp) == .letter) {
-                    var q = c0.len + c1.len;
-                    while (q < s.len) {
-                        const d = decodeAt(s, q);
-                        if (classifyChar(d.cp) != .letter) break;
-                        if (self.specialAt(s[q..])) |_| break;
-                        q += d.len;
-                    }
-                    return q;
-                }
-            }
+        pos = if (first.cp == ' ') first.len else 0;
+        const start = pos;
+        while (pos < s.len) {
+            const d = decodeAt(s, pos);
+            const c = classifyChar(d.cp);
+            if (c != .other and !(self.inkling and c == .mark)) break;
+            pos += d.len;
         }
-
-        // Branch 2b: pure letter word.
-        if (cls0 == .letter) {
-            var q = c0.len;
-            while (q < s.len) {
-                if (self.specialAt(s[q..])) |_| break;
-                const d = decodeAt(s, q);
-                if (classifyChar(d.cp) != .letter) break;
-                q += d.len;
-            }
-            return q;
+        if (pos > start) {
+            while (pos < s.len and (s[pos] == '\n' or s[pos] == '\r' or (self.inkling and s[pos] == '/'))) pos += 1;
+            return pos;
         }
-
-        // Branch 3: single number.
-        if (cls0 == .number) return c0.len;
-
-        // Branch 4: " ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-        if (cls0 == .other or (cls0 == .space and c0.cp == ' ')) {
-            var q: usize = if (cls0 == .space) c0.len else 0;
-            if (q < s.len) {
-                const c1 = decodeAt(s, q);
-                if (classifyChar(c1.cp) == .other) {
-                    while (q < s.len) {
-                        if (self.specialAt(s[q..])) |_| break;
-                        const d = decodeAt(s, q);
-                        if (classifyChar(d.cp) != .other) break;
-                        q += d.len;
-                    }
-                    while (q < s.len) {
-                        if (self.specialAt(s[q..])) |_| break;
-                        const d = decodeAt(s, q);
-                        if (d.cp != '\r' and d.cp != '\n') break;
-                        q += d.len;
-                    }
-                    return q;
-                }
+        if (class.whitespace()) {
+            pos = 0;
+            var last: usize = 0;
+            var newline: usize = 0;
+            while (pos < s.len) {
+                const d = decodeAt(s, pos);
+                const c = classifyChar(d.cp);
+                if (!c.whitespace()) break;
+                last = pos;
+                pos += d.len;
+                if (c == .newline) newline = pos;
             }
-            if (cls0 == .space) {
-                // Space followed by non-punct: fall through to whitespace.
-            }
+            if (newline != 0) return newline;
+            if (pos < s.len and last != 0) return last;
+            return pos;
         }
+        return first.len;
+    }
 
-        // Branches 5/6/7: whitespace runs.
-        if (cls0 == .space or cls0 == .newline) {
-            var q = c0.len;
-            var last_nl_end: ?usize = null;
-            while (q < s.len) {
-                const d = decodeAt(s, q);
-                const cc = classifyChar(d.cp);
-                if (cc == .newline) {
-                    last_nl_end = q + d.len;
-                    q += d.len;
-                } else if (cc == .space) {
-                    q += d.len;
-                } else break;
-            }
-            // Whitespace run ends right before a special token: cut here.
-            if (self.specialAt(s[q..]) != null) return q;
-            // Branch 5: \s*[\r\n]+ up to the end of the last newline run.
-            if (last_nl_end) |e| return e;
-            // Branch 6: \s+(?!\S) — yield the last space if followed by \S.
-            if (q < s.len) {
-                if (q >= 2) return q - 1;
-                return q;
-            }
-            return q;
-        }
-
-        // Fallback: single character.
-        return c0.len;
+    fn ordinaryId(self: *const Tokenizer, token: []const u8) ?u32 {
+        if (self.special_map.contains(token)) return null;
+        return self.token_to_id.get(token);
     }
 
     /// Greedy lowest-rank BPE over one pre-token's bytes; appends ids.
@@ -603,18 +539,26 @@ pub const Tokenizer = struct {
             parts.appendAssumeCapacity(s);
         }
 
+        if (self.inkling) {
+            const encoded = try std.mem.join(arena, "", parts.items);
+            if (self.ordinaryId(encoded)) |id| {
+                try out.append(allocator, id);
+                return;
+            }
+        }
         // Merge loop: repeatedly merge the adjacent pair with the lowest rank.
         while (parts.items.len > 1) {
             var best_rank: ?u32 = null;
             var best_idx: usize = 0;
             for (0..parts.items.len - 1) |i| {
                 var key_buf: [128]u8 = undefined;
-                if (parts.items[i].len + parts.items[i + 1].len + 1 > key_buf.len) continue;
-                @memcpy(key_buf[0..parts.items[i].len], parts.items[i]);
-                key_buf[parts.items[i].len] = ' ';
-                @memcpy(key_buf[parts.items[i].len + 1 ..][0..parts.items[i + 1].len], parts.items[i + 1]);
-                const key = key_buf[0 .. parts.items[i].len + 1 + parts.items[i + 1].len];
-                if (self.merge_rank.get(key)) |rank| {
+                const key_len = parts.items[i].len + parts.items[i + 1].len + 1;
+                const key_storage = if (key_len <= key_buf.len) key_buf[0..key_len] else try allocator.alloc(u8, key_len);
+                defer if (key_len > key_buf.len) allocator.free(key_storage);
+                @memcpy(key_storage[0..parts.items[i].len], parts.items[i]);
+                key_storage[parts.items[i].len] = ' ';
+                @memcpy(key_storage[parts.items[i].len + 1 ..][0..parts.items[i + 1].len], parts.items[i + 1]);
+                if (self.merge_rank.get(key_storage)) |rank| {
                     if (best_rank == null or rank < best_rank.?) {
                         best_rank = rank;
                         best_idx = i;
@@ -637,16 +581,15 @@ pub const Tokenizer = struct {
 
         // Map final parts to ids; fall back to per-codepoint lookup.
         for (parts.items) |p| {
-            if (self.token_to_id.get(p)) |id| {
+            if (self.ordinaryId(p)) |id| {
                 try out.append(allocator, id);
             } else {
                 var j: usize = 0;
                 while (j < p.len) {
                     const n = std.unicode.utf8ByteSequenceLength(p[j]) catch 1;
                     const end = @min(j + n, p.len);
-                    if (self.token_to_id.get(p[j..end])) |id| {
-                        try out.append(allocator, id);
-                    }
+                    const byte_id = self.ordinaryId(p[j..end]) orelse return error.UnknownByteToken;
+                    try out.append(allocator, byte_id);
                     j = end;
                 }
             }
@@ -656,28 +599,46 @@ pub const Tokenizer = struct {
     /// Encode text (chat template already applied by caller, or raw text) to
     /// token ids. Returned slice is owned by `allocator`.
     pub fn encode(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
-        var ids: std.ArrayList(u32) = .empty;
-        errdefer ids.deinit(allocator);
+        return self.encodeParts(allocator, &.{.{ .bytes = text, .input = false }});
+    }
 
-        const normed = try nfcNormalize(allocator, text);
-        defer allocator.free(normed);
-
-        var pos: usize = 0;
-        while (pos < normed.len) {
-            const rest = normed[pos..];
-            // Special token?
-            if (self.specialAt(rest)) |sp| {
-                const id = self.special_map.get(rest[0..sp]).?;
-                try ids.append(allocator, id);
-                pos += sp;
-                continue;
-            }
-            const seg_len = self.nextPretoken(rest);
-            if (seg_len == 0) break;
-            try self.bpeEncodeBytes(allocator, rest[0..seg_len], &ids);
-            pos += seg_len;
+    fn ordinary(self: *const Tokenizer, a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
+        if (text.len == 0) return;
+        const normalized = if (self.inkling) null else try nfcNormalize(a, text);
+        defer if (normalized) |buf| a.free(buf);
+        var rest: []const u8 = normalized orelse text;
+        while (rest.len != 0) {
+            const n = self.nextPretoken(rest);
+            try self.bpeEncodeBytes(a, rest[0..n], out);
+            rest = rest[n..];
         }
-        return ids.toOwnedSlice(allocator);
+    }
+
+    /// 只有完全落在模板来源区域中的标记可直接变成特殊 ID；普通文本跨片段参与同一次 BPE。
+    pub fn encodeParts(self: *const Tokenizer, a: std.mem.Allocator, parts: []const @import("chat/template.zig").Part) ![]u32 {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(a);
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(a);
+        var ordinary_start: usize = 0;
+        var i: usize = 0;
+        while (i < parts.len) {
+            const input = parts[i].input;
+            const start = bytes.items.len;
+            while (i < parts.len and (parts[i].input == input or parts[i].bytes.len == 0)) : (i += 1) try bytes.appendSlice(a, parts[i].bytes);
+            if (input) continue;
+            var pos = start;
+            while (pos < bytes.items.len) {
+                if (self.specialAt(bytes.items[pos..])) |n| {
+                    try self.ordinary(a, bytes.items[ordinary_start..pos], &ids);
+                    try ids.append(a, self.special_map.get(bytes.items[pos .. pos + n]).?);
+                    pos += n;
+                    ordinary_start = pos;
+                } else pos += 1;
+            }
+        }
+        try self.ordinary(a, bytes.items[ordinary_start..], &ids);
+        return ids.toOwnedSlice(a);
     }
 
     /// Decode ids to text; invalid ids are skipped (matches ref).
@@ -859,6 +820,16 @@ test "encode/decode round trip through a mini gguf" {
         const decoded = try tok.decode(a, ids);
         defer a.free(decoded);
         try testing.expectEqualStrings(text, decoded);
+    }
+    // 跨来源的普通字符必须能合并，控制标记只有整个串由模板产生时才生效。
+    {
+        const ids = try tok.encodeParts(a, &.{
+            .{ .bytes = "he", .input = false },    .{ .bytes = "llo", .input = true },
+            .{ .bytes = "<|im_", .input = false }, .{ .bytes = "end|>", .input = true },
+            .{ .bytes = "<|im_", .input = false }, .{ .bytes = "end|>", .input = false },
+        });
+        defer a.free(ids);
+        try testing.expectEqualSlices(u32, &.{ 263, '<', '|', 'i', 'm', '_', 'e', 'n', 'd', '|', '>', 248046 }, ids);
     }
     // UTF-8 multibyte round trip (CJK: 3 bytes each, byte-level fallback).
     {

@@ -1,0 +1,8 @@
+{
+  "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "第一张"}, {"type": "image"},
+    {"type": "text", "text": "第二张"}, {"type": "image"},
+    {"type": "text", "text": "比较两张图。"}
+  ]}],
+  "add_generation_prompt": true
+}

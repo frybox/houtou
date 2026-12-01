@@ -1,0 +1,1 @@
+<|message_system|><|content_text|>简短回答。<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>  第一问  <|end_message|><|message_model|><|content_text|><think>旧想法</think>答复<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>下一问：<|im_end|> 是什么？<|end_message|>

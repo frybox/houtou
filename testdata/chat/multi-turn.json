@@ -1,0 +1,9 @@
+{
+  "messages": [
+    {"role":"system","content":"简短回答。"},
+    {"role":"user","content":"  第一问  "},
+    {"role":"assistant","content":"<think>旧想法</think>答复"},
+    {"role":"user","content":"下一问：<|im_end|> 是什么？"}
+  ],
+  "reasoning_effort":"minimal", "enable_thinking":true, "add_generation_prompt":true
+}

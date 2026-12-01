@@ -1,0 +1,7 @@
+<|im_start|>user
+第一张<|vision_start|><|image_pad|><|vision_end|>第二张<|vision_start|><|image_pad|><|vision_end|>比较两张图。<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

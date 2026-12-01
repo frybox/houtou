@@ -1,0 +1,67 @@
+# 对话 API 设计与工作计划
+
+目标是让同一份对话历史经 OpenAI Chat Completions、Responses 或 Anthropic Messages 输入后，得到相同的模型输入。第一条端到端路径用已有 Qwen3.5 引擎。Inkling 的模板可以独立验证，生成需要另行接入其引擎。
+
+## 设计
+
+- **协议适配**。三个入口分别负责验证请求、响应对象和 SSE 事件。内部保存有序的消息与内容块，涵盖文本、图片引用、工具调用和工具结果。调用保存稳定的调用 ID、工具名和解析后的参数对象，结果引用调用 ID。Responses 的 item ID 单独保存。工具定义、工具选择和生成参数属于请求。首版工具由客户端执行并回传结果。
+- **模型输入**。按 GGUF 的 `tokenizer.chat_template` 和分词配置选择模板能力。把内部消息投影到模板要求的字段，保留图文、工具及结果顺序。OpenAI 的函数字符串参数在边界解析一次。运行期使用 Zig 编写的聊天模板 Jinja 子集，以 Python/Jinja2 作为开发时的字节参照。用户原文和可信控制标记需要区分，模板渲染字节与最终输入 token 分开验证。
+- **模型输出**。沿用已有生成循环的 EOS ID 判定和逐 token 回调，按模型配置结束标记。输出解析器增量产生正文、工具调用开始、参数片段、调用结束和终止原因。保留跨 token 的 UTF-8、控制标记和 JSON 片段，完整调用再校验。流式和非流式共享同一套事件；三个适配器各自编码结束原因。工具调用结束和整个助手回合结束分别判定。
+- **图片**。保留有序的图片引用和模板占位位置。视觉处理器解码图像，运行对应 mmproj，按模型约定把视觉 embedding 插入 prefill，并计入实际上下文长度。尚未接入视觉处理器的模型对图片请求返回明确的能力错误。
+- **会话**。首版逐请求串行生成，每次重置状态。若实现 `previous_response_id`，先保存结构化历史并按 Responses 语义恢复；KV 前缀复用是独立优化。工具声明改变 prompt 内容，计算图复用依据仍是执行路径、缓冲和形状。
+
+## 里程碑及验收
+
+1. **模板参照（本次）**。CLI 导出原始模板。开发脚本使用 Jinja2 渲染实际 Qwen3.5 和 Inkling 模板，保存工具调用往返、两张图交错文本的四份 `.prompt` 字节基准。
+2. **模型输入（进行中）**。原生模板编译与渲染已接入 CLI。渲染片段已接入分词；后续接入协议适配与参数验证。以两种模型的基准检验字节，对照参考 tokenizer 检验 ID。补普通多轮、并行调用、引号换行和非法参数用例。
+3. **工具闭环**。先接 `/v1/chat/completions` 与 Qwen3.5。客户端声明工具，接收结构化调用，回传结果，再收到最终文本。对同一段录制输出逐字节切分，检查 SSE 重组结果等于非流式结果，同时覆盖截断、取消和多个调用。
+4. **其余协议**。接 `/v1/messages` 的 `tool_use` / `tool_result` 和 `/v1/responses` 的 `function_call` / `function_call_output`。用各自的客户端验证调用 ID、顺序、终止原因和 SSE 生命周期。逐项公布支持的选项，对尚未支持的有语义字段返回错误。
+5. **视觉推理**。用匹配语言模型的投影器验证单图、双图换序和上下文上限。逐位置比较视觉 embedding 与参考实现，随后从三种 API 走完整图文请求。
+
+## 复现第一步
+
+构建 CPU CLI 后，下面的命令比较工具往返的实际渲染字节。开发脚本使用 Python 3 和 Jinja2，本次验证版本为 3.1.6。
+
+```bash
+set -o pipefail
+python3 scripts/render_chat_ref.py \
+  /mnt/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf \
+  testdata/chat/tool-roundtrip.json | cmp - testdata/chat/inkling-tool-roundtrip.prompt
+```
+
+替换为 `image-order.json` 可检查图片占位顺序。Qwen3.5 使用 `qwen35-*.prompt`。模型元数据中的模板本身可用 `zig-out/bin/houtou <file.gguf> --chat-template` 查看。
+
+## 原生模板渲染
+
+```bash
+zig-out/bin/houtou /mnt/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf \
+  --render-chat testdata/chat/tool-roundtrip.json
+```
+
+JSON 文件提供模板上下文，包括 `messages`、`tools` 和模型相关选项。CLI 将 prompt 原样写入标准输出。`chat_template.Template.compile` 的结果可复用，`render` 的变量和输出由请求单独持有。宏和捕获块返回带来源标记的字符串片段，供 `Tokenizer.encodeParts` 识别控制词。CLI 当前输出这些片段的拼接字节。
+
+`make test` 读取 `testdata/chat/*.jinja` 中从真实 GGUF 导出的模板快照，核对多轮历史、工具往返、并行工具、双图交错和控制词边界的十份输出。Qwen3.5 的 `run` 从 GGUF 模板渲染单轮请求，随后将片段直接编码进入 prefill。模板语言覆盖范围以当前两份模型和测试为准。
+
+## 核对最终 token ID
+
+`houtou <model.gguf> --chat-ids testdata/chat/tool-roundtrip.json` 输出完整 ID 的 JSON 数组。普通 BPE 可以跨越模板片段与用户片段的边界；只有完全由模板产生的控制标记会获得专用 ID。图片占位 ID 属于文本模板阶段，视觉特征扩展发生在后续多模态 prefill。
+
+本机可用以下命令运行独立对拍。脚本使用 `gguf`、Hugging Face `tokenizers` 和 `tiktoken`，普通文本和控制词分别编码，保留样例中用户原文的控制词字面值。
+
+```bash
+export PYTHONPATH=/mnt/llm-dev/llama.cpp/gguf-py
+python3 scripts/check_chat_ids.py /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
+  --hf-tokenizer /mnt/Qwen3.5-0.8B/tokenizer.json
+python3 scripts/check_chat_ids.py /mnt/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf
+```
+
+## 结构化工具调用输出
+
+```bash
+zig-out/bin/houtou chat /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
+  testdata/chat/weather-request.json -n 96 --backend cpu
+```
+
+`chat` 使用 Qwen3.5 的普通生成路径，逐 token 解析，再向标准输出写一份 JSON。`message` 中包含 `content`、`reasoning_content`、`tool_calls`。每次完整调用有独立的 `id`、`function.name` 和对象形式的 `function.arguments`。客户端可以把 `message` 整体追加到 `messages`，再追加 `{"role":"tool","tool_call_id":"实际返回的 ID","content":"工具结果"}`，交给同一命令生成下一轮。客户端负责执行工具。
+
+解析器仅在单独的控制 token 上切换正文、思考和调用通道。Qwen 工具参数按声明的单一 JSON 类型解释，字符串保留原始内容；无单一类型时尝试 JSON，可回退到字符串。Inkling 直接读取调用载荷里的 JSON 对象并核对工具名。到达长度上限返回 `finish_reason=length`，只发布已闭合的调用；正常结束返回 `tool_calls` 或 `stop`。显式闭合但格式有误的调用报错。当前 CLI 聚合输出一轮消息；协议层的 SSE 事件和完整 JSON Schema 校验属于后续工作。

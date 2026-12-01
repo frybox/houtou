@@ -1,0 +1,8 @@
+{
+  "messages": [{"role": "user", "content": "请调用 weather 工具查询杭州天气。"}],
+  "tools": [{"type": "function", "function": {
+    "name": "weather", "description": "查询天气",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+  }}],
+  "enable_thinking": false
+}

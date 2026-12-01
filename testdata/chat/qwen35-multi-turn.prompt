@@ -1,0 +1,10 @@
+<|im_start|>system
+简短回答。<|im_end|>
+<|im_start|>user
+第一问<|im_end|>
+<|im_start|>assistant
+答复<|im_end|>
+<|im_start|>user
+下一问：<|im_end|> 是什么？<|im_end|>
+<|im_start|>assistant
+<think>
