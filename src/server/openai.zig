@@ -49,7 +49,10 @@ fn namedFunction(v: Value) !Value {
     return f;
 }
 
+const vision = @import("vision.zig");
+const json = @import("json.zig");
 const Input = struct {
+    images: []const Bytes,
     context: Value,
     stops: []const Bytes,
     stream: bool,
@@ -77,6 +80,7 @@ const Input = struct {
         if (n != .null and try positive(n) != 1) return error.OnlyOneChoiceSupported;
         const messages = get(obj, "messages");
         if (messages != .array or messages.array.items.len == 0) return error.ExpectedMessages;
+        var images: std.ArrayList(Bytes) = .empty;
         var pending: std.StringHashMapUnmanaged(void) = .empty;
         for (messages.array.items) |*msg| {
             const role = try string(get(msg.*, "role"));
@@ -110,11 +114,22 @@ const Input = struct {
                 },
                 .array => {
                     var text: std.ArrayList(u8) = .empty;
+                    var blocks = json.array(a);
+                    const before = images.items.len;
                     for (content.array.items) |part| {
-                        if (!is(get(part, "type"), "text")) return error.UnsupportedContentPart;
-                        try text.appendSlice(a, try string(get(part, "text")));
+                        if (is(get(part, "type"), "text")) {
+                            const item = try string(get(part, "text"));
+                            try text.appendSlice(a, item);
+                            try blocks.array.append(try json.object(a, .{ .type = "text", .text = item }));
+                        } else if (is(get(part, "type"), "image_url") and eq(u8, role, "user")) {
+                            const image = get(part, "image_url");
+                            const detail = get(image, "detail");
+                            if (detail != .null and !is(detail, "auto")) return error.UnsupportedImageDetail;
+                            try images.append(a, try string(get(image, "url")));
+                            try blocks.array.append(try json.object(a, .{ .type = "image" }));
+                        } else return error.UnsupportedContentPart;
                     }
-                    try msg.object.put(a, "content", .{ .string = text.items });
+                    try msg.object.put(a, "content", if (before != images.items.len) blocks else json.str(text.items));
                 },
                 else => return error.ExpectedContent,
             }
@@ -152,7 +167,7 @@ const Input = struct {
         for (stops.items) |item| if (item.len == 0) return error.InvalidStopSequences;
         try obj.object.put(a, "add_generation_prompt", .{ .bool = true });
         try obj.object.put(a, "enable_thinking", .{ .bool = false });
-        return .{ .stops = stops.items, .context = obj, .stream = stream, .include_usage = try flag(get(options, "include_usage")), .limit = if (new != .null) try positive(new) else if (old != .null) try positive(old) else Engine.max_seq, .temperature = try number(get(obj, "temperature"), 1, 2), .top_p = try number(get(obj, "top_p"), 1, 1), .seed = if (seed == .integer) @bitCast(seed.integer) else 0 };
+        return .{ .images = images.items, .stops = stops.items, .context = obj, .stream = stream, .include_usage = try flag(get(options, "include_usage")), .limit = if (new != .null) try positive(new) else if (old != .null) try positive(old) else Engine.max_seq, .temperature = try number(get(obj, "temperature"), 1, 2), .top_p = try number(get(obj, "top_p"), 1, 1), .seed = if (seed == .integer) @bitCast(seed.integer) else 0 };
     }
 };
 
@@ -253,6 +268,7 @@ const Run = struct {
     }
 };
 const Service = struct {
+    encoder: ?*vision.Encoder,
     e: *Engine,
     tok: *Tokenizer,
     template: houtou.chat_template.Template,
@@ -295,7 +311,9 @@ const Service = struct {
         const input = (if (anthropic) Input.fromValue(a, anth.chat, s.model) else if (is_response) Input.fromValue(a, session.chat, s.model) else Input.parse(a, data, s.model)) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err), anthropic);
         var diag: houtou.chat_template.Diagnostic = .{};
         const parts = s.template.render(a, input.context, &diag) catch return problem(req, a, .bad_request, diag.message, anthropic);
-        const prompt = try s.tok.encodeParts(a, parts);
+        const ids = try s.tok.encodeParts(a, parts);
+        const prepared = vision.prepare(a, s.encoder, ids, input.images, s.tok) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
+        const prompt = prepared.ids;
         if (prompt.len == 0 or prompt.len >= Engine.max_seq) return problem(req, a, .bad_request, "prompt exceeds model context", anthropic);
         var nonce: [16]u8 = undefined;
         s.io.random(&nonce);
@@ -320,7 +338,7 @@ const Service = struct {
             run.body = &body;
             if (anthropic) try anth.start(&body) else if (is_response) try session.start(&body) else try run.event(.{ .role = "assistant", .content = "" }, null);
         }
-        s.generate(req, a, input, prompt, &run) catch |err| {
+        s.generate(req, a, input, prepared, &run) catch |err| {
             if (err == error.WriteFailed) return err;
             if (!input.stream) return problem(req, a, .internal_server_error, @errorName(err), anthropic);
             if (anthropic) {
@@ -339,8 +357,9 @@ const Service = struct {
             try body.end();
         };
     }
-    fn generate(s: *Service, req: *Request, a: Allocator, input: Input, prompt: []const u32, run: *Run) !void {
-        const res = try s.e.generateUntil(a, prompt, input.limit, Run.consume, run, &run.halt);
+    fn generate(s: *Service, req: *Request, a: Allocator, input: Input, prepared: vision.Prompt, run: *Run) !void {
+        const prompt = prepared.ids;
+        const res = try s.e.generateRows(a, prompt, prepared.rows, prepared.next, input.limit, Run.consume, run, &run.halt);
         if (run.failure) |err| return err;
         const msg = try run.parser.finish(!res.hit_eos);
         const reason: Bytes = if (run.halt) "stop" else if (!res.hit_eos) "length" else if (msg.tool_calls.len > 0) "tool_calls" else "stop";
@@ -377,10 +396,10 @@ const Service = struct {
     }
 };
 
-pub fn serve(a: Allocator, io: Io, e: *Engine, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16) !void {
+pub fn serve(a: Allocator, io: Io, e: *Engine, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !void {
     var diag: houtou.chat_template.Diagnostic = .{};
     const template = try houtou.chat_template.Template.compile(a, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, &diag);
-    var service: Service = .{ .io = io, .e = e, .tok = tok, .model = model, .template = template };
+    var service: Service = .{ .encoder = encoder, .io = io, .e = e, .tok = tok, .model = model, .template = template };
     defer service.store.deinit();
     const addr = try Io.net.IpAddress.parse(host, port);
     var listener = try addr.listen(io, .{ .reuse_address = true });

@@ -1131,7 +1131,11 @@ pub const CpuBackend = struct {
     /// Kept as the per-head loop (rather than one vectorised pass) because it is
     /// the reference the device kernel is checked against.
     fn vRope64Rows(g: backend.StepCtx, ctx: *anyopaque, x: Buf, pos: u32, base: f32, rows_in: usize, heads: usize, hd: usize) void {
-        _ = g;
+        if (g.rope_position) |axes| {
+            std.debug.assert(rows_in == 1);
+            ht_mrope64(x.ptr, heads, hd, &axes, base);
+            return;
+        }
         _ = ctx;
         const row_len = heads * hd;
         std.debug.assert(row_len != 0 and x.len % row_len == 0 and x.len / row_len == rows_in);
@@ -2049,4 +2053,22 @@ test "matvecBatchK equals k single matvec calls" {
             return error.BatchDisagreesWithSingle;
         }
     }
+}
+
+extern fn ht_mrope64(x: [*]f32, heads: usize, hd: usize, pos: *const [3]u32, base: f32) void;
+
+test "图像交错 RoPE 跨头、频段和旋转尾部对拍" {
+    var data: [160]f32 = undefined;
+    for (&data, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+    const before = data;
+    const pos = [3]u32{ 9, 12, 17 };
+    ht_mrope64(&data, 2, 80, &pos, 10000000);
+    for (0..2) |h| for (0..80) |i| {
+        const j = i % 32;
+        const theta = @as(f64, @floatFromInt(pos[j % 3])) * std.math.pow(f64, 1e7, -@as(f64, @floatFromInt(j)) / 32);
+        const a: f64 = before[h * 80 + j];
+        const b: f64 = before[h * 80 + j + 32];
+        const expected = if (i < 32) a * @cos(theta) - b * @sin(theta) else if (i < 64) a * @sin(theta) + b * @cos(theta) else before[h * 80 + i];
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), data[h * 80 + i], 0.0002);
+    };
 }

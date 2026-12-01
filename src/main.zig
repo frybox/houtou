@@ -186,7 +186,7 @@ fn run(
             \\usage: {s} <file.gguf> [--full | --chat-template | --render-chat <context.json> | --chat-ids <context.json>]
             \\       {s} run <file.gguf> <prompt> [-n N]
             \\       {s} chat <file.gguf> <context.json> [-n N]
-            \\       {s} serve <file.gguf> [--host IP] [--port N] [--model NAME]
+            \\       {s} serve <file.gguf> [--host IP] [--port N] [--model NAME] [--mmproj FILE]
             \\
         , .{ args[0], args[0], args[0], args[0] });
         try err_out.flush();
@@ -362,6 +362,7 @@ fn runInference(
     const path = args[2];
     const prompt_text = if (serving) "" else args[3];
     var host: []const u8 = "127.0.0.1";
+    var projector: ?[]const u8 = null;
     var port: u16 = 8080;
     var model: []const u8 = std.fs.path.basename(path);
     const engine = houtou.engine;
@@ -375,6 +376,11 @@ fn runInference(
     var kv_type: houtou.backend.KvType = .f16;
     var i: usize = if (serving) 3 else 4;
     while (i + 1 < args.len + 1 and i < args.len) : (i += 1) {
+        if (serving and std.mem.eql(u8, args[i], "--mmproj") and i + 1 < args.len) {
+            i += 1;
+            projector = args[i];
+            continue;
+        }
         if (serving and std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
             i += 1;
             host = args[i];
@@ -504,7 +510,13 @@ fn runInference(
     var tok = try houtou.tokenizer.Tokenizer.initFromGguf(arena, &e.g);
 
     if (serving) {
-        @import("server/openai.zig").serve(arena, io, &e, &tok, model, host, port) catch |err| {
+        const vision = @import("server/vision.zig");
+        const encoder = if (projector) |file| vision.Encoder.open(arena, io, file, n_threads, e.cfg.hidden) catch |err| {
+            try err_out.print("serve: --mmproj {s}: {s}\n", .{ file, @errorName(err) });
+            return err;
+        } else null;
+        defer if (encoder) |v| v.close();
+        @import("server/openai.zig").serve(arena, io, &e, &tok, model, host, port, encoder) catch |err| {
             try err_out.print("serve: {s}\n", .{@errorName(err)});
             return err;
         };

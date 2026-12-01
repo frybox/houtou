@@ -275,6 +275,8 @@ pub fn build(b: *std.Build) void {
         file: []const u8,
         isa: KernelIsa,
     }{
+        .{ .name = "houtou_vision_ops", .file = "src/backends/cpu/x86/vision_ops.c", .isa = .baseline },
+        .{ .name = "qwen35_mrope", .file = "src/backends/cpu/x86/mrope.c", .isa = .baseline },
         // CPUID probes: baseline, so the dispatcher itself can never fault on
         // an old CPU before it has decided what is available.
         .{ .name = "qwen35_cpu_caps", .file = "src/backends/cpu/x86/cpu_caps.c", .isa = .baseline },

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+pub const vision = @import("vision/qwen.zig");
 pub const gguf = @import("gguf.zig");
 pub const backend = @import("backend.zig");
 pub const backend_cpu = @import("backends/cpu/backend.zig");
@@ -152,4 +153,3 @@ test {
     // are dead code: nothing else imports it as a module.
     _ = @import("backends/cpu/elementwise.zig");
 }
-

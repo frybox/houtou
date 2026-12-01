@@ -3694,6 +3694,21 @@ pub const Engine = struct {
 
     /// HTTP 写入失败后，回调可终止当前请求，下一轮生成正常复位。
     pub fn generateUntil(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
+        return self.generateRows(alloc, prompt, &.{}, 0, n_predict, progress, progress_ctx, halt);
+    }
+
+    pub const InputRow = struct { axes: [3]u32, embedding: []const f32 = &.{} };
+
+    fn forwardInputRow(self: *Engine, token: u32, slot: u32, row: InputRow) Buf {
+        self.gctx = .{ .slot = graph_slot_decode, .ctl = self.directCtl(slot, token, 1), .rope_position = row.axes };
+        self.exec.publishCtl(self.gctx.slot, self.gctx.ctl);
+        const dst = self.x.span(0, self.cfg.hidden);
+        if (row.embedding.len > 0) self.exec.copyFromHost(self.gctx, dst, row.embedding) else self.embedTo(token, dst);
+        return self.forwardLogits(token, slot);
+    }
+
+    pub fn generateRows(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, rows: []const InputRow, next_position: u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
+        if (rows.len != 0 and rows.len != prompt.len) return error.InvalidInputRows;
         // Restart the PRNG at its seed so every `generate` call (and every
         // process started with the same -s) samples identically.  The prompt
         // itself never draws (forwardLogits below), so the first coin spent
@@ -3721,7 +3736,12 @@ pub const Engine = struct {
         self.exec.profPhase(true);
         const t_start = Io.Clock.Timestamp.now(io, .awake);
         var last_logits: Buf = Buf.empty;
-        if (self.nbatch == 0) {
+        if (rows.len != 0) {
+            for (prompt, rows, 0..) |token, row, slot| {
+                if (row.embedding.len != 0 and row.embedding.len != self.cfg.hidden) return error.InvalidEmbeddingWidth;
+                last_logits = self.forwardInputRow(token, @intCast(slot), row);
+            }
+        } else if (self.nbatch == 0) {
             for (prompt, 0..) |t, i| {
                 last_logits = self.forwardTokenEmbedded(t, @intCast(i));
             }
@@ -3787,7 +3807,11 @@ pub const Engine = struct {
                 break;
             }
             const t0 = Io.Clock.Timestamp.now(io, .awake);
-            next = self.step(next, pos);
+            if (rows.len != 0) {
+                const logical = next_position + @as(u32, @intCast(generated));
+                const logits = self.forwardInputRow(next, pos, .{ .axes = @splat(logical) });
+                next = self.sampleTargetRow(logits, 0, pos, next);
+            } else next = self.step(next, pos);
             gen_ns += t0.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             pos += 1;
             generated += 1;

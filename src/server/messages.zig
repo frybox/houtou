@@ -27,9 +27,11 @@ fn appendTurn(a: Allocator, msgs: *Value, msg: Value) !void {
         return;
     }
     if (content != .array or content.array.items.len == 0) return error.ExpectedContent;
+    var blocks = json.array(a);
     var calls = json.array(a);
     var text: std.ArrayList(u8) = .empty;
     var has_text = false;
+    var has_image = false;
     for (content.array.items) |block| {
         const kind = get(block, "type");
         if (is(kind, "tool_result") and user) {
@@ -40,6 +42,15 @@ fn appendTurn(a: Allocator, msgs: *Value, msg: Value) !void {
             if (failed != .null and failed != .bool) return error.ExpectedBoolean;
             if (failed == .bool and failed.bool) body = try std.fmt.allocPrint(a, "Tool error: {s}", .{body});
             try msgs.array.append(try object(a, .{ .role = "tool", .tool_call_id = try json.string(get(block, "tool_use_id")), .content = body }));
+        } else if (is(kind, "image") and user) {
+            has_image = true;
+            const source = get(block, "source");
+            if (!is(get(source, "type"), "base64")) return error.UnsupportedImageSource;
+            const mime = try json.string(get(source, "media_type"));
+            if (!is(get(source, "media_type"), "image/png") and !is(get(source, "media_type"), "image/jpeg")) return error.UnsupportedImageSource;
+            const url = try std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ mime, try json.string(get(source, "data")) });
+            try blocks.array.append(try object(a, .{ .type = "image_url", .image_url = try object(a, .{ .url = url }) }));
+            has_text = true;
         } else if (is(kind, "tool_use") and !user) {
             const input = get(block, "input");
             if (input != .object) return error.ExpectedToolInputObject;
@@ -48,11 +59,12 @@ fn appendTurn(a: Allocator, msgs: *Value, msg: Value) !void {
             // 当前模板把同一助手回合的正文放在所有调用之前。
             if (calls.array.items.len != 0) return error.UnsupportedTextAfterToolUse;
             has_text = true;
+            if (user) try blocks.array.append(block);
             try text.appendSlice(a, try json.string(get(block, "text")));
         } else return error.UnsupportedContentBlock;
     }
     if (has_text or calls.array.items.len != 0) {
-        var m = try object(a, .{ .role = role, .content = text.items });
+        var m = try object(a, .{ .role = role, .content = if (has_image) blocks else json.str(text.items) });
         if (calls.array.items.len != 0) try m.object.put(a, "tool_calls", calls);
         try msgs.array.append(m);
     }

@@ -146,7 +146,21 @@ pub const Session = struct {
             const kind = get(item, "type");
             if (kind == .null or is(kind, "message")) {
                 const role = try string(get(item, "role"));
-                const content = try textContent(a, get(item, "content"), role);
+                const raw_content = get(item, "content");
+                if (eq(u8, role, "user") and raw_content == .array) {
+                    var blocks = array(a);
+                    for (raw_content.array.items) |block| {
+                        const t = get(block, "type");
+                        if (is(t, "input_text")) {
+                            try blocks.array.append(try object(a, .{ .type = "text", .text = get(block, "text") }));
+                        } else if (is(t, "input_image")) {
+                            try blocks.array.append(try object(a, .{ .type = "image_url", .image_url = try object(a, .{ .url = get(block, "image_url"), .detail = get(block, "detail") }) }));
+                        } else return error.UnsupportedContentPart;
+                    }
+                    try messages.array.append(try object(a, .{ .role = role, .content = blocks }));
+                    continue;
+                }
+                const content = try textContent(a, raw_content, role);
                 if (eq(u8, role, "developer") or eq(u8, role, "system")) {
                     if (messages.array.items.len != 0) return error.UnexpectedSystemMessage;
                     if (instructions.items.len != 0) try instructions.appendSlice(a, "\n\n");

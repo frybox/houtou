@@ -273,6 +273,8 @@ pub const Phase = enum {
 /// 像是在换图 —— 它从来不是。参照实现（llama.cpp 的 `ctx`、ds4 的 `g`、
 /// Strata 的 `stream`）都是这个角色：一个一路传下去的执行上下文。
 pub const StepCtx = struct {
+    /// 图文混排时 RoPE 使用逻辑坐标，KV 仍按物理行号追加。
+    rope_position: ?[3]u32 = null,
     kind: GraphKind = .decode,
     ctl: GraphCtl = .{},
     /// 本步是直发 / 正在录制 / 已重放。引擎据它**跳过整段构建**（见 `Phase`）。

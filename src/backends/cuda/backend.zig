@@ -199,6 +199,7 @@ const Kernels = struct {
     extern fn q35_launch_rope64_setenv(d_dyn: ?*anyopaque, pos: c_int, base: f32, stream: ?*anyopaque) callconv(.c) c_int;
     /// 按行批量的 rope64：`rows` 个 token（`pos0..pos0+rows-1`），每个宽
     /// `heads * hd` 个 float。**仅 prefill 使用**（见 `VTable.rope64Rows` 的说明）。
+    extern fn q35_launch_mrope64(x: [*]f32, heads: c_int, hd: c_int, t: c_int, y: c_int, col: c_int, base: f32, stream: ?*anyopaque) c_int;
     extern fn q35_launch_rope64_rows(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, stream: ?*anyopaque) callconv(.c) c_int;
     /// 转子嵌入，旋转宽度运行期可设（Qwen3 旋转整个头；Qwen3.5/3.8 旋 256 中的
     /// 64 个）。见 `api.h`。
@@ -4243,7 +4244,8 @@ pub const CudaBackend = struct {
         if (self.cu != null and src.len != 0 and src.len <= dst.len) {
             if (dBufPtr(dst)) |pd| {
                 const cu = &self.cu.?;
-                const rc = cu.lib.Memcpy(
+                // 图像特征由请求持有到采样结束，排在同一流上可防止覆盖上一行的激活。
+                const rc = if (g.rope_position != null) cu.lib.MemcpyAsync(pd, src.ptr, src.len * @sizeOf(f32), cudart.MemcpyHostToDevice, self.launchStream()) else cu.lib.Memcpy(
                     @ptrCast(pd),
                     @ptrCast(src.ptr),
                     src.len * @sizeOf(f32),
@@ -5600,6 +5602,13 @@ pub const CudaBackend = struct {
     /// out to the per-row loop when a capture is live.  Prefill does not capture.
     fn dRope64Rows_body(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, pos: u32, base: f32, rows_in: usize, heads_in: usize, hd_in: usize) void {
         const self = self_(ctx);
+        if (g.rope_position) |axes| {
+            if (cuda_linked) {
+                const rc = Kernels.q35_launch_mrope64(x.ptr, @intCast(heads_in), @intCast(hd_in), @intCast(axes[0]), @intCast(axes[1]), @intCast(axes[2]), base, self.launchStream());
+                if (rc != cudart.cudaSuccess) self.ewLaunchFail("mrope64", rc);
+                return;
+            }
+        }
         const row_len = heads_in * hd_in;
         if (!ropeOnDevice() or
             heads_in == 0 or hd_in < 64 or rows_in == 0 or

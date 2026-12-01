@@ -81,8 +81,9 @@ __global__ void k_rope64(float *__restrict__ x, int heads, int hd, int pos, floa
     hp[j + kHalf] = __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c));
 }
 
+template<bool interleaved = false>
 __global__ void k_rope64_rows(float *__restrict__ x, int rows, int heads, int hd,
-                             int pos0, float base) {
+                             int pos0, float base, int y = 0, int col = 0) {
     // Decode the flat (row, head) pair this warp handles.  `rows` is the token
     // count and `heads` the head count PER ROW, so the full tensor is
     // `rows * heads * hd` floats and row r starts at `r * heads * hd`.
@@ -99,7 +100,7 @@ __global__ void k_rope64_rows(float *__restrict__ x, int rows, int heads, int hd
     // Each row rotates at its own position: row r is token `pos0 + r`.  The
     // arithmetic below is the single-row `k_rope64` body unchanged, so row r of
     // this launch is bit-identical to a `k_rope64` launch with `pos = pos0 + r`.
-    const int pos = pos0 + r;
+    const int pos = interleaved ? (j % 3 == 1 ? y : j % 3 == 2 ? col : pos0) : pos0 + r;
     const float exponent = -2.0f * (float)j / 64.0f;
     const float theta = __fmul_rn((float)pos, powf(base, exponent));
     const float c = cosf(theta);
@@ -311,6 +312,12 @@ extern "C" int q35_launch_rope64_rows(float *d_x, int rows, int heads, int hd, i
     const int total = rows * heads;
     const int blocks = (total + kHeadsPerBlock - 1) / kHeadsPerBlock;
     k_rope64_rows<<<blocks, threads, 0, stream>>>(d_x, rows, heads, hd, pos0, base);
+    return (int)cudaGetLastError();
+}
+extern "C" int q35_launch_mrope64(float *x, int heads, int hd, int t, int y, int col,
+                                   float base, void *stream) {
+    k_rope64_rows<true><<<(heads + kHeadsPerBlock - 1) / kHeadsPerBlock,
+        kHalf * kHeadsPerBlock, 0, (cudaStream_t)stream>>>(x, 1, heads, hd, t, base, y, col);
     return (int)cudaGetLastError();
 }
 extern "C" int q35_launch_rope_rows_dim(float *d_x, int rows, int heads, int hd, int pos0,

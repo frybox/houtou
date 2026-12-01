@@ -82,7 +82,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 - 支持 `system`、`user`、`assistant`、`tool`，文本内容可用字符串或有序 `text` 块。工具调用历史和响应使用 OpenAI 的 JSON 字符串 `function.arguments`。服务按 `tool_call_id` 匹配工具结果。
-- 支持 `temperature`、`top_p`、`seed`、`max_completion_tokens`（兼容 `max_tokens`）、最多四个 `stop` 字符串以及单个 choice。`tool_choice` 接受 `auto` 和 `none`。强制调用、图片输入和其他尚未实现的顶层参数会返回请求错误。
+- 支持 `temperature`、`top_p`、`seed`、`max_completion_tokens`（兼容 `max_tokens`）、最多四个 `stop` 字符串以及单个 choice。`tool_choice` 接受 `auto` 和 `none`。强制调用和其他尚未实现的顶层参数会返回请求错误。
 - `stream=true` 返回 SSE。正文随生成发送，工具调用闭合并通过解析后发送带 `index` 的结构化 delta。最后一条 choice 携带 `finish_reason`；开启 `stream_options.include_usage` 后，还会收到 `choices: []` 的用量块，然后是 `[DONE]`。
 - 服务的 HTTP 集成测试可用 `python3 scripts/check_openai_chat.py --model qwen --port 8080` 运行，需加载上述模型。
 
@@ -96,11 +96,11 @@ curl http://127.0.0.1:8080/v1/responses \
   -d '{"model":"qwen","input":"2+2 等于几？","temperature":0,"max_output_tokens":32}'
 ```
 
-- `input` 接受字符串或有序 item 数组。消息支持文本及 `input_text` 内容块。工具定义采用扁平的 `{"type":"function","name":"weather","parameters":{...}}`。模型生成的 `function_call` 带有独立的 item `id`、`call_id` 和 JSON 字符串 `arguments`。
+- `input` 接受字符串或有序 item 数组。用户消息支持 `input_text` 和 `input_image` 混排。工具定义采用扁平的 `{"type":"function","name":"weather","parameters":{...}}`。模型生成的 `function_call` 带有独立的 item `id`、`call_id` 和 JSON 字符串 `arguments`。
 - 客户端执行工具后，发送 `{"type":"function_call_output","call_id":"上轮调用的 call_id","output":"执行结果"}`。可同时给出 `previous_response_id`，也可在 `input` 中显式回传原始消息、上一轮 `output` 和工具结果。新一轮重新指定 `instructions` 和需要提供的工具。
 - `store` 默认开启。服务进程缓存最近 **256 条写入的响应及其结构化历史**，支持 `GET /v1/responses/{id}` 和 `DELETE /v1/responses/{id}`。重启后清空；`store:false` 的响应可通过显式历史续轮。
 - `stream:true` 返回带 `sequence_number` 的具名 SSE 事件。文本使用 `response.output_text.delta`，函数参数在调用闭合后通过 `response.function_call_arguments.delta` 交付。最终事件为 `response.completed` 或 `response.incomplete`，中途生成失败使用 `response.failed`。结束响应的 `output` 保留文本和调用的顺序。
-- 当前支持 Qwen3.5 文本、函数工具、`tool_choice=auto|none`、`temperature`、`top_p`、`metadata` 和 `max_output_tokens`。达到生成上限时返回 `status:"incomplete"` 和原因 `max_output_tokens`。图像、内置工具、严格 schema 和后台执行尚未实现，相关请求会收到错误。
+- 当前支持 Qwen3.5 文本、函数工具、`tool_choice=auto|none`、`temperature`、`top_p`、`metadata` 和 `max_output_tokens`。达到生成上限时返回 `status:"incomplete"` 和原因 `max_output_tokens`。内置工具、严格 schema 和后台执行尚未实现，相关请求会收到错误。
 
 真实模型回归命令为 `python3 scripts/check_openai_responses.py --model qwen --port 8080`。
 
@@ -118,6 +118,27 @@ curl http://127.0.0.1:8080/v1/messages \
 - 每次请求携带完整历史和必填的 `max_tokens`。顶层 `system` 与消息正文接受文本，支持 `text` 块数组。支持 `temperature`、`top_k`、`top_p` 和最多四个 `stop_sequences`。
 - 工具用 `name`、`description`、`input_schema` 声明。收到 `stop_reason:"tool_use"` 后，客户端保存助手的 `content` 块，执行对应工具，再提交一条 `user` 消息，将结果放入 `{"type":"tool_result","tool_use_id":"实际调用 ID","content":"执行结果"}`。并行调用使用各自的 ID；同一用户回合的工具结果排在补充正文之前。`is_error:true` 会在传给模型的结果中标记失败。
 - `stream:true` 按 `message_start`、各内容块的 `content_block_start/delta/stop`、`message_delta`、`message_stop` 发送。正文使用 `text_delta`，完整解析的工具输入作为 `input_json_delta.partial_json` 交付。`stop_reason` 区分 `end_turn`、`tool_use`、`max_tokens` 和 `stop_sequence`；命中自定义停止串时，`stop_sequence` 返回实际匹配的值。
-- 当前支持 Qwen3.5 文本和客户端自定义工具，`tool_choice` 支持 `auto` 和 `none`。图片、内置工具、强制指定调用、扩展思考和助手预填暂未支持。历史中的助手正文须置于该回合工具调用之前。
+- 当前支持 Qwen3.5 文本和客户端自定义工具，`tool_choice` 支持 `auto` 和 `none`。内置工具、强制指定调用、扩展思考和助手预填暂未支持。历史中的助手正文须置于该回合工具调用之前。
 
 实际模型回归命令为 `python3 scripts/check_anthropic_messages.py --model qwen --port 8080`。
+
+## Qwen3.5 图像输入
+
+普通 CPU 和 CUDA 构建均包含原生 Qwen3.5 视觉编码器。Zig 使用项目的 GGUF 读取器加载投影器，通过 CPU 线程池执行视觉 Transformer。启用 `--mmproj` 时需要系统的 GdkPixbuf 2.0 图像解码库（`libgdk_pixbuf-2.0.so.0`），用于把内联 PNG、JPEG 解码为像素。
+
+```sh
+zig build --cache-dir /mnt/tmp/qwen35-cache -Doptimize=ReleaseFast
+zig-out/bin/houtou serve /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
+  --mmproj /mnt/Qwen3.5-0.8B-GGUF/mmproj-F16.gguf --model qwen --threads 4
+python3 scripts/check_multimodal.py --model qwen
+```
+
+| 接口 | 用户消息中的图片块 |
+|---|---|
+| Chat Completions | `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}` |
+| Responses | `{"type":"input_image","image_url":"data:image/png;base64,..."}` |
+| Messages | `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}` |
+
+支持内联 PNG、JPEG 和多图。OpenAI 的 `detail` 可省略或设为 `auto`。请求体上限为 8 MiB，单图最多 1600 万像素，视觉处理器最多分配 1024 个视觉 token。模板边界、文本和展开的图像行共同占用 4096 行上下文，三个接口都按实际行数返回输入用量。Responses 保存原始图片块，可用 `previous_response_id` 续轮。
+
+`--mmproj` 选用与语言模型配套的投影器。服务检查投影器类型和嵌入宽度。视觉编码在 CPU 执行，houtou 的语言后端按模板顺序预填充文本与视觉行；图像使用时间、高度、宽度三个交错的位置坐标。未配置投影器的服务对图片返回 HTTP 400。语音和视频输入暂未接入。
