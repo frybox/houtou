@@ -103,3 +103,21 @@ curl http://127.0.0.1:8080/v1/responses \
 - 当前支持 Qwen3.5 文本、函数工具、`tool_choice=auto|none`、`temperature`、`top_p`、`metadata` 和 `max_output_tokens`。达到生成上限时返回 `status:"incomplete"` 和原因 `max_output_tokens`。图像、内置工具、严格 schema 和后台执行尚未实现，相关请求会收到错误。
 
 真实模型回归命令为 `python3 scripts/check_openai_responses.py --model qwen --port 8080`。
+
+## Anthropic Messages
+
+同一个 `houtou serve` 进程提供 `POST /v1/messages`，请求使用 `anthropic-version: 2023-06-01`。本地服务沿用现有的无认证配置。最小请求如下。
+
+```bash
+curl http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"qwen","max_tokens":32,"messages":[{"role":"user","content":"2+2 等于几？"}]}'
+```
+
+- 每次请求携带完整历史和必填的 `max_tokens`。顶层 `system` 与消息正文接受文本，支持 `text` 块数组。支持 `temperature`、`top_k`、`top_p` 和最多四个 `stop_sequences`。
+- 工具用 `name`、`description`、`input_schema` 声明。收到 `stop_reason:"tool_use"` 后，客户端保存助手的 `content` 块，执行对应工具，再提交一条 `user` 消息，将结果放入 `{"type":"tool_result","tool_use_id":"实际调用 ID","content":"执行结果"}`。并行调用使用各自的 ID；同一用户回合的工具结果排在补充正文之前。`is_error:true` 会在传给模型的结果中标记失败。
+- `stream:true` 按 `message_start`、各内容块的 `content_block_start/delta/stop`、`message_delta`、`message_stop` 发送。正文使用 `text_delta`，完整解析的工具输入作为 `input_json_delta.partial_json` 交付。`stop_reason` 区分 `end_turn`、`tool_use`、`max_tokens` 和 `stop_sequence`；命中自定义停止串时，`stop_sequence` 返回实际匹配的值。
+- 当前支持 Qwen3.5 文本和客户端自定义工具，`tool_choice` 支持 `auto` 和 `none`。图片、内置工具、强制指定调用、扩展思考和助手预填暂未支持。历史中的助手正文须置于该回合工具调用之前。
+
+实际模型回归命令为 `python3 scripts/check_anthropic_messages.py --model qwen --port 8080`。

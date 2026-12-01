@@ -4,36 +4,14 @@ const Bytes = []const u8;
 const Value = std.json.Value;
 const eq = std.mem.eql;
 
-fn str(s: Bytes) Value {
-    return .{ .string = s };
-}
-fn array(a: Allocator) Value {
-    return .{ .array = std.json.Array.init(a) };
-}
-fn object(a: Allocator, fields: anytype) !Value {
-    var obj = Value{ .object = .empty };
-    inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |key| {
-        const x = @field(fields, key);
-        const v: Value = if (@TypeOf(x) == Value) x else switch (@typeInfo(@TypeOf(x))) {
-            .int, .comptime_int => .{ .integer = @intCast(x) },
-            .bool => .{ .bool = x },
-            .null => .null,
-            else => str(x),
-        };
-        try obj.object.put(a, key, v);
-    }
-    return obj;
-}
-fn get(obj: Value, key: Bytes) Value {
-    return if (obj == .object) obj.object.get(key) orelse .null else .null;
-}
-fn string(v: Value) !Bytes {
-    if (v != .string) return error.ExpectedString;
-    return v.string;
-}
-fn is(v: Value, s: Bytes) bool {
-    return v == .string and eq(u8, v.string, s);
-}
+const json = @import("json.zig");
+const get = json.get;
+const is = json.is;
+const string = json.string;
+const str = json.str;
+const array = json.array;
+const object = json.object;
+
 fn textContent(a: Allocator, v: Value, role: Bytes) !Bytes {
     if (v == .string) return v.string;
     if (v != .array) return error.ExpectedContent;

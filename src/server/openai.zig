@@ -1,5 +1,6 @@
 const std = @import("std");
 const houtou = @import("houtou");
+const messages_api = @import("messages.zig");
 const responses = @import("responses.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -158,7 +159,13 @@ const Input = struct {
 fn jsonReply(req: *Request, a: Allocator, status: std.http.Status, obj: anytype) !void {
     try req.respond(try std.json.Stringify.valueAlloc(a, obj, .{}), .{ .status = status, .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
 }
-fn problem(req: *Request, a: Allocator, status: std.http.Status, msg: Bytes) !void {
+fn problem(req: *Request, a: Allocator, status: std.http.Status, msg: Bytes, anthropic: bool) !void {
+    if (anthropic) return jsonReply(req, a, status, .{ .type = "error", .@"error" = .{ .message = msg, .type = switch (status) {
+        .not_found => @as(Bytes, "not_found_error"),
+        .payload_too_large => @as(Bytes, "request_too_large"),
+        .internal_server_error => @as(Bytes, "api_error"),
+        else => @as(Bytes, "invalid_request_error"),
+    } } });
     try jsonReply(req, a, status, .{ .@"error" = .{ .message = msg, .type = if (status == .internal_server_error) @as(Bytes, "server_error") else @as(Bytes, "invalid_request_error"), .code = if (status == .not_found) @as(Bytes, "not_found") else @as(Bytes, @tagName(status)) } });
 }
 const WireCall = struct { id: Bytes, type: Bytes = "function", function: struct { name: Bytes, arguments: Bytes } };
@@ -167,11 +174,17 @@ fn wire(a: Allocator, c: houtou.chat_output.Call) !WireCall {
 }
 const Usage = struct { prompt_tokens: usize, completion_tokens: usize, total_tokens: usize };
 // 保留可能跨 token 的停止串前缀，保证普通响应和 SSE 的可见文本相同。
-fn stopBoundary(text: Bytes, stops: []const Bytes) struct { visible: usize, stop: bool } {
+fn stopBoundary(text: Bytes, stops: []const Bytes) struct { visible: usize, stop: bool, sequence: ?Bytes = null } {
     var match: usize = text.len;
     var hold: usize = 0;
+    var sequence: ?Bytes = null;
     for (stops) |needle| {
-        if (std.mem.indexOf(u8, text, needle)) |i| match = @min(match, i);
+        if (std.mem.indexOf(u8, text, needle)) |i| {
+            if (i < match) {
+                match = i;
+                sequence = needle;
+            }
+        }
         var n = @min(text.len, needle.len - 1);
         while (n > hold) : (n -= 1) {
             if (std.mem.endsWith(u8, text, needle[0..n])) {
@@ -180,7 +193,7 @@ fn stopBoundary(text: Bytes, stops: []const Bytes) struct { visible: usize, stop
             }
         }
     }
-    return if (match < text.len) .{ .visible = match, .stop = true } else .{ .visible = text.len - hold, .stop = false };
+    return if (match < text.len) .{ .visible = match, .stop = true, .sequence = sequence } else .{ .visible = text.len - hold, .stop = false };
 }
 const Run = struct {
     arena: Allocator,
@@ -192,6 +205,8 @@ const Run = struct {
     body: ?*std.http.BodyWriter = null,
     stops: []const Bytes,
     response: ?*responses.Session = null,
+    anthropic: ?*messages_api.Session = null,
+    matched_stop: ?Bytes = null,
     sent: usize = 0,
     call_count: usize = 0,
     failure: ?anyerror = null,
@@ -216,15 +231,22 @@ const Run = struct {
         const boundary = stopBoundary(pending, self.stops);
         if (boundary.stop) {
             self.halt = true;
+            self.matched_stop = boundary.sequence;
             self.parser.content.items.len = self.sent + boundary.visible;
         }
         const text = pending[0..boundary.visible];
         if (text.len != 0 and std.unicode.utf8ValidateSlice(text)) {
-            if (self.response) |r| try r.delta(text) else if (self.body != null) try self.event(.{ .content = text }, null);
+            if (self.anthropic) |m| try m.delta(text) else if (self.response) |r| try r.delta(text) else if (self.body != null) try self.event(.{ .content = text }, null);
             self.sent += text.len;
         }
-        if ((self.response != null or self.body != null) and self.call_count < self.parser.calls.items.len) {
-            const call = try wire(self.arena, self.parser.calls.items[self.call_count]);
+        if ((self.anthropic != null or self.response != null or self.body != null) and self.call_count < self.parser.calls.items.len) {
+            const parsed = self.parser.calls.items[self.call_count];
+            if (self.anthropic) |m| {
+                try m.call(parsed.id, parsed.function.name, parsed.function.arguments);
+                self.call_count += 1;
+                return;
+            }
+            const call = try wire(self.arena, parsed);
             if (self.response) |r| try r.call(call.id, call.function.name, call.function.arguments) else try self.event(.{ .tool_calls = .{.{ .index = self.call_count, .type = call.type, .id = call.id, .function = call.function }} }, null);
             self.call_count += 1;
         }
@@ -239,52 +261,73 @@ const Service = struct {
     store: responses.Store = .{},
     fn handle(s: *Service, req: *Request, a: Allocator) !void {
         const target = req.head.target;
+        const anthropic = eq(u8, target, "/v1/messages");
         const route_prefix = "/v1/responses/";
         if (std.mem.startsWith(u8, target, route_prefix)) {
             const key = target[route_prefix.len..];
-            const result = s.store.response(key) orelse return problem(req, a, .not_found, "unknown response ID");
+            const result = s.store.response(key) orelse return problem(req, a, .not_found, "unknown response ID", anthropic);
             switch (req.head.method) {
                 .GET => return req.respond(result, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} }),
                 .DELETE => {
                     _ = s.store.remove(key);
                     return jsonReply(req, a, .ok, .{ .id = key, .object = "response.deleted", .deleted = true });
                 },
-                else => return problem(req, a, .method_not_allowed, "expected GET or DELETE"),
+                else => return problem(req, a, .method_not_allowed, "expected GET or DELETE", anthropic),
             }
         }
         const is_response = eq(u8, target, "/v1/responses");
-        if (!is_response and !eq(u8, target, "/v1/chat/completions")) return problem(req, a, .not_found, "unknown endpoint");
-        if (req.head.method != .POST) return problem(req, a, .method_not_allowed, "expected POST");
+        if (!anthropic and !is_response and !eq(u8, target, "/v1/chat/completions")) return problem(req, a, .not_found, "unknown endpoint", anthropic);
+        if (req.head.method != .POST) return problem(req, a, .method_not_allowed, "expected POST", anthropic);
+        if (anthropic) {
+            var headers = req.iterateHeaders();
+            var version: ?Bytes = null;
+            while (headers.next()) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "anthropic-version")) version = h.value;
+            }
+            if (version == null or !eq(u8, version.?, "2023-06-01")) return problem(req, a, .bad_request, "expected anthropic-version: 2023-06-01", true);
+        }
         const reader = try req.readerExpectContinue(&.{});
-        const data = reader.allocRemaining(a, .limited(8 * 1024 * 1024)) catch |err| return problem(req, a, if (err == error.StreamTooLong) .payload_too_large else .bad_request, @errorName(err));
+        const data = reader.allocRemaining(a, .limited(8 * 1024 * 1024)) catch |err| return problem(req, a, if (err == error.StreamTooLong) .payload_too_large else .bad_request, @errorName(err), anthropic);
+        var anth: messages_api.Session = undefined;
+        if (anthropic) anth = messages_api.Session.init(a, data) catch |err| return problem(req, a, .bad_request, @errorName(err), true);
         var session: responses.Session = undefined;
-        if (is_response) session = responses.Session.init(a, &s.store, data) catch |err| return problem(req, a, if (err == error.ResponseNotFound) .not_found else .bad_request, @errorName(err));
-        const input = (if (is_response) Input.fromValue(a, session.chat, s.model) else Input.parse(a, data, s.model)) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err));
+        if (is_response) session = responses.Session.init(a, &s.store, data) catch |err| return problem(req, a, if (err == error.ResponseNotFound) .not_found else .bad_request, @errorName(err), anthropic);
+        const input = (if (anthropic) Input.fromValue(a, anth.chat, s.model) else if (is_response) Input.fromValue(a, session.chat, s.model) else Input.parse(a, data, s.model)) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err), anthropic);
         var diag: houtou.chat_template.Diagnostic = .{};
-        const parts = s.template.render(a, input.context, &diag) catch return problem(req, a, .bad_request, diag.message);
+        const parts = s.template.render(a, input.context, &diag) catch return problem(req, a, .bad_request, diag.message, anthropic);
         const prompt = try s.tok.encodeParts(a, parts);
-        if (prompt.len == 0 or prompt.len >= Engine.max_seq) return problem(req, a, .bad_request, "prompt exceeds model context");
+        if (prompt.len == 0 or prompt.len >= Engine.max_seq) return problem(req, a, .bad_request, "prompt exceeds model context", anthropic);
         var nonce: [16]u8 = undefined;
         s.io.random(&nonce);
-        const id = try std.fmt.allocPrint(a, "{s}{x}", .{ if (is_response) @as(Bytes, "resp_") else @as(Bytes, "chatcmpl-"), &nonce });
-        s.e.sampler = houtou.engine.Sampler.init(.{ .temperature = input.temperature, .top_p = input.top_p, .seed = if (get(input.context, "seed") == .null) std.mem.readInt(u64, nonce[0..8], .little) else input.seed, .top_k = 0 });
-        const prefix = try std.fmt.allocPrint(a, "call_{x}", .{&nonce});
+        const id = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "msg_") else if (is_response) @as(Bytes, "resp_") else @as(Bytes, "chatcmpl-"), &nonce });
+        s.e.sampler = houtou.engine.Sampler.init(.{ .temperature = input.temperature, .top_p = input.top_p, .seed = if (get(input.context, "seed") == .null) std.mem.readInt(u64, nonce[0..8], .little) else input.seed, .top_k = if (anthropic) anth.top_k else 0 });
+        const prefix = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "toolu_") else @as(Bytes, "call_"), &nonce });
         var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = houtou.chat_output.Parser.init(a, .qwen35, get(input.context, "tools"), prefix, false) };
         if (is_response) {
             session.id = id;
             session.created = run.created;
             run.response = &session;
         }
+        if (anthropic) {
+            anth.id = id;
+            anth.input_tokens = prompt.len;
+            run.anthropic = &anth;
+        }
         var body: std.http.BodyWriter = undefined;
         var buf: [4096]u8 = undefined;
         if (input.stream) {
             body = try req.respondStreaming(&buf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &.{ .{ .name = "content-type", .value = "text/event-stream" }, .{ .name = "cache-control", .value = "no-cache" } } } });
             run.body = &body;
-            if (is_response) try session.start(&body) else try run.event(.{ .role = "assistant", .content = "" }, null);
+            if (anthropic) try anth.start(&body) else if (is_response) try session.start(&body) else try run.event(.{ .role = "assistant", .content = "" }, null);
         }
         s.generate(req, a, input, prompt, &run) catch |err| {
             if (err == error.WriteFailed) return err;
-            if (!input.stream) return problem(req, a, .internal_server_error, @errorName(err));
+            if (!input.stream) return problem(req, a, .internal_server_error, @errorName(err), anthropic);
+            if (anthropic) {
+                try anth.failed(@errorName(err));
+                try body.end();
+                return;
+            }
             if (is_response) {
                 try session.failed(@errorName(err));
                 try body.end();
@@ -303,6 +346,12 @@ const Service = struct {
         const reason: Bytes = if (run.halt) "stop" else if (!res.hit_eos) "length" else if (msg.tool_calls.len > 0) "tool_calls" else "stop";
         const completion = res.tokens.len + @intFromBool(res.hit_eos);
         const usage: Usage = .{ .prompt_tokens = prompt.len, .completion_tokens = completion, .total_tokens = prompt.len + completion };
+        if (run.anthropic) |m| {
+            if (msg.content.len > run.sent) try m.delta(msg.content[run.sent..]);
+            const result = try m.finish(!res.hit_eos, run.matched_stop, msg.tool_calls.len != 0, completion);
+            if (run.body) |body| try body.end() else try jsonReply(req, a, .ok, result);
+            return;
+        }
         if (run.response) |r| {
             if (msg.content.len > run.sent) try r.delta(msg.content[run.sent..]);
             const result = try r.finish(eq(u8, reason, "length"), prompt.len, completion);
@@ -375,4 +424,5 @@ test "工具历史缺少配对结果或携带无效参数时返回请求错误" 
 
 test {
     _ = responses;
+    _ = messages_api;
 }
