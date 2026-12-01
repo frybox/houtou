@@ -124,8 +124,8 @@ pub fn generate(
     // submission, and the sampled token is kept so the loop below does not
     // re-draw it.
     var pre_sampled: ?u32 = null;
-    if (@import("../cudart.zig").environ_map != null and
-        @import("../cudart.zig").environ_map.?.get("QWEN35_PREFILL_SYNC") != null)
+    if (@import("../backends/cuda/cudart.zig").environ_map != null and
+        @import("../backends/cuda/cudart.zig").environ_map.?.get("QWEN35_PREFILL_SYNC") != null)
     {
         pre_sampled = drv.sample();
     }

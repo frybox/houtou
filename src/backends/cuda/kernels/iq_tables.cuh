@@ -8,7 +8,7 @@
  * by scripts/gen_iq_tables.py), as `pub export const` arrays.  They are
  * ordinary *host* objects of the `qwen35` executable; the x86 kernels link
  * against them through `extern const` declarations
- * (src/kernels/x86/iq_tables.h), and so does the CUDA upload code now that the
+ * (src/backends/cpu/x86/iq_tables.h), and so does the CUDA upload code now that the
  * .cu objects are linked into that same executable.  AGENTS.md §1.0 is explicit
  * that this is the only copy -- a second definition, whether a `= { 0x.., .. }`
  * table in a .cu or a `__device__` array, is forbidden.
@@ -16,7 +16,7 @@
  * SO HOW DOES DEVICE CODE READ THEM?
  * ----------------------------------
  * A CUDA kernel cannot dereference a host pointer, so at start-up
- * `q35_launch_init_tables()` (src/kernels/cuda/iq_tables.cu) copies the twelve
+ * `q35_launch_init_tables()` (src/backends/cuda/kernels/iq_tables.cu) copies the twelve
  * host arrays into one device buffer and points a device global at each.  Every
  * kernel that needs a table reads it through a pointer that this header
  * declares:
@@ -34,7 +34,7 @@
  *
  * WHERE THE HOST ADDRESSES COME FROM
  * ---------------------------------
- * From `src/kernels/cuda/iq_tables_host.c`, a plain C file that declares the
+ * From `src/backends/cuda/kernels/iq_tables_host.c`, a plain C file that declares the
  * arrays with their real (unprefixed) names and exposes them through the small
  * API declared at the bottom of this header:
  *
@@ -84,7 +84,7 @@
 /* The 12 device table pointers: element type and name from iq_tables_list.inc
  * (shared with iq_tables_host.c), so this header spells no table name at all.
  *
- * DECLARED here, DEFINED in src/kernels/cuda/iq_tables.cu, assigned by
+ * DECLARED here, DEFINED in src/backends/cuda/kernels/iq_tables.cu, assigned by
  * q35_launch_init_tables() before the first kernel launch.
  *
  * WHY THE SYMBOL NAME IS `q35_d_<table>` AND NOT JUST `<table>`

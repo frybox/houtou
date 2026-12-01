@@ -35,7 +35,7 @@ pub var cudart_debug_rollback = false;
 pub var spec_dummy_alloc = false;
 const gguf = @import("../gguf.zig");
 const backend = @import("../backend.zig");
-const backend_cpu = @import("../backend_cpu.zig");
+const backend_cpu = @import("../backends/cpu/backend.zig");
 const sampler = @import("../sampler.zig");
 const Io = std.Io;
 
@@ -923,7 +923,7 @@ pub const Engine = struct {
     }
 
     fn graphFlag(name: []const u8, default: bool) bool {
-        const env = @import("../cudart.zig").environ_map orelse return default;
+        const env = @import("../backends/cuda/cudart.zig").environ_map orelse return default;
         const raw = env.get(name) orelse return default;
         const v = std.mem.trim(u8, raw, " \t\r\n");
         return v.len != 0 and !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") and !std.mem.eql(u8, v, "off");
@@ -1843,7 +1843,7 @@ pub const Engine = struct {
         // `$QWEN35_EMB_ROWS=1`（A/B）：走多行设备端路径。只对 `tokens.len <=
         // ctl_tokens` 成立（控制块的行号数组只有那么长）；prefill 的 k 可达
         // 1024，那里只能逐行。
-        const env = @import("../cudart.zig").environ_map;
+        const env = @import("../backends/cuda/cudart.zig").environ_map;
         const use_rows = tokens.len <= backend.ctl_tokens and
             (self.gctx.phase == .record or (env != null and env.?.get("QWEN35_EMB_ROWS") != null));
         if (use_rows) {
@@ -2100,7 +2100,7 @@ pub const Engine = struct {
         const slot = graphSlotVerify(k);
         self.verify_width = k;
         const ctl = GraphCtlBuilder.rows(&c, tokens, pos0, &self.sampler);
-        const env = @import("../cudart.zig").environ_map;
+        const env = @import("../backends/cuda/cudart.zig").environ_map;
         const nospan = env != null and env.?.get("QWEN35_VERIFY_NOSPAN") != null;
         const verify_graphs = !nospan and graphFlag("QWEN35_XD_VERIFY", self.verify_graphs and k <= 4);
         const recorded = verify_graphs and self.exec.hasGraph(slot);
@@ -3581,7 +3581,7 @@ pub const Engine = struct {
     /// 结论（同一个 tap 行在两个构建里数值不同，而该行由完全相同的 prefill
     /// 写到相同的输入上）。`probeRecord` 只是一次 1-thread 发射。
     fn dbgProbeTap(self: *Engine, label: []const u8) void {
-        if (@import("../cudart.zig").getenv("QWEN35_TAPDBG") == null) return;
+        if (@import("../backends/cuda/cudart.zig").getenv("QWEN35_TAPDBG") == null) return;
         if (self.tap_hidden.len == 0) return;
         var buf: [4]f32 = @splat(0);
         self.exec.probeRecord(self.specTapPlane(0, 1));
@@ -4414,7 +4414,7 @@ test "gdn prelude: chunk(rows=r) == r single-token steps, conv history included"
     // backend itself uses (`backend_cpu.vGdnPrefillCore` spells the same
     // per-token sequence), imported HERE rather than at module scope: the
     // engine must not depend on a backend module (AGENTS.md §1.1).
-    const ew = @import("../elementwise.zig");
+    const ew = @import("../backends/cpu/elementwise.zig");
     const nv = 2;
     const nk = 2;
     const kd = 8;

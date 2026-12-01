@@ -1,7 +1,7 @@
-//! CPU backend: the only implementation wired up today.
+//! CPU backend.
 //!
 //! Everything the engine must not know about lives here: the ISA-tier
-//! dispatcher, the C kernels (src/kernels/x86 via simd_dispatch), the
+//! dispatcher, the C kernels (src/backends/cpu/x86 via simd_dispatch), the
 //! quantized-activation scratch, the per-row dequantizer used by the
 //! embedding lookup, and the matvec family.
 //!
@@ -11,19 +11,19 @@
 //! the C kernel once per row.
 
 const std = @import("std");
-const gguf = @import("gguf.zig");
-const backend = @import("backend.zig");
-const quant = @import("quant_dequant.zig");
+const gguf = @import("../../gguf.zig");
+const backend = @import("../../backend.zig");
+const quant = @import("../../quant_dequant.zig");
 const pool_mod = @import("pool.zig");
-const simd = @import("simd_dispatch.zig");
-const simd_api = @import("simd_api.zig");
-const c_kernels = @import("c_kernels.zig");
+const simd = @import("x86/simd_dispatch.zig");
+const simd_api = @import("x86/simd_api.zig");
+const c_kernels = @import("x86/c_kernels.zig");
 
 const LinearW = backend.LinearW;
 const QuantRow = backend.QuantRow;
 const Buf = backend.Buf;
 const ew = @import("elementwise.zig");
-const sampler = @import("sampler.zig");
+const sampler = @import("../../sampler.zig");
 const Io = std.Io;
 
 pub const blockElemsOf = gguf.blockElems;
@@ -1087,7 +1087,7 @@ pub const CpuBackend = struct {
     // ---- elementwise / state slots ------------------------------------------
     //
     // The CPU `Buf` is a host slice, so each target is the engine's historical
-    // Zig kernel, reached through src/elementwise.zig.  `ctx` is unused: these
+    // Zig kernel, reached through src/backends/cpu/elementwise.zig.  `ctx` is unused: these
     // kernels need no backend state, which is why a composing backend (the CUDA
     // trampoline) can hand out these same targets unchanged.
 

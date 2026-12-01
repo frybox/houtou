@@ -590,7 +590,7 @@ test "simd kern32: horizontal reduction, uniform weights / varying activation" {
 // shares with another entry or with the all-zero default.
 test "simd kern32: IQ4_NL table matches C kernel (Zig side guard)" {
     const nb = 8; // 8 x 32 = 256 elements: exercises the multi-block loop
-    const c = @import("c_kernels.zig").dotIq4NlQ8_0;
+    const c = @import("backends/cpu/x86/c_kernels.zig").dotIq4NlQ8_0;
     const r = simd_ref.dot32.iq4_nl_q8_0_ref;
 
     var y: [nb * q8_bytes]u8 = @splat(0);

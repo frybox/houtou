@@ -10,8 +10,8 @@
 //! engine reaches them through `self.exec.*` and never dereferences a Buf.
 
 const std = @import("std");
-const backend = @import("backend.zig");
-const sampler = @import("sampler.zig");
+const backend = @import("../../backend.zig");
+const sampler = @import("../../sampler.zig");
 const Buf = backend.Buf;
 
 // Thin Buf adapters: the numeric kernels below take plain slices; these

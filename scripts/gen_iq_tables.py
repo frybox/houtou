@@ -7,7 +7,7 @@ carrying the data any more: the twelve canonical tables are written here as Zig
 array literals declared `pub export const`, so the same symbol is what
 
   * the Zig host code reads (it is the ordinary Zig declaration), and
-  * the x86 C kernels link against: src/kernels/x86/iq_tables.h declares each
+  * the x86 C kernels link against: src/backends/cpu/x86/iq_tables.h declares each
     table `extern const T[n]` and the linker resolves it to this `pub export`.
 
 Why `pub export` and not plain `pub`: the C kernels need a global symbol with
@@ -95,8 +95,8 @@ PREAMBLE = """//! IQ-series lookup tables: THE single definition of the data in 
 //!
 //! There is exactly one copy of the bytes: the `pub export const` arrays below.
 //! `pub export` is deliberate -- it gives each table a global symbol under its C
-//! name, which is how the x86 kernels in src/kernels/x86/ reach it: they declare
-//! `extern const T[n]` (src/kernels/x86/iq_tables.h, declarations only) and the
+//! name, which is how the x86 kernels in src/backends/cpu/x86/ reach it: they declare
+//! `extern const T[n]` (src/backends/cpu/x86/iq_tables.h, declarations only) and the
 //! linker resolves that to the object defined here.  Do not turn these into
 //! plain `pub` (the C side would stop linking) or into `[_]T` (that is a slice:
 //! export emits a 16-byte fat pointer instead of the table).
@@ -127,7 +127,7 @@ DERIVED = """
 // ===========================================================================
 // Pure functions of the canonical tables above, computed at comptime and
 // exported under the names the C kernels declare `extern` in
-// src/kernels/x86/iq_tables.h.  Nothing here is a second copy of the data:
+// src/backends/cpu/x86/iq_tables.h.  Nothing here is a second copy of the data:
 // if a canonical table changes, these change with it, and src/iq_table_tests.zig
 // is what catches an "independent" derivation that disagrees.
 

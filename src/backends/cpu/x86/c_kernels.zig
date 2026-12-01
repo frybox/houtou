@@ -6,7 +6,7 @@
 
 const std = @import("std");
 
-// C function declarations (probes come from src/kernels/x86/cpu_caps.c,
+// C function declarations (probes come from src/backends/cpu/x86/cpu_caps.c,
 // the single source of truth for x86 feature detection — do not cpuid in Zig)
 extern fn cpu_has_avx2() c_int;
 extern fn cpu_has_avx512f() c_int;
@@ -50,7 +50,7 @@ extern fn mxfp4_q8_0(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32
 extern fn nvfp4_q8_0(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn quantize_q8_0(n: c_int, x: ?*const anyopaque, out: ?*anyopaque) void;
 
-// KV-cache row quantize/dequant (src/kernels/x86/kv.c).  Row layouts are the
+// KV-cache row quantize/dequant (src/backends/cpu/x86/kv.c).  Row layouts are the
 // weight layouts (f16: 2 B/elem; q8_0: 34 B / 32 elems, d + 32 i8; q4_0:
 // 18 B / 32 elems, d + 16 packed nibbles, elem j low / elem 16+j high).
 // The q8_0 quantize is quantize_q8_0 above — kv.c has no q8_0 copy.
@@ -248,7 +248,7 @@ pub fn quantizeQ8_K(n: usize, x: [*]const f32, out: [*]u8) callconv(.c) void {
     quantize_q8_K(@intCast(n), x, out);
 }
 
-// KV-cache row quantize/dequant (src/kernels/x86/kv.c).
+// KV-cache row quantize/dequant (src/backends/cpu/x86/kv.c).
 
 /// f32 row -> f16 KV bytes (2 B/elem, round-to-nearest-even cast).
 pub fn kvQuantF16(n: usize, x: [*]const f32, out: [*]u8) callconv(.c) void {

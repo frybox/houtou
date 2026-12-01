@@ -50,7 +50,7 @@ static inline __m128i get_scale_shuffle(int i) {
 // QK_K: number of elements per block
 #define QK_K 256
 
-// kmask_iq2xs is declared in src/kernels/x86/iq_tables.h and defined once in
+// kmask_iq2xs is declared in src/backends/cpu/x86/iq_tables.h and defined once in
 // src/iq_tables.zig (declarations only on the C side; see AGENTS.md 1.0)
 
 /*

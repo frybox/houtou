@@ -15,8 +15,8 @@
 //   ggml/src/ggml-cuda/vecdotq.cuh:246 vec_dot_q8_0_q8_1_impl
 // The *numeric order* is anchored to this repo instead, because the goal is a
 // bit-identical result against the CPU backend:
-//   src/kernels/x86/kernels32.c:379 k32_q8_0_q8_0_avx2  (acc order)
-//   src/kernels/x86/kernels32.c:1033 quantize_q8_0      (activation quantize)
+//   src/backends/cpu/x86/kernels32.c:379 k32_q8_0_q8_0_avx2  (acc order)
+//   src/backends/cpu/x86/kernels32.c:1033 quantize_q8_0      (activation quantize)
 #ifndef Q35_CUDA_COMMON_CUH
 #define Q35_CUDA_COMMON_CUH
 

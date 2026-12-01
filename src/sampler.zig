@@ -192,7 +192,7 @@ pub const Sampler = struct {
         return 0;
     }
 
-    /// 推测解码（温度 > 0）用的候选列表容量。与 `kernels/cuda/xd.h` 的
+    /// 推测解码（温度 > 0）用的候选列表容量。与 `backends/cuda/kernels/xd.h` 的
     /// `XD_CTL_SEL_*` 无关：那一组是设备采样器的分位选择状态，这里是
     /// **每个候选 token 一条 (id, 概率)** 的显式列表，用来给拒绝采样提供 `p`/`q`。
     /// 64 与 llama.cpp 的 `kSelMax`、Strata 的 `kSelMax` 同量级。

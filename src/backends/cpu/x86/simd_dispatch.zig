@@ -1,6 +1,6 @@
 //! Runtime ISA dispatch for the ported quantization kernels.
 //!
-//! This version uses only C kernels (src/kernels/x86/), no Zig SIMD.
+//! This version uses only C kernels (src/backends/cpu/x86/), no Zig SIMD.
 
 const std = @import("std");
 const api = @import("simd_api.zig");
@@ -18,7 +18,7 @@ pub var force_tier: ?Tier = null;
 // CPU feature probing
 // ---------------------------------------------------------------------------
 //
-// All probing is delegated to src/kernels/x86/cpu_caps.c (probed once at
+// All probing is delegated to src/backends/cpu/x86/cpu_caps.c (probed once at
 // load time). No cpuid/xgetbv is done in Zig: a single source of truth keeps
 // the C dispatchers and the tier selection agreeing on the same bits.
 

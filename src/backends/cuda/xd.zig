@@ -1,4 +1,4 @@
-//! `src/kernels/cuda/xd.cu` 的 Zig 侧声明（显式计算图的 op 表）。
+//! `src/backends/cuda/kernels/xd.cu` 的 Zig 侧声明（显式计算图的 op 表）。
 //!
 //! 这里只声明 C 侧的四个入口与两个查询函数，**不做任何算术**：op 表、形状、
 //! 发射、重定向全在 `xd.cu`。Zig 侧需要知道的只有一件事——「这些 op 的编号

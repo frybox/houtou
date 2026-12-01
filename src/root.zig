@@ -6,9 +6,9 @@ const std = @import("std");
 
 pub const gguf = @import("gguf.zig");
 pub const backend = @import("backend.zig");
-pub const backend_cpu = @import("backend_cpu.zig");
-pub const backend_cuda = @import("backend_cuda.zig");
-pub const cudart = @import("cudart.zig");
+pub const backend_cpu = @import("backends/cpu/backend.zig");
+pub const backend_cuda = @import("backends/cuda/backend.zig");
+pub const cudart = @import("backends/cuda/cudart.zig");
 pub const tokenizer = @import("tokenizer.zig");
 /// Per-architecture inference engines.  Each one owns the layer stack of one
 /// model family and shares the rest (backends, GGUF, sampling) with the others.
@@ -24,14 +24,14 @@ pub const engines = struct {
 /// move did not have to touch every call site at once.
 pub const engine = engines.qwen35;
 pub const quant_dequant = @import("quant_dequant.zig");
-pub const pool = @import("pool.zig");
+pub const pool = @import("backends/cpu/pool.zig");
 pub const spec_rollback = @import("spec_rollback.zig");
 /// 显式计算图（XG）：宿主侧的图状态机与 `xd.cu` op 表的 Zig 声明。
 /// 见 docs/cuda-backend-brief.md 的「显式计算图」一节与 plan §1。
-pub const xd = @import("xd.zig");
+pub const xd = @import("backends/cuda/xd.zig");
 
 // The IQ lookup tables are defined here once and consumed by the C kernels via
-// `extern const` (src/kernels/x86/iq_tables.h).  Importing them from the root
+// `extern const` (src/backends/cpu/x86/iq_tables.h).  Importing them from the root
 // module guarantees the symbols are emitted into the final binary regardless of
 // which Zig code path reaches them.
 pub const iq_tables = @import("iq_tables.zig");
@@ -57,7 +57,7 @@ test {
 
 // C-kernel parity coverage (restored after `33e2bb8` unmounted them).
 // Each file compares the C kernels (`simd_c.zig`, extern symbols from
-// src/kernels/x86/) against the Zig scalar oracle (`simd_ref.zig`), and against
+// src/backends/cpu/x86/) against the Zig scalar oracle (`simd_ref.zig`), and against
 // the engine's own `rowDot*` on real packed rows from testdata/udtest.
 // This is the only automated guard for the AGENTS.md §4 symbol-table hazard
 // (`ksigns_iq2xs` vs `keven_signs_q2xs`): no test catches a swapped table if
@@ -92,7 +92,7 @@ test {
 }
 
 // KV-cache type support (`--kv-type f32|f16|q8_0|q4_0`): the C row
-// quantize/dequant kernels (src/kernels/x86/kv.c) are checked against the
+// quantize/dequant kernels (src/backends/cpu/x86/kv.c) are checked against the
 // weight-side oracles in quant_dequant.zig (byte-exact where the pair was
 // written expression-for-expression, bit-exact dequant on shared bytes), and
 // the dequant-on-read attention path (`backend_cpu.attnDecodeKv`) against the
@@ -115,11 +115,11 @@ test {
 }
 
 test {
-    _ = @import("backend_cpu.zig");
+    _ = @import("backends/cpu/backend.zig");
     // Referenced so the trampoline is type-checked by `zig build test` even
     // before anything selects `.cuda`; the CUDA backend has no test of its own
     // (it is a pure forwarding layer) so this is its only compile-time guard.
-    _ = @import("backend_cuda.zig");
+    _ = @import("backends/cuda/backend.zig");
 }
 
 test {
@@ -148,6 +148,6 @@ test {
     // which pins the batched q/gate split to the per-head `copyRange` sequence
     // it replaced) actually run.  Without this line the file's `test` blocks
     // are dead code: nothing else imports it as a module.
-    _ = @import("elementwise.zig");
+    _ = @import("backends/cpu/elementwise.zig");
 }
 

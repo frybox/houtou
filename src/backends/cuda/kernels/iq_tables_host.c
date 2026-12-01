@@ -1,6 +1,6 @@
 /*
  * iq_tables_host.c -- publishes the host addresses of the twelve IQ codebooks
- * to the CUDA upload code (src/kernels/cuda/iq_tables.cu).
+ * to the CUDA upload code (src/backends/cuda/kernels/iq_tables.cu).
  *
  * THIS FILE MUST BE LINKED INTO THE EXECUTABLE TOGETHER WITH THE CUDA OBJECTS.
  * ----------------------------------------------------------------------------
@@ -61,7 +61,7 @@
 /* ---- the addresses ------------------------------------------------------ */
 /* Declared exactly as src/iq_tables.zig defines them: `pub export const T[n]`,
  * i.e. `const T[n]` with external linkage -- the same spelling as the x86
- * kernels' src/kernels/x86/iq_tables.h.  A table renamed there and not here is
+ * kernels' src/backends/cpu/x86/iq_tables.h.  A table renamed there and not here is
  * an undefined symbol at link time, not a wrong copy at run time. */
 #define Q35_DECLARE_TABLE(name, elem, count) extern const elem name[count];
 Q35_IQ_TABLE_LIST(Q35_DECLARE_TABLE)

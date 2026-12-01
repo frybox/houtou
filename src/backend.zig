@@ -1,6 +1,6 @@
 //! Hardware abstraction boundary.
 //!
-//! The engine models *one* architecture (Qwen3.5) and must not know how a
+//! A model engine must not know how a
 //! matvec is executed.  Everything that depends on the hardware -- which ISA
 //! tier is available, whether weights are streamed from host memory or from
 //! device memory, how a quantization block is unpacked -- lives behind `Exec`.
@@ -9,8 +9,8 @@
 //!
 //!   gguf.QuantRow   packed tensor + its layout geometry (no maths, no hardware)
 //!   backend.zig     this file: the `Exec` interface + `LinearW` + dispatch
-//!   backend_cpu.zig CPU implementation (C kernels under src/kernels/x86)
-//!   backend_cuda.zig CUDA implementation (currently a CPU trampoline; see file)
+//!   backends/cpu/backend.zig   CPU implementation and x86 dispatch
+//!   backends/cuda/backend.zig  CUDA implementation and kernel dispatch
 //!
 //! Adding a backend means implementing `Exec` and registering it in
 //! `selectBackend`; the engine does not change.
@@ -24,7 +24,7 @@
 //! id it gets back.
 //!
 //! The CPU backend implements each elementwise slot with the same Zig loops the
-//! engine used to contain (src/elementwise.zig), byte-for-byte, so the CPU path
+//! engine used to contain (src/backends/cpu/elementwise.zig), byte-for-byte, so the CPU path
 //! is bit-identical with the historical engine.
 
 const std = @import("std");
@@ -164,7 +164,7 @@ pub const GraphKind = enum {
 };
 
 /// Per-step scalars of one graph.  This is the HOST mirror of the device control
-/// block (`GraphCtlDev` in `src/kernels/cuda/xd.h`): the backend copies it to
+/// block (`GraphCtlDev` in `src/backends/cuda/kernels/xd.h`): the backend copies it to
 /// the device once per step, so a per-token scalar never has to be retargeted on
 /// a graph node (see plan §1.5, `cell`).
 ///
@@ -228,7 +228,7 @@ pub const GraphCtl = extern struct {
     reserved1: i32 = 0,
 };
 
-/// 每步控制块里嵌入行号数组的长度。与 `src/kernels/cuda/xd.h` 的
+/// 每步控制块里嵌入行号数组的长度。与 `src/backends/cuda/kernels/xd.h` 的
 /// `XD_CTL_TOKENS` 是同一个事实（两边的 comptime / static_assert 互相钉住）。
 ///
 /// 这个数不是随手取的：一次块前向最多读多少行 embedding 由引擎的
@@ -238,13 +238,13 @@ pub const ctl_tokens: usize = 16;
 
 comptime {
     // 设备块是 `int32_t[XD_CTL_INTS]` = 5 + XD_CTL_TOKENS + 16 = 37。
-    // 必须与 `src/kernels/cuda/xd.h` 的 `XD_CTL_INTS` 一致。
+    // 必须与 `src/backends/cuda/kernels/xd.h` 的 `XD_CTL_INTS` 一致。
     std.debug.assert(@sizeOf(GraphCtl) == (5 + ctl_tokens + 16) * @sizeOf(i32));
     std.debug.assert(@alignOf(GraphCtl) == 4);
 }
 
 /// 采样器字段在控制块里的起始下标（以 int 为单位）。kernel 侧是
-/// `src/kernels/cuda/sample.cu` 的 `SCTL_*`，两边的 comptime / static_assert
+/// `src/backends/cuda/kernels/sample.cu` 的 `SCTL_*`，两边的 comptime / static_assert
 /// 互相钉住。用来给设备指针做 `+ SCTL_BASE` 的偏移算术。
 pub const sctl_base: usize = 5 + ctl_tokens;
 
@@ -419,7 +419,7 @@ pub const Exec = struct {
         // engine hands `Buf`s (regions the backend owns), so a device backend
         // runs the arithmetic on the device and activation never leaves it.
         // The CPU backend implements each slot with the same Zig loops the
-        // engine used to contain, byte-for-byte (src/elementwise.zig), so the
+        // engine used to contain, byte-for-byte (src/backends/cpu/elementwise.zig), so the
         // CPU path is bit-identical to the historical engine.
 
         /// out = x * rsqrt(mean(x^2) + eps) * w, all `n` wide.
@@ -1145,7 +1145,7 @@ pub const Kind = enum { cpu, cuda };
 
 pub fn selectBackend(kind: Kind) type {
     return switch (kind) {
-        .cpu => @import("backend_cpu.zig").CpuBackend,
-        .cuda => @import("backend_cuda.zig").CudaBackend,
+        .cpu => @import("backends/cpu/backend.zig").CpuBackend,
+        .cuda => @import("backends/cuda/backend.zig").CudaBackend,
     };
 }

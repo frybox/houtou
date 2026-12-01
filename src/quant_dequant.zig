@@ -91,7 +91,7 @@ pub fn dequantQ4_0(row: []const u8, out: []f32) void {
 /// `dequantQ4_0` reads.  Per block: d32 = amax/8 (1 if amax==0), d = f16(d32)
 /// stored at @0, q[k] = clamp(round(x[k]*inv)+8, 0, 15) with inv = 1/d32 —
 /// the multiply-by-reciprocal form, expression-for-expression with the C
-/// kernel `q35_kv_quant_q4_0` (src/kernels/x86/kv.c), so the two are
+/// kernel `q35_kv_quant_q4_0` (src/backends/cpu/x86/kv.c), so the two are
 /// byte-identical.  (The q8_0 pair keeps the historical asymmetry: the C
 /// `quantize_q8_0` multiplies by the reciprocal while `quantizeQ8_0` divides.)
 pub fn quantizeQ4_0(data: []const f32, out: []u8) !void {

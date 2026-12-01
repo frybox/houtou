@@ -13,7 +13,7 @@
 //! absent/warm/rec/live 这套自动推演。
 
 const std = @import("std");
-const xd = @import("xd.zig");
+const xd = @import("backends/cuda/xd.zig");
 const backend = @import("backend.zig");
 
 // ---------------------------------------------------------------------------

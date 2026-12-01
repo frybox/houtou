@@ -4,7 +4,7 @@
 //! `zig-out/bin/qwen35` 二进制必须能在**没有装 CUDA** 的主机上跑起来。两套
 //! 机制共同保证这一点，二者不能混为一谈：
 //!
-//!   * **kernel 是链接进来的。** `src/kernels/cuda/*.cu` 由
+//!   * **kernel 是链接进来的。** `src/backends/cuda/kernels/*.cu` 由
 //!     `zig build -Dcuda=true` 编成目标文件，链接进可执行文件；下面每个入口
 //!     都是一个顶层的 `extern fn q35_launch_*`，由链接器在构建期解析。这里
 //!     没有 kernel 的 `.so`、没有 `dlopen`、也没有运行期符号查找。纯 CPU 构建
@@ -22,7 +22,7 @@
 //!     保持它们原生的 2 字节形态（见 `backend_cpu.zig` 的 `loadLinear`），按
 //!     每元素 2 B 上传，在 kernel 内部由 `mmvq.cu` 的 w16 系列拓宽。
 //!   * 引擎要求的每一个**数值**操作 —— matvec、K-token 批量 matvec、按行
-//!     反量化、以及它们需要的激活 scratch —— 都由 `src/kernels/cuda` 里的
+//!     反量化、以及它们需要的激活 scratch —— 都由 `src/backends/cuda/kernels` 里的
 //!     kernel 在设备上完成。这里**没有** CPU 算术兜底：按张量混用后端会让
 //!     数值分歧无法归因，也让每次 profile 失去意义。
 //!
@@ -39,15 +39,15 @@
 //! 让失败尽早发生、并可归因到预算而不是某次瞬时分配。
 
 const std = @import("std");
-const backend = @import("backend.zig");
+const backend = @import("../../backend.zig");
 const xd = @import("xd.zig");
-const cpu_mod = @import("backend_cpu.zig");
-const gguf = @import("gguf.zig");
+const cpu_mod = @import("../cpu/backend.zig");
+const gguf = @import("../../gguf.zig");
 const cudart = @import("cudart.zig");
-const sampler = @import("sampler.zig");
+const sampler = @import("../../sampler.zig");
 
 /// `build.zig` 注入的构建期事实（`addOptions("build_options")`）。
-/// `cuda_linked` 就是那个控制 "`src/kernels/cuda/*.cu` 是否进可执行文件的链接
+/// `cuda_linked` 就是那个控制 "`src/backends/cuda/kernels/*.cu` 是否进可执行文件的链接
 /// 命令行" 的 `-Dcuda` 值。
 const build_options = @import("build_options");
 
@@ -56,7 +56,7 @@ const Io = std.Io;
 
 // ==== 链接期的 kernel 绑定 ===================================================
 //
-// src/kernels/cuda/api.h 里每个入口对应一个 `extern`，名字与签名照抄头文件。
+// src/backends/cuda/kernels/api.h 里每个入口对应一个 `extern`，名字与签名照抄头文件。
 // `zig build -Dcuda=true` 把那些 `.cu` 目标文件放上链接命令行，所以缺一个或
 // 签名对不上的 launcher 是**构建期**错误，而不是运行期的 `MissingSymbol` ——
 // 这正是"链接进来"而非"dlopen 一个 .so"的全部意义。运行期无法重新绑定，因此
@@ -103,7 +103,7 @@ const Kernels = struct {
     /// 在 kernel 内部完成（mmvq.cu 的 w16 头部）。
     extern fn q35_launch_mul_mat_vec_w16(d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) callconv(.c) c_int;
 
-    /// 把十二张 IQ 码本上传到设备（src/kernels/cuda/iq_tables.cu）。在任何触及
+    /// 把十二张 IQ 码本上传到设备（src/backends/cuda/kernels/iq_tables.cu）。在任何触及
     /// IQ 类型的 kernel 之前**必须**成功：那些 kernel 通过只有本调用才会填的
     /// `__device__` 指针读表，所以漏掉或失败的上传会让 IQ matvec 索引到垃圾
     /// （输出静默错误，而不是崩溃）。幂等；返回 cudaError_t。
@@ -113,7 +113,7 @@ const Kernels = struct {
     /// 驻留在设备上的码本字节数（成功上传之前为 0）。
     extern fn q35_iq_tables_bytes() callconv(.c) c_ulonglong;
 
-    /// 纯 elementwise 激活（src/kernels/cuda/elementwise.cu）。`n` 是 f32 的
+    /// 纯 elementwise 激活（src/backends/cuda/kernels/elementwise.cu）。`n` 是 f32 的
     /// **元素**个数，缓冲区连续，这四个都与 CPU 实现逐位相同 —— 为什么必须保持
     /// 这一点见该文件的注释。
     extern fn q35_launch_scale_vec(d_x: ?[*]f32, s: f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
@@ -127,8 +127,8 @@ const Kernels = struct {
     extern fn q35_launch_zero_buf(d_buf: ?[*]f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn q35_launch_probe_record(d_table: ?[*]f32, slot: c_int, d_src: ?[*]const f32, stream: ?*anyopaque) callconv(.c) c_int;
 
-    /// Norm（src/kernels/cuda/norm.cu）、激活 + conv（src/kernels/cuda/act.cu）
-    /// 以及 rotary（src/kernels/cuda/rope.cu）。
+    /// Norm（src/backends/cuda/kernels/norm.cu）、激活 + conv（src/backends/cuda/kernels/act.cu）
+    /// 以及 rotary（src/backends/cuda/kernels/rope.cu）。
     ///
     /// `rows` 个 `n` 元素的 f32 块；`d_w`/`d_wconv` 是长度 `n` 的逐层权重，每一行
     /// 复用同一份。这些**都不是**与 CPU 逐位相同的：归约用块树，超越函数来自
@@ -245,7 +245,7 @@ fn attnSplitFromEnv() usize {
 // ==== 链接进来 vs 纯 CPU 构建 ===============================================
 //
 // 上面那些 launcher 只存在于 `-Dcuda=true` 的构建里（正是那种构建把
-// `src/kernels/cuda/*.cu` 放上链接命令行的）。普通的 `zig build` 仍然会编译
+// `src/backends/cuda/kernels/*.cu` 放上链接命令行的）。普通的 `zig build` 仍然会编译
 // 本文件 —— `engine.zig` 会为 `--backend cuda` 无条件实例化 `CudaBackend`，而
 // CLI 无论哪种构建都会宣传这个开关 —— 于是在纯 CPU 构建里，每个发射点都会成为
 // 未定义符号。
@@ -901,10 +901,10 @@ const DevRow = struct {
 const Geometry = struct { rows: usize, cols: usize };
 
 /// Resolved kernel entry points.  They are link-time symbols from
-/// `src/kernels/cuda/*.cu` (never from cudart), so `Kernels` above is the single
-/// place to audit against `src/kernels/cuda/api.h`.
+/// `src/backends/cuda/kernels/*.cu` (never from cudart), so `Kernels` above is the single
+/// place to audit against `src/backends/cuda/kernels/api.h`.
 ///
-/// ABI, as landed in `src/kernels/cuda/api.h`:
+/// ABI, as landed in `src/backends/cuda/kernels/api.h`:
 ///   ttype   : `@intFromEnum(gguf.TensorType)` -- GGML `u32` tag.  api.h's
 ///             `Q35_TT_*` values are copied from that enum, so the numbers agree
 ///             without a translation table (they are even in the same order).
@@ -957,7 +957,7 @@ const ctl_kv_slot: usize = 2;
 
 comptime {
     // `GraphCtl` 里 `kv_slot` 的字节偏移必须正好是这个下标处的 i32。
-    const GC = @import("backend.zig").GraphCtl;
+    const GC = @import("../../backend.zig").GraphCtl;
     if (@offsetOf(GC, "kv_slot") != ctl_kv_slot * @sizeOf(c_int)) {
         @compileError("ctl_kv_slot 与 GraphCtl 的字段顺序不符");
     }
@@ -1430,7 +1430,7 @@ pub const CudaBackend = struct {
     probe_tab: ?*anyopaque = null,
     probe_n: usize = 0,
 
-    // ---- device sampler (src/kernels/cuda/sample.cu) ------------------------
+    // ---- device sampler (src/backends/cuda/kernels/sample.cu) ------------------------
     //
     // 采样器的每步参数（temperature / top_k / top_p / PRNG / outcome）已经
     // **并入 `GraphCtl`**（见 `backend.zig` 的 `sctl_base`）：采样 kernel 是图
@@ -3689,7 +3689,7 @@ pub const CudaBackend = struct {
     /// Upload the twelve IQ codebooks to the device, at most once per process.
     ///
     /// WHY HERE: the tables are read by name through `__device__` pointers that
-    /// only `q35_launch_init_tables` fills in (src/kernels/cuda/iq_tables.cu).
+    /// only `q35_launch_init_tables` fills in (src/backends/cuda/kernels/iq_tables.cu).
     /// A kernel that runs before the upload indexes address 0 -- wrong numbers,
     /// no crash, and the failure looks like a bad quant kernel -- so the upload
     /// has to be provably earlier than the first matvec/dequantRow.  Both
@@ -3946,7 +3946,7 @@ pub const CudaBackend = struct {
     // off the CPU.  None of them reduces, so each element is one IEEE single
     // operation and the GPU result must be BIT-EXACT with the CPU one (that is
     // what keeps the token stream identical); see
-    // src/kernels/cuda/elementwise.cu.
+    // src/backends/cuda/kernels/elementwise.cu.
     //
     // P2c: ACTIVATIONS ARE DEVICE MEMORY NOW.  `dAllocBuf` hands out
     // `cudaMalloc` regions, so a `backend.Buf` is already a device pointer and
@@ -5056,7 +5056,7 @@ pub const CudaBackend = struct {
     // megabytes per launch -- orders of magnitude worse than leaving them on
     // the CPU.  With both resident, the launches are free of traffic.
     //
-    // The numeric contract is in the kernel headers (src/kernels/cuda/gdn.cu,
+    // The numeric contract is in the kernel headers (src/backends/cuda/kernels/gdn.cu,
     // attn.cu): accumulation order follows the CPU reference element by
     // element, and neither is bit-exact (FMA contraction on the device side).
 
@@ -5449,7 +5449,7 @@ pub const CudaBackend = struct {
     //          construction*, because it IS the CPU backend.  These trips are
     //          counted in `stat_rope_trips` so `CUDA-M` shows the A/B really
     //          switched.
-    //   device -- `q35_launch_rope64` (`src/kernels/cuda/rope.cu`), zero copy,
+    //   device -- `q35_launch_rope64` (`src/backends/cuda/kernels/rope.cu`), zero copy,
     //          `stat_rope_trips` stays 0.  NOT bit-exact; by how much is the
     //          number this section used to guess at.
     //

@@ -1,7 +1,7 @@
 //! Cross-checks for KV-cache type support (`--kv-type f32|f16|q8_0|q4_0`).
 //!
 //! KV rows are stored in the WEIGHT layouts, so the C kernels
-//! (src/kernels/x86/kv.c) must match the weight-side oracles
+//! (src/backends/cpu/x86/kv.c) must match the weight-side oracles
 //! (quant_dequant.zig) exactly:
 //!   * quantize: C bytes vs the Zig `quantizeQ4_0`/`quantizeQ8_0` — the
 //!     q4_0 pair is written expression-for-expression and must be
@@ -18,10 +18,10 @@
 
 const std = @import("std");
 const backend = @import("backend.zig");
-const backend_cpu = @import("backend_cpu.zig");
+const backend_cpu = @import("backends/cpu/backend.zig");
 const quant = @import("quant_dequant.zig");
-const ew = @import("elementwise.zig");
-const c_kernels = @import("c_kernels.zig");
+const ew = @import("backends/cpu/elementwise.zig");
+const c_kernels = @import("backends/cpu/x86/c_kernels.zig");
 const Buf = backend.Buf;
 
 const N: usize = 256; // 8 x 32-elem blocks: dequantQ4_0 / dequantizeQ8_0 take 256

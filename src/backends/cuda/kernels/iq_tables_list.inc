@@ -13,10 +13,10 @@
  *
  * WHO EXPANDS IT
  * --------------
- *   src/kernels/cuda/iq_tables_host.c  -- `extern const T name[N];` plus one
+ *   src/backends/cuda/kernels/iq_tables_host.c  -- `extern const T name[N];` plus one
  *        record per table (`const void *host` + `bytes`) in exactly this order;
  *        that array is what `q35_host_tables()` hands back to the .cu.
- *   src/kernels/cuda/iq_tables.cu      -- the twelve `__device__ const T *name`
+ *   src/backends/cuda/kernels/iq_tables.cu      -- the twelve `__device__ const T *name`
  *        pointers (this order: record i of the host list is the target of
  *        pointer i) and the offsets of the single ~40 KB device buffer.
  *

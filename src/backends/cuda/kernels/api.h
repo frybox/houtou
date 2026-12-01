@@ -1,6 +1,6 @@
 // api.h -- the only surface the Zig backend sees of the CUDA kernels.
 //
-// Why a separate header: `src/backend_cuda.zig` declares these with `extern`
+// Why a separate header: `src/backends/cuda/backend.zig` declares these with `extern`
 // and never includes a CUDA header, so the Zig side cannot accidentally pick
 // up a link-time dependency on cudart.  Everything that touches the CUDA
 // runtime lives in the .cu files on the other side of this boundary, and those
@@ -28,8 +28,8 @@ extern "C" {
 #define Q35_API_QK_K 256
 #define Q35_API_Q8_K_BLOCK_BYTES 292
 
-// --- device capability probe (src/kernels/cuda/caps.cu) -------------------
-// The CUDA-side mirror of src/kernels/x86/cpu_caps.c: probed once on first
+// --- device capability probe (src/backends/cuda/kernels/caps.cu) -------------------
+// The CUDA-side mirror of src/backends/cpu/x86/cpu_caps.c: probed once on first
 // use, every later call is a cached read.  cc is major*100 + minor (809 ==
 // sm_89); -1 / 0 when no usable device was found (caps stay at zero).
 int q35_gpu_cc(void);
@@ -74,28 +74,28 @@ const char *q35_gpu_name(void);
 #define Q35_TT_BF16     30
 #define Q35_TT_IQ1_M    29
 
-// --- activation quantization (src/kernels/cuda/convert.cu, mmvq.cu) --------
+// --- activation quantization (src/backends/cuda/kernels/convert.cu, mmvq.cu) --------
 // `nblocks` is a count of 32-ELEMENT blocks, not a count of elements.
 int q35_launch_quantize_q8_0(const float *d_x, void *d_out, int nblocks,
                              void *stream);
 // `nblocks` is a count of 256-ELEMENT blocks.  Bit-exact with the CPU
-// quantize_q8_K (src/kernels/x86/kernels256.c:392).
+// quantize_q8_K (src/backends/cpu/x86/kernels256.c:392).
 int q35_launch_quantize_q8_K(const float *d_x, void *d_out, int nblocks,
                              void *stream);
 // MMQ activation layout (block_q8_1_mmq, 160 B per 128 values, D4 scales).
 // `nblocks_k` counts 128-VALUE blocks per row and `nrows` token rows, so the
 // destination holds nrows*nblocks_k blocks.  This is the layout the prefill
-// tile kernel reads; see src/kernels/cuda/mmq-smem.cuh.
+// tile kernel reads; see src/backends/cuda/kernels/mmq-smem.cuh.
 int q35_launch_quantize_q8_1_mmq(const float *d_x, void *d_y, int nblocks_k,
                                  int nrows, void *stream);
 
-// --- dequantization (src/kernels/cuda/convert.cu) --------------------------
+// --- dequantization (src/backends/cuda/kernels/convert.cu) --------------------------
 // `nblocks` is a count of the type's NATIVE blocks (32 elements for
 // q8_0/q4_0/q4_1/q5_0/q5_1/iq4_nl, 256 for the K/IQ family), NOT elements.
 int q35_launch_dequantize(int ttype, const void *d_src, float *d_dst, int nblocks,
                           void *stream);
 // Dequantize one weight row of `cols` floats.  `cols` must be a multiple of the
-// type's native block size.  Same semantics as src/backend_cpu.zig's
+// type's native block size.  Same semantics as src/backends/cpu/backend.zig's
 // dequantRowInto: handles the row block by block, so it never needs a
 // temporary allocation.
 int q35_launch_dequantize_row(int ttype, const void *d_src_row, float *d_dst,
@@ -116,7 +116,7 @@ int q35_launch_dequantize_rows_ctl(int ttype, const void *d_src_base,
                                    const int *d_ctl, int rows,
                                    int *scratch, int scratch_ints, void *stream);
 
-// --- matvec (src/kernels/cuda/mmvq.cu) -------------------------------------
+// --- matvec (src/backends/cuda/kernels/mmvq.cu) -------------------------------------
 // out[t*rows + r] = W[r] . xq[t] for `tokens` activation rows.
 // `xq` must be quantized in the layout the type asks for: Q8_0 (34 B / 32
 // elems) for the 32-element family, Q8_K (292 B / 256 elems) for the 256-elem
@@ -134,12 +134,12 @@ int q35_launch_mul_mat_vec_q8_0(const void *d_w, const void *d_xq, float *d_out,
 int q35_launch_mul_mat_vec_f32(const float *d_w, const float *d_x, float *d_out,
                                int rows, int cols, int tokens, void *stream);
 
-// --- pure elementwise activations (src/kernels/cuda/elementwise.cu) --------
+// --- pure elementwise activations (src/backends/cuda/kernels/elementwise.cu) --------
 //
 // `n` is always an ELEMENT count of f32 (never bytes), and every buffer is a
 // contiguous span.  `n <= 0` returns cudaSuccess without launching.
 //
-// All four are BIT-EXACT with their CPU counterparts in src/elementwise.zig
+// All four are BIT-EXACT with their CPU counterparts in src/backends/cpu/elementwise.zig
 // (one IEEE single multiply / add / copy / zero per element, no fusion, no
 // reassociation), which is why the engine's token stream must not change when
 // these are served by the GPU.  See the file's own comment.
@@ -179,7 +179,7 @@ int q35_launch_probe_record(float *d_table, int slot, const float *d_src, void *
 // argument block never has to be retargeted with GraphExecKernelNodeSetParams.
 int q35_launch_set_int1(int *d, int v, void *stream);
 
-// --- normalisation slots (src/kernels/cuda/norm.cu) ------------------------
+// --- normalisation slots (src/backends/cuda/kernels/norm.cu) ------------------------
 //
 // `rows` blocks of `n` f32 each, contiguous.  `d_w` is a length-`n` weight
 // (the same one for every row); l2norm has none.  `eps` is passed by the Zig
@@ -200,7 +200,7 @@ int q35_launch_l2norm(float *d_x, int rows, int n, float eps, void *stream);
 int q35_launch_l2norm_strided(float *d_x, int row_offset, int rows, int n,
                               float eps, int tokens, int row_stride, void *stream);
 
-// --- activation / conv slots (src/kernels/cuda/act.cu) ---------------------
+// --- activation / conv slots (src/backends/cuda/kernels/act.cu) ---------------------
 //
 // Not bit-exact either, for one reason and one only: the device `expf` is a
 // different implementation from glibc's (max 2 ULP measured), while everything
@@ -247,7 +247,7 @@ int q35_launch_argmax_conf(const float *d_x, int n, int *d_out, void *stream);
 // 前三个输出字的布局与原接口一致，d_out 的其余空间供本次调用暂存部分结果。
 int q35_launch_argmax_conf_buffered(const float *d_x, int n, int *d_out, int words, void *stream);
 
-// --- rotary embedding (src/kernels/cuda/rope.cu) ---------------------------
+// --- rotary embedding (src/backends/cuda/kernels/rope.cu) ---------------------------
 //
 // `d_x` is `heads * hd` contiguous f32; the FIRST 64 floats of every `hd`-wide
 // head are rotated with cross-half pairing (j, j+32), dims 64..hd-1 pass
@@ -416,7 +416,7 @@ int q35_launch_gdn_gamma_rows(const float *d_a_raw, float *d_b_raw,
                               float *d_gamma, int nv, int tokens, int a_stride,
                               int b_stride, int gamma_stride, void *stream);
 
-// --- KV-cache quantize (src/kernels/cuda/convert.cu) -----------------------
+// --- KV-cache quantize (src/backends/cuda/kernels/convert.cu) -----------------------
 // f32 rows -> the cache byte layout, one thread per 32-element block.
 // `nblocks` counts 32-element blocks; `kind` is 0=f16, 1=block_q8_0,
 // 2=block_q4_0 (block bytes 64/34/18).  Byte-identical to the CPU's

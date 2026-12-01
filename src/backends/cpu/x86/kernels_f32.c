@@ -17,7 +17,7 @@
  * kernel -- see the `KF32_DOT_LOOP` block below.
  *
  * Contract (must match the Zig scalar reference bit-for-bit in the sense that
- * matters -- see the test in src/backend_cpu.zig "matvecF32 ..."):
+ * matters -- see the test in src/backends/cpu/backend.zig "matvecF32 ..."):
  *   out[r] = sum_c a[r*cols + c] * b[c]
  * The reduction ORDER differs from a strictly sequential scalar sum (we sum
  * 8 lanes independently then combine), so results agree to ~1 ulp per term

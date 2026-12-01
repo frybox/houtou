@@ -6,8 +6,8 @@
 //! a dynamic-loader failure before `main` even parses `--backend`.
 //!
 //! libcudart is the *only* library still opened at run time.  The CUDA kernels
-//! (`src/kernels/cuda/*.cu`) are ordinary objects linked into the executable;
-//! `src/backend_cuda.zig` reaches them through plain `extern` declarations, so
+//! (`src/backends/cuda/kernels/*.cu`) are ordinary objects linked into the executable;
+//! `src/backends/cuda/backend.zig` reaches them through plain `extern` declarations, so
 //! nothing here has to resolve `q35_launch_*` -- there is no kernel `.so` and no
 //! dynamic symbol lookup for them.  The `-Dcuda=true` build adds the objects
 //! (and their cudart import library); a plain CPU build does not, and this
@@ -197,7 +197,7 @@ pub fn getenv(name: []const u8) ?[]const u8 {
     return m.get(name);
 }
 
-/// Minimum compute capability the kernels in src/kernels/cuda are built for.
+/// Minimum compute capability the kernels in src/backends/cuda/kernels are built for.
 /// `-arch=sm_89` bakes sm_89 SASS into the object; a pre-8.9 device would fall
 /// back to PTX JIT (or fail), so the backend checks explicitly instead of
 /// silently running a mismatched binary.

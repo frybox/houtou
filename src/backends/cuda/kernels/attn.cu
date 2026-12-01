@@ -3,7 +3,7 @@
 // slot that makes device-resident KV worthwhile -- the alternative is shipping
 // (slot+1)*kv_dim floats across PCIe per layer per token.
 //
-// NUMERIC CONTRACT vs src/elementwise.zig `attnDecodeKernel`
+// NUMERIC CONTRACT vs src/backends/cpu/elementwise.zig `attnDecodeKernel`
 // ----------------------------------------------------------
 // That function is the reference and this kernel follows its structure exactly:
 //
@@ -158,7 +158,7 @@ __device__ __forceinline__ int q35_kv_stride(int kind)
 
 // Scalar decode of element `k` (0..31) of one 32-element block.  This is the
 // REFERENCE: expression-for-expression with `q35_kv_dequant_q8_0` /
-// `q35_kv_dequant_q4_0` / `q35_kv_dequant_f16` in src/kernels/x86/kv.c, which
+// `q35_kv_dequant_q4_0` / `q35_kv_dequant_f16` in src/backends/cpu/x86/kv.c, which
 // `kv_tests.zig` pins against the Zig oracle.  The kernels below keep using it
 // wherever a single element is what they need; the block-level fast paths are
 // separate and must produce the same bits.

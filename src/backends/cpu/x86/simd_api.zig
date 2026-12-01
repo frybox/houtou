@@ -21,7 +21,7 @@ pub const Dot256 = *const fn (n: usize, vx: [*]const u8, vy: [*]const u8) callco
 pub const QuantizeQ8_0 = *const fn (n: usize, x: [*]const f32, out: [*]u8) callconv(.c) void;
 pub const QuantizeQ8_K = *const fn (n: usize, x: [*]const f32, out: [*]u8) callconv(.c) void;
 
-/// f32 x f32 dot (`src/kernels/x86/kernels_f32.c`). Used by the `.f32` matvec
+/// f32 x f32 dot (`src/backends/cpu/x86/kernels_f32.c`). Used by the `.f32` matvec
 /// path, which is what every bf16/f16/f32 tensor goes through.  `n` is `c_int`
 /// (matching the C prototype) rather than `usize` like the quantized kernels,
 /// because these entry points have no ISA-specific tiers to bind through.

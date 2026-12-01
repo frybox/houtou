@@ -3,7 +3,7 @@
 // pair, each folding one block into an `acc` float.
 //
 // ---------------------------------------------------------------------------
-// WHY THE ACCUMULATION ORDER IS MIRRORED FROM src/kernels/x86, NOT UPSTREAM
+// WHY THE ACCUMULATION ORDER IS MIRRORED FROM src/backends/cpu/x86, NOT UPSTREAM
 // ---------------------------------------------------------------------------
 // The GPU result must agree with the CPU backend's, so the float expression of
 // every block is copied from this repo's CPU kernels rather than from
@@ -24,7 +24,7 @@
 //      throughout (same reasoning as the Q8_0 note in the file this replaces).
 //
 // ---------------------------------------------------------------------------
-// MANIFEST (checked against src/backend_cpu.zig loadLinear / dequantRowFnFor,
+// MANIFEST (checked against src/backends/cpu/backend.zig loadLinear / dequantRowFnFor,
 // the CPU backend's own quant support list):
 //   32-element native blocks, Q8_0 activation (34 B / 32 elems):
 //     q8_0 q4_0 q4_1 q5_0 q5_1 iq4_nl
@@ -259,7 +259,7 @@ Q35_DEV int q35_q8k_bsum(const unsigned char *y, int j) {
 }
 
 // 16 groups of 16: isum = sum_g sc[g] * sum_l w8[g*16+l] * a8[g*16+l].
-// Same shape as src/kernels/x86/kernels256.c:213 k256_dot256 (itself the AVX2
+// Same shape as src/backends/cpu/x86/kernels256.c:213 k256_dot256 (itself the AVX2
 // tier's vpmaddwd/vpmaddubsw decomposition).
 Q35_DEV int q35_dot_scaled16(const signed char *w8, const signed char *a8,
                              const int *sc) {
@@ -275,7 +275,7 @@ Q35_DEV int q35_dot_scaled16(const signed char *w8, const signed char *a8,
 // 32-element block family (weight) x Q8_0 (activation)
 //
 // Each function folds one 32-element block into `acc`.
-// Reference: src/kernels/x86/kernels32.c:*_scalar.
+// Reference: src/backends/cpu/x86/kernels32.c:*_scalar.
 // ===========================================================================
 
 // kernels32.c:415 k32_q8_0_q8_0_scalar -- sumf += dx*dy*(float)sumi
@@ -383,7 +383,7 @@ Q35_DEV float q35_vec_dot_iq4_nl_q8_0_acc(const unsigned char *w,
 // ===========================================================================
 // 256-element K-quant family (weight) x Q8_K (activation)
 //
-// Reference: src/kernels/x86/kernels256.c k256_<type>_q8_k_scalar.
+// Reference: src/backends/cpu/x86/kernels256.c k256_<type>_q8_k_scalar.
 // These mirror the aux8 decomposition of the CPU reference rather than
 // ggml-cuda's packed-int tricks: each weight's pre-scale integer value is
 // materialised into a per-block signed char[256] scratch, then reduced with
@@ -655,7 +655,7 @@ Q35_DEV float q35_vec_dot_q6_k_q8_k_acc(const unsigned char *w,
 // ===========================================================================
 // 256-element IQ family (weight) x Q8_K (activation)
 //
-// Reference: src/kernels/x86/iq_kernels.c scalar impls.  Signs use
+// Reference: src/backends/cpu/x86/iq_kernels.c scalar impls.  Signs use
 // ksigns_iq2xs[] + kmask_iq2xs[] (bit masks), never keven_signs_q2xs.
 // ===========================================================================
 

@@ -5,10 +5,10 @@
 所有 kernel（包括 CPU SIMD kernel 和 GPU kernel）一律使用**硬件最成熟的语言**开发，
 **不使用 Zig 编写 kernel**——Zig 的 `Vector` 实现对硬件适配效果不好，生成的代码质量不如 C。
 
-- **x86 SIMD kernel**（SSE / AVX / AVX2 / AVX512 等）：使用 **C** 开发，放在 `src/kernels/x86/`。
+- **x86 SIMD kernel**（SSE / AVX / AVX2 / AVX512 等）：使用 **C** 开发，放在 `src/backends/cpu/x86/`。
   现状：`iq_kernels.c`（IQ 量化点积）、`kernels256.c`、`kernels32.c`、`kernels512.c`、
   `cpu_caps.c`（特性探测，单一来源）、`iq_tables.h`（**纯 extern 声明**，不含数据）。
-- **CUDA kernel**：使用 **CUDA C/C++**，放在 `src/kernels/cuda/`（`vecdotq.cuh`、`mmvq.cu`、
+- **CUDA kernel**：使用 **CUDA C/C++**，放在 `src/backends/cuda/kernels/`（`vecdotq.cuh`、`mmvq.cu`、
   `convert.cu`、`iq_tables.{cu,cuh}`、`api.h`）。
 
 ### 1.0 IQ 查找表只有一份数据源（2026-10 改造，必须遵守）
@@ -22,28 +22,28 @@
 | 消费者 | 形态 | 位置 |
 |--------|------|------|
 | Zig（宿主侧唯一定义） | `pub export const T[n]` | `src/iq_tables.zig` |
-| x86 C kernel | `extern const T[n];`（只声明） | `src/kernels/x86/iq_tables.h` |
-| CUDA device | `extern __device__ const T *q35_d_<name>;`（指针）+ `#define <name> q35_d_<name>` 别名 | `src/kernels/cuda/iq_tables.cuh` |
+| x86 C kernel | `extern const T[n];`（只声明） | `src/backends/cpu/x86/iq_tables.h` |
+| CUDA device | `extern __device__ const T *q35_d_<name>;`（指针）+ `#define <name> q35_d_<name>` 别名 | `src/backends/cuda/kernels/iq_tables.cuh` |
 
 - **Zig 侧持有宿主侧的定义**，x86 kernel 只 `extern` 引用，
-  **不要**再写 `src/kernels/x86/iq_tables_data.c` 之类的定义单元——曾试过，链接器把它和
+  **不要**再写 `src/backends/cpu/x86/iq_tables_data.c` 之类的定义单元——曾试过，链接器把它和
   生成物的符号分开，出现同一张表两个地址，被 `src/iq_table_tests.zig` 抓到。
 - **CUDA 侧的表是 host 符号 + 启动时 H2D**（2026-10 改造，取代旧的
   `Q35_TABLES_CUDA` 宏实例化 `__device__` 数组）。数据仍只有一份：
   12 张表是**可执行文件里** `src/iq_tables.zig` 的那批 host 符号，
   `.cu` 目标文件被链接进同一个 `zig-out/bin/qwen35`，因此设备侧既没有第二份数据、
-  也没有 `.so` 或任何运行期符号查找（`src/backend_cuda.zig` 头部注释是这条约定的权威表述）。
-  - `src/kernels/cuda/iq_tables.cuh` 用 X-macro 声明 12 个 `extern __device__ const T *q35_d_<表名>;`
+  也没有 `.so` 或任何运行期符号查找（`src/backends/cuda/backend.zig` 头部注释是这条约定的权威表述）。
+  - `src/backends/cuda/kernels/iq_tables.cuh` 用 X-macro 声明 12 个 `extern __device__ const T *q35_d_<表名>;`
     —— 是**指针**，每个 device 指针指向一份 `cudaMalloc` 常驻缓冲里的一段，
     再由 `q35_launch_init_tables()` 把表数据 H2D 拷进去。
     同文件底部另有 12 条 `#define <表名> q35_d_<表名>` 别名，把 `iq1s_grid[idx]` 这类
     索引表达式（`convert.cu` + `vecdotq.cuh` 约 46 处）原样还原成表名，调用点一字不改。
-  - `src/kernels/cuda/iq_tables.cu` 定义这 12 个指针 + 一份常驻设备缓冲（一次 `cudaMalloc` 装下
+  - `src/backends/cuda/kernels/iq_tables.cu` 定义这 12 个指针 + 一份常驻设备缓冲（一次 `cudaMalloc` 装下
     12 张表），`q35_launch_init_tables()` 在**首次 GPU 计算前**（`CudaBackend` 的 scratch 分配里）
     先逐表 `cudaMemcpyAsync` 拷数据，再用**每表一次 `cudaMemcpyToSymbolAsync`** 把该表的设备地址
     写进对应的 `q35_d_*` 指针符号。显式**不用** init kernel（`<<<1,1>>>` 里写 `__device__` 指针，
     `iq_tables.cu` 头部注释记录了当年实测翻车的经过）。幂等，失败即报错不静默继续。
-  - 主机地址来自 `src/kernels/cuda/iq_tables_host.c`（纯 C，无设备命名空间）：
+  - 主机地址来自 `src/backends/cuda/kernels/iq_tables_host.c`（纯 C，无设备命名空间）：
     它直接 `extern const T <表名>[n];` —— 与 Zig 侧导出名完全相同、**没有前缀** ——
     并实现 `q35_host_tables()` 返回 (地址, 字节数) 的静态记录数组，顺序即
     `iq_tables_list.inc` 的顺序。`build.zig` 用 `zig cc` 单独把它编成 .o 再
@@ -59,7 +59,7 @@
     `--allow-multiple-definition` 能链过但**运行期段错误**，所以改名不是打包细节。
   - 需全局内存而非 `__constant__`：网格是逐元素索引，同一 warp 的 lane 读不同偏移，
     常量缓存会串行化；表约 40 KB，放 L1/L2 更好。
-- **`src/kernels/cuda/iq_tables_list.inc` 是"表名 ↔ 元素类型 ↔ 长度 ↔ 顺序"的唯一来源**，
+- **`src/backends/cuda/kernels/iq_tables_list.inc` 是"表名 ↔ 元素类型 ↔ 长度 ↔ 顺序"的唯一来源**，
   `iq_tables.cuh`（设备指针声明）、`iq_tables_host.c`（host 记录）都只展开它，
   `iq_tables.cu` 的偏移与 symbol 数组也由它推。**新增/删除表必须同时改它和
   `src/iq_tables.zig`**（漏改的表现是 `q35_host_tables()` 的 count 与 `.cu` 侧不一致，
@@ -78,24 +78,23 @@
   **不要手改 `src/iq_tables.zig` 的数据行**，它会被下次生成覆盖。
 - 注意：`scripts/gen_simd_tables.py` 生成的是 `src/simd/tables.zig`，而 `src/simd/` 已随
   "去 Zig SIMD" 改造被删除，该脚本**过期失效**，不要执行它。
-- Zig 侧只负责模型加载、内存布局、调度、`extern` 声明与分发（`src/iq_tables.zig`、`src/c_kernels.zig`、
-  `src/simd_dispatch.zig`、`src/simd_api.zig`）。quant / dequant / matvec 等数值核心都应在 C kernel 中完成。
+- Zig 侧只负责模型加载、内存布局、调度、`extern` 声明与分发（`src/iq_tables.zig`、`src/backends/cpu/x86/c_kernels.zig`、
+  `src/backends/cpu/x86/simd_dispatch.zig`、`src/backends/cpu/x86/simd_api.zig`）。quant / dequant / matvec 等数值核心都应在 C kernel 中完成。
 
-### 1.1 模块分层（2026-10 重构后，必须遵守）
+### 1.1 模块分层
 
-```
-gguf.zig          叶子：Tensor/TensorType + QuantRow（纯字节布局）+ blockElems/blockBytes
-   ↑
-backend.zig       LinearW + Exec 接口/VTable + selectBackend()
-   ↑
-backend_cpu.zig   CPU 实现：matvec 全族 / loadLinear / dequant / scratch / pool / tier / prof
-   ↑
-engine.zig        Qwen3.5 架构本身（不再接触任何硬件细节）
-```
+路径相对于 `src/`。
 
-- `engine.zig` 的 import 只有 `std`、`gguf`、`backend`、`backend_cpu`、`sampler`。
-  **不要再往 engine 里塞 kernel/quant/线程池的 import**；一切硬件能力经 `backend.Exec` 调用。
-- 换后端（CUDA 等）= 新增一个实现 `backend.Exec` 的模块，`engine.zig` 一行不改。
+| 路径 | 职责 |
+|---|---|
+| `engines/` | 各模型架构的加载与前向流程，硬件算子经 `backend.Exec` 调用 |
+| `gguf.zig` | GGUF 元数据、张量及量化块布局 |
+| `backend.zig` | 后端公共类型、Exec 接口和后端选择 |
+| `backends/cpu/` | CPU 执行、线程池，指令集相关绑定和 C kernel 放在 `x86/` |
+| `backends/cuda/` | CUDA 执行、运行时绑定和显式图，CUDA kernel 与 C 接口放在 `kernels/` |
+
+新增 CPU 指令集实现放在 `backends/cpu/` 下与 `x86/` 平级。使用独立设备运行时的后端与 `cuda/` 平级。新增模型架构放在 `engines/` 中，共享的 IQ 表定义见 §1.0。
+
 - `QuantRow.blocks_per_row` 的**单位是 row-block**：`q8_0` 是 32 元素，**其余类型一律 256 元素**
   （含 `q4_0`/`q4_1`/`q5_0`/`q5_1`/`iq4_nl`/`mxfp4`——GGUF 把它们按 8×32 帧成 256 元素的 row-block）。
   所以 `cols() = blocks_per_row * rowBlockElems()`，`rowBlockElems(q4_0) == 256`，不是 32。
@@ -128,7 +127,7 @@ engine.zig        Qwen3.5 架构本身（不再接触任何硬件细节）
 - 常用命令：
   - `make cpu` / `make`（CPU + CUDA）
   - `make cpufast`（`-Doptimize=ReleaseFast`，性能测试用这个，Debug 数值路径慢且不可比）
-  - `make cuda`（= `zig build -Dcuda=true`：nvcc 编 `src/kernels/cuda/*.cu` → `-dlink`
+  - `make cuda`（= `zig build -Dcuda=true`：nvcc 编 `src/backends/cuda/kernels/*.cu` → `-dlink`
     设备链接 → 静态链进 `zig-out/bin/qwen35`，产物仍是**一个** CLI 可执行文件）
   - `make test`
 - 新增 C 源文件必须同时登记到 `build.zig` 的 `c_kernels.root_module.addCSourceFile`
@@ -173,7 +172,7 @@ engine.zig        Qwen3.5 架构本身（不再接触任何硬件细节）
     反之局部 bug 可能因为采样落在同一 token 而不被发现。
   - CPU/CUDA 本来就不逐位相同（f32 收尾 / 归约顺序 / 超越函数 1–2 ulp，见
     `docs/cuda-elementwise-ulp.md`；MVCHECK 全过时 token 流仍会分叉，实测见
-    `src/kernels/cuda/mmq.cu:1105`），llama.cpp 默认采样是 temp 0.8 + 随机 seed，
+    `src/backends/cuda/kernels/mmq.cu:1105`），llama.cpp 默认采样是 temp 0.8 + 随机 seed，
     其参照输出本身不可复现。
 
   **正确的做法**：
@@ -186,7 +185,7 @@ engine.zig        Qwen3.5 架构本身（不再接触任何硬件细节）
 - 现有测试入口：`src/root.zig` 的 import 列表 + `refAllDecls`；`make test` 跑两个 test artifact
   （`mod_tests` 与 `exe_tests`，见 `build.zig`），`mod_tests` 会 `linkLibrary(c_kernels)`。
   注意 `-Doptimize=ReleaseFast` 下 `exe_tests` 那条链不参与，`make test` 用默认 optimize。
-- `src/backend_cpu.zig` 内有少量内联测试（如 Q8_0 matvec 用例），新增后端能力时在此补对拍。
+- `src/backends/cpu/backend.zig` 内有少量内联测试（如 Q8_0 matvec 用例），新增后端能力时在此补对拍。
   **新增 kernel 仍应同时补一个"Zig 标量参照 vs C 结果"的用例**（照 `src/simd_tests*.zig` 的形状办），
   不接受"只有 SIMD 路径、没有标量参照"的改动。
 - 端到端验收：`tests/run_acceptance.sh [file.gguf]`（注意其默认 ZIG 仍指向 0.16.0，
@@ -195,7 +194,7 @@ engine.zig        Qwen3.5 架构本身（不再接触任何硬件细节）
   `/mnt/llm-dev/llama.cpp/ggml/src/ggml-quants.c`（`dequantize_row_*`、`*_dot_*`、`*_vec_*`
   与 `keven_signs_q2xs` / `ksigns_iq2xs` / `iq*_grid` 等表的原始定义），
   CUDA 参照在 `/mnt/llm-dev/llama.cpp/ggml/src/ggml-cuda/`。
-  本仓库的 `src/kernels/x86/iq_kernels.c` 是从这里移植的，
+  本仓库的 `src/backends/cpu/x86/iq_kernels.c` 是从这里移植的，
   `src/quant_dequant.zig` 注释里的 `ggml-quants.c:2575` 等行号锚点也指向该文件。
   **ggml 的 `dequantize_row_*` 与 `*_dot_*`/`*_vec_*` 是权威定义**，移植时逐表达式对齐。
   本地文档：`ref/llama.cpp-quant-formats.md`。
@@ -587,7 +586,7 @@ engine.zig        Qwen3.5 架构本身（不再接触任何硬件细节）
   必须整块重读，Q5_K 的 4 路 split 已经实测 25.29 → 24.09（见上文教训条）。
 
 **microbench 复现要点**（本轮重新搭过一次，容易再踩）：
-- `/tmp/pt/` 是自包含的：拷 `src/kernels/cuda/*.{cu,cuh,h,inc}` + `iq_tables_host.c`，
+- `/tmp/pt/` 是自包含的：拷 `src/backends/cuda/kernels/*.{cu,cuh,h,inc}` + `iq_tables_host.c`，
   手编 13 个 `.o`，`nvcc -rdc=true -dlink` 只链这 13 个（**不要把 bench 自己的 `.o`
   混进 dlink**，否则报 `undefined reference to __fatbinwrap_...`）。
 - **必须用 `nvcc` 链接，不能用 `g++`**：g++ 链接后 `cudaGetDeviceProperties` 报

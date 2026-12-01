@@ -499,7 +499,7 @@ __global__ void q35_k_mul_mat_vec_f32(const float *__restrict__ w,
 // ---------------------------------------------------------------------------
 // Q8_K activation quantizer (f32 -> block_q8_K, 292 B / 256 elems)
 //
-// Bit-exact port of src/kernels/x86/kernels256.c:392 quantize_q8_K.  Three
+// Bit-exact port of src/backends/cpu/x86/kernels256.c:392 quantize_q8_K.  Three
 // details that are easy to get wrong and that this reproduces deliberately:
 //   1. `scale` goes into the header as a raw f32 (NOT rounded to f16 as Q8_0
 //      does), and `inv` is built from that same f32 scale.
@@ -735,7 +735,7 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w, const void *d_xq,
 // is the single place that fixes it.
 //
 // The shape is a hardware fact, probed once via caps.cu (the CUDA-side mirror
-// of src/kernels/x86/cpu_caps.c):
+// of src/backends/cpu/x86/cpu_caps.c):
 //   * sm_89:  4 warps (128 threads).  The measured-best shape on this box
 //     (4090D): decode 128-thread -> 124 tok/s vs 256-thread -> 77 tok/s.
 //   * any other compute capability: the occupancy formula -- the warp count

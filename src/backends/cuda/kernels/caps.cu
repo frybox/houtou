@@ -1,5 +1,5 @@
 // caps.cu -- CUDA device capability probe, the single source of GPU hardware
-// facts for src/kernels/cuda (mirror of src/kernels/x86/cpu_caps.c).
+// facts for src/backends/cuda/kernels (mirror of src/backends/cpu/x86/cpu_caps.c).
 //
 // The facts are probed ONCE, lazily, on the first q35_gpu_cc() /
 // q35_gpu_sm_count() / q35_gpu_name() call; every later read is a cached

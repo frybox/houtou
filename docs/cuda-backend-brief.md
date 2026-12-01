@@ -66,7 +66,7 @@ lm_head → argmax/sample）都在设备侧完成，host 不再碰 hidden state 
    设备指针，**引擎永不解引用**；`span()` 是纯指针算术，两侧都成立）。所以在 `engine.zig` 里把
    `[]f32` 换成 `Buf` 不需要引擎知道任何硬件细节——这是接口既有的约定，不是新增泄漏。
 2. **`Exec` 已覆盖全部算子**（36 个槽，`8296541` 把 elementwise 从 engine 剥离到
-   `src/elementwise.zig` 并经 vtable 转发）。引擎不再直接写数值循环，下沉的接缝已经存在。
+   `src/backends/cpu/elementwise.zig` 并经 vtable 转发）。引擎不再直接写数值循环，下沉的接缝已经存在。
 
 结论：**(b) 现在可以在不破坏 `engine.zig` 分层的前提下做**，前提是只经由 `Exec` 与 `Buf`。
 
@@ -96,7 +96,7 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 
 ## 3. Kernel 清单与阶段
 
-目录：`src/kernels/cuda/`（AGENTS.md §1 规定 CUDA C/C++ 放这里）。
+目录：`src/backends/cuda/kernels/`（AGENTS.md §1 规定 CUDA C/C++ 放这里）。
 
 | 文件 | 内容 | 来源锚点 |
 |---|---|---|
@@ -145,16 +145,16 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 ## 4. 构建集成
 
 > 2026-10 更新：本节已实施，且有两处决策被推翻，论证保留存档。现况：
-> (a) **`-rdc=true` + `nvcc -dlink` 设备链接是必需的**，不是风险——`src/kernels/cuda/*.cu`
+> (a) **`-rdc=true` + `nvcc -dlink` 设备链接是必需的**，不是风险——`src/backends/cuda/kernels/*.cu`
 > 之间的 `__device__` 引用（`iq_tables.cuh` 的 12 个表指针在 `convert.cu` / `vecdotq.cuh` /
 > `mmvq.cu` 里被读）跨编译单元，必须 nvlink 合并设备镜像；本项目仍不用 CUB。
 > 全链四步：`nvcc -rdc=true -c` 编每个 `.cu` → `zig cc` 编 `iq_tables_host.c` →
 > `nvcc -rdc=true -dlink` → 全部 `addObjectFile` 进 exe（+ cudart/c++ 导入库）。
 > (b) 下面"单 exe"里的 `--backend cuda` 惰性加载 cudart 仍然成立，而 **CUDA kernel 本身
 > 不再需要 dlopen**：`.cu` 目标文件直接静态链进 `zig-out/bin/qwen35`，`libcudart` 是唯一
-> 仍在运行期打开的库（`src/cudart.zig`）。
+> 仍在运行期打开的库（`src/backends/cuda/cudart.zig`）。
 
-**推荐方案 B**：`build.zig` 用 `addSystemCommand(nvcc -arch=sm_89 -O3 -c src/kernels/cuda/*.cu)` 产出 `.o`，再 `addObjectFile` 链进 exe。风险点与对策：
+**推荐方案 B**：`build.zig` 用 `addSystemCommand(nvcc -arch=sm_89 -O3 -c src/backends/cuda/kernels/*.cu)` 产出 `.o`，再 `addObjectFile` 链进 exe。风险点与对策：
 
 - **禁 `-rdc`、禁 CUB**（device-link 会破坏 Zig 的链接流程；本项目不需要 CUB）。→ 见上方更新：`-rdc` 已必需。
 - 架构写 `-arch=sm_89`（本机 4090D，compute_cap 8.9），不写 `-arch=native` —— 后者让构建不可复现也无法跨机。
@@ -168,7 +168,7 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 
 ## 5. 正确性对拍
 
-1. **逐块对拍**（无 GPU 也可跑）：`src/kernels/cuda/vecdotq.cuh` 用 `-DCPU_ORACLE` 把 `__dp4a` 等 intrinsic 换成标量实现，与 `src/kernels/x86/iq_kernels.c` + Zig `quant.rowDotXxx` 三方对同一块字节求点积。
+1. **逐块对拍**（无 GPU 也可跑）：`src/backends/cuda/kernels/vecdotq.cuh` 用 `-DCPU_ORACLE` 把 `__dp4a` 等 intrinsic 换成标量实现，与 `src/backends/cpu/x86/iq_kernels.c` + Zig `quant.rowDotXxx` 三方对同一块字节求点积。
 2. **端到端 token id**：`QWEN35_DUMP_IDS`（`main.zig:38-50, 204-212`）**改动量 0**，CPU/CUDA 各跑一次比 md5。
 3. **logits 对比**：新增 `QWEN35_DUMP_LOGITS`，在 `forwardLogits` 返回处（`engine.zig:1178` 附近 `self.logits`）打印 top-5 `(id, value)`，约 30 行。判据：top-5 id 一致，`|Δlogit| < 1e-2`（量化激活差异允许的量级，需实测标定）。
 4. **自检子命令**：`qwen35-cuda --selftest <gguf>`，对每种类型随机抽 32 行做 GPU dot vs CPU dot 全量比对。
@@ -181,7 +181,7 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 > `src/kernel_matvec.cu` **已删除**（`git rm`），Makefile 里的 `legacy-cuda` 目标与
 > `$(CUDA_EXE)`/`$(HOST_OBJ)` 也一并删除。本节保留作为设计理由与 kernel 清单的出处；
 > 下面的行号锚点只对该二进制在 git 里的最后一版有效（`git show HEAD^:src/kernel.cu`）。
-> 现役唯一 CUDA 路径是 `zig-out/bin/qwen35 --backend cuda`（`src/kernels/cuda/`）。
+> 现役唯一 CUDA 路径是 `zig-out/bin/qwen35 --backend cuda`（`src/backends/cuda/kernels/`）。
 
 `src/main_cuda.zig`（1158 行）+ `src/kernel.cu`（1739 行）是**平行前向**，不是后端。
 
@@ -206,7 +206,7 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 
 | # | 步骤 | 判据 | 依赖 |
 |---|---|---|---|
-| S1 | `backend.zig` 加 `Kind.cuda`；`src/backend_cuda.zig` 骨架（`loadLinear/freeLinear/scratch/matvec` 全走 CPU 转发） | `--backend cuda` 能跑通 0.8B Q8_0，与 CPU 逐字相同 | — |
+| S1 | `backend.zig` 加 `Kind.cuda`；`src/backends/cuda/backend.zig` 骨架（`loadLinear/freeLinear/scratch/matvec` 全走 CPU 转发） | `--backend cuda` 能跑通 0.8B Q8_0，与 CPU 逐字相同 | — |
 | S2 | `build.zig` 接 nvcc（方案 B），`api.cpp` 空实现 + `q35_cuda_init` | `make` 一条命令出带 CUDA 的 exe | S1 |
 | S3 | 权重上传：`.quant` 原样字节 h2d，`freeLinear` cudaFree；显存统计日志 | 0.8B 全权重驻留，打印 MB 数与预期一致 | S2 |
 | S4 | `k_quantize_q8_1` + `mmvq` Q8_0 路径（改 `k_matvec_q8:239`） | Q8_0 端到端 tok id 一致，top-5 logits 一致 | S3 |

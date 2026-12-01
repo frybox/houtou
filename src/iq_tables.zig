@@ -9,8 +9,8 @@
 //!
 //! There is exactly one copy of the bytes: the `pub export const` arrays below.
 //! `pub export` is deliberate -- it gives each table a global symbol under its C
-//! name, which is how the x86 kernels in src/kernels/x86/ reach it: they declare
-//! `extern const T[n]` (src/kernels/x86/iq_tables.h, declarations only) and the
+//! name, which is how the x86 kernels in src/backends/cpu/x86/ reach it: they declare
+//! `extern const T[n]` (src/backends/cpu/x86/iq_tables.h, declarations only) and the
 //! linker resolves that to the object defined here.  Do not turn these into
 //! plain `pub` (the C side would stop linking) or into `[_]T` (that is a slice:
 //! export emits a 16-byte fat pointer instead of the table).
@@ -711,7 +711,7 @@ pub export const iq_pow3: [6]u8 align(64) = .{
 // ===========================================================================
 // Pure functions of the canonical tables above, computed at comptime and
 // exported under the names the C kernels declare `extern` in
-// src/kernels/x86/iq_tables.h.  Nothing here is a second copy of the data:
+// src/backends/cpu/x86/iq_tables.h.  Nothing here is a second copy of the data:
 // if a canonical table changes, these change with it, and src/iq_table_tests.zig
 // is what catches an "independent" derivation that disagrees.
 

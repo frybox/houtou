@@ -1,10 +1,10 @@
 // Slot-by-slot numeric acceptance for the P2c device kernels.
 //
-// Method: each kernel is compiled from its real source in src/kernels/cuda/ and
+// Method: each kernel is compiled from its real source in src/backends/cuda/kernels/ and
 // called through its real `q35_launch_*` entry point (the same symbol
 // backend_cuda.zig calls).  The expected value is computed HERE, in C, by a
 // line-by-line transcription of the CPU reference named in the comment above
-// each check (src/elementwise.zig / src/engine.zig).  The harness therefore
+// each check (src/backends/cpu/elementwise.zig / src/engine.zig).  The harness therefore
 // compares "the compiled device kernel" against "an independent transcription
 // of the CPU algorithm", not against itself.
 //
@@ -15,8 +15,8 @@
 // card fails at runtime with cudaErrorInvalidValue "named symbol not found",
 // which looks like a kernel bug and is not):
 //   nvcc -rdc=true -arch=native -O2 -o /tmp/verify_slots \
-//        tools/verify_cuda_slots.cu src/kernels/cuda/attn.cu \
-//        src/kernels/cuda/gdn.cu src/kernels/cuda/norm.cu src/kernels/cuda/act.cu
+//        tools/verify_cuda_slots.cu src/backends/cuda/kernels/attn.cu \
+//        src/backends/cuda/kernels/gdn.cu src/backends/cuda/kernels/norm.cu src/backends/cuda/kernels/act.cu
 //   /tmp/verify_slots
 //
 // Recorded results (RTX 4090 D, sm_89) -- these are the numbers quoted in the

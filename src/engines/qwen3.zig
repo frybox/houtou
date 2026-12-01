@@ -25,7 +25,7 @@
 const std = @import("std");
 const gguf = @import("../gguf.zig");
 const backend = @import("../backend.zig");
-const backend_cpu = @import("../backend_cpu.zig");
+const backend_cpu = @import("../backends/cpu/backend.zig");
 const sampler = @import("../sampler.zig");
 const common = @import("common.zig");
 const Io = std.Io;
@@ -244,8 +244,8 @@ pub const Engine = struct {
                 break :blk cb.exec();
             },
             .cuda => blk: {
-                const cb = try alloc.create(@import("../backend_cuda.zig").CudaBackend);
-                cb.* = @import("../backend_cuda.zig").CudaBackend.init(alloc, &g);
+                const cb = try alloc.create(@import("../backends/cuda/backend.zig").CudaBackend);
+                cb.* = @import("../backends/cuda/backend.zig").CudaBackend.init(alloc, &g);
                 cb.exec().setThreads(io, nt);
                 break :blk cb.exec();
             },
@@ -704,8 +704,8 @@ pub const Engine = struct {
         if (k == 0) return self.logits;
         // `$QWEN35_NO_BATCH`: force the per-token loop, for A/B against the
         // batched path (same switch the Qwen3.5 engine honours).
-        const forced_serial = @import("../cudart.zig").environ_map != null and
-            @import("../cudart.zig").environ_map.?.get("QWEN35_NO_BATCH") != null;
+        const forced_serial = @import("../backends/cuda/cudart.zig").environ_map != null and
+            @import("../backends/cuda/cudart.zig").environ_map.?.get("QWEN35_NO_BATCH") != null;
         if (k == 1 or forced_serial or self.n_batch == 0 or k > self.n_batch) {
             var out: Buf = self.logits;
             for (tokens, 0..) |t, i| {
@@ -1094,7 +1094,7 @@ test "rope over the full head rotates the tail" {
     // With `rotary_dim == hd` no float of the head may pass through untouched;
     // with 64 (Qwen3.5) the tail must.  This is the difference the two engines
     // are built around, so it gets a direct check.
-    const ew = @import("../elementwise.zig");
+    const ew = @import("../backends/cpu/elementwise.zig");
     var a: [128]f32 = undefined;
     for (&a, 0..) |*p, i| p.* = @floatFromInt(i);
     ew.applyRope(&a, 5, 1e6, 128);
@@ -1114,7 +1114,7 @@ test "applyRope at pos 0 is the identity for every rotary width" {
     // independent of `rotary_dim`.  An indexing or half-width mistake shows up
     // here immediately, and it is exactly the kind of error that makes ONE
     // layer blow up while the layers before it look healthy.
-    const ew = @import("../elementwise.zig");
+    const ew = @import("../backends/cpu/elementwise.zig");
     inline for (.{ 64, 128 }) |rd| {
         var x: [128]f32 = undefined;
         for (&x, 0..) |*p, i| p.* = @sin(@as(f32, @floatFromInt(i))) * 3.0;

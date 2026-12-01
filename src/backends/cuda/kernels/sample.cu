@@ -29,7 +29,7 @@
 //
 // Control block (`q35_sample_ctl`): 16 x int32, so any field can carry an f32
 // bit pattern or half of a u64.  Mirrored EXACTLY by `SampleCtl` in
-// src/backend_cuda.zig -- change both or neither.
+// src/backends/cuda/backend.zig -- change both or neither.
 //
 //   [0]  vocab         int       logits length
 //   [1]  temperature   f32 bits  0 => greedy argmax

@@ -1,6 +1,6 @@
 /**
  * @file cpu_caps.c
- * @brief x86 CPU feature probes — single source of truth for src/kernels/x86.
+ * @brief x86 CPU feature probes — single source of truth for src/backends/cpu/x86.
  *
  * Features are probed ONCE in a constructor at load time. The probes below are
  * pure reads of cached ints, safe to call from a kernel dispatcher on every

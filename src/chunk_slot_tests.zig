@@ -21,7 +21,7 @@
 
 const std = @import("std");
 const backend = @import("backend.zig");
-const backend_cpu = @import("backend_cpu.zig");
+const backend_cpu = @import("backends/cpu/backend.zig");
 
 /// Deterministic pseudo-random fill.  Magnitudes are kept O(1) so the softmax
 /// does not saturate to one-hot and hide a wrong score.

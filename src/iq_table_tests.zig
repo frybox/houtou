@@ -1,15 +1,15 @@
 //! Cross-language table consistency tests.
 //!
 //! src/iq_tables.zig is the single definition of the IQ lookup tables; the C
-//! kernels in src/kernels/x86/ reach the same objects through `extern const`
-//! declarations (src/kernels/x86/iq_tables.h).  These tests check three things:
+//! kernels in src/backends/cpu/x86/ reach the same objects through `extern const`
+//! declarations (src/backends/cpu/x86/iq_tables.h).  These tests check three things:
 //!
 //!   1. the canonical tables still match the upstream ggml values they were
 //!      extracted from (spot values, per table);
 //!   2. the derived tables (keven_signs_q2xs, ksigns64_derived, k32_iq4nl_tab,
 //!      k32_nvfp4_values) are consistent with their canonical sources;
 //!   3. the C kernels see exactly the same bytes as the Zig side, via
-//!      iq_table_spotcheck() in src/kernels/x86/iq_table_check.c.
+//!      iq_table_spotcheck() in src/backends/cpu/x86/iq_table_check.c.
 //!
 //! A failure here means a table drifted, which is the root cause class behind
 //! the "SIMD (3 tiers) + _ref vs engine rowDot" runtime-quantization failures.
@@ -71,7 +71,7 @@ test "iq tables: C kernels read the same tables as Zig" {
 // ---------------------------------------------------------------------------
 // The tables are written once, in src/iq_tables.zig, and reach the kernels two
 // ways: CUDA cannot reference host objects, so its device image carries its own
-// definition (src/kernels/cuda/), while the x86 kernels and Zig share the host
+// definition (src/backends/cuda/kernels/), while the x86 kernels and Zig share the host
 // definition (the `pub export const` arrays themselves are the C side's
 // `extern const` objects).
 //

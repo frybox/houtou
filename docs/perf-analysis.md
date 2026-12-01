@@ -124,7 +124,7 @@ Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / TQ1_0 / TQ2_0 全部受益 —— 也就是 `
 ### 1.1 实际落地结果（2026-11）
 
 Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 五个 `_avx2` 全部换成了真正的 AVX2 实现
-（`src/kernels/x86/kernels256.c`），**没有走 AVX512-VNNI**——先做 AVX2 就够追平 llama.cpp，
+（`src/backends/cpu/x86/kernels256.c`），**没有走 AVX512-VNNI**——先做 AVX2 就够追平 llama.cpp，
 且 AVX2 版能在任何 x86-64 机器上跑（AVX512 版要另加一份分派与对拍）。
 
 共用骨架（每条都在代码注释里写明了为什么成立）：
@@ -162,7 +162,7 @@ Q5_K_M 5.97 → 8.77（1.01×）、Q6_K 6.34 → 8.17（1.05×）。
 ### 证据
 
 ```zig
-// src/backend_cpu.zig:459
+// src/backends/cpu/backend.zig:459
 fn matvecF32(out: []f32, mat: []const f32, x: []const f32) void {
     ...
     pool_mod.parallel(null, .{ .f32 = .{ ... } });   // <-- null!
@@ -200,14 +200,14 @@ BF16（0.04 比值，最差的一项）、以及任何 f16/f32 张量。**BF16 �
 
 - `matvecF32` 增加 `pool: ?*pool_mod.Pool` 参数并转发给 `parallel`（`backend_cpu.zig`），
   `vMatvec` 的 `.f32` 分支传 `self.pool`。
-- 新建 `src/kernels/x86/kernels_f32.c` + `kernels_f32.h`（`build.zig` 里登记为
+- 新建 `src/backends/cpu/x86/kernels_f32.c` + `kernels_f32.h`（`build.zig` 里登记为
   `qwen35_kernels_f32`，`.isa = .avx2`）。里面有两个 kernel：
   - `f32_dot_f32` — 4 路独立 `_mm256_fmadd_ps` 累加器 + 尾部标量，最后折叠加起来。
   - `bf16_dot_f32` — 读 bf16 原布局（`_mm256_slli_epi32` 左移 16 位展开成 f32），
     带宽减半。**这个已经写好，但 §2 第 3 条还没接线**（`loadLinear` 仍展开成 f32 常驻）。
   - 两者都有完整标量 fallback（AGENTS.md §1 要求：不是占位）。
-- `src/simd_api.zig` 加 `DotF32` 类型与 `dotF32` / `dotBf16F32` 绑定；
-  `src/pool.zig` 的 `.f32` 分支改为每行一次 `simd_api.dotF32`。
+- `src/backends/cpu/x86/simd_api.zig` 加 `DotF32` 类型与 `dotF32` / `dotBf16F32` 绑定；
+  `src/backends/cpu/pool.zig` 的 `.f32` 分支改为每行一次 `simd_api.dotF32`。
 
 实测：**BF16 单线程 1.56 → 2.65 tok/s（1.70×），t=16 从 1.51 → 22.81（15.1×）**。
 对 llama 的比值 0.32 → 0.54（单线程）/ 0.04 → 0.55（t=16）。
@@ -217,7 +217,7 @@ BF16（0.04 比值，最差的一项）、以及任何 f16/f32 张量。**BF16 �
 
 ### 2.2 已实测推翻的一个猜想（Q8_0 的 per-block 归约）
 
-原本以为 §2 的 `k512_q8_0_q8_0_vnni`（`src/kernels/x86/kernels512.c:53-83`）
+原本以为 §2 的 `k512_q8_0_q8_0_vnni`（`src/backends/cpu/x86/kernels512.c:53-83`）
 每个 32-block 都做一次 `_mm512_reduce_add_epi32` + `setzero`，形成串行依赖链，
 是 Q8_0 只有 5.5 tok/s 的原因。**写原型实测后否定了这个判断**：
 
@@ -307,7 +307,7 @@ llama.cpp 是 6.3×（10.4 → 65.4）——**扩展性比 llama 还好，差的
 
 ### 4.1 IQ4_NL 查表 SIMD 化（已完成，2026-11）
 
-`src/kernels/x86/kernels32.c` 的 `k32_iq4_nl_q8_0_avx2` 原实现：
+`src/backends/cpu/x86/kernels32.c` 的 `k32_iq4_nl_q8_0_avx2` 原实现：
 
 ```c
 int8_t xv[32];

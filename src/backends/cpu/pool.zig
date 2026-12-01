@@ -19,8 +19,8 @@
 
 const std = @import("std");
 const Io = std.Io;
-const simd_api = @import("simd_api.zig");
-const simd = @import("simd_dispatch.zig");
+const simd_api = @import("x86/simd_api.zig");
+const simd = @import("x86/simd_dispatch.zig");
 
 const RowDotScalar = *const fn (row: []const u8, x: []const f32) f32;
 
@@ -358,7 +358,7 @@ fn runRows(t: Task, lo: usize, hi: usize) void {
             // compiler cannot vectorise because it must preserve the exact
             // summation order.  `dotF32` accumulates in 4 independent YMM
             // lanes (AVX2+FMA) and folds them at the end -- see
-            // src/kernels/x86/kernels_f32.c.  `dotBf16F32` expands bf16
+            // src/backends/cpu/x86/kernels_f32.c.  `dotBf16F32` expands bf16
             // weights on the fly instead of reading a pre-widened f32 copy, so
             // a bf16 row costs half the memory traffic.
             var r = lo;

@@ -6,7 +6,7 @@
 // `__global__` symbol, so `xd.cu` is only ever compiled by nvcc.  This shim is
 // the same source with the kernel half switched off by `Q35_XD_NO_KERNELS`; what
 // remains is the ABI, the op roster and the argument constructors, which the
-// Zig module needs in every build (see src/xd.zig).
+// Zig module needs in every build (see src/backends/cuda/xd.zig).
 //
 // It is a `.cpp` (not a `.cu`) on purpose: Zig's own C++ front end picks the
 // language from the extension, and a `.cu` file makes it take the CUDA path,

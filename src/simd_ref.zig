@@ -1,4 +1,4 @@
-//! Test-only scalar oracle for the C kernels (src/kernels/x86/*).
+//! Test-only scalar oracle for the C kernels (src/backends/cpu/x86/*).
 //!
 //! The `_ref` bodies below are the pure-scalar twins extracted from the old
 //! src/simd/kern32.zig / kern256.zig / kerniq*.zig (commit f0e36ea^), stripped

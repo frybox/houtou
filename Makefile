@@ -80,10 +80,10 @@ cpu:
 cpufast:
 	$(ZIG) build -Doptimize=ReleaseFast $(ZIGCACHE)
 
-# `--backend cuda` kernels (src/kernels/cuda/).  Builds the CLI with the CUDA
+# `--backend cuda` kernels (src/backends/cuda/kernels/).  Builds the CLI with the CUDA
 # kernels STATICALLY LINKED INTO zig-out/bin/houtou (nvcc -c -> nvcc -dlink ->
 # addObjectFile + -lcudart/-lc++).  No kernel .so is produced or dlopen'd;
-# libcudart is the only thing still opened at run time (src/cudart.zig).
+# libcudart is the only thing still opened at run time (src/backends/cuda/cudart.zig).
 cudabackend:
 	$(ZIG) build -Dcuda=true -Doptimize=ReleaseFast $(ZIGCACHE)
 
@@ -98,19 +98,19 @@ cudabackend:
 # src/kernel_gdn.cu + src/kernel_matvec.cu) was deleted.  It was a PARALLEL
 # engine forward that docs/cuda-backend-brief.md §6 retires -- it no longer
 # compiled (main_cuda.zig called engine.Engine.load with 3 args while
-# engine.zig:746 wants 5) and it shared no source with src/kernels/cuda/.
+# engine.zig:746 wants 5) and it shared no source with src/backends/cuda/kernels/.
 # `--backend cuda` on zig-out/bin/houtou is the only CUDA path.
 #
 # No .cu/.cuh prerequisites on purpose: build.zig registers every file in
-# src/kernels/cuda/ as an explicit input of the nvcc steps, so Zig's own cache
+# src/backends/cuda/kernels/ as an explicit input of the nvcc steps, so Zig's own cache
 # already re-runs nvcc when a kernel or a header changes.  Listing them again
 # here would be a second, silently-drifting copy of that list.  Left .PHONY so
 # zig always gets to decide what needs rebuilding; api.h is named only to
 # document where the launcher ABI lives.
-cuda: build.zig src/kernels/cuda/api.h
+cuda: build.zig src/backends/cuda/kernels/api.h
 	$(ZIG) build -Dcuda=true -Doptimize=ReleaseFast $(ZIGCACHE)
 
-# Compile-only check of every registered src/kernels/cuda/*.cu, no link, no
+# Compile-only check of every registered src/backends/cuda/kernels/*.cu, no link, no
 # install.  Use it to tell "build script wrong" from "kernel source wrong".
 cuda-check:
 	$(ZIG) build -Dcuda=true cuda-check $(ZIGCACHE) --summary all
@@ -135,20 +135,20 @@ test:
 	$(ZIG) build test $(ZIGCACHE) --summary all
 
 .PHONY: test-cuda-small test-cuda-prefill
-test-cuda-prefill: PREFILL_TEST_FLAGS := -DQ35_TEST_PREFILL src/kernels/cuda/mmq.cu src/kernels/cuda/mmvq.cu src/kernels/cuda/convert.cu src/kernels/cuda/caps.cu
+test-cuda-prefill: PREFILL_TEST_FLAGS := -DQ35_TEST_PREFILL src/backends/cuda/kernels/mmq.cu src/backends/cuda/kernels/mmvq.cu src/backends/cuda/kernels/convert.cu src/backends/cuda/kernels/caps.cu
 test-cuda-small test-cuda-prefill:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	$(ZIG) build-obj -O ReleaseFast -fPIC --dep houtou -Mroot=tools/verify_cuda_small_ref.zig -Mhoutou=src/root.zig -femit-bin="$$tmp/ref.o"; \
-	$(CC) -c src/kernels/cuda/iq_tables_host.c -o "$$tmp/host.o"; \
-	nvcc -arch=native -rdc=true -O3 -std=c++17 -Isrc/kernels/cuda tools/verify_cuda_small.cu $(PREFILL_TEST_FLAGS) \
-	  src/kernels/cuda/mmvq_small.cu src/kernels/cuda/iq_tables.cu "$$tmp/ref.o" "$$tmp/host.o" -o "$$tmp/verify"; \
+	$(CC) -c src/backends/cuda/kernels/iq_tables_host.c -o "$$tmp/host.o"; \
+	nvcc -arch=native -rdc=true -O3 -std=c++17 -Isrc/backends/cuda/kernels tools/verify_cuda_small.cu $(PREFILL_TEST_FLAGS) \
+	  src/backends/cuda/kernels/mmvq_small.cu src/backends/cuda/kernels/iq_tables.cu "$$tmp/ref.o" "$$tmp/host.o" -o "$$tmp/verify"; \
 	"$$tmp/verify"
 
 .PHONY: test-cuda-mtp
 test-cuda-mtp:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	nvcc -arch=native -O3 -std=c++17 -Isrc/kernels/cuda tools/verify_cuda_mtp.cu \
-	  src/kernels/cuda/gdn.cu src/kernels/cuda/attn.cu src/kernels/cuda/elementwise.cu -o "$$tmp/verify"; \
+	nvcc -arch=native -O3 -std=c++17 -Isrc/backends/cuda/kernels tools/verify_cuda_mtp.cu \
+	  src/backends/cuda/kernels/gdn.cu src/backends/cuda/kernels/attn.cu src/backends/cuda/kernels/elementwise.cu -o "$$tmp/verify"; \
 	"$$tmp/verify"
 
 run0.8b: run0.8bq80 run0.8bbf16 run0.8biq4nl run0.8biq4xs run0.8bq3km run0.8bq3ks run0.8bq40 run0.8bq41 run0.8bq4km run0.8bq4ks run0.8bq5km run0.8bq5ks run0.8bq6k run0.8biq2m run0.8biq2xxs run0.8biq3xxs run0.8bq2kxl run0.8bq3kxl run0.8bq4kxl run0.8bq5kxl run0.8bq6kxl run0.8bq8kxl

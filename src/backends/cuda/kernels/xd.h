@@ -15,7 +15,7 @@
 // WHY A TABLE.  The previous decode-graph code identified the nodes it had to
 // retarget AFTER a capture, from the CUDA graph object, by classifying host-stub
 // addresses and matching argument VALUES (the removed `graphBuild` /
-// `classifyNode` / `copyArgs` in src/backend_cuda.zig).  That cannot describe an
+// `classifyNode` / `copyArgs` in src/backends/cuda/backend.zig).  That cannot describe an
 // MTP draft or a verify: their per-round arguments change, some launches are not
 // in the graph at all, and nothing in the CUDA object says which op is which.
 // Here the identity is the table index, the order is the call order, and the
@@ -128,12 +128,12 @@ extern "C" {
 
 // ABI guard.  `struct xd_slot` / `struct xd_node` are passed by pointer across
 // the C++/Zig boundary, so their layout is part of the contract and must match
-// src/xd.zig field for field.  These asserts run in every .cu compile.
-static_assert(sizeof(struct xd_slot) == 24, "xd_slot layout changed; update src/xd.zig");
+// src/backends/cuda/xd.zig field for field.  These asserts run in every .cu compile.
+static_assert(sizeof(struct xd_slot) == 24, "xd_slot layout changed; update src/backends/cuda/xd.zig");
 static_assert(offsetof(struct xd_slot, kind) == 0, "xd_slot.kind moved");
 static_assert(offsetof(struct xd_slot, src) == 8, "xd_slot.src moved");
 static_assert(offsetof(struct xd_slot, v) == 16, "xd_slot.v moved");
-static_assert(sizeof(struct xd_node) == 1312, "xd_node layout changed; update src/xd.zig");
+static_assert(sizeof(struct xd_node) == 1312, "xd_node layout changed; update src/backends/cuda/xd.zig");
 static_assert(offsetof(struct xd_node, gnode) == 16, "xd_node.gnode moved");
 static_assert(offsetof(struct xd_node, slots) == 48, "xd_node.slots moved");
 static_assert(offsetof(struct xd_node, vals) == 528, "xd_node.vals moved");

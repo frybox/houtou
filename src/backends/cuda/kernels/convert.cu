@@ -7,8 +7,8 @@
 //                                            dequantize_row_*
 // Numeric order is anchored to THIS REPO's implementations instead, because the
 // point of the exercise is a bit-identical backend:
-//   src/kernels/x86/kernels32.c:1033  quantize_q8_0
-//   src/kernels/x86/kernels256.c:392  quantize_q8_K
+//   src/backends/cpu/x86/kernels32.c:1033  quantize_q8_0
+//   src/backends/cpu/x86/kernels256.c:392  quantize_q8_K
 //   src/quant_dequant.zig             dequantQ4_0 / dequantQ4_1 / dequantQ4K /
 //                                     dequantQ5K / dequantQ6K / dequantQ3K /
 //                                     dequantQ2K / dequantIQ*  (the Zig
@@ -77,7 +77,7 @@ __global__ void q35_k_quantize_q8_0(const float *__restrict__ x,
 // 32-element block.  `kind` selects the format -- 0 = f16 (64 B/block, no
 // header), 1 = block_q8_0 (34 B, d@0 + 32 x int8 @2), 2 = block_q4_0
 // (18 B, d@0 + 16 packed-nibble bytes @2).  Every byte is bit-identical to the
-// CPU's `q35_kv_quant_*` (src/kernels/x86/kv.c), which is the reference the
+// CPU's `q35_kv_quant_*` (src/backends/cpu/x86/kv.c), which is the reference the
 // attention dequant below (`q35_kv_block_elem` in attn.cu) decodes:
 //   * f16 elements and both scale headers go through q35_st_scale_bits, i.e.
 //     k32_f32_to_f16bits (round-to-nearest-even), the SAME function the CPU
@@ -1062,7 +1062,7 @@ extern "C" int q35_launch_dequantize(int ttype, const void *d_src, float *d_dst,
 }
 
 // Row entry point: dequantize `cols` floats starting at d_src_row.  Mirrors
-// src/backend_cpu.zig dequantRowInto, which walks the row in row-block units
+// src/backends/cpu/backend.zig dequantRowInto, which walks the row in row-block units
 // and never allocates.  `cols` must be a multiple of the type's native block
 // size (for the 32-element family -- q4_0, q4_1, q5_0, q5_1, iq4_nl, q8_0 --
 // the byte offset of a row is still cols/block_elems*block_bytes, so any

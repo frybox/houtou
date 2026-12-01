@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const engine = @import("engines/qwen35.zig");
-const backend_cpu = @import("backend_cpu.zig");
+const backend_cpu = @import("backends/cpu/backend.zig");
 const gguf = @import("gguf.zig");
 const quant = @import("quant_dequant.zig");
 
