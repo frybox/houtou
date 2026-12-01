@@ -65,3 +65,23 @@ zig-out/bin/houtou chat /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
 `chat` 使用 Qwen3.5 的普通生成路径，逐 token 解析，再向标准输出写一份 JSON。`message` 中包含 `content`、`reasoning_content`、`tool_calls`。每次完整调用有独立的 `id`、`function.name` 和对象形式的 `function.arguments`。客户端可以把 `message` 整体追加到 `messages`，再追加 `{"role":"tool","tool_call_id":"实际返回的 ID","content":"工具结果"}`，交给同一命令生成下一轮。客户端负责执行工具。
 
 解析器仅在单独的控制 token 上切换正文、思考和调用通道。Qwen 工具参数按声明的单一 JSON 类型解释，字符串保留原始内容；无单一类型时尝试 JSON，可回退到字符串。Inkling 直接读取调用载荷里的 JSON 对象并核对工具名。到达长度上限返回 `finish_reason=length`，只发布已闭合的调用；正常结束返回 `tool_calls` 或 `stop`。显式闭合但格式有误的调用报错。当前 CLI 聚合输出一轮消息；协议层的 SSE 事件和完整 JSON Schema 校验属于后续工作。
+
+## OpenAI Chat Completions
+
+```bash
+zig-out/bin/houtou serve /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
+  --model qwen --host 127.0.0.1 --port 8080 --backend cpu --threads 4
+```
+
+服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。当前入口支持 Qwen3.5 文本推理。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"` 和启动时的模型名。服务当前无需认证。
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen","messages":[{"role":"user","content":"2+2 等于几？"}],"temperature":0,"max_completion_tokens":32}'
+```
+
+- 支持 `system`、`user`、`assistant`、`tool`，文本内容可用字符串或有序 `text` 块。工具调用历史和响应使用 OpenAI 的 JSON 字符串 `function.arguments`。服务按 `tool_call_id` 匹配工具结果。
+- 支持 `temperature`、`top_p`、`seed`、`max_completion_tokens`（兼容 `max_tokens`）、最多四个 `stop` 字符串以及单个 choice。`tool_choice` 接受 `auto` 和 `none`。强制调用、图片输入和其他尚未实现的顶层参数会返回请求错误。
+- `stream=true` 返回 SSE。正文随生成发送，工具调用闭合并通过解析后发送带 `index` 的结构化 delta。最后一条 choice 携带 `finish_reason`；开启 `stream_options.include_usage` 后，还会收到 `choices: []` 的用量块，然后是 `[DONE]`。
+- 服务的 HTTP 集成测试可用 `python3 scripts/check_openai_chat.py --model qwen --port 8080` 运行，需加载上述模型。

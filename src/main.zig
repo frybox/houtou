@@ -186,13 +186,14 @@ fn run(
             \\usage: {s} <file.gguf> [--full | --chat-template | --render-chat <context.json> | --chat-ids <context.json>]
             \\       {s} run <file.gguf> <prompt> [-n N]
             \\       {s} chat <file.gguf> <context.json> [-n N]
+            \\       {s} serve <file.gguf> [--host IP] [--port N] [--model NAME]
             \\
-        , .{ args[0], args[0], args[0] });
+        , .{ args[0], args[0], args[0], args[0] });
         try err_out.flush();
         return error.MissingArgument;
     }
 
-    if (std.mem.eql(u8, args[1], "run") or std.mem.eql(u8, args[1], "chat")) {
+    if (std.mem.eql(u8, args[1], "run") or std.mem.eql(u8, args[1], "chat") or std.mem.eql(u8, args[1], "serve")) {
         return runInference(arena, io, args, out, err_out);
     }
 
@@ -339,7 +340,8 @@ fn runInference(
     out: *Io.Writer,
     err_out: *Io.Writer,
 ) !void {
-    if (args.len < 4) {
+    const serving = std.mem.eql(u8, args[1], "serve");
+    if (args.len < (if (serving) @as(usize, 3) else 4)) {
         try err_out.print(
             "usage: {s} run <file.gguf> <prompt> [-n N] [-t TEMPERATURE] [-k K] [-p P] [-s SEED]\n" ++
                 "  -n  predict N new tokens (default: until the context fills)\n" ++
@@ -358,7 +360,10 @@ fn runInference(
         return error.MissingArgument;
     }
     const path = args[2];
-    const prompt_text = args[3];
+    const prompt_text = if (serving) "" else args[3];
+    var host: []const u8 = "127.0.0.1";
+    var port: u16 = 8080;
+    var model: []const u8 = std.fs.path.basename(path);
     const engine = houtou.engine;
     var n_predict: usize = engine.Engine.max_seq; // default: until the context fills
     var temp: f32 = 0;
@@ -368,8 +373,26 @@ fn runInference(
     var n_threads: usize = 0; // 0 = default (min(16, cpus))
     var backend_kind: houtou.backend.Kind = .cpu;
     var kv_type: houtou.backend.KvType = .f16;
-    var i: usize = 4;
+    var i: usize = if (serving) 3 else 4;
     while (i + 1 < args.len + 1 and i < args.len) : (i += 1) {
+        if (serving and std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
+            i += 1;
+            host = args[i];
+            continue;
+        }
+        if (serving and std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
+            i += 1;
+            port = std.fmt.parseInt(u16, args[i], 10) catch {
+                try err_out.writeAll("invalid port\n");
+                return error.InvalidPort;
+            };
+            continue;
+        }
+        if (serving and std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model = args[i];
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--backend") and i + 1 < args.len) {
             // Keep the accepted set in sync with `backend.Kind`; naming the
             // valid values in the error is what makes a typo recoverable.
@@ -453,7 +476,7 @@ fn runInference(
     // `engines/common.zig` deliberately avoided.
     const structured = std.mem.eql(u8, args[1], "chat");
     switch (probeArchitecture(arena, io, path)) {
-        .qwen3 => if (structured) {
+        .qwen3 => if (structured or serving) {
             try err_out.writeAll("chat: structured generation currently supports qwen35\n");
             return error.UnsupportedArchitecture;
         } else return runInferenceQwen3(arena, io, path, prompt_text, n_predict, temp, top_k, top_p, seed, n_threads, backend_kind, out, err_out),
@@ -480,6 +503,13 @@ fn runInference(
 
     var tok = try houtou.tokenizer.Tokenizer.initFromGguf(arena, &e.g);
 
+    if (serving) {
+        @import("server/openai.zig").serve(arena, io, &e, &tok, model, host, port) catch |err| {
+            try err_out.print("serve: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        return;
+    }
     if (structured) {
         runStructuredChat(arena, io, &e, &tok, prompt_text, n_predict, out, err_out) catch |err| {
             try err_out.print("chat: {s}\n", .{@errorName(err)});
@@ -1134,11 +1164,7 @@ const ChatStream = struct {
     }
 
     fn push(self: *ChatStream, token: u32) !void {
-        const vocab = self.tokenizer.getToken(token) orelse return error.UnknownToken;
-        if (self.tokenizer.special_map.get(vocab) == token) return self.parser.feed(vocab, true);
-        const bytes = try self.tokenizer.decode(self.parser.arena, &.{token});
-        defer self.parser.arena.free(bytes);
-        try self.parser.feed(bytes, false);
+        try self.parser.feedToken(self.tokenizer, token);
     }
 };
 
@@ -1163,4 +1189,8 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: *houtou.engine.Engine,
     try std.json.Stringify.value(.{ .message = message, .finish_reason = reason }, .{}, out);
     try out.writeByte('\n');
     try out.flush();
+}
+
+test {
+    _ = @import("server/openai.zig");
 }

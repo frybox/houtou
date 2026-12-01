@@ -3689,6 +3689,11 @@ pub const Engine = struct {
         progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
         progress_ctx: ?*anyopaque,
     ) !GenResult {
+        return self.generateUntil(alloc, prompt, n_predict, progress, progress_ctx, null);
+    }
+
+    /// HTTP 写入失败后，回调可终止当前请求，下一轮生成正常复位。
+    pub fn generateUntil(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
         // Restart the PRNG at its seed so every `generate` call (and every
         // process started with the same -s) samples identically.  The prompt
         // itself never draws (forwardLogits below), so the first coin spent
@@ -3771,6 +3776,9 @@ pub const Engine = struct {
             }
             try out.append(alloc, next);
             if (progress) |f| f(progress_ctx, next);
+            if (halt) |flag| {
+                if (flag.*) break;
+            }
             // 已经得到请求的最后一个 token，可以结束本轮；
             // 再做前向只会预测多余的 token，还可能触发首次录图。
             if (generated + 1 == n_predict) break;
