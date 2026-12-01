@@ -1,5 +1,6 @@
 const std = @import("std");
 const houtou = @import("houtou");
+const responses = @import("responses.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Value = std.json.Value;
@@ -57,7 +58,10 @@ const Input = struct {
     top_p: f32,
     seed: u64,
     fn parse(a: Allocator, raw: Bytes, model: Bytes) !Input {
-        var obj = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
+        return fromValue(a, try std.json.parseFromSliceLeaky(Value, a, raw, .{}), model);
+    }
+    fn fromValue(a: Allocator, value: Value, model: Bytes) !Input {
+        var obj = value;
         if (obj != .object) return error.ExpectedRequestObject;
         for (obj.object.keys()) |key| {
             for ([_]Bytes{ "model", "messages", "tools", "tool_choice", "temperature", "top_p", "seed", "stream", "stream_options", "max_tokens", "max_completion_tokens", "n", "stop" }) |allowed| {
@@ -187,6 +191,7 @@ const Run = struct {
     tok: *Tokenizer,
     body: ?*std.http.BodyWriter = null,
     stops: []const Bytes,
+    response: ?*responses.Session = null,
     sent: usize = 0,
     call_count: usize = 0,
     failure: ?anyerror = null,
@@ -215,12 +220,12 @@ const Run = struct {
         }
         const text = pending[0..boundary.visible];
         if (text.len != 0 and std.unicode.utf8ValidateSlice(text)) {
-            if (self.body != null) try self.event(.{ .content = text }, null);
+            if (self.response) |r| try r.delta(text) else if (self.body != null) try self.event(.{ .content = text }, null);
             self.sent += text.len;
         }
-        if (self.body != null and self.call_count < self.parser.calls.items.len) {
+        if ((self.response != null or self.body != null) and self.call_count < self.parser.calls.items.len) {
             const call = try wire(self.arena, self.parser.calls.items[self.call_count]);
-            try self.event(.{ .tool_calls = .{.{ .index = self.call_count, .type = call.type, .id = call.id, .function = call.function }} }, null);
+            if (self.response) |r| try r.call(call.id, call.function.name, call.function.arguments) else try self.event(.{ .tool_calls = .{.{ .index = self.call_count, .type = call.type, .id = call.id, .function = call.function }} }, null);
             self.call_count += 1;
         }
     }
@@ -231,32 +236,60 @@ const Service = struct {
     template: houtou.chat_template.Template,
     model: Bytes,
     io: Io,
+    store: responses.Store = .{},
     fn handle(s: *Service, req: *Request, a: Allocator) !void {
-        if (!eq(u8, req.head.target, "/v1/chat/completions")) return problem(req, a, .not_found, "unknown endpoint");
+        const target = req.head.target;
+        const route_prefix = "/v1/responses/";
+        if (std.mem.startsWith(u8, target, route_prefix)) {
+            const key = target[route_prefix.len..];
+            const result = s.store.response(key) orelse return problem(req, a, .not_found, "unknown response ID");
+            switch (req.head.method) {
+                .GET => return req.respond(result, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} }),
+                .DELETE => {
+                    _ = s.store.remove(key);
+                    return jsonReply(req, a, .ok, .{ .id = key, .object = "response.deleted", .deleted = true });
+                },
+                else => return problem(req, a, .method_not_allowed, "expected GET or DELETE"),
+            }
+        }
+        const is_response = eq(u8, target, "/v1/responses");
+        if (!is_response and !eq(u8, target, "/v1/chat/completions")) return problem(req, a, .not_found, "unknown endpoint");
         if (req.head.method != .POST) return problem(req, a, .method_not_allowed, "expected POST");
         const reader = try req.readerExpectContinue(&.{});
         const data = reader.allocRemaining(a, .limited(8 * 1024 * 1024)) catch |err| return problem(req, a, if (err == error.StreamTooLong) .payload_too_large else .bad_request, @errorName(err));
-        const input = Input.parse(a, data, s.model) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err));
+        var session: responses.Session = undefined;
+        if (is_response) session = responses.Session.init(a, &s.store, data) catch |err| return problem(req, a, if (err == error.ResponseNotFound) .not_found else .bad_request, @errorName(err));
+        const input = (if (is_response) Input.fromValue(a, session.chat, s.model) else Input.parse(a, data, s.model)) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err));
         var diag: houtou.chat_template.Diagnostic = .{};
         const parts = s.template.render(a, input.context, &diag) catch return problem(req, a, .bad_request, diag.message);
         const prompt = try s.tok.encodeParts(a, parts);
         if (prompt.len == 0 or prompt.len >= Engine.max_seq) return problem(req, a, .bad_request, "prompt exceeds model context");
         var nonce: [16]u8 = undefined;
         s.io.random(&nonce);
-        const id = try std.fmt.allocPrint(a, "chatcmpl-{x}", .{&nonce});
+        const id = try std.fmt.allocPrint(a, "{s}{x}", .{ if (is_response) @as(Bytes, "resp_") else @as(Bytes, "chatcmpl-"), &nonce });
         s.e.sampler = houtou.engine.Sampler.init(.{ .temperature = input.temperature, .top_p = input.top_p, .seed = if (get(input.context, "seed") == .null) std.mem.readInt(u64, nonce[0..8], .little) else input.seed, .top_k = 0 });
         const prefix = try std.fmt.allocPrint(a, "call_{x}", .{&nonce});
         var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = houtou.chat_output.Parser.init(a, .qwen35, get(input.context, "tools"), prefix, false) };
+        if (is_response) {
+            session.id = id;
+            session.created = run.created;
+            run.response = &session;
+        }
         var body: std.http.BodyWriter = undefined;
         var buf: [4096]u8 = undefined;
         if (input.stream) {
             body = try req.respondStreaming(&buf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &.{ .{ .name = "content-type", .value = "text/event-stream" }, .{ .name = "cache-control", .value = "no-cache" } } } });
             run.body = &body;
-            try run.event(.{ .role = "assistant", .content = "" }, null);
+            if (is_response) try session.start(&body) else try run.event(.{ .role = "assistant", .content = "" }, null);
         }
         s.generate(req, a, input, prompt, &run) catch |err| {
             if (err == error.WriteFailed) return err;
             if (!input.stream) return problem(req, a, .internal_server_error, @errorName(err));
+            if (is_response) {
+                try session.failed(@errorName(err));
+                try body.end();
+                return;
+            }
             try body.writer.writeAll("data: ");
             try std.json.Stringify.value(.{ .@"error" = .{ .type = "server_error", .message = @errorName(err) } }, .{}, &body.writer);
             try body.writer.writeAll("\n\ndata: [DONE]\n\n");
@@ -270,6 +303,12 @@ const Service = struct {
         const reason: Bytes = if (run.halt) "stop" else if (!res.hit_eos) "length" else if (msg.tool_calls.len > 0) "tool_calls" else "stop";
         const completion = res.tokens.len + @intFromBool(res.hit_eos);
         const usage: Usage = .{ .prompt_tokens = prompt.len, .completion_tokens = completion, .total_tokens = prompt.len + completion };
+        if (run.response) |r| {
+            if (msg.content.len > run.sent) try r.delta(msg.content[run.sent..]);
+            const result = try r.finish(eq(u8, reason, "length"), prompt.len, completion);
+            if (run.body) |body| try body.end() else try jsonReply(req, a, .ok, result);
+            return;
+        }
         if (run.body) |body| {
             if (msg.content.len > run.sent) try run.event(.{ .content = msg.content[run.sent..] }, null);
             try run.event(@as(struct {}, .{}), reason);
@@ -293,6 +332,7 @@ pub fn serve(a: Allocator, io: Io, e: *Engine, tok: *Tokenizer, model: Bytes, ho
     var diag: houtou.chat_template.Diagnostic = .{};
     const template = try houtou.chat_template.Template.compile(a, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, &diag);
     var service: Service = .{ .io = io, .e = e, .tok = tok, .model = model, .template = template };
+    defer service.store.deinit();
     const addr = try Io.net.IpAddress.parse(host, port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
@@ -331,4 +371,8 @@ test "工具历史缺少配对结果或携带无效参数时返回请求错误" 
     try std.testing.expectError(error.ExpectedArgumentObject, Input.parse(a,
         \\{"model":"q","messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"[]"}}]}]}
     , "q"));
+}
+
+test {
+    _ = responses;
 }

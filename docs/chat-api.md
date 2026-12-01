@@ -85,3 +85,21 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - 支持 `temperature`、`top_p`、`seed`、`max_completion_tokens`（兼容 `max_tokens`）、最多四个 `stop` 字符串以及单个 choice。`tool_choice` 接受 `auto` 和 `none`。强制调用、图片输入和其他尚未实现的顶层参数会返回请求错误。
 - `stream=true` 返回 SSE。正文随生成发送，工具调用闭合并通过解析后发送带 `index` 的结构化 delta。最后一条 choice 携带 `finish_reason`；开启 `stream_options.include_usage` 后，还会收到 `choices: []` 的用量块，然后是 `[DONE]`。
 - 服务的 HTTP 集成测试可用 `python3 scripts/check_openai_chat.py --model qwen --port 8080` 运行，需加载上述模型。
+
+## OpenAI Responses
+
+`houtou serve` 在同一端口提供 `POST /v1/responses`。例如：
+
+```bash
+curl http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen","input":"2+2 等于几？","temperature":0,"max_output_tokens":32}'
+```
+
+- `input` 接受字符串或有序 item 数组。消息支持文本及 `input_text` 内容块。工具定义采用扁平的 `{"type":"function","name":"weather","parameters":{...}}`。模型生成的 `function_call` 带有独立的 item `id`、`call_id` 和 JSON 字符串 `arguments`。
+- 客户端执行工具后，发送 `{"type":"function_call_output","call_id":"上轮调用的 call_id","output":"执行结果"}`。可同时给出 `previous_response_id`，也可在 `input` 中显式回传原始消息、上一轮 `output` 和工具结果。新一轮重新指定 `instructions` 和需要提供的工具。
+- `store` 默认开启。服务进程缓存最近 **256 条写入的响应及其结构化历史**，支持 `GET /v1/responses/{id}` 和 `DELETE /v1/responses/{id}`。重启后清空；`store:false` 的响应可通过显式历史续轮。
+- `stream:true` 返回带 `sequence_number` 的具名 SSE 事件。文本使用 `response.output_text.delta`，函数参数在调用闭合后通过 `response.function_call_arguments.delta` 交付。最终事件为 `response.completed` 或 `response.incomplete`，中途生成失败使用 `response.failed`。结束响应的 `output` 保留文本和调用的顺序。
+- 当前支持 Qwen3.5 文本、函数工具、`tool_choice=auto|none`、`temperature`、`top_p`、`metadata` 和 `max_output_tokens`。达到生成上限时返回 `status:"incomplete"` 和原因 `max_output_tokens`。图像、内置工具、严格 schema 和后台执行尚未实现，相关请求会收到错误。
+
+真实模型回归命令为 `python3 scripts/check_openai_responses.py --model qwen --port 8080`。
