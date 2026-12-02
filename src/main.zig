@@ -352,6 +352,8 @@ fn runInference(
                 "  -p  top-p / nucleus cutoff in (0,1); <=0 or >=1 = off (default)\n" ++
                 "  -s  PRNG seed for sampling (default 12345)\n" ++
                 "  --threads N  intra-op worker count (0 = default)\n" ++
+                "  --dspark FILE  Inkling 2 Mini DSpark draft GGUF\n" ++
+                "  --draft-max N  maximum DSpark proposals per round (default: 2)\n" ++
                 "  --backend cpu|cuda  execution backend; cuda runs the quantized\n" ++
                 "      matvecs on the GPU and keeps the weights device-resident\n" ++
                 "  --kv-type f32|f16|q8_0|q4_0  KV cache format for the\n" ++
@@ -364,6 +366,8 @@ fn runInference(
     const path = args[2];
     const prompt_text = if (serving) "" else args[3];
     var host: []const u8 = "127.0.0.1";
+    var draft_path: ?[]const u8 = null;
+    var draft_max: ?usize = null;
     var projector: ?[]const u8 = null;
     var port: u16 = 8080;
     var model: []const u8 = std.fs.path.basename(path);
@@ -378,6 +382,19 @@ fn runInference(
     var kv_type: houtou.backend.KvType = .f16;
     var i: usize = if (serving) 3 else 4;
     while (i + 1 < args.len + 1 and i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--draft-max")) {
+            if (i + 1 >= args.len) return error.MissingArgument;
+            i += 1;
+            draft_max = try std.fmt.parseInt(usize, args[i], 10);
+            if (draft_max.? == 0) return error.InvalidDraftLength;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--dspark")) {
+            if (i + 1 >= args.len) return error.MissingArgument;
+            i += 1;
+            draft_path = args[i];
+            continue;
+        }
         if (serving and std.mem.eql(u8, args[i], "--mmproj") and i + 1 < args.len) {
             i += 1;
             projector = args[i];
@@ -483,10 +500,13 @@ fn runInference(
     // other engine" through it would be the flag-per-difference abstraction
     // `engines/common.zig` deliberately avoided.
     const structured = std.mem.eql(u8, args[1], "chat");
-    switch (probeArchitecture(arena, io, path)) {
+    const arch = probeArchitecture(arena, io, path);
+    if (draft_max != null and draft_path == null) return error.DraftPathRequired;
+    if (draft_path != null and arch != .inkling2_loop) return error.UnsupportedDraftArchitecture;
+    switch (arch) {
         .inkling2_loop => {
             if (projector != null or spec_mtp) {
-                try err_out.writeAll("inkling2_loop: 当前支持文本推理，未接入视觉投影器或草稿头\n");
+                try err_out.writeAll("inkling2_loop: 视觉投影器和 Qwen MTP 不适用于此入口，DSpark 使用 --dspark FILE\n");
                 return error.UnsupportedOption;
             }
             var e: houtou.engines.inkling2_loop.Engine = undefined;
@@ -495,6 +515,8 @@ fn runInference(
                 return err;
             };
             defer e.deinit();
+            if (draft_path) |file| try e.loadDraft(file, n_threads);
+            if (draft_max) |limit| e.draft_max = limit;
             e.sampler = engine.Sampler.init(.{ .temperature = temp, .top_k = top_k, .top_p = top_p, .seed = seed });
             var tok = try houtou.tokenizer.Tokenizer.initFromGguf(arena, &e.g);
             defer tok.deinit();
@@ -506,6 +528,7 @@ fn runInference(
             var stream = StreamCtx{ .out = out, .tok = &tok, .arena = arena };
             const result = try e.generate(arena, prompt, n_predict, StreamCtx.onToken, &stream);
             try out.print("\nPrefill: {d} tokens in {d:.3} s\nGenerate: {d} tokens in {d:.3} s\n", .{ prompt.len, result.prefill_ms / 1000, result.tokens.len, result.decode_ms / 1000 });
+            if (result.spec_rounds > 0) try out.print("Spec: rounds={d} proposed={d} accepted={d}\n", .{ result.spec_rounds, result.spec_proposed, result.spec_accepted });
             return;
         },
         .qwen3 => if (structured or serving) {
@@ -1230,5 +1253,7 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.
 }
 
 test {
+    // CUDA 的宿主表记录也会链接进 CLI 测试，需要实例化同一份 Zig 导出符号。
+    std.testing.refAllDecls(houtou.iq_tables);
     _ = @import("server/openai.zig");
 }

@@ -1,5 +1,5 @@
 const std = @import("std");
-const backend = @import("../backend.zig");
+const backend = @import("../../backend.zig");
 
 pub extern fn q35_host_rms_norm([*]f32, [*]const f32, ?[*]const f32, c_int, f32) void;
 pub extern fn q35_host_softmax_mix([*]f32, [*]const [*]const f32, c_int, [*]const f32, c_int, [*]f32) void;
@@ -8,11 +8,11 @@ pub extern fn q35_host_residual_short_conv([*]f32, [*]f32, [*]const f32, ?[*]con
 pub extern fn q35_host_clip_head_norm([*]f32, ?[*]const f32, c_int, c_int, f32, f32) void;
 pub extern fn q35_host_gated_relative_attention([*]f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32, [*]const f32, c_int, c_int, c_int, c_int, c_int, c_int, c_int, [*]f32) void;
 pub extern fn q35_host_sigmoid_topk([*]f32, ?[*]const f32, c_int, c_int, [*]c_int, [*]f32, f32) void;
-pub extern fn q35_host_situ([*]f32, c_int, f32, f32, f32) void;
+pub extern fn q35_host_situ([*]const f32, [*]f32, c_int, f32, f32, f32) void;
 pub extern fn q35_host_axpy([*]f32, [*]const f32, c_int, f32) void;
 pub extern fn q35_host_softcap([*]f32, c_int, f32) void;
 
-const kv = @import("cpu/x86/c_kernels.zig");
+const kv = @import("x86/c_kernels.zig");
 pub fn storeKV(kind: backend.KvType, bytes: []u8, row: []const f32) void {
     switch (kind) {
         .f32 => @memcpy(bytes, std.mem.sliceAsBytes(row)),
@@ -77,10 +77,49 @@ test "深度混合与门控、专家选择偏置及 SiTU" {
     try std.testing.expectEqualSlices(c_int, &.{ 0, 2 }, &ids);
     try std.testing.expectApproxEqAbs(@as(f32, 4) / (0.5 + 1 / (1 + @exp(@as(f32, -2)))), weights[0], 1e-5);
     var pair = [_]f32{ 2, 3 };
-    q35_host_situ(&pair, 1, 0.5, 4, 25);
+    q35_host_situ(&pair, &pair, 1, 0.5, 4, 25);
     const expected = 4 * std.math.tanh(@as(f32, 0.25)) / (1 + @exp(@as(f32, -1))) * 25 * std.math.tanh(@as(f32, 1.5 / 25.0));
     try std.testing.expectApproxEqAbs(expected, pair[0], 1e-5);
     q35_host_axpy(&pair, &.{ 2, 2 }, 2, 0.5);
     q35_host_softcap(&pair, 2, 3);
     try std.testing.expectApproxEqAbs(3 * std.math.tanh((expected + 1) / 3), pair[0], 1e-5);
+}
+
+pub extern fn q35_host_rope_neox([*]f32, c_int, c_int, c_int, f32) void;
+pub extern fn q35_host_block_attention([*]f32, [*]const f32, [*]const f32, [*]const f32, c_int, [*]const f32, [*]const f32, c_int, c_int, c_int, c_int, [*]f32) void;
+pub extern fn q35_host_swiglu([*]f32, [*]const f32, c_int) void;
+pub extern fn q35_host_gated_state([*]f32, [*]f32, [*]const f32, c_int) void;
+
+test "双向块与上下文共享归一化及门控状态对拍" {
+    var x = [_]f32{ 1, 2, 3, 4 };
+    q35_host_rope_neox(&x, 1, 4, 1, 10000);
+    try std.testing.expectApproxEqAbs(@cos(@as(f32, 1)) - 3 * @sin(@as(f32, 1)), x[0], 1e-6);
+    try std.testing.expectApproxEqAbs(2 * @sin(@as(f32, 0.01)) + 4 * @cos(@as(f32, 0.01)), x[3], 1e-6);
+    var out: [2]f32 = undefined;
+    var scores: [3]f32 = undefined;
+    q35_host_block_attention(&out, &.{ 0, 0 }, &.{ 9, 1 }, &.{ 1, 2 }, 1, &.{ 0, 1, 1, 0 }, &.{ 4, 5, 7, 8 }, 2, 1, 1, 2, &scores);
+    try std.testing.expectApproxEqAbs(@as(f32, 4), out[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 5), out[1], 1e-6);
+    var state = [_]f32{2};
+    var joint = [_]f32{ 1, 2, 3 };
+    q35_host_gated_state(&state, &joint, &.{ -1, -2, -2 }, 1);
+    try std.testing.expectEqual(@as(f32, 1), state[0]);
+    try std.testing.expectApproxEqAbs(std.math.tanh(@as(f32, 1)), joint[2], 1e-6);
+    q35_host_swiglu(&state, &.{3}, 1);
+    try std.testing.expectApproxEqAbs(@as(f32, 3) / (1 + @exp(@as(f32, -1))), state[0], 1e-6);
+}
+
+pub fn relativeAttention(a: std.mem.Allocator, pos: usize, cap: usize, kind: backend.KvType, rb: usize, width: usize, key: []const u8, value: []const u8, input: backend.relative_attention.Input) !void {
+    const used = @min(pos + 1, cap);
+    const keys = try a.alloc(f32, used * width);
+    defer a.free(keys);
+    const values = try a.alloc(f32, used * width);
+    defer a.free(values);
+    unpackKV(kind, key[0 .. used * rb], keys);
+    unpackKV(kind, value[0 .. used * rb], values);
+    const scores = try a.alloc(f32, used);
+    defer a.free(scores);
+    const heads = input.sink.len;
+    const rd = input.rel.len / heads;
+    q35_host_gated_relative_attention(input.out.ptr, input.q.ptr, keys.ptr, values.ptr, input.rel.ptr, input.bias.ptr, input.sink.ptr, input.gate.ptr, @intCast(pos), @intCast(cap), @intCast(heads), @intCast(input.kv), @intCast(width / input.kv), @intCast(rd), @intCast(input.bias.len / rd), scores.ptr);
 }

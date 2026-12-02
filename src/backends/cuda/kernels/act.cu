@@ -74,6 +74,7 @@
 // own shared-memory tree rather than a grid sync.  The engine only ever calls
 // it on one attention row (head_dim = 256 floats), which is far below that.
 #include "common.cuh"
+#include "api.h"
 
 namespace {
 
@@ -305,4 +306,20 @@ extern "C" int q35_launch_conv_step_rows(float *d_conv, float *d_y,
     if (rc != cudaSuccess) return (int)rc;
     k_silu_tail_rows<<<gridFor(n), kThreads, 0, stream>>>(d_y, n, tokens, y_stride);
     return (int)cudaGetLastError();
+}
+
+__global__ static void selected_situ(const float *pair, float *gate, int ff, Q35RowScales s,
+                                     float beta, float limit) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, slot = blockIdx.y;
+    if (i >= ff)
+        return;
+    pair += 2 * ff * slot;
+    float g = pair[i] * s.values[slot], u = pair[ff + i] * s.values[slot];
+    gate[slot * ff + i] = beta * tanhf(g / beta) / (1 + expf(-g)) * limit * tanhf(u / limit);
+}
+
+extern "C" int q35_launch_situ_rows(const float *pair, float *out, int ff, int count,
+                                   Q35RowScales scales, float beta, float limit) {
+    selected_situ<<<dim3((ff + 255) / 256, count), 256>>>(pair, out, ff, scales, beta, limit);
+    return cudaGetLastError();
 }

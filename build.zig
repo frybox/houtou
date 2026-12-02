@@ -103,7 +103,6 @@ const cuda_sources = [_][]const u8{
     "iq_tables.cu",
     // mat-vec launchers (q35_launch_mul_mat_vec_q8_0, q35_launch_mul_mat_vec_f32)
     "mmvq.cu",
-    "matvec_host_io.cu",
     "mmvq_small.cu",
     // prefill (tokens > 1) mat-mul with K-dimension reuse + coalesced loads:
     // q35_launch_mul_mat_vec_tile, dispatched from mmvq.cu behind
@@ -245,6 +244,13 @@ pub fn build(b: *std.Build) void {
     // imports `mod`, so it sees the same object; a second `addOptions` on the
     // exe is a re-export of an identical value, not a distinct configuration.
     mod.addOptions("build_options", build_options);
+    // CUDA 对拍使用独立测试模块，使测试能链接设备对象，同时保持分词工具的依赖范围。
+    const test_mod = if (cuda_enabled) b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .link_libc = true,
+    }) else mod;
+    if (cuda_enabled) test_mod.addOptions("build_options", build_options);
 
 
     // ---------------------------------------------------------------------------
@@ -398,6 +404,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    if (cuda_enabled) linkKernels(qwen3_cli, &kernel_libs);
     b.installArtifact(qwen3_cli);
 
     // -------------------------------------------------------------------------
@@ -457,6 +464,7 @@ pub fn build(b: *std.Build) void {
         xd_host.addFileInput(b.path(b.fmt("{s}/xd.cu", .{cuda_dir})));
         xd_host.addFileInput(b.path(b.fmt("{s}/xd.h", .{cuda_dir})));
         mod.addObjectFile(xd_obj);
+        test_mod.addObjectFile(xd_obj);
     }
         // Every file in the directory, used as an *input dependency* below so a
         // .cuh edit invalidates the nvcc step.
@@ -620,6 +628,7 @@ pub fn build(b: *std.Build) void {
             // executable directly (nvlink would ignore a host-only object).
             exe.root_module.addObjectFile(host_obj);
             qwen3_cli.root_module.addObjectFile(host_obj);
+            test_mod.addObjectFile(host_obj);
         }
 
         // Hand the objects to the executable.  `addObjectFile` appends to the
@@ -632,9 +641,11 @@ pub fn build(b: *std.Build) void {
             // objects to both is what keeps that binary linkable under
             // `-Dcuda=true`.
             qwen3_cli.root_module.addObjectFile(o);
+            test_mod.addObjectFile(o);
         }
         exe.root_module.addObjectFile(dlink_obj);
         qwen3_cli.root_module.addObjectFile(dlink_obj);
+        test_mod.addObjectFile(dlink_obj);
 
         // The CUDA runtime, for the host stubs (`__cudaRegisterFatBinary`,
         // `__cudaPushCallConfiguration`, ...) that the stage-2 object calls.
@@ -652,17 +663,21 @@ pub fn build(b: *std.Build) void {
         exe.root_module.linkSystemLibrary("cudart", .{});
         exe.root_module.linkSystemLibrary("c++", .{});
         qwen3_cli.root_module.linkSystemLibrary("cudart", .{});
+        test_mod.linkSystemLibrary("cudart", .{});
         qwen3_cli.root_module.linkSystemLibrary("c++", .{});
+        test_mod.linkSystemLibrary("c++", .{});
         const nvcc_bin_dir = std.fs.path.dirname(nvcc) orelse ".";
         const toolkit_dir = std.fs.path.dirname(nvcc_bin_dir) orelse nvcc_bin_dir;
         const lib64_dir = b.pathJoin(&.{ toolkit_dir, "lib64" });
         if (std.Io.Dir.cwd().access(b.graph.io, lib64_dir, .{})) |_| {
             exe.root_module.addLibraryPath(.{ .cwd_relative = lib64_dir });
             qwen3_cli.root_module.addLibraryPath(.{ .cwd_relative = lib64_dir });
+            test_mod.addLibraryPath(.{ .cwd_relative = lib64_dir });
         } else |_| {
             const libdir = b.pathJoin(&.{ toolkit_dir, "lib" });
             exe.root_module.addLibraryPath(.{ .cwd_relative = libdir });
             qwen3_cli.root_module.addLibraryPath(.{ .cwd_relative = libdir });
+            test_mod.addLibraryPath(.{ .cwd_relative = libdir });
         }
         // A DT_NEEDED on libcudart.so is deliberate: the executable is the only
         // artifact now, so "contains CUDA kernels" and "needs cudart" are the
@@ -721,7 +736,7 @@ pub fn build(b: *std.Build) void {
     // Here `mod` needs to define a target, which is why earlier we made sure to
     // set the releative field.
     const mod_tests = b.addTest(.{
-        .root_module = mod,
+        .root_module = test_mod,
     });
     // The test-only helpers src/simd_c.zig declare extern C symbols, so the
     // test binary must link the C kernels library (undefined symbol:
@@ -752,7 +767,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "houtou", .module = mod },
+                .{ .name = "houtou", .module = test_mod },
             },
         }),
     });

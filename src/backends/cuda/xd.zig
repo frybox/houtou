@@ -71,18 +71,9 @@ pub const Node = extern struct {
     kern: [max_nodes]?*anyopaque,
 };
 
-/// op 编号，与 `xd.h` 的 `enum xd_op` 一致。Zig 侧只按名字用两个
-/// （`attn_decode_dyn` 的双发射、`set_int1`），但整套列出来，这样增删 op 时
-/// 不一致会在编译期暴露（`comptime` 检查在下方）。
+/// 按 xd.h 的 enum xd_op 顺序传给设备表；graph_tests 逐项核对名称和序号。
 pub const Op = enum(c_int) {
-    mul_mat_vec = 0,
-    mul_mat_vec_f32,
-    mul_mat_vec_w16,
-    quantize_q8_0,
-    quantize_q8_k,
-    rope64_dpos,
-    rope64_rows_dpos,
-    attn_decode_dyn,
+    rope64_dpos = 0,
     kv_quant_dslot,
     gdn_step_rows,
     gdn_gamma,
@@ -94,6 +85,7 @@ pub const Op = enum(c_int) {
     scale_vec,
     zero_buf,
     deinterleave_qg,
+    argmax,
     argmax_batch,
     set_int1,
 };

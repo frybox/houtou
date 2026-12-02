@@ -70,6 +70,10 @@ const Io = std.Io;
 // 调用点统一走下面的 `Kernels` 命名空间（`const kern = Launch;`），纯粹是为了
 // 让发射点读起来仍是 `kern.mul_mat_vec(...)`；它不持有状态，编译成直接调用。
 const Kernels = struct {
+    extern fn q35_launch_weighted_sum_rows(x: [*]const f32, y: [*]f32, width: c_int, top: c_int, tokens: c_int, scales: RowScales) c_int;
+    extern fn q35_launch_situ_rows(pair: [*]const f32, y: [*]f32, width: c_int, count: c_int, scales: RowScales, beta: f32, limit: f32) c_int;
+    extern fn q35_launch_mul_mat_vec_id(w: [*]const u8, stride: usize, x: [*]const f32, q: [*]u8, y: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: RowIndices, count: c_int, repeat: c_int) c_int;
+    extern fn q35_launch_matvec_rows(w: [*]const u8, x: [*]const f32, y: [*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, q: [*]u8) c_int;
     /// `nblocks` 以 **32 元素**块为单位计数（api.h 的 Q35_API_QK8_0）。
     extern fn q35_launch_quantize_q8_0(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// `nblocks` 以 **256 元素**块为单位计数。
@@ -316,6 +320,10 @@ const Launch = if (cuda_linked) struct {
     const mul_mat_vec = Kernels.q35_launch_mul_mat_vec;
     const mul_mat_vec_f32 = Kernels.q35_launch_mul_mat_vec_f32;
     const mul_mat_vec_w16 = Kernels.q35_launch_mul_mat_vec_w16;
+    const matvec_rows = Kernels.q35_launch_matvec_rows;
+    const mul_mat_vec_id = Kernels.q35_launch_mul_mat_vec_id;
+    const situ_rows = Kernels.q35_launch_situ_rows;
+    const weighted_sum_rows = Kernels.q35_launch_weighted_sum_rows;
     const init_tables = Kernels.q35_launch_init_tables;
     const deinit_tables = Kernels.q35_launch_deinit_tables;
     const tables_bytes = Kernels.q35_iq_tables_bytes;
@@ -430,6 +438,22 @@ const Launch = if (cuda_linked) struct {
     }
     fn mul_mat_vec_w16(d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_w, d_x, d_out, rows, cols, tokens, ttype, stream };
+        return stubNoCudaKernels();
+    }
+    fn matvec_rows(w: [*]const u8, x: [*]const f32, y: [*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, q: [*]u8) c_int {
+        _ = .{ w, x, y, cols, rows, tokens, kind, q };
+        return stubNoCudaKernels();
+    }
+    fn mul_mat_vec_id(w: [*]const u8, stride: usize, x: [*]const f32, q: [*]u8, y: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: RowIndices, count: c_int, repeat: c_int) c_int {
+        _ = .{ w, stride, x, q, y, cols, rows, kind, ids, count, repeat };
+        return stubNoCudaKernels();
+    }
+    fn situ_rows(pair: [*]const f32, y: [*]f32, width: c_int, count: c_int, scales: RowScales, beta: f32, limit: f32) c_int {
+        _ = .{ pair, y, width, count, scales, beta, limit };
+        return stubNoCudaKernels();
+    }
+    fn weighted_sum_rows(x: [*]const f32, y: [*]f32, width: c_int, top: c_int, tokens: c_int, scales: RowScales) c_int {
+        _ = .{ x, y, width, top, tokens, scales };
         return stubNoCudaKernels();
     }
     fn init_tables(stream: ?*anyopaque) callconv(.c) c_int {
@@ -7960,4 +7984,104 @@ pub const vtable = backend.Exec.VTable{
     .allocKv = CudaBackend.vAllocKv,
     .kvAppend = CudaBackend.dKvAppend_body,
 
+};
+
+extern fn cudaMalloc(*?[*]u8, usize) c_int;
+extern fn cudaFree(?[*]u8) c_int;
+extern fn cudaMemcpy([*]u8, [*]const u8, usize, c_int) c_int;
+const RowIndices = extern struct { values: [backend.max_indexed_rows]c_int };
+const RowScales = extern struct { values: [backend.max_indexed_rows]f32 };
+pub const MatvecContext = struct {
+    a: std.mem.Allocator,
+    device: std.ArrayList([*]u8) = .empty,
+    x: [*]u8 = undefined,
+    q: ?[*]u8 = null,
+    y: [*]u8 = undefined,
+    work: ?[*]u8 = null,
+    q_bytes: usize = 0,
+    work_len: usize = 0,
+    pub fn init(a: std.mem.Allocator, cols: usize, rows: usize) !MatvecContext {
+        var o = MatvecContext{ .a = a };
+        errdefer o.deinit();
+        if (Launch.init_tables(null) != 0) return error.CudaInitFailed;
+        o.x = try o.allocDevice(4 * cols * 4);
+        o.y = try o.allocDevice(4 * rows * 4);
+        try o.reserveQuant(4 * (292 * ((cols + 255) / 256) + 34));
+        return o;
+    }
+    pub fn upload(o: *MatvecContext, data: []const u8) ![*]u8 {
+        const dev = try o.allocDevice(data.len);
+        if (cudaMemcpy(dev, data.ptr, data.len, 1) != 0) return error.CudaUploadFailed;
+        return dev;
+    }
+    pub fn applyRows(o: *MatvecContext, w: [*]const u8, x: []const f32, dst: []f32, cols: usize, rows: usize, kind: c_int) !void {
+        var at: usize = 0;
+        while (at < x.len / cols) {
+            const n = @min(@as(usize, 4), x.len / cols - at);
+            const in = backend.Buf{ .ptr = @ptrCast(@alignCast(o.x)), .len = n * cols };
+            const out = backend.Buf{ .ptr = @ptrCast(@alignCast(o.y)), .len = n * rows };
+            try put(in, x[at * cols ..][0..in.len]);
+            if (Launch.matvec_rows(w, in.ptr, out.ptr, @intCast(cols), @intCast(rows), @intCast(n), kind, o.q.?) != 0) return error.CudaMatvecFailed;
+            try get(dst[at * rows ..][0..out.len], out);
+            at += n;
+        }
+    }
+    pub fn put(dst: backend.Buf, x: []const f32) !void {
+        if (cudaMemcpy(@ptrCast(dst.ptr), @ptrCast(x.ptr), x.len * 4, 1) != 0) return error.CudaUploadFailed;
+    }
+    pub fn get(dst: []f32, x: backend.Buf) !void {
+        if (cudaMemcpy(@ptrCast(dst.ptr), @ptrCast(x.ptr), dst.len * 4, 2) != 0) return error.CudaDownloadFailed;
+    }
+    pub fn workspace(o: *MatvecContext, n: usize) !backend.Buf {
+        if (n > o.work_len) {
+            var p: ?[*]u8 = null;
+            if (cudaMalloc(&p, n * 4) != 0) return error.CudaAllocationFailed;
+            if (o.work) |old| _ = cudaFree(old);
+            o.work = p;
+            o.work_len = n;
+        }
+        return .{ .ptr = @ptrCast(@alignCast(o.work.?)), .len = n };
+    }
+    pub fn mulMatVecId(o: *MatvecContext, m: backend.Matrix, ids: []const c_int, x: backend.Buf, y: backend.Buf) !void {
+        const repeat = ids.len / (x.len / m.cols);
+        var indices: RowIndices = .{ .values = @splat(0) };
+        @memcpy(indices.values[0..ids.len], ids);
+        const need = (x.len / m.cols) * (292 * ((m.cols + 255) / 256) + 34);
+        try o.reserveQuant(need);
+        if (Launch.mul_mat_vec_id(m.device orelse return error.WeightNotUploaded, m.bytes.len / m.planes, x.ptr, o.q.?, y.ptr, @intCast(m.cols), @intCast(m.rows), @intCast(@backingInt(m.kind)), indices, @intCast(ids.len), @intCast(repeat)) != 0) return error.CudaMatvecFailed;
+    }
+    fn scales(values: []const f32) RowScales {
+        var s: RowScales = .{ .values = @splat(0) };
+        @memcpy(s.values[0..values.len], values);
+        return s;
+    }
+    pub fn situRows(pair: backend.Buf, y: backend.Buf, values: []const f32, beta: f32, limit: f32) !void {
+        if (Launch.situ_rows(pair.ptr, y.ptr, @intCast(y.len / values.len), @intCast(values.len), scales(values), beta, limit) != 0) return error.CudaLaunchFailed;
+    }
+    pub fn weightedSumRows(x: backend.Buf, y: backend.Buf, values: []const f32, top: usize) !void {
+        if (Launch.weighted_sum_rows(x.ptr, y.ptr, @intCast(x.len / values.len), @intCast(top), @intCast(values.len / top), scales(values)) != 0) return error.CudaLaunchFailed;
+    }
+    fn reserveQuant(o: *MatvecContext, bytes: usize) !void {
+        if (bytes <= o.q_bytes) return;
+        var p: ?[*]u8 = null;
+        if (cudaMalloc(&p, bytes) != 0) return error.CudaAllocationFailed;
+        if (o.q) |old| _ = cudaFree(old);
+        o.q = p;
+        o.q_bytes = bytes;
+    }
+    fn allocDevice(o: *MatvecContext, n: usize) ![*]u8 {
+        var p: ?[*]u8 = null;
+        if (cudaMalloc(&p, n) != 0) return error.CudaAllocationFailed;
+        errdefer _ = cudaFree(p);
+        try o.device.append(o.a, p.?);
+        return p.?;
+    }
+    pub fn deinit(o: *MatvecContext) void {
+        if (o.q) |q| _ = cudaFree(q);
+        if (o.work) |ptr| _ = cudaFree(ptr);
+        for (o.device.items) |p| {
+            _ = cudaFree(p);
+        }
+        o.device.deinit(o.a);
+    }
 };

@@ -879,7 +879,7 @@ pub const Engine = struct {
         kv_len: u32,
     };
 
-    pub const max_seq: u32 = 4096;
+    pub const max_seq = @import("common.zig").default_context_limit;
 
     /// 一层 GDN 的状态内核输入缓存（见 `gdn_in`）。
     pub const GdnIn = struct {
@@ -3642,31 +3642,7 @@ pub const Engine = struct {
         self.exec.rmsnorm(self.gctx, dst.span(0, hidden), src, self.output_norm, self.cfg.rms_eps);
     }
 
-    pub const GenResult = struct {
-        tokens: []u32,
-        prefill_ms: f64,
-        /// average wall time per generated token (ms)
-        ms_per_token: f64,
-        /// total wall time spent in decode steps, forward passes only (ms)
-        decode_ms: f64,
-        /// true when generation stopped because the next sampled token was EOS
-        hit_eos: bool,
-        /// true when generation stopped because the KV cache (`Engine.max_seq`)
-        /// ran out before `n_predict` tokens were produced
-        hit_context_limit: bool = false,
-        /// Speculative decoding counters (all zero when `generate` ran the
-        /// plain loop).  `proposed` counts draft tokens offered to the verifier,
-        /// `accepted` how many of them the target agreed with, and `rounds` how
-        /// many verify passes were spent -- `accepted / proposed` is the
-        /// acceptance rate, and `accepted / rounds` is the mean accepted length.
-        spec_proposed: usize = 0,
-        spec_accepted: usize = 0,
-        spec_rounds: usize = 0,
-        /// `QWEN35_SPEC_POSSTAT`: rounds bucketed by accepted count, so
-        /// "chain[0] always right, chain[1] never" is distinguishable from
-        /// "uniformly weak".
-        spec_pos_reached: [64]usize = @splat(0),
-    };
+    pub const GenResult = @import("common.zig").GenResult;
 
     /// Prefill prompt (forward-only, no PRNG draws), then generate up to
     /// `n_predict` **new** tokens with `self.sampler` (greedy argmax when its
@@ -3697,7 +3673,7 @@ pub const Engine = struct {
         return self.generateRows(alloc, prompt, &.{}, 0, n_predict, progress, progress_ctx, halt);
     }
 
-    pub const InputRow = struct { axes: [3]u32, embedding: []const f32 = &.{} };
+    pub const InputRow = @import("common.zig").InputRow;
 
     fn forwardInputRow(self: *Engine, token: u32, slot: u32, row: InputRow) Buf {
         self.gctx = .{ .slot = graph_slot_decode, .ctl = self.directCtl(slot, token, 1), .rope_position = row.axes };

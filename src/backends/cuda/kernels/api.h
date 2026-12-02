@@ -14,6 +14,9 @@
 #ifndef Q35_CUDA_API_H
 #define Q35_CUDA_API_H
 
+#include <stdint.h>
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -590,6 +593,14 @@ int q35_mmq_dp4a_wants(int ttype, int tokens);
 // (2 x (4 float scales + 128 int8)).  Callers sizing the second buffer use
 // `blocks_256 * q35_mmq_act_block_bytes()`.
 int q35_mmq_act_block_bytes(void);
+
+// 小批量行运算按值传递索引或系数，设备发射后不依赖主机数组的生命周期。
+typedef struct { int id[64]; } Q35Indices;
+typedef struct { float values[64]; } Q35RowScales;
+int q35_launch_matvec_rows(const uint8_t *, const float *, float *, int, int, int, int, uint8_t *);
+int q35_launch_mul_mat_vec_id(const uint8_t *, size_t, const float *, uint8_t *, float *, int, int, int, Q35Indices, int, int);
+int q35_launch_situ_rows(const float *, float *, int, int, Q35RowScales, float, float);
+int q35_launch_weighted_sum_rows(const float *, float *, int, int, int, Q35RowScales);
 
 #ifdef __cplusplus
 }

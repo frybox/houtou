@@ -69,19 +69,23 @@ pub const Driver = struct {
     }
 };
 
+pub const InputRow = struct { axes: [3]u32, embedding: []const f32 = &.{} };
+pub const default_context_limit: u32 = 4096;
+
 pub const GenResult = struct {
     tokens: []u32,
     prefill_ms: f64,
     decode_ms: f64,
     ms_per_token: f64,
     hit_eos: bool,
-    hit_context_limit: bool,
+    hit_context_limit: bool = false,
     /// Speculative-decoding counters.  Zero for a plain run; `rounds == 0` is
     /// how a caller tells "no drafting happened" from "drafting happened and
     /// nothing was accepted".
     spec_proposed: usize = 0,
     spec_accepted: usize = 0,
     spec_rounds: usize = 0,
+    spec_pos_reached: [64]usize = @splat(0),
 };
 
 /// Prompt in, generated ids out.  Greedy or sampled depending on the engine's

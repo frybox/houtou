@@ -31,8 +31,12 @@ const std = @import("std");
 const gguf = @import("gguf.zig");
 const sampler = @import("sampler.zig");
 
-pub const matrix = @import("backends/matrix.zig");
-pub const host_ops = @import("backends/host_ops.zig");
+const cpu_ops = @import("backends/cpu/backend.zig");
+const cuda_ops = @import("backends/cuda/backend.zig");
+const cuda_built = @import("build_options").cuda_linked;
+pub const loadTensorF32 = cpu_ops.loadTensorF32;
+pub const relative_attention = @import("backends/relative_attention.zig");
+pub const host_ops = @import("backends/cpu/host_ops.zig");
 
 pub const QuantRow = gguf.QuantRow;
 
@@ -1153,4 +1157,133 @@ pub fn selectBackend(kind: Kind) type {
         .cpu => @import("backends/cpu/backend.zig").CpuBackend,
         .cuda => @import("backends/cuda/backend.zig").CudaBackend,
     };
+}
+
+pub const max_indexed_rows = 64;
+
+pub const MatvecContext = union(Kind) {
+    cpu: cpu_ops.MatvecContext,
+    cuda: cuda_ops.MatvecContext,
+    pub fn init(a: std.mem.Allocator, io: std.Io, kind: Kind, threads: usize, cols: usize, rows: usize) !MatvecContext {
+        return switch (kind) {
+            .cpu => .{ .cpu = try cpu_ops.MatvecContext.init(a, io, threads, cols) },
+            .cuda => if (cuda_built) .{ .cuda = try cuda_ops.MatvecContext.init(a, cols, rows) } else error.CudaNotBuilt,
+        };
+    }
+    pub fn deinit(o: *MatvecContext) void {
+        switch (o.*) {
+            .cpu => |*c| c.deinit(),
+            .cuda => |*c| if (cuda_built) c.deinit(),
+        }
+    }
+    pub fn upload(o: *MatvecContext, data: []const u8) !?[*]u8 {
+        return switch (o.*) {
+            .cpu => null,
+            .cuda => |*c| if (cuda_built) try c.upload(data) else error.CudaNotBuilt,
+        };
+    }
+    pub fn workspace(o: *MatvecContext, a: std.mem.Allocator, n: usize) !Buf {
+        return switch (o.*) {
+            .cpu => Buf.wrap(try a.alloc(f32, n)),
+            .cuda => |*c| if (cuda_built) try c.workspace(n) else error.CudaNotBuilt,
+        };
+    }
+    pub fn releaseWorkspace(o: *MatvecContext, a: std.mem.Allocator, work: Buf) void {
+        if (o.* == .cpu) a.free(work.slice());
+    }
+    pub fn put(o: *MatvecContext, dst: Buf, x: []const f32) !void {
+        if (o.* == .cuda and cuda_built) return cuda_ops.MatvecContext.put(dst, x);
+        @memcpy(dst.slice(), x);
+    }
+    pub fn get(o: *MatvecContext, dst: []f32, x: Buf) !void {
+        if (o.* == .cuda and cuda_built) return cuda_ops.MatvecContext.get(dst, x);
+        @memcpy(dst, x.slice());
+    }
+    pub fn mulMatVecId(o: *MatvecContext, m: Matrix, ids: []const c_int, x: Buf, y: Buf) !void {
+        if (ids.len == 0 or ids.len > max_indexed_rows or x.len == 0 or x.len % m.cols != 0 or ids.len % (x.len / m.cols) != 0 or y.len != ids.len * m.rows) return error.InvalidMatrixShape;
+        for (ids) |id| if (id < 0 or @as(usize, @intCast(id)) >= m.planes) return error.InvalidMatrixIndex;
+        switch (o.*) {
+            .cpu => |*c| cpu_ops.mulMatVecId(c, m, ids, x, y),
+            .cuda => |*c| if (cuda_built) try c.mulMatVecId(m, ids, x, y) else return error.CudaNotBuilt,
+        }
+    }
+    pub fn situRows(o: *MatvecContext, pair: Buf, y: Buf, scales: []const f32, beta: f32, limit: f32) !void {
+        if (scales.len == 0 or scales.len > max_indexed_rows or y.len % scales.len != 0 or pair.len != 2 * y.len) return error.InvalidMatrixShape;
+        if (o.* == .cuda and cuda_built) return cuda_ops.MatvecContext.situRows(pair, y, scales, beta, limit);
+        cpu_ops.situRows(pair, y, scales, beta, limit);
+    }
+    pub fn weightedSumRows(o: *MatvecContext, x: Buf, y: Buf, scales: []const f32, top: usize) !void {
+        if (top == 0 or scales.len == 0 or scales.len > max_indexed_rows or scales.len % top != 0 or x.len % scales.len != 0 or y.len * top != x.len) return error.InvalidMatrixShape;
+        if (o.* == .cuda and cuda_built) return cuda_ops.MatvecContext.weightedSumRows(x, y, scales, top);
+        cpu_ops.weightedSumRows(x, y, scales, top);
+    }
+};
+pub const Matrix = struct {
+    bytes: []const u8,
+    device: ?[*]u8 = null,
+    cols: usize,
+    rows: usize,
+    planes: usize,
+    kind: gguf.TensorType,
+    pub fn load(o: *MatvecContext, g: *const gguf.File, t: *const gguf.Tensor, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
+        if (t.dims.len != (if (planes == 1) @as(usize, 2) else 3) or t.dims[0] != cols or t.dims[1] != rows or (planes > 1 and t.dims[2] != planes)) return error.InvalidMatrixShape;
+        switch (t.ttype) {
+            .f32, .bf16, .f16, .q8_0, .nvfp4, .q4_0, .q5_0, .iq4_nl, .q4_k, .q5_k, .q6_k, .iq2_s, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_xs, .q2_k, .q3_k => {},
+            else => return error.UnsupportedMatrixType,
+        }
+        if (cols % gguf.blockElems(t.ttype) != 0) return error.InvalidMatrixShape;
+        const data = try g.tensorData(t);
+        const dev = if (upload) try o.upload(data) else null;
+        return .{ .bytes = data, .cols = cols, .rows = rows, .planes = planes, .kind = t.ttype, .device = dev };
+    }
+    pub fn canReadRow(m: Matrix) bool {
+        return cpu_ops.canReadRow(m.kind);
+    }
+    pub fn row(m: Matrix, dst: []f32, id: usize) void {
+        cpu_ops.readWeightRow(m, dst, id);
+    }
+    pub fn applyRows(m: Matrix, o: *MatvecContext, dst: []f32, x: []const f32, rows: usize) !void {
+        std.debug.assert(rows > 0 and rows <= m.rows and x.len % m.cols == 0 and dst.len == rows * (x.len / m.cols));
+        if (o.* == .cuda and cuda_built) return o.cuda.applyRows(m.device orelse return error.WeightNotUploaded, x, dst, m.cols, rows, @intCast(@backingInt(m.kind)));
+        for (0..x.len / m.cols) |t| try m.apply(o, dst[t * rows ..][0..rows], x[t * m.cols ..][0..m.cols], 0);
+    }
+    pub fn apply(m: Matrix, o: *MatvecContext, dst: []f32, x: []const f32, plane: usize) !void {
+        std.debug.assert(dst.len <= m.rows and x.len == m.cols and plane < m.planes);
+        const off = m.bytes.len / m.planes * plane;
+        switch (o.*) {
+            .cpu => |*c| cpu_ops.matvecPlane(c, m, dst, x, off),
+            .cuda => |*c| if (cuda_built) try c.applyRows((m.device orelse return error.WeightNotUploaded) + off, x, dst, x.len, dst.len, @intCast(@backingInt(m.kind))) else return error.CudaNotBuilt,
+        }
+    }
+};
+test "NVFP4 专家下投影按 1152 列切行和专家平面" {
+    const cols = 1152;
+    const rows = 3;
+    const planes = 2;
+    var bytes: [planes * rows * (cols / 64) * 36]u8 = undefined;
+    var x: [cols]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = if (i % 16 < 8) 127 else -127;
+    var reference: [rows]f32 = @splat(0);
+    for (0..planes * rows) |row| {
+        for (0..cols / 64) |block| {
+            const b = bytes[(row * (cols / 64) + block) * 36 ..][0..36];
+            @memcpy(b[0..4], &[_]u8{ 48, 56, 64, 72 });
+            @memset(b[4..], if (row < rows) 0 else @as(u8, @intCast(0xa0 + (row - rows + 1))));
+            if (row >= rows) {
+                // 高半字节 0xa 对应 -1，低半字节 1、2、3 分别对应 0.5、1、1.5。
+                const low = @as(f32, @floatFromInt(row - rows + 1)) * 0.5;
+                reference[row - rows] += 8 * 127 * (low + 1) * (0.5 + 1 + 2 + 4);
+            }
+        }
+    }
+    for ([_]Kind{ .cpu, .cuda }) |kind| {
+        if (kind == .cuda and !cuda_built) continue;
+        var o = try MatvecContext.init(std.testing.allocator, std.testing.io, kind, 1, cols, rows);
+        defer o.deinit();
+        var m: Matrix = .{ .bytes = &bytes, .cols = cols, .rows = rows, .planes = planes, .kind = .nvfp4 };
+        m.device = try o.upload(&bytes);
+        var out: [rows]f32 = undefined;
+        try m.apply(&o, &out, &x, 1);
+        for (out, reference) |value, expected| try std.testing.expectApproxEqRel(expected, value, 1e-5);
+    }
 }

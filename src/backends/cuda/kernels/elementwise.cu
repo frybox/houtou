@@ -43,6 +43,7 @@
 // `addResid` / `scaleVec` safe, and it is also why the result does not depend
 // on the block size.
 #include "common.cuh"
+#include "api.h"
 #include "xd.h"  // XD_CTL_*: the per-step control block indices
 #include <math_constants.h>
 
@@ -615,4 +616,21 @@ extern "C" int q35_launch_xd_ctl_publish(void *d_ctl, int pos, int base_bits,
     k_xd_ctl_publish<<<1, 1, 0, (cudaStream_t)stream_v>>>(
         (int *)d_ctl, pos, base_bits, kv_slot, attn_slot, rows);
     return (int)cudaGetLastError();
+}
+
+__global__ static void selected_sum(const float *value, float *out, int width, int top,
+                                    Q35RowScales s) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= width)
+        return;
+    float sum = 0;
+    for (int j = t * top; j < (t + 1) * top; ++j)
+        sum += value[j * width + i] * s.values[j];
+    out[t * width + i] = sum;
+}
+
+extern "C" int q35_launch_weighted_sum_rows(const float *x, float *out, int width, int top,
+                                           int tokens, Q35RowScales scales) {
+    selected_sum<<<dim3((width + 255) / 256, tokens), 256>>>(x, out, width, top, scales);
+    return cudaGetLastError();
 }

@@ -2072,3 +2072,86 @@ test "图像交错 RoPE 跨头、频段和旋转尾部对拍" {
         try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), data[h * 80 + i], 0.0002);
     };
 }
+
+pub fn canReadRow(kind: gguf.TensorType) bool {
+    return switch (kind) {
+        .f32, .bf16, .f16, .q8_0 => true,
+        else => dequantRowFnFor(kind) != null,
+    };
+}
+pub const MatvecContext = struct {
+    a: std.mem.Allocator,
+    workers: ?*pool_mod.Pool,
+    act: []u8,
+    pub fn init(a: std.mem.Allocator, io: std.Io, threads: usize, cols: usize) !MatvecContext {
+        simd.init();
+        const act = try a.alloc(u8, q8kScratchBytes(cols) + 34);
+        errdefer a.free(act);
+        return .{ .a = a, .act = act, .workers = try pool_mod.init(io, a, if (threads == 0) 8 else threads) };
+    }
+    pub fn deinit(o: *MatvecContext) void {
+        if (o.workers) |w| pool_mod.deinit(w, o.a);
+        o.a.free(o.act);
+    }
+};
+pub fn readWeightRow(m: backend.Matrix, dst: []f32, id: usize) void {
+    const rb = m.bytes.len / m.planes / m.rows;
+    const data = m.bytes[id * rb ..][0..rb];
+    switch (m.kind) {
+        .f32 => @memcpy(dst, std.mem.bytesAsSlice(f32, data)),
+        .f16, .bf16 => for (dst, std.mem.bytesAsSlice(u16, data)) |*v, b| {
+            v.* = if (m.kind == .f16) @as(f16, @bitCast(b)) else @bitCast(@as(u32, b) << 16);
+        },
+        else => dequantRowInto(dst, .{ .data = data, .ttype = m.kind, .rows = 1, .blocks_per_row = m.cols / gguf.rowBlockElems(m.kind) }, 0),
+    }
+}
+pub fn matvecPlane(o: *MatvecContext, m: backend.Matrix, dst: []f32, x: []const f32, offset: usize) void {
+    const rows = dst.len;
+    const n = m.cols;
+    const data = m.bytes[offset..];
+    if (m.kind == .f32) {
+        matvecF32(dst, std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(data[0 .. rows * n * 4]))), x, o.workers);
+        return;
+    }
+    if (m.kind == .bf16 or m.kind == .f16) {
+        pool_mod.parallel(o.workers, .{ .w16 = .{ .out = dst.ptr, .data = data, .x = x.ptr, .x_len = n, .cols = n, .rows = rows, .k = 1, .dot = if (m.kind == .bf16) simd_api.dotBf16F32 else simd_api.dotF16F32 } });
+        return;
+    }
+    const row_block = gguf.rowBlockElems(m.kind);
+    if (m.kind != .nvfp4 and n % row_block == 0) {
+        matvecQuant(dst, .{ .data = data, .ttype = m.kind, .rows = rows, .blocks_per_row = n / row_block }, x, o.act, o.act, o.workers);
+        return;
+    }
+    // NVFP4 的 64 元素物理块使用 Q8_0 激活；其余短行也按物理块计数。
+    const dot = switch (m.kind) {
+        .nvfp4 => simd.d32row.nvfp4_q8_0,
+        .q4_0 => simd.d32row.q4_0_q8_0,
+        .q5_0 => simd.d32row.q5_0_q8_0,
+        .iq4_nl => simd.d32row.iq4_nl_q8_0,
+        else => unreachable,
+    };
+    simd.actQ8_0(n, x.ptr, o.act.ptr);
+    pool_mod.parallel(o.workers, .{ .quantN = .{ .act_block = .b32, .out = dst.ptr, .data = data, .act = o.act.ptr, .act_len = o.act.len, .blk_bytes = gguf.blockBytes(m.kind), .blk_elems = gguf.blockElems(m.kind), .bpr = n / 256, .cols = n, .rows = rows, .k = 1, .dot32 = dot, .dot256 = undefined } });
+}
+
+pub fn mulMatVecId(o: *MatvecContext, m: backend.Matrix, ids: []const c_int, x: backend.Buf, y: backend.Buf) void {
+    const repeat = ids.len / (x.len / m.cols);
+    const stride = m.bytes.len / m.planes;
+    for (ids, 0..) |id, slot| {
+        const input = x.span(slot / repeat * m.cols, m.cols);
+        matvecPlane(o, m, y.span(slot * m.rows, m.rows).slice(), input.slice(), stride * @as(usize, @intCast(id)));
+    }
+}
+
+pub fn situRows(pair: backend.Buf, y: backend.Buf, scales: []const f32, beta: f32, limit: f32) void {
+    const width = y.len / scales.len;
+    for (scales, 0..) |scale, i| {
+        const row = pair.span(i * 2 * width, 2 * width);
+        @import("host_ops.zig").q35_host_situ(row.ptr, y.ptr + i * width, @intCast(width), scale, beta, limit);
+    }
+}
+pub fn weightedSumRows(x: backend.Buf, y: backend.Buf, scales: []const f32, top: usize) void {
+    const width = x.len / scales.len;
+    @memset(y.slice(), 0);
+    for (scales, 0..) |scale, i| @import("host_ops.zig").q35_host_axpy(y.ptr + i / top * width, x.ptr + i * width, @intCast(width), scale);
+}

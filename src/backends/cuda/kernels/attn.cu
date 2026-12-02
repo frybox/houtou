@@ -1537,3 +1537,62 @@ extern "C" int q35_launch_attn_decode_split2(const float *d_q, const float *d_ga
         d_part, d_gate, d_gout, heads, hd, split);
     return (int)cudaGetLastError();
 }
+
+// 每个头独立计算环形 KV 的相对偏置、带零值 sink 的 softmax 以及输出门。
+__device__ static float relative_cache_value(const unsigned char *p, int i, int kind) {
+    if (kind < 0)
+        return ((const float *)p)[i];
+    return q35_kv_block_elem(p + (i / 32) * q35_kv_stride(kind), i % 32, kind);
+}
+__global__ static void relative_attention(const unsigned char *keys, const unsigned char *values,
+                                          const float *inputs, const float *bias, float *dst,
+                                          int pos, int cap, int heads, int kv, int hd, int rd,
+                                          int extent, int kind) {
+    extern __shared__ float scores[];
+    const int h = blockIdx.x, kh = h / (heads / kv), warp = threadIdx.x / 32,
+              lane = threadIdx.x % 32;
+    const float *q = inputs + h * hd, *rel = inputs + heads * hd + h * rd;
+    const float *sink = inputs + heads * (hd + rd), *gate = sink + heads + h * hd;
+    const int used = min(pos + 1, cap), first = pos + 1 - used;
+    for (int t = warp; t < used; t += blockDim.x / 32) {
+        const int distance = used - 1 - t, offset = (((first + t) % cap) * kv + kh) * hd;
+        float dot = 0, relative = 0;
+        for (int j = lane; j < hd; j += 32)
+            dot += q[j] * relative_cache_value(keys, offset + j, kind);
+        if (distance < extent)
+            for (int j = lane; j < rd; j += 32)
+                relative += rel[j] * bias[distance * rd + j];
+        for (int d = 16; d; d /= 2) {
+            dot += __shfl_down_sync(0xffffffff, dot, d);
+            relative += __shfl_down_sync(0xffffffff, relative, d);
+        }
+        if (!lane)
+            scores[t] = dot * rsqrtf((float)hd) + relative;
+    }
+    __syncthreads();
+    __shared__ float denom;
+    if (threadIdx.x == 0) {
+        float peak = sink[h];
+        for (int t = 0; t < used; ++t)
+            peak = fmaxf(peak, scores[t]);
+        denom = expf(sink[h] - peak);
+        for (int t = 0; t < used; ++t)
+            denom += (scores[t] = expf(scores[t] - peak));
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+        float sum = 0;
+        for (int t = 0; t < used; ++t)
+            sum += scores[t] *
+                   relative_cache_value(values, (((first + t) % cap) * kv + kh) * hd + j, kind);
+        dst[h * hd + j] = sum / (denom * (1 + expf(-gate[j])));
+    }
+}
+extern "C" int q35_relative_attention(const unsigned char *k, const unsigned char *v,
+                                      const float *x, const float *bias, float *dst, int pos,
+                                      int cap, int heads, int kv, int hd, int rd, int extent,
+                                      int kind) {
+    relative_attention<<<heads, 128, (size_t)(pos + 1 < cap ? pos + 1 : cap) * sizeof(float)>>>(
+        k, v, x, bias, dst, pos, cap, heads, kv, hd, rd, extent, kind);
+    return cudaGetLastError();
+}

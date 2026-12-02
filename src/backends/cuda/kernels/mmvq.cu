@@ -1306,3 +1306,208 @@ extern "C" int q35_quant_act_block_elems(int ttype) {
     if (info.block_elems == 0) return 0;
     return info.wants_q8k ? Q35_QK8K : 32;
 }
+
+// UE4M3 比例和两个 E2M1 半字节共同还原一对相隔八列的权重。
+__device__ __forceinline__ float2 unpack_pair(const uint8_t *block, int lane) {
+    unsigned e = block[lane / 8], p = block[4 + lane], exponent = (e >> 3) & 15;
+    float scale =
+        exponent ? __uint_as_float(((exponent + 120) << 23) | ((e & 7) << 20)) : (e & 7) / 512.f;
+    scale = e == 127 ? 0 : 0.5f * scale;
+    return make_float2(((0xc8643210u >> (4 * (p & 7))) & 15) * ((p & 8) ? -scale : scale),
+                       ((0xc8643210u >> (4 * ((p >> 4) & 7))) & 15) * ((p & 128) ? -scale : scale));
+}
+// 一个 warp 读取同一行的连续字节，最多四个 token 共用一次权重解码。
+template <int TYPE, int TOK, int WARPS>
+__global__ static void packed_rows(const uint8_t *weight, const float *x, float *out, int cols,
+                                   int rows) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int row = WARPS == 1 ? blockIdx.x * (blockDim.x / 32) + warp : blockIdx.x;
+    if (row >= rows)
+        return;
+    float acc[TOK] = {};
+    if constexpr (TYPE == Q35_TT_NVFP4) {
+        for (int b = 0; b < cols / 64; ++b) {
+            const uint8_t *block = weight + ((size_t)row * (cols / 64) + b) * 36;
+            float2 w = unpack_pair(block, lane);
+            int c = b * 64 + (lane / 8) * 16 + lane % 8;
+#pragma unroll
+            for (int t = 0; t < TOK; ++t)
+                acc[t] += w.x * x[t * cols + c] + w.y * x[t * cols + c + 8];
+        }
+    } else {
+        for (int c = (WARPS == 1 ? lane : threadIdx.x); c < cols; c += 32 * WARPS) {
+            size_t i = (size_t)row * cols + c;
+            float w;
+            if constexpr (TYPE == Q35_TT_F32)
+                w = ((const float *)weight)[i];
+            else {
+                uint16_t v = ((const uint16_t *)weight)[i];
+                w = TYPE == Q35_TT_BF16 ? __uint_as_float((unsigned)v << 16)
+                                        : __half2float(__ushort_as_half(v));
+            }
+#pragma unroll
+            for (int t = 0; t < TOK; ++t)
+                acc[t] += w * x[t * cols + c];
+        }
+    }
+    __shared__ float partial[TOK][WARPS];
+#pragma unroll
+    for (int t = 0; t < TOK; ++t) {
+        for (int d = 16; d; d /= 2)
+            acc[t] += __shfl_down_sync(0xffffffff, acc[t], d);
+        if (!lane) {
+            if constexpr (WARPS == 1)
+                out[t * rows + row] = acc[t];
+            else
+                partial[t][warp] = acc[t];
+        }
+    }
+    if constexpr (WARPS > 1) {
+        __syncthreads();
+        if (threadIdx.x < TOK) {
+            float sum = 0;
+            for (int w = 0; w < WARPS; ++w)
+                sum += partial[threadIdx.x][w];
+            out[threadIdx.x * rows + row] = sum;
+        }
+    }
+}
+
+template <int TYPE, int TOK>
+static int launch_rows(const uint8_t *w, const float *x, float *out, int cols, int rows) {
+    if (TYPE != Q35_TT_NVFP4 && rows <= 512 && cols >= 512)
+        packed_rows<TYPE, TOK, 8><<<rows, 256>>>(w, x, out, cols, rows);
+    else
+        packed_rows<TYPE, TOK, 1><<<(rows + 3) / 4, 128>>>(w, x, out, cols, rows);
+    return cudaGetLastError();
+}
+template <int TOK>
+static int dense_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, int type) {
+    switch (type) {
+    case Q35_TT_F32:
+        return launch_rows<Q35_TT_F32, TOK>(w, x, out, cols, rows);
+    case Q35_TT_F16:
+        return launch_rows<Q35_TT_F16, TOK>(w, x, out, cols, rows);
+    case Q35_TT_BF16:
+        return launch_rows<Q35_TT_BF16, TOK>(w, x, out, cols, rows);
+    case Q35_TT_NVFP4:
+        return launch_rows<Q35_TT_NVFP4, TOK>(w, x, out, cols, rows);
+    default:
+        return cudaErrorInvalidValue;
+    }
+}
+static int matvec(const void *w, const float *x, float *out, int cols, int rows, int type,
+                  void *q) {
+    int code = 0;
+    if (type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16 || type == Q35_TT_NVFP4)
+        return dense_rows<1>((const uint8_t *)w, x, out, cols, rows, type);
+    {
+        int unit = q35_quant_act_block_elems(type);
+        if (!unit || cols % unit)
+            return cudaErrorInvalidValue;
+        code = unit == 32 ? q35_launch_quantize_q8_0(x, q, cols / 32, nullptr)
+                          : q35_launch_quantize_q8_K(x, q, cols / 256, nullptr);
+        if (!code)
+            code = q35_launch_mul_mat_vec(w, q, out, rows, cols, 1, type, nullptr);
+    }
+    return code;
+}
+__global__ static void selected_dot(const uint8_t *weights, size_t stride, const float *x,
+                                    const uint8_t *q, float *out, int cols, int rows, int type,
+                                    Q35Indices selection, int inputs_per_row) {
+    int slot = blockIdx.y, row = (blockIdx.x * blockDim.x + threadIdx.x) / 32,
+        lane = threadIdx.x % 32;
+    if (row >= rows)
+        return;
+    const uint8_t *w = weights + stride * selection.id[slot];
+    int input = slot / inputs_per_row;
+    float sum = 0;
+    if (type == Q35_TT_NVFP4) {
+        const float *v = x + input * cols;
+        for (int b = 0; b < cols / 64; ++b) {
+            const uint8_t *blk = w + ((size_t)row * (cols / 64) + b) * 36;
+            float2 pair = unpack_pair(blk, lane);
+            int c = b * 64 + (lane / 8) * 16 + lane % 8;
+            sum += pair.x * v[c] + pair.y * v[c + 8];
+        }
+    } else if (type == Q35_TT_BF16 || type == Q35_TT_F16 || type == Q35_TT_F32) {
+        for (int c = lane; c < cols; c += 32) {
+            size_t idx = (size_t)row * cols + c;
+            float v;
+            if (type == Q35_TT_F32)
+                v = ((const float *)w)[idx];
+            else {
+                unsigned b = ((const uint16_t *)w)[idx];
+                v = type == Q35_TT_BF16 ? __uint_as_float(b << 16)
+                                        : __half2float(__ushort_as_half(b));
+            }
+            sum += v * x[input * cols + c];
+        }
+    } else {
+        Q35QuantInfo info = q35_quant_info(type);
+        int n = cols / info.block_elems;
+        const uint8_t *a = q + (size_t)input * n * info.act_bytes;
+        w += (size_t)row * n * info.block_bytes;
+        for (int b = lane; b < n; b += 32)
+            sum = q35_dot_1blk(type, w + b * info.block_bytes, a + b * info.act_bytes, sum);
+    }
+    for (int d = 16; d; d /= 2)
+        sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (!lane)
+        out[slot * rows + row] = sum;
+}
+static int quant_rows(const float *x, uint8_t *q, int cols, int tokens, int type) {
+    int unit = q35_quant_act_block_elems(type);
+    if (!unit)
+        return 0;
+    if (cols % unit)
+        return cudaErrorInvalidValue;
+    int blocks = cols / unit * tokens;
+    return unit == 32 ? q35_launch_quantize_q8_0(x, q, blocks, nullptr)
+                      : q35_launch_quantize_q8_K(x, q, blocks, nullptr);
+}
+extern "C" int q35_launch_matvec_rows(const uint8_t *w, const float *x, float *out, int cols,
+                                       int rows, int tokens, int type, uint8_t *q) {
+    int rc = 0;
+    int unit = q35_quant_act_block_elems(type);
+    if (type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16 || type == Q35_TT_NVFP4) {
+        switch (tokens) {
+        case 1:
+            rc = dense_rows<1>(w, x, out, cols, rows, type);
+            break;
+        case 2:
+            rc = dense_rows<2>(w, x, out, cols, rows, type);
+            break;
+        case 3:
+            rc = dense_rows<3>(w, x, out, cols, rows, type);
+            break;
+        case 4:
+            rc = dense_rows<4>(w, x, out, cols, rows, type);
+            break;
+        default:
+            return cudaErrorInvalidValue;
+        }
+    } else if (unit &&
+               !q35_uses_mmq_tile(type, tokens)) {
+        if (cols % unit)
+            return cudaErrorInvalidValue;
+        const int blocks = tokens * cols / unit;
+        rc = unit == 32 ? q35_launch_quantize_q8_0(x, q, blocks, nullptr)
+                        : q35_launch_quantize_q8_K(x, q, blocks, nullptr);
+        if (!rc)
+            rc = q35_launch_mul_mat_vec(w, q, out, rows, cols, tokens, type, nullptr);
+    } else {
+        for (int t = 0; !rc && t < tokens; ++t)
+            rc = matvec(w, x + t * cols, out + t * rows, cols, rows, type, q);
+    }
+    return rc;
+}
+
+extern "C" int q35_launch_mul_mat_vec_id(const uint8_t *w, size_t stride, const float *x,
+                                       uint8_t *q, float *out, int cols, int rows, int type,
+                                       Q35Indices ids, int count, int repeat) {
+    int rc = quant_rows(x, q, cols, count / repeat, type);
+    if (rc) return rc;
+    selected_dot<<<dim3((rows + 3) / 4, count), 128>>>(w, stride, x, q, out, cols, rows, type, ids, repeat);
+    return cudaGetLastError();
+}

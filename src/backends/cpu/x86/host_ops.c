@@ -111,10 +111,10 @@ void q35_host_sigmoid_topk(float *score, const float *bias, int n, int k, int *i
     for (int j = 0; j < k; j++)
         weights[j] *= scale / fmaxf(sum, 1e-20f);
 }
-void q35_host_situ(float *pair, int n, float scale, float beta, float lb) {
+void q35_host_situ(const float *pair, float *out, int n, float scale, float beta, float lb) {
     for (int i = 0; i < n; i++) {
         float g = pair[i] * scale, u = pair[n + i] * scale;
-        pair[i] = beta * tanhf(g / beta) / (1 + expf(-g)) * lb * tanhf(u / lb);
+        out[i] = beta * tanhf(g / beta) / (1 + expf(-g)) * lb * tanhf(u / lb);
     }
 }
 void q35_host_axpy(float *dst, const float *src, int n, float scale) {
@@ -125,4 +125,53 @@ void q35_host_softcap(float *x, int n, float cap) {
     if (cap > 0)
         for (int i = 0; i < n; i++)
             x[i] = cap * tanhf(x[i] / cap);
+}
+
+// 每个头的两个半区依次配对，对应 ggml 的 NEOX 旋转。
+void q35_host_rope_neox(float *x, int heads, int dim, int pos, float base) {
+    for (int i = 0; i < dim / 2; ++i) {
+        float angle = pos * powf(base, -2.0f * i / dim);
+        float c = cosf(angle), s = sinf(angle);
+        for (int h = 0; h < heads; ++h) {
+            float *v = x + h * dim + i;
+            float a = v[0], b = v[dim / 2];
+            v[0] = a * c - b * s;
+            v[dim / 2] = a * s + b * c;
+        }
+    }
+}
+
+// 已提交上下文与临时双向块共用 softmax 分母，临时行只对本次预测可见。
+void q35_host_block_attention(float *out, const float *q, const float *ck, const float *cv,
+                              int past, const float *bk, const float *bv, int block, int heads,
+                              int kv, int dim, float *scores) {
+    int stride = kv * dim;
+    for (int h = 0; h < heads; ++h) {
+        int off = (h / (heads / kv)) * dim;
+        float peak = -INFINITY, sum = 0;
+        for (int t = 0; t < past + block; ++t) {
+            const float *k = t < past ? ck + t * stride : bk + (t - past) * stride;
+            scores[t] = f32_dot_f32(dim, q + h * dim, k + off) / sqrtf(dim);
+            peak = fmaxf(peak, scores[t]);
+        }
+        for (int t = 0; t < past + block; ++t)
+            sum += (scores[t] = expf(scores[t] - peak));
+        float *row = out + h * dim;
+        memset(row, 0, dim * sizeof(float));
+        for (int t = 0; t < past + block; ++t) {
+            const float *v = t < past ? cv + t * stride : bv + (t - past) * stride;
+            q35_host_axpy(row, v + off, dim, scores[t] / sum);
+        }
+    }
+}
+void q35_host_swiglu(float *gate, const float *up, int n) {
+    for (int i = 0; i < n; ++i)
+        gate[i] = gate[i] / (1 + expf(-gate[i])) * up[i];
+}
+void q35_host_gated_state(float *state, float *joint, const float *bias, int n) {
+    for (int i = 0; i < n; ++i) {
+        float g = 1 / (1 + expf(-(joint[i] + bias[i]))), c = tanhf(joint[n + i] + bias[n + i]);
+        state[i] = c + g * (state[i] - c);
+        joint[2 * n + i] = tanhf(joint[2 * n + i] + bias[2 * n + i]);
+    }
 }

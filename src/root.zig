@@ -103,8 +103,8 @@ test {
 // f32 reference within each format's element error bound.
 test {
     _ = @import("engines/inkling2_loop.zig");
-    _ = @import("backends/matrix.zig");
-    _ = @import("backends/host_ops.zig");
+    _ = @import("backends/relative_attention.zig");
+    _ = @import("backends/cpu/host_ops.zig");
     _ = @import("kv_tests.zig");
 }
 
