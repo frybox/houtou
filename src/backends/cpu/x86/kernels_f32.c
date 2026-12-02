@@ -141,7 +141,7 @@ static inline float kf32_f16_w(uint16_t h) {
      * *integer* h into f16, so 0x2800 becomes 10240.0 instead of 0.03125.  The
      * tail loop only runs on n%8 lanes, so the damage is ~1/8 of the row's
      * weight values: the row sum is far from the truth, and `simd f32: bf16/f16
-     * packed dot == ... f32-materialized dot` in src/simd_tests_f32.zig fails
+     * packed dot == ... f32-materialized dot` in src/tests/simd_tests_f32.zig fails
      * (measured: relative error 0.987 at n = 33 and n = 100).  The bf16 tail
      * above (`kf32_bf16_w`) already uses this memcpy form; f16 must match it. */
     _Float16 f;

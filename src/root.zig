@@ -5,6 +5,7 @@
 const std = @import("std");
 
 pub const vision = @import("vision/qwen.zig");
+pub const process_env = @import("process_env.zig");
 pub const gguf = @import("gguf.zig");
 pub const backend = @import("backend.zig");
 pub const backend_cpu = @import("backends/cpu/backend.zig");
@@ -45,18 +46,18 @@ test {
 }
 
 test {
-    _ = @import("iq_table_tests.zig");
+    _ = @import("tests/iq_table_tests.zig");
 }
 
 // 显式计算图（S1）：图状态机与跨语言布局。纯数据，不需要 GPU / CUDA。
 test {
-    _ = @import("graph_tests.zig");
+    _ = @import("tests/graph_tests.zig");
 }
 
 // 推测解码回滚的块布局不变量：活状态块永不与快照区重叠。这条抓到的是
 // 27B CUDA + MTP 上 `@memcpy arguments alias` 的根因（见文件头）。
 test {
-    _ = @import("spec_snap_tests.zig");
+    _ = @import("tests/spec_snap_tests.zig");
 }
 
 // C-kernel parity coverage (restored after `33e2bb8` unmounted them).
@@ -67,7 +68,7 @@ test {
 // (`ksigns_iq2xs` vs `keven_signs_q2xs`): no test catches a swapped table if
 // these files are unmounted.
 test {
-    _ = @import("simd_tests32.zig");
+    _ = @import("tests/simd_tests32.zig");
 }
 
 // Chunk-wide prefill slots (`attnChunk`, `deinterleaveQGStrided`): each is
@@ -75,7 +76,7 @@ test {
 // a launch merge.  See the file header for why an off-by-one row is the failure
 // mode worth a test.
 test {
-    _ = @import("chunk_slot_tests.zig");
+    _ = @import("tests/chunk_slot_tests.zig");
 }
 
 // Speculative-decoding rollback: the GDN/conv snapshot + replay primitive,
@@ -92,7 +93,7 @@ test {
 }
 
 test {
-    _ = @import("simd_tests256.zig");
+    _ = @import("tests/simd_tests256.zig");
 }
 
 // KV-cache type support (`--kv-type f32|f16|q8_0|q4_0`): the C row
@@ -105,20 +106,20 @@ test {
     _ = @import("engines/inkling2_loop.zig");
     _ = @import("backends/relative_attention.zig");
     _ = @import("backends/cpu/host_ops.zig");
-    _ = @import("kv_tests.zig");
+    _ = @import("tests/kv_tests.zig");
 }
 
 test {
-    _ = @import("simd_tests_iq_a.zig");
+    _ = @import("tests/simd_tests_iq_a.zig");
 }
 
 test {
-    _ = @import("simd_tests_iq_b.zig");
+    _ = @import("tests/simd_tests_iq_b.zig");
 }
 
 test {
-    _ = @import("simd_tests_iq_c.zig");
-    _ = @import("simd_tests_f32.zig");
+    _ = @import("tests/simd_tests_iq_c.zig");
+    _ = @import("tests/simd_tests_f32.zig");
 }
 
 test {
@@ -135,7 +136,7 @@ test {
     // lists drifting -- and a call site that names `Kernels.q35_launch_*` instead
     // of `Launch.*` bypasses the seam and breaks `make cpu` at link time.  Both
     // happened; these are the structural checks that make them fail a test run.
-    _ = @import("backend_cuda_launch_tests.zig");
+    _ = @import("tests/backend_cuda_launch_tests.zig");
 }
 
 test {
@@ -146,7 +147,7 @@ test {
     // the oracle for the Q8_0 cross-check did not compile.  This file references
     // it, which is the guard: adding a ttype without registering its row fn now
     // fails a build instead of silently returning -2.
-    _ = @import("referr_tests.zig");
+    _ = @import("tests/referr_tests.zig");
 }
 
 test {

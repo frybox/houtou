@@ -4,68 +4,6 @@ const Io = std.Io;
 const houtou = @import("houtou");
 const gguf = houtou.gguf;
 
-/// Context threaded through the engine's per-token progress callback: prints
-/// each generated token as soon as it is produced, C-style.
-
-/// MTP (nextn) draft callback: the model's OWN nextn head proposes the block.
-///
-/// 与外部草稿器不同，这里不需要单独的 checkpoint、也没有 code bridge —— 草稿块
-/// 随目标模型一起发布、与它联合训练，所以首步命中率（实测 79.6%）远高于外部
-/// 草稿器能达到的水平。
-///
-/// CHAINING: `Engine.draft` produces the whole block; internally each step is
-/// one `draftStep` (publish ctl → record once → launch → read back 12 bytes),
-/// and the hidden row it derives is fed back as the next step's input, so the
-/// chain ping-pongs through the same buffer.  The head has no "predict k
-/// tokens" kernel of its own.
-///
-/// INPUT: the head consumes the target's `output_norm`-ed hidden row for the
-/// token at `pos`, which is `specTapNormedPlane(last_tap)` after the verify
-/// forward `generateSpec` runs each round.
-const MtpRunner = struct {
-    e: *houtou.engine.Engine,
-    /// 最近一个已提交的目标 hidden 行，供下一轮草稿作为锚点。
-    h: houtou.backend.Buf,
-    /// How many tokens one block may propose.
-    max_draft: usize,
-    adaptive: bool = false,
-    adaptive_confidence: bool = false,
-    prev_position: u32 = 0,
-    prev_proposed: usize = 0,
-    acceptance: f32 = 0.75,
-    /// 当草稿头的最高概率低于此阈值时停止延长草稿链。
-    /// 可用 QWEN35_SPEC_PMIN 调整，设为 0 时关闭提前停止。
-    /// 首枚提议即使置信度低也予以保留，
-    /// 让目标模型验证这枚候选。
-    p_min: f32,
-
-    fn draft(ctx: *anyopaque, context: []const u32, anchor: u32, block_pos: u32, out: []u32) usize {
-        _ = context;
-        const self: *MtpRunner = @ptrCast(@alignCast(ctx));
-        var limit = self.max_draft;
-        var p_min = self.p_min;
-        if (self.adaptive) {
-            // 每轮按锚点加已接受前缀的长度推进位置。
-            if (self.prev_proposed > 0) {
-                const accepted = block_pos - self.prev_position - 1;
-                // 用首枚提议的命中率衡量近期表现，草稿长度变化时仍可比较。
-                const first_hit: f32 = if (accepted > 0) 1 else 0;
-                self.acceptance += 0.0625 * (first_hit - self.acceptance);
-            }
-            if (self.acceptance < 0.76) {
-                limit = @min(limit, 2);
-            } else if (self.adaptive_confidence) {
-                // 近期的首枚提议命中率较高，允许继续尝试第三枚草稿，
-                // 让一次目标模型前向有机会确认更多 token。
-                p_min = 0;
-            }
-        }
-        self.prev_position = block_pos;
-        self.prev_proposed = self.e.draft(self.h, anchor, block_pos - 1, out, limit, p_min) catch 0;
-        return self.prev_proposed;
-    }
-};
-
 const StreamCtx = struct {
     out: *Io.Writer,
     tok: *const houtou.tokenizer.Tokenizer,
@@ -122,10 +60,7 @@ var spec_trace = false;
 var spec_posstat = false;
 
 pub fn main(init: std.process.Init) !void {
-    // Hand the environment to the CUDA runtime shim: Zig 0.17 only exposes it
-    // through `Init`, and locating libcudart needs $QWEN35_CUDART / $PATH (the
-    // CUDA kernels themselves are linked in, so they need nothing from here).
-    houtou.cudart.environ_map = init.environ_map;
+    houtou.process_env.map = init.environ_map;
     if (init.environ_map.get("QWEN35_SIMD_TIER")) |t| houtou.engine.Engine.setSimdTier(t);
     if (init.environ_map.get("QWEN35_NO_BATCH") != null) houtou.engine.no_batch = true;
     if (init.environ_map.get("QWEN35_PROF") != null) {
@@ -520,7 +455,7 @@ fn runInference(
             e.sampler = engine.Sampler.init(.{ .temperature = temp, .top_k = top_k, .top_p = top_p, .seed = seed });
             var tok = try houtou.tokenizer.Tokenizer.initFromGguf(arena, &e.g);
             defer tok.deinit();
-            if (serving) return @import("server/openai.zig").serve(arena, io, &e, &tok, model, host, port, null);
+            if (serving) return @import("server/http.zig").serve(arena, io, &e, &tok, model, host, port, null);
             if (structured) return runStructuredChat(arena, io, &e, &tok, prompt_text, n_predict, out, err_out);
             const context = try std.json.Stringify.valueAlloc(arena, .{ .messages = .{.{ .role = "user", .content = prompt_text }}, .add_generation_prompt = true }, .{});
             const parts = try renderChat(arena, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, try std.json.parseFromSliceLeaky(std.json.Value, arena, context, .{}), err_out);
@@ -565,7 +500,7 @@ fn runInference(
             return err;
         } else null;
         defer if (encoder) |v| v.close();
-        @import("server/openai.zig").serve(arena, io, &e, &tok, model, host, port, encoder) catch |err| {
+        @import("server/http.zig").serve(arena, io, &e, &tok, model, host, port, encoder) catch |err| {
             try err_out.print("serve: {s}\n", .{@errorName(err)});
             return err;
         };
@@ -958,7 +893,7 @@ fn runInference(
         e.verify_graphs = tune_27b and e.token_embd == .quant;
         var adaptive = tune_27b;
         var max_draft: usize = if (tune_27b) 3 else 1;
-        if (houtou.cudart.environ_map) |em| {
+        if (houtou.process_env.map) |em| {
             if (em.get("QWEN35_SPEC_MTP_DRAFT")) |raw| {
                 if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |v| {
                     if (v >= 1) {
@@ -977,7 +912,7 @@ fn runInference(
         // 第二枚草稿置信度过低时只验证第一枚。
         var p_min: f32 = if (tune_27b) 0.55 else 0.9;
         var adaptive_confidence = adaptive;
-        if (houtou.cudart.environ_map) |em| {
+        if (houtou.process_env.map) |em| {
             if (em.get("QWEN35_SPEC_PMIN")) |raw| {
                 if (std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t\r\n"))) |v| {
                     p_min = v;
@@ -986,7 +921,7 @@ fn runInference(
             }
         }
         e.mtp_history = .{ .hidden = hbuf, .tap = 0 };
-        var runner = MtpRunner{
+        var runner = houtou.engines.qwen35.MtpRunner{
             .e = &e,
             .h = hbuf,
             .max_draft = max_draft,
@@ -1000,7 +935,7 @@ fn runInference(
             arena,
             prompt,
             n_predict,
-            MtpRunner.draft,
+            houtou.engines.qwen35.MtpRunner.draft,
             &runner,
             max_draft,
             1, // ctx_rows: unused by this draft (the head reads the last tap only)
@@ -1255,5 +1190,5 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.
 test {
     // CUDA 的宿主表记录也会链接进 CLI 测试，需要实例化同一份 Zig 导出符号。
     std.testing.refAllDecls(houtou.iq_tables);
-    _ = @import("server/openai.zig");
+    _ = @import("server/http.zig");
 }

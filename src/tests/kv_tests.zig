@@ -17,11 +17,11 @@
 //!   * `kvAppendRows` row addressing: only the addressed rows change.
 
 const std = @import("std");
-const backend = @import("backend.zig");
-const backend_cpu = @import("backends/cpu/backend.zig");
-const quant = @import("quant_dequant.zig");
-const ew = @import("backends/cpu/elementwise.zig");
-const c_kernels = @import("backends/cpu/x86/c_kernels.zig");
+const backend = @import("../backend.zig");
+const backend_cpu = @import("../backends/cpu/backend.zig");
+const quant = @import("../quant_dequant.zig");
+const ew = @import("../backends/cpu/elementwise.zig");
+const c_kernels = @import("../backends/cpu/x86/c_kernels.zig");
 const Buf = backend.Buf;
 
 const N: usize = 256; // 8 x 32-elem blocks: dequantQ4_0 / dequantizeQ8_0 take 256

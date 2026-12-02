@@ -1,7 +1,8 @@
-# qwen35 — GGUF 解析里程碑
+# houtou
 
-从零用 Zig 实现 Qwen3.5 推理引擎，不依赖任何框架（不调 llama.cpp / gguf-py / PyTorch）。
-本里程碑：**解析 GGUF 文件，打印全部 metadata 与 tensor 清单**。
+houtou 支持 Qwen3、Qwen3.5 和 Inkling 2 Mini 的 GGUF 推理，提供 CPU 和 CUDA 后端。对话与 HTTP 接口的运行示例见 [对话 API 文档](docs/chat-api.md)。
+
+以下记录 GGUF 解析里程碑的验收方法与实测结果。
 
 ## 状态
 
@@ -17,9 +18,9 @@
 ## 构建与运行
 
 ```bash
-zig build
-./zig-out/bin/qwen35 /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf          # 长字符串截断
-./zig-out/bin/qwen35 /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf --full   # 全部展开
+make cpu
+./zig-out/bin/houtou /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf          # 长字符串截断
+./zig-out/bin/houtou /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf --full   # 全部展开
 ```
 
 输出结构：
@@ -120,16 +121,19 @@ CLI 对以下情况给出可读信息并以 `rc=1` 退出，不 panic、不打�
 
 ## 目录
 
-```
-src/gguf.zig     解析器（无外部依赖）+ `File.print` / `printFull` 转储
-src/main.zig     CLI：mmap + 参数解析，转储交给 `File.print`
-src/root.zig     模块根
-tests/gen_ref.py           gguf-py 参考 dump（仅作对拍，引擎本体不依赖）
-tests/compare.py           逐项比对器
-tests/verify_big_arrays.py 三大数组逐元素核对
-tests/run_acceptance.sh    一键验收
-ref/                       C 参考实现与文档
-```
+| 路径 | 职责 |
+|---|---|
+| `src/main.zig`、`src/root.zig` | 主命令行入口、Zig 库的公共接口 |
+| `src/engines/` | 各模型的前向与生成、公共生成循环、草稿模型 |
+| `src/backend.zig`、`src/backends/` | 执行接口、CPU 与 CUDA 实现及各自的 kernel |
+| `src/gguf.zig`、`src/tokenizer.zig` | GGUF 格式解析、分词与解码 |
+| `src/chat/`、`src/vision/` | 对话模板和输出解析、图像解码与视觉编码 |
+| `src/server/` | HTTP 服务、各 API 协议的请求解析与响应编码 |
+| `src/tests/` | Zig 模块内跨组件测试、C kernel 对拍与独立标量参照，由 `src/root.zig` 登记 |
+| `tests/`、`testdata/` | 进程级验收脚本与参考输出、不同测试共用的输入和期望值 |
+| `scripts/`、`tools/` | 数据生成、基准和模型辅助脚本，以及独立 CUDA 验证工具 |
+| `ref/`、`docs/`、`bench_raw/` | 历史参考实现、项目文档、历次性能测量及分析 |
+
 
 ## 踩过的坑
 

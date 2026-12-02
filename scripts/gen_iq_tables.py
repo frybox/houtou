@@ -19,7 +19,7 @@ always written out.
 Derived tables (keven_signs_q2xs, ksigns64_derived, k32_iq4nl_tab,
 k32_nvfp4_values) are emitted below the data as comptime expressions of the
 canonical tables, not as copied bytes.  That is what makes the cross-checks in
-src/iq_table_tests.zig meaningful: they compare two independently-derived forms
+src/tests/iq_table_tests.zig meaningful: they compare two independently-derived forms
 instead of a copy against itself.
 
 CUDA is NOT served by this file (device code cannot reference host objects); a
@@ -109,7 +109,7 @@ PREAMBLE = """//! IQ-series lookup tables: THE single definition of the data in 
 //! The derived tables at the bottom (keven_signs_q2xs, ksigns64_derived,
 //! k32_iq4nl_tab, k32_nvfp4_values) are NOT stored data: they are comptime
 //! functions of the canonical tables above, exported under the names the C
-//! kernels use.  Keeping them derived is what lets src/iq_table_tests.zig
+//! kernels use.  Keeping them derived is what lets src/tests/iq_table_tests.zig
 //! cross-check one form against another instead of comparing a copy with
 //! itself.
 
@@ -128,7 +128,7 @@ DERIVED = """
 // Pure functions of the canonical tables above, computed at comptime and
 // exported under the names the C kernels declare `extern` in
 // src/backends/cpu/x86/iq_tables.h.  Nothing here is a second copy of the data:
-// if a canonical table changes, these change with it, and src/iq_table_tests.zig
+// if a canonical table changes, these change with it, and src/tests/iq_table_tests.zig
 // is what catches an "independent" derivation that disagrees.
 
 /// Sign expansion of `ksigns_iq2xs`: bit j of byte i set -> -1, else +1.
@@ -181,7 +181,7 @@ pub export const k32_nvfp4_values: [16]f32 = blk: {
 // ===========================================================================
 // Cheap invariants that catch a mangled extraction at compile time instead of
 // at the first wrong dot product.  The per-table cross-checks against the
-// kernels live in src/iq_table_tests.zig; these are the ones that fit in a
+// kernels live in src/tests/iq_table_tests.zig; these are the ones that fit in a
 // comptime block.
 
 comptime {
@@ -231,7 +231,7 @@ comptime {
 }
 
 // NOTE: `ksigns64_derived` vs the upstream `ksigns64` is checked at *runtime* in
-// src/iq_table_tests.zig, not here -- that comparison is the point of a test
+// src/tests/iq_table_tests.zig, not here -- that comparison is the point of a test
 // (it proves the upstream table and this derivation agree), and an equality
 // between two 128-word comptime tables is not something the compiler should
 // have to prove on every build.

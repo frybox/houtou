@@ -15,7 +15,7 @@
 //! 这条断言能抓住「把 state 指进快照区」的任何版本，不管它是怎么写的。
 
 const std = @import("std");
-const backend = @import("backend.zig");
+const backend = @import("../backend.zig");
 
 /// `gdn[i].state_all` 的块布局。与 `Engine.snap_slab_base` 必须一致。
 fn slabLayout(nv: usize, kd: usize, vd: usize, rs_seq: usize) struct {

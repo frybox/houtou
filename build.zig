@@ -443,7 +443,7 @@ pub fn build(b: *std.Build) void {
     //   * with `Q35_XD_NO_KERNELS`, through Zig's own C++ front end, into `mod`.
     //     That object has no kernel definitions and no references to any, so a
     //     CPU-only build links and the module's roster/ABI queries work.  It is
-    //     what makes `src/graph_tests.zig` runnable in `zig build test`.
+    //     what makes `src/tests/graph_tests.zig` runnable in `zig build test`.
     //   * without the guard, through nvcc with the other kernels, into the
     //     `-Dcuda=true` executable.  That object holds the real launches.
     //     `xd.cu` is therefore NOT in `cuda_sources` (which every kernel unit
@@ -738,7 +738,7 @@ pub fn build(b: *std.Build) void {
     const mod_tests = b.addTest(.{
         .root_module = test_mod,
     });
-    // The test-only helpers src/simd_c.zig declare extern C symbols, so the
+    // The test-only helpers src/tests/simd_c.zig declare extern C symbols, so the
     // test binary must link the C kernels library (undefined symbol:
     // cpu_has_avx2 / q4_0_q8_0 otherwise). The helper files are imported by
     // path from files already in `mod`, so no separate module is needed.

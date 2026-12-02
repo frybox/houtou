@@ -15,7 +15,7 @@
 //! the "SIMD (3 tiers) + _ref vs engine rowDot" runtime-quantization failures.
 
 const std = @import("std");
-const tables = @import("iq_tables.zig");
+const tables = @import("../iq_tables.zig");
 
 extern fn iq_table_spotcheck() c_int;
 

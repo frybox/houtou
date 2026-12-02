@@ -1,12 +1,12 @@
 //! Parity tests for the IQ2_S / IQ3_S 256-block kernels (src/simd/kerniq2.zig).
-//! Structure mirrors src/simd_tests256.zig:
+//! Structure mirrors src/tests/simd_tests256.zig:
 //!   1. SIMD (each ISA tier, currently forwarding) + scalar `_ref` vs engine
 //!      rowDotIQ2S / rowDotIQ3S on synthetic rows,
 //!   2. same on real testdata rows (IQ3_S.bin present; IQ2_S.bin skipped if absent).
 //! Tier modules injected by build.zig -> run via `zig build test`.
 
 const std = @import("std");
-const quant = @import("quant_dequant.zig");
+const quant = @import("../quant_dequant.zig");
 const simd_c = @import("simd_c.zig");
 const simd_ref = @import("simd_ref.zig");
 

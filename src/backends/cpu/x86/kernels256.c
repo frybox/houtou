@@ -522,7 +522,7 @@ static float k256_q4_k_q8_k_avx2(int n, const uint8_t * vx, const uint8_t * vy)
      * as long as no lane overflows: |a8| <= 15, |q8| <= 127 -> pair sum
      * <= 2*15*127 = 3810 (fits i16), and per lane 8 groups * 2 pairs * 3810
      * * scale <= 8*2*3810*63 < 3.9e6, far inside i32.  Verified against the
-     * scalar oracle in src/simd_tests256.zig.
+     * scalar oracle in src/tests/simd_tests256.zig.
      */
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     __m256 acc = _mm256_setzero_ps();

@@ -20,8 +20,8 @@
 //! `/tmp/gate_attn_chunk.cu` (23 rows / 4 heads / slot0=37, bit-identical).
 
 const std = @import("std");
-const backend = @import("backend.zig");
-const backend_cpu = @import("backends/cpu/backend.zig");
+const backend = @import("../backend.zig");
+const backend_cpu = @import("../backends/cpu/backend.zig");
 
 /// Deterministic pseudo-random fill.  Magnitudes are kept O(1) so the softmax
 /// does not saturate to one-hot and hide a wrong score.

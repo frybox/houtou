@@ -21,7 +21,7 @@
 
 const std = @import("std");
 
-const src_text = @embedFile("backends/cuda/backend.zig");
+const src_text = @embedFile("../backends/cuda/backend.zig");
 
 const LAUNCH_HEAD = "const Launch = if (cuda_linked) struct {";
 const LAUNCH_ELSE = "} else struct {";

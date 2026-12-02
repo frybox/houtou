@@ -4,3 +4,4 @@ zig-out/
 *.swp
 *.swo
 .nfs*
+__pycache__/

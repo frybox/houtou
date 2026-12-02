@@ -6,7 +6,7 @@
 //! SIMD row kernels (which no longer exist); they are rewritten here to forward
 //! to the real scalar `X_ref`.
 const std = @import("std");
-const tables = @import("iq_tables.zig");
+const tables = @import("../iq_tables.zig");
 
 const iq2xxs_grid = tables.iq2xxs_grid;
 const iq2xs_grid = tables.iq2xs_grid;

@@ -117,7 +117,7 @@ Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / TQ1_0 / TQ2_0 全部受益 —— 也就是 `
 2. **AVX512-VNNI 版**（新文件或 `kernels512.c` 扩容）：`_mm512_dpbusd_epi32` 一次处理 64 个元素。本机支持，预期再 +40~60%。注意 Q6_K 是 **signed** × signed，要用 `_mm512_dpbusd` 前先 `+32` 偏置（llama.cpp 的 Q6_K AVX512 分支就是这么做的），或者用 `_mm512_dpwssds`（i16 对）。
 3. 三个 256-block kernel 的**公共前置展开**（`aux8`）如果最终仍需要，合并进 kernel 内部，不要跨函数边界。
 
-**验收**：既有 `src/simd_tests256.zig`（C kernel vs Zig 标量 oracle）必须保持绿；新增 AVX512 版要照 `simd_tests_iq_*.zig` 的形状再补一组对拍。**接受标准：C kernel 与 Zig oracle 逐块一致，不是"看起来像"。**
+**验收**：既有 `src/tests/simd_tests256.zig`（C kernel vs Zig 标量 oracle）必须保持绿；新增 AVX512 版要照 `simd_tests_iq_*.zig` 的形状再补一组对拍。**接受标准：C kernel 与 Zig oracle 逐块一致，不是"看起来像"。**
 
 **预期**：Q4_K_M/Q5_K/Q6_K 单线程 6.3 → 12~16 tok/s（越过 llama.cpp）；t=16 从 0.65 拉到 ≥1.0。
 
@@ -392,7 +392,7 @@ const __m256i x32   = _mm256_shuffle_epi8(lut, idx);                  // 一条�
    且必须另补一组 Zig 标量对拍。
 
 **每一步都必须先跑 `make test` 拿 76/76 基线，改完不得新增失败**；每个 kernel 改动按 AGENTS.md §4
-补 Zig 标量对拍（`src/simd_tests*.zig` 的形状）。**当前 76/76 是绿的**
+补 Zig 标量对拍（`src/tests/simd_tests*.zig` 的形状）。**当前 76/76 是绿的**
 （AGENTS.md 里记的 74 是旧数，已随测试增补过）。
 
 > 测量提醒：`make test` 会把 `zig-out/bin/qwen35` 覆盖成 **Debug** 二进制（33 MB vs ReleaseFast 6.5 MB），

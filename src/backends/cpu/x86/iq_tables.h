@@ -9,7 +9,7 @@
  *
  * An earlier revision compiled a definition here (and, before that, a C header
  * was translated for Zig); the linker kept the two symbols apart, and the "one
- * copy, not two" test in src/iq_table_tests.zig caught it.  Do not reintroduce a
+ * copy, not two" test in src/tests/iq_table_tests.zig caught it.  Do not reintroduce a
  * definition here, and keep the element types and lengths exactly as written:
  * they are the C-side half of the ABI with src/iq_tables.zig.
  *
@@ -52,7 +52,7 @@ extern const float    k32_nvfp4_values[16];    /* f32 view of kvalues_fp4 */
 /*
  * Cross-language spot check.  Returns the number of mismatches between the
  * tables the C kernels actually see and the expected upstream values.  Called
- * from the Zig test suite (src/iq_table_tests.zig), so a table that drifts in
+ * from the Zig test suite (src/tests/iq_table_tests.zig), so a table that drifts in
  * either language fails a test rather than silently producing wrong dot
  * products.
  */

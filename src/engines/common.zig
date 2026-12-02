@@ -24,6 +24,7 @@
 //! `isFullAttention`/`full_attention_interval` tangle in `qwen35.zig` started.
 
 const std = @import("std");
+const process_env = @import("../process_env.zig");
 const backend = @import("../backend.zig");
 const sampler = @import("../sampler.zig");
 const Io = std.Io;
@@ -128,9 +129,7 @@ pub fn generate(
     // submission, and the sampled token is kept so the loop below does not
     // re-draw it.
     var pre_sampled: ?u32 = null;
-    if (@import("../backends/cuda/cudart.zig").environ_map != null and
-        @import("../backends/cuda/cudart.zig").environ_map.?.get("QWEN35_PREFILL_SYNC") != null)
-    {
+    if (process_env.get("QWEN35_PREFILL_SYNC") != null) {
         pre_sampled = drv.sample();
     }
     const prefill_ms = @as(f64, @floatFromInt(

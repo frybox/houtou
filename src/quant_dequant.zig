@@ -15,7 +15,6 @@
 
 const std = @import("std");
 const ggml_tables = @import("iq_tables.zig");
-const simd_ref = @import("simd_ref.zig");
 
 const QK_K: usize = 256;
 
@@ -1321,7 +1320,7 @@ test "quant_dequant: f16 -> f32 exhaustive over all 65536 codes" {
     while (h2 < 0x10000) : (h2 += 1) {
         const code: u16 = @intCast(h2);
         const bytes = [_]u8{ @truncate(code), @as(u8, @truncate(code >> 8)) };
-        const got = simd_ref.util.f16At(&bytes, 0);
+        const got = @import("tests/simd_ref.zig").util.f16At(&bytes, 0);
         const want = f16ToF32ByBits(code);
         if (std.math.isNan(got) and std.math.isNan(want)) continue;
         if (@as(u64, @bitCast(@as(f64, got))) != @as(u64, @bitCast(@as(f64, want)))) mismatches_b += 1;

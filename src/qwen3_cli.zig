@@ -14,6 +14,7 @@ const Io = std.Io;
 const houtou = @import("houtou");
 
 pub fn main(init: std.process.Init) !void {
+    houtou.process_env.map = init.environ_map;
     const arena: std.mem.Allocator = init.arena.allocator();
     const io = init.io;
 

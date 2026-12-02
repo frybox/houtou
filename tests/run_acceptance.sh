@@ -16,7 +16,8 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.."
 GGUF="${1:-/mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf}"
-ZIG="${ZIG:-/home/wisedu/software/zig-x86_64-linux-0.16.0/zig}"
+make_args=()
+if [[ -n ${ZIG:-} ]]; then make_args+=("ZIG=$ZIG"); fi
 PY="${PY:-python3}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -30,10 +31,10 @@ if [ ! -f "$GGUF" ]; then echo "no such file: $GGUF" >&2; exit 2; fi
 echo "target: $GGUF ($(stat -c%s "$GGUF") bytes)"
 
 step "1/6 zig build test"
-if "$ZIG" build test; then pass "unit tests"; else bad "unit tests"; fi
+if make "${make_args[@]}" test; then pass "unit tests"; else bad "unit tests"; fi
 
 step "2/6 zig build"
-if "$ZIG" build; then pass "build"; else bad "build"; exit 1; fi
+if make "${make_args[@]}" cpu; then pass "build"; else bad "build"; exit 1; fi
 
 step "3/6 reference dump via gguf-py"
 if "$PY" tests/gen_ref.py "$GGUF" "$WORK/ref.txt" >/dev/null; then
@@ -43,10 +44,10 @@ else
 fi
 
 step "4/6 zig dump (--full)"
-if ./zig-out/bin/qwen35 "$GGUF" --full > "$WORK/zig.txt" 2>"$WORK/zig.err"; then
-  pass "qwen35"
+if ./zig-out/bin/houtou "$GGUF" --full > "$WORK/zig.txt" 2>"$WORK/zig.err"; then
+  pass "houtou"
 else
-  bad "qwen35"; sed -n '1,5p' "$WORK/zig.err"; exit 1
+  bad "houtou"; sed -n '1,5p' "$WORK/zig.err"; exit 1
 fi
 grep -E '^(version|tensor_count|metadata_kv_count|alignment|data_offset) ' "$WORK/zig.txt" | sed 's/^/    /'
 grep -E '^(check|sum_aligned_bytes) ' "$WORK/zig.txt" | sed 's/^/    /'

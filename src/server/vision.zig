@@ -1,19 +1,19 @@
 const std = @import("std");
 const houtou = @import("houtou");
-const Engine = houtou.engine.Engine;
+const common = houtou.engines.common;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 pub const Encoder = houtou.vision.Encoder;
-pub const Prompt = struct { ids: []const u32, rows: []const Engine.InputRow = &.{}, next: u32 = 0 };
+pub const Prompt = struct { ids: []const u32, rows: []const common.InputRow = &.{}, next: u32 = 0 };
 
 pub fn prepare(a: Allocator, encoder: ?*Encoder, ids: []const u32, images: []const Bytes, tok: *houtou.tokenizer.Tokenizer) !Prompt {
-    if (ids.len == 0 or ids.len >= Engine.max_seq) return error.ContextLengthExceeded;
+    if (ids.len == 0 or ids.len >= common.default_context_limit) return error.ContextLengthExceeded;
     if (images.len == 0) return .{ .ids = ids };
     const ctx = encoder orelse return error.VisionProjectorRequired;
     const pad = tok.getId("<|image_pad|>") orelse return error.MissingImageToken;
     if (std.mem.count(u32, ids, &.{pad}) != images.len) return error.ImagePlaceholderMismatch;
     var result: std.ArrayList(u32) = .empty;
-    var rows: std.ArrayList(Engine.InputRow) = .empty;
+    var rows: std.ArrayList(common.InputRow) = .empty;
     var logical: u32 = 0;
     var image: usize = 0;
     for (ids, 0..) |id, i| {
@@ -24,7 +24,7 @@ pub fn prepare(a: Allocator, encoder: ?*Encoder, ids: []const u32, images: []con
             continue;
         }
         const data = try decode(a, images[image]);
-        const budget = Engine.max_seq - rows.items.len - (ids.len - i);
+        const budget = common.default_context_limit - rows.items.len - (ids.len - i);
         const out = try ctx.encode(a, data, budget);
         const nx = out.nx;
         const ny = out.ny;

@@ -27,7 +27,7 @@
 
 - **Zig 侧持有宿主侧的定义**，x86 kernel 只 `extern` 引用，
   **不要**再写 `src/backends/cpu/x86/iq_tables_data.c` 之类的定义单元——曾试过，链接器把它和
-  生成物的符号分开，出现同一张表两个地址，被 `src/iq_table_tests.zig` 抓到。
+  生成物的符号分开，出现同一张表两个地址，被 `src/tests/iq_table_tests.zig` 抓到。
 - **CUDA 侧的表是 host 符号 + 启动时 H2D**（2026-10 改造，取代旧的
   `Q35_TABLES_CUDA` 宏实例化 `__device__` 数组）。数据仍只有一份：
   12 张表是**可执行文件里** `src/iq_tables.zig` 的那批 host 符号，
@@ -76,8 +76,6 @@
 - 改表流程：改 `ggml-common.h` 对应内容 → `python3 scripts/gen_iq_tables.py` →
   `python3 scripts/gen_iq_tables.py --check` 应通过 → `zig build test`。
   **不要手改 `src/iq_tables.zig` 的数据行**，它会被下次生成覆盖。
-- 注意：`scripts/gen_simd_tables.py` 生成的是 `src/simd/tables.zig`，而 `src/simd/` 已随
-  "去 Zig SIMD" 改造被删除，该脚本**过期失效**，不要执行它。
 - Zig 侧只负责模型加载、内存布局、调度、`extern` 声明与分发（`src/iq_tables.zig`、`src/backends/cpu/x86/c_kernels.zig`、
   `src/backends/cpu/x86/simd_dispatch.zig`、`src/backends/cpu/x86/simd_api.zig`）。quant / dequant / matvec 等数值核心都应在 C kernel 中完成。
 
@@ -141,10 +139,10 @@
   （裸的 2 测试空项目也复现，不是本仓库的 bug）。**只有 `--summary all` 的最后一行才是可信信号**：
   绿 = `Build Summary: 18/18 steps succeeded; 74/74 tests passed`（exit 0）；
   真失败 = `16/18 steps succeeded (1 failed); 71/74 tests passed (3 failed)` + `test transitive failure`（exit 1）。
-- **C kernel 的 Zig 侧对拍覆盖已恢复**（`33e2bb8` 删掉的 5 个 `src/simd_tests*.zig` 已取回并重新接进
+- **C kernel 的 Zig 侧对拍覆盖已恢复**（`33e2bb8` 删掉的 5 个 `src/tests/simd_tests*.zig` 已取回并重新接进
   `src/root.zig`：`simd_tests32`、`simd_tests256`、`simd_tests_iq_a/b/c`，共 15 个用例）。
-  辅助层从未被删，所以取回即可用：`src/simd_c.zig`（C kernel 的 extern 声明，测试专用 tier 模块）
-  + `src/simd_ref.zig`（Zig 标量 oracle）。每个 kernel 三路校验：C kernel vs Zig 标量参照、
+  辅助层从未被删，所以取回即可用：`src/tests/simd_c.zig`（C kernel 的 extern 声明，测试专用 tier 模块）
+  + `src/tests/simd_ref.zig`（Zig 标量 oracle）。每个 kernel 三路校验：C kernel vs Zig 标量参照、
   vs 引擎自己的 `rowDot*`（用 `testdata/udtest` 的真实打包行）、row kernel == 各 block kernel 之和。
   **已实证敏感性**：把 `quant_dequant.zig` IQ3_XXS rowDot 的 `ksigns_iq2xs` 位反转后，
   3 个用例立刻抓到（`quant_dequant` rowDot、`kerniq synthetic`、`kerniq testdata`，worst=2.0），exit 1。
@@ -186,10 +184,9 @@
   （`mod_tests` 与 `exe_tests`，见 `build.zig`），`mod_tests` 会 `linkLibrary(c_kernels)`。
   注意 `-Doptimize=ReleaseFast` 下 `exe_tests` 那条链不参与，`make test` 用默认 optimize。
 - `src/backends/cpu/backend.zig` 内有少量内联测试（如 Q8_0 matvec 用例），新增后端能力时在此补对拍。
-  **新增 kernel 仍应同时补一个"Zig 标量参照 vs C 结果"的用例**（照 `src/simd_tests*.zig` 的形状办），
+  **新增 kernel 仍应同时补一个"Zig 标量参照 vs C 结果"的用例**（照 `src/tests/simd_tests*.zig` 的形状办），
   不接受"只有 SIMD 路径、没有标量参照"的改动。
-- 端到端验收：`tests/run_acceptance.sh [file.gguf]`（注意其默认 ZIG 仍指向 0.16.0，
-  与本项目 0.17.0 不一致，跑之前显式 `ZIG=<0.17.0 路径>`）。
+- 端到端验收：`tests/run_acceptance.sh [file.gguf]` 使用 Makefile 的 Zig 与缓存设置。
 - 量化格式的**权威源码**在本机可直接查：
   `/mnt/llm-dev/llama.cpp/ggml/src/ggml-quants.c`（`dequantize_row_*`、`*_dot_*`、`*_vec_*`
   与 `keven_signs_q2xs` / `ksigns_iq2xs` / `iq*_grid` 等表的原始定义），

@@ -25,7 +25,7 @@
 //! `fillRowPacked` in `simd_tests32.zig`).
 
 const std = @import("std");
-const simd_api = @import("backends/cpu/x86/simd_api.zig");
+const simd_api = @import("../backends/cpu/x86/simd_api.zig");
 
 const rel_eps: f32 = 1e-6;
 

@@ -185,17 +185,7 @@ pub const KernelNodeParams = extern struct {
     }
 };
 
-/// Environment, injected by `main` before the backend is created.  Zig 0.17
-/// removed `std.posix.getenv`; environment now arrives through
-/// `std.process.Init.environ_map`, which only `main` has.  Needed for
-/// `$QWEN35_CUDART` (explicit library path) and `$PATH` (find nvcc's sibling
-/// lib64), so `main.zig` hands the map over here.
-pub var environ_map: ?*const std.process.Environ.Map = null;
-
-pub fn getenv(name: []const u8) ?[]const u8 {
-    const m = environ_map orelse return null;
-    return m.get(name);
-}
+pub const getenv = @import("../../process_env.zig").get;
 
 /// Minimum compute capability the kernels in src/backends/cuda/kernels are built for.
 /// `-arch=sm_89` bakes sm_89 SASS into the object; a pre-8.9 device would fall

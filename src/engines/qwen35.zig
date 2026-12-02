@@ -21,6 +21,7 @@
 //!     Qwen3_5RMSNorm 家族权重固定加 1，并存储 ssm_a = -A_log.exp()。
 
 const std = @import("std");
+const process_env = @import("../process_env.zig");
 
 /// `$QWEN35_SPEC_FASTROLLBACK=0`：A/B 切回整段重放。快速路径已是默认，
 /// 因为已验证它与重放逐位一致。
@@ -923,8 +924,7 @@ pub const Engine = struct {
     }
 
     fn graphFlag(name: []const u8, default: bool) bool {
-        const env = @import("../backends/cuda/cudart.zig").environ_map orelse return default;
-        const raw = env.get(name) orelse return default;
+        const raw = process_env.get(name) orelse return default;
         const v = std.mem.trim(u8, raw, " \t\r\n");
         return v.len != 0 and !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") and !std.mem.eql(u8, v, "off");
     }
@@ -1843,9 +1843,8 @@ pub const Engine = struct {
         // `$QWEN35_EMB_ROWS=1`（A/B）：走多行设备端路径。只对 `tokens.len <=
         // ctl_tokens` 成立（控制块的行号数组只有那么长）；prefill 的 k 可达
         // 1024，那里只能逐行。
-        const env = @import("../backends/cuda/cudart.zig").environ_map;
         const use_rows = tokens.len <= backend.ctl_tokens and
-            (self.gctx.phase == .record or (env != null and env.?.get("QWEN35_EMB_ROWS") != null));
+            (self.gctx.phase == .record or (process_env.get("QWEN35_EMB_ROWS") != null));
         if (use_rows) {
             switch (self.token_embd) {
                 .quant => |qrow| {
@@ -2100,8 +2099,7 @@ pub const Engine = struct {
         const slot = graphSlotVerify(k);
         self.verify_width = k;
         const ctl = GraphCtlBuilder.rows(&c, tokens, pos0, &self.sampler);
-        const env = @import("../backends/cuda/cudart.zig").environ_map;
-        const nospan = env != null and env.?.get("QWEN35_VERIFY_NOSPAN") != null;
+        const nospan = process_env.get("QWEN35_VERIFY_NOSPAN") != null;
         const verify_graphs = !nospan and graphFlag("QWEN35_XD_VERIFY", self.verify_graphs and k <= 4);
         const recorded = verify_graphs and self.exec.hasGraph(slot);
         defer {
@@ -4738,3 +4736,48 @@ test "matvecCols: reads input width from Q8_0 / K-IQ / f32 weights" {
     const f = Engine.LinearW{ .f32 = &f32buf };
     try std.testing.expectEqual(@as(usize, 256), Engine.matvecCols(f, 4));
 }
+
+/// 用 nextn 头从已提交的隐藏状态提出下一轮草稿。
+pub const MtpRunner = struct {
+    e: *Engine,
+    /// 最近一个已提交的目标 hidden 行，供下一轮草稿作为锚点。
+    h: backend.Buf,
+    /// 每轮可提出的最大草稿数。
+    max_draft: usize,
+    adaptive: bool = false,
+    adaptive_confidence: bool = false,
+    prev_position: u32 = 0,
+    prev_proposed: usize = 0,
+    acceptance: f32 = 0.75,
+    /// 当草稿头的最高概率低于此阈值时停止延长草稿链。
+    /// 可用 QWEN35_SPEC_PMIN 调整，设为 0 时关闭提前停止。
+    /// 首枚提议即使置信度低也予以保留，
+    /// 让目标模型验证这枚候选。
+    p_min: f32,
+
+    pub fn draft(ctx: *anyopaque, context: []const u32, anchor: u32, block_pos: u32, out: []u32) usize {
+        _ = context;
+        const self: *MtpRunner = @ptrCast(@alignCast(ctx));
+        var limit = self.max_draft;
+        var p_min = self.p_min;
+        if (self.adaptive) {
+            // 每轮按锚点加已接受前缀的长度推进位置。
+            if (self.prev_proposed > 0) {
+                const accepted = block_pos - self.prev_position - 1;
+                // 用首枚提议的命中率衡量近期表现，草稿长度变化时仍可比较。
+                const first_hit: f32 = if (accepted > 0) 1 else 0;
+                self.acceptance += 0.0625 * (first_hit - self.acceptance);
+            }
+            if (self.acceptance < 0.76) {
+                limit = @min(limit, 2);
+            } else if (self.adaptive_confidence) {
+                // 近期的首枚提议命中率较高，允许继续尝试第三枚草稿，
+                // 让一次目标模型前向有机会确认更多 token。
+                p_min = 0;
+            }
+        }
+        self.prev_position = block_pos;
+        self.prev_proposed = self.e.draft(self.h, anchor, block_pos - 1, out, limit, p_min) catch 0;
+        return self.prev_proposed;
+    }
+};

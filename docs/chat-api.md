@@ -50,9 +50,9 @@ JSON 文件提供模板上下文，包括 `messages`、`tools` 和模型相关�
 
 ```bash
 export PYTHONPATH=/mnt/llm-dev/llama.cpp/gguf-py
-python3 scripts/check_chat_ids.py /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
+python3 tests/check_chat_ids.py /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
   --hf-tokenizer /mnt/Qwen3.5-0.8B/tokenizer.json
-python3 scripts/check_chat_ids.py /mnt/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf
+python3 tests/check_chat_ids.py /mnt/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf
 ```
 
 ## 结构化工具调用输出
@@ -98,7 +98,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - 支持 `system`、`user`、`assistant`、`tool`，文本内容可用字符串或有序 `text` 块。工具调用历史和响应使用 OpenAI 的 JSON 字符串 `function.arguments`。服务按 `tool_call_id` 匹配工具结果。
 - 支持 `temperature`、`top_p`、`seed`、`max_completion_tokens`（兼容 `max_tokens`）、最多四个 `stop` 字符串以及单个 choice。`tool_choice` 接受 `auto` 和 `none`。强制调用和其他尚未实现的顶层参数会返回请求错误。
 - `stream=true` 返回 SSE。正文随生成发送，工具调用闭合并通过解析后发送带 `index` 的结构化 delta。最后一条 choice 携带 `finish_reason`；开启 `stream_options.include_usage` 后，还会收到 `choices: []` 的用量块，然后是 `[DONE]`。
-- 服务的 HTTP 集成测试可用 `python3 scripts/check_openai_chat.py --model qwen --port 8080` 运行，需加载上述模型。
+- 服务的 HTTP 集成测试可用 `python3 tests/check_openai_chat.py --model qwen --port 8080` 运行，需加载上述模型。
 
 ## OpenAI Responses
 
@@ -116,7 +116,7 @@ curl http://127.0.0.1:8080/v1/responses \
 - `stream:true` 返回带 `sequence_number` 的具名 SSE 事件。文本使用 `response.output_text.delta`，函数参数在调用闭合后通过 `response.function_call_arguments.delta` 交付。最终事件为 `response.completed` 或 `response.incomplete`，中途生成失败使用 `response.failed`。结束响应的 `output` 保留文本和调用的顺序。
 - 当前支持 Qwen3.5 文本、函数工具、`tool_choice=auto|none`、`temperature`、`top_p`、`metadata` 和 `max_output_tokens`。达到生成上限时返回 `status:"incomplete"` 和原因 `max_output_tokens`。内置工具、严格 schema 和后台执行尚未实现，相关请求会收到错误。
 
-真实模型回归命令为 `python3 scripts/check_openai_responses.py --model qwen --port 8080`。
+真实模型回归命令为 `python3 tests/check_openai_responses.py --model qwen --port 8080`。
 
 ## Anthropic Messages
 
@@ -134,7 +134,7 @@ curl http://127.0.0.1:8080/v1/messages \
 - `stream:true` 按 `message_start`、各内容块的 `content_block_start/delta/stop`、`message_delta`、`message_stop` 发送。正文使用 `text_delta`，完整解析的工具输入作为 `input_json_delta.partial_json` 交付。`stop_reason` 区分 `end_turn`、`tool_use`、`max_tokens` 和 `stop_sequence`；命中自定义停止串时，`stop_sequence` 返回实际匹配的值。
 - 当前支持 Qwen3.5 文本和客户端自定义工具，`tool_choice` 支持 `auto` 和 `none`。内置工具、强制指定调用、扩展思考和助手预填暂未支持。历史中的助手正文须置于该回合工具调用之前。
 
-实际模型回归命令为 `python3 scripts/check_anthropic_messages.py --model qwen --port 8080`。
+实际模型回归命令为 `python3 tests/check_anthropic_messages.py --model qwen --port 8080`。
 
 ## Qwen3.5 图像输入
 
@@ -144,7 +144,7 @@ curl http://127.0.0.1:8080/v1/messages \
 zig build --cache-dir /mnt/tmp/qwen35-cache -Doptimize=ReleaseFast
 zig-out/bin/houtou serve /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
   --mmproj /mnt/Qwen3.5-0.8B-GGUF/mmproj-F16.gguf --model qwen --threads 4
-python3 scripts/check_multimodal.py --model qwen
+python3 tests/check_multimodal.py --model qwen
 ```
 
 | 接口 | 用户消息中的图片块 |

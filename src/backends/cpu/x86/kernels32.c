@@ -872,7 +872,7 @@ static inline float k32_e8m0_to_f32(uint8_t e) {
 
 /* UE4M3 (nvfp4 per-group scale): 1 sign bit (always 0 here), 4 exp, 3 mantissa,
  * bias 7, plus the 0.5 factor ggml's kvalues_nvfp4/grid applies.  Matches
- * src/simd_ref.zig:ue4m3ToHalf and ggml-impl.h:e4m3_to_fp32. */
+ * src/tests/simd_ref.zig:ue4m3ToHalf and ggml-impl.h:e4m3_to_fp32. */
 static inline float k32_ue4m3_to_f32(uint8_t x) {
     if (x == 0 || x == 0x7F) return 0.0f;
     const uint32_t exp = (uint32_t)(x >> 3) & 0x0Fu;

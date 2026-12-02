@@ -23,6 +23,7 @@
 //! and are architecture-checkpoint specific.
 
 const std = @import("std");
+const process_env = @import("../process_env.zig");
 const gguf = @import("../gguf.zig");
 const backend = @import("../backend.zig");
 const backend_cpu = @import("../backends/cpu/backend.zig");
@@ -704,8 +705,7 @@ pub const Engine = struct {
         if (k == 0) return self.logits;
         // `$QWEN35_NO_BATCH`: force the per-token loop, for A/B against the
         // batched path (same switch the Qwen3.5 engine honours).
-        const forced_serial = @import("../backends/cuda/cudart.zig").environ_map != null and
-            @import("../backends/cuda/cudart.zig").environ_map.?.get("QWEN35_NO_BATCH") != null;
+        const forced_serial = process_env.get("QWEN35_NO_BATCH") != null;
         if (k == 1 or forced_serial or self.n_batch == 0 or k > self.n_batch) {
             var out: Buf = self.logits;
             for (tokens, 0..) |t, i| {

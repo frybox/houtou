@@ -9,7 +9,7 @@
 //!
 //! The externs below name the C symbols directly and are resolved by linking
 //! libiq_kernels.a (build.zig wires `linkLibrary(c_kernels)` on the test
-//! artifact).  We do NOT `@import("backends/cpu/x86/c_kernels.zig")` here: that file is already
+//! artifact).  We do NOT `@import("../backends/cpu/x86/c_kernels.zig")` here: that file is already
 //! part of the root module (via simd_dispatch.zig), and a second module
 //! containing the same file is a compile error.
 //!
