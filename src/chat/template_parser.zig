@@ -182,7 +182,7 @@ const Expressions = struct {
                 continue;
             }
             var op = p.tok;
-            const prec: u8 = if (eq(op, "if")) 1 else if (eq(op, "or")) 2 else if (eq(op, "and")) 3 else if (eq(op, "is") or eq(op, "in") or eq(op, "not") or eq(op, "==") or eq(op, "!=") or eq(op, "<") or eq(op, ">")) 4 else if (eq(op, "+") or eq(op, "-") or eq(op, "~")) 5 else break;
+            const prec: u8 = if (eq(op, "if")) 1 else if (eq(op, "or")) 2 else if (eq(op, "and")) 3 else if (eq(op, "is") or eq(op, "in") or eq(op, "not") or eq(op, "==") or eq(op, "!=") or eq(op, "<") or eq(op, ">") or eq(op, "<=") or eq(op, ">=")) 4 else if (eq(op, "+") or eq(op, "-") or eq(op, "~")) 5 else break;
             if (prec < min) break;
             p.advance();
             if (eq(op, "if")) {

@@ -224,7 +224,7 @@ const Runtime = struct {
         if (eq(op, "or")) return if (truth(v)) v else r.eval(s, e.b.?);
         if (eq(op, "is") or eq(op, "is not")) {
             const k = e.b.?.text;
-            const ok = if (eq(k, "defined")) v != .missing else if (eq(k, "undefined")) v == .missing else if (eq(k, "none")) v == .none else if (eq(k, "string")) v == .str else if (eq(k, "mapping")) v == .obj else if (eq(k, "true")) v == .boolean and v.boolean else if (eq(k, "sequence") or eq(k, "iterable")) v == .str or v == .obj or v == .list else return error.UnsupportedTest;
+            const ok = if (eq(k, "defined")) v != .missing else if (eq(k, "undefined")) v == .missing else if (eq(k, "none")) v == .none else if (eq(k, "string")) v == .str else if (eq(k, "mapping")) v == .obj else if (eq(k, "true") or eq(k, "false")) v == .boolean and v.boolean == eq(k, "true") else if (eq(k, "sequence") or eq(k, "iterable")) v == .str or v == .obj or v == .list else return error.UnsupportedTest;
             return .{ .boolean = ok != eq(op, "is not") };
         }
         const w = try r.eval(s, e.b.?);
@@ -251,7 +251,9 @@ const Runtime = struct {
             };
             return .{ .boolean = contains != eq(op, "not in") };
         }
-        return .{ .boolean = if (eq(op, "<")) try num(v) < try num(w) else try num(v) > try num(w) };
+        const lhs = try num(v);
+        const rhs = try num(w);
+        return .{ .boolean = if (eq(op, "<")) lhs < rhs else if (eq(op, "<=")) lhs <= rhs else if (eq(op, ">=")) lhs >= rhs else lhs > rhs };
     }
     fn filter(r: *Runtime, s: *Scope, e: *parser.Expr) anyerror!Value {
         const v = try r.eval(s, e.a.?);
@@ -518,4 +520,16 @@ test "无效模板与工具参数报告位置和原因" {
     , .{});
     try std.testing.expectError(error.TemplateException, t.render(a, ctx, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "parsed object") != null);
+}
+
+test "Qwen3.8 模板在系统消息边界和显式关闭思考时保留用户轮次" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const t = try Template.compile(a, "{% for x in [0,1,2] %}{% if x >= 1 and x <= 1 and enable_thinking is false and 0 is not false %}user{% endif %}{% endfor %}", &diag);
+    const ctx = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"enable_thinking\":false}", .{});
+    const parts = try t.render(a, ctx, &diag);
+    try std.testing.expectEqual(@as(usize, 1), parts.len);
+    try std.testing.expectEqualStrings("user", parts[0].bytes);
 }
