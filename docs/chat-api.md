@@ -1,6 +1,6 @@
 # 对话 API 设计与工作计划
 
-目标是让同一份对话历史经 OpenAI Chat Completions、Responses 或 Anthropic Messages 输入后，得到相同的模型输入。第一条端到端路径用已有 Qwen3.5 引擎。Inkling 的模板可以独立验证，生成需要另行接入其引擎。
+目标是让同一份对话历史经 OpenAI Chat Completions、Responses 或 Anthropic Messages 输入后，得到相同的模型输入。Qwen3.5 和 Inkling 2 Mini（`inkling2_loop`）均有原生文本生成引擎。
 
 ## 设计
 
@@ -62,9 +62,19 @@ zig-out/bin/houtou chat /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
   testdata/chat/weather-request.json -n 96 --backend cpu
 ```
 
-`chat` 使用 Qwen3.5 的普通生成路径，逐 token 解析，再向标准输出写一份 JSON。`message` 中包含 `content`、`reasoning_content`、`tool_calls`。每次完整调用有独立的 `id`、`function.name` 和对象形式的 `function.arguments`。客户端可以把 `message` 整体追加到 `messages`，再追加 `{"role":"tool","tool_call_id":"实际返回的 ID","content":"工具结果"}`，交给同一命令生成下一轮。客户端负责执行工具。
+`chat` 根据 GGUF 的架构选择生成引擎及输出解析器，逐 token 解析，再向标准输出写一份 JSON。`message` 中包含 `content`、`reasoning_content`、`tool_calls`。每次完整调用有独立的 `id`、`function.name` 和对象形式的 `function.arguments`。客户端可以把 `message` 整体追加到 `messages`，再追加 `{"role":"tool","tool_call_id":"实际返回的 ID","content":"工具结果"}`，交给同一命令生成下一轮。客户端负责执行工具。
 
 解析器仅在单独的控制 token 上切换正文、思考和调用通道。Qwen 工具参数按声明的单一 JSON 类型解释，字符串保留原始内容；无单一类型时尝试 JSON，可回退到字符串。Inkling 直接读取调用载荷里的 JSON 对象并核对工具名。到达长度上限返回 `finish_reason=length`，只发布已闭合的调用；正常结束返回 `tool_calls` 或 `stop`。显式闭合但格式有误的调用报错。当前 CLI 聚合输出一轮消息；协议层的 SSE 事件和完整 JSON Schema 校验属于后续工作。
+
+## Inkling 2 Mini 文本推理
+
+```bash
+model=/mnt/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf
+zig-out/bin/houtou run "$model" '2+2 等于几？' --backend cpu --threads 12 -n 128
+zig-out/bin/houtou serve "$model" --model ink --backend cuda --port 8080
+```
+
+引擎按 GGUF 声明复用循环层权重，每次层访问独立维护 KV 和短卷积历史。当前上下文上限为 4096 token，包含输入和输出。CUDA 后端将矩阵投影放到 GPU，注意力、路由、短卷积和采样在 CPU 上执行。`chat` 的模板上下文和 Chat Completions 请求可以传 `reasoning_effort`，省略时采用模型模板默认值。当前支持范围为语言模型，`inkling2v` 视觉投影器和 DSpark 草稿模型需要各自的引擎。
 
 ## OpenAI Chat Completions
 
@@ -73,7 +83,7 @@ zig-out/bin/houtou serve /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
   --model qwen --host 127.0.0.1 --port 8080 --backend cpu --threads 4
 ```
 
-服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。当前入口支持 Qwen3.5 文本推理。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"` 和启动时的模型名。服务当前无需认证。
+服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。三个协议入口均支持 Qwen3.5 和 Inkling 2 Mini 文本推理。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"` 和启动时的模型名。服务当前无需认证。
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \

@@ -103,6 +103,7 @@ const cuda_sources = [_][]const u8{
     "iq_tables.cu",
     // mat-vec launchers (q35_launch_mul_mat_vec_q8_0, q35_launch_mul_mat_vec_f32)
     "mmvq.cu",
+    "inkling.cu",
     "mmvq_small.cu",
     // prefill (tokens > 1) mat-mul with K-dimension reuse + coalesced loads:
     // q35_launch_mul_mat_vec_tile, dispatched from mmvq.cu behind
@@ -275,6 +276,7 @@ pub fn build(b: *std.Build) void {
         file: []const u8,
         isa: KernelIsa,
     }{
+        .{ .name = "houtou_inkling_ops", .file = "src/backends/cpu/x86/inkling.c", .isa = .baseline },
         .{ .name = "houtou_vision_ops", .file = "src/backends/cpu/x86/vision_ops.c", .isa = .baseline },
         .{ .name = "qwen35_mrope", .file = "src/backends/cpu/x86/mrope.c", .isa = .baseline },
         // CPUID probes: baseline, so the dispatcher itself can never fault on

@@ -20,6 +20,7 @@ pub const engines = struct {
     /// contract each engine exposes to it).
     pub const common = @import("engines/common.zig");
     pub const qwen35 = @import("engines/qwen35.zig");
+    pub const inkling2_loop = @import("engines/inkling2_loop.zig");
     pub const qwen3 = @import("engines/qwen3.zig");
 };
 /// Historical alias: before the `engines/` split there was exactly one engine,
@@ -101,6 +102,8 @@ test {
 // the dequant-on-read attention path (`backend_cpu.attnDecodeKv`) against the
 // f32 reference within each format's element error bound.
 test {
+    _ = @import("engines/inkling2_loop.zig");
+    _ = @import("backends/inkling.zig");
     _ = @import("kv_tests.zig");
 }
 

@@ -204,6 +204,7 @@ fn run(
 /// text and per-token timing.
 /// Which engine a GGUF names in `general.architecture`.
 const Architecture = union(enum) {
+    inkling2_loop,
     qwen35,
     qwen3,
     /// Anything else, carrying the declared name for the error message.
@@ -226,7 +227,8 @@ fn probeArchitecture(arena: std.mem.Allocator, io: Io, path: []const u8) Archite
     const name = g.getString("general.architecture") orelse return .{ .unknown = "<no general.architecture>" };
     if (std.mem.eql(u8, name, "qwen35")) return .qwen35;
     if (std.mem.eql(u8, name, "qwen3")) return .qwen3;
-    return .{ .unknown = name };
+    if (std.mem.eql(u8, name, "inkling2_loop")) return .inkling2_loop;
+    return .{ .unknown = arena.dupe(u8, name) catch "<unknown>" };
 }
 
 /// The Qwen3 path of `runInference`.
@@ -482,14 +484,38 @@ fn runInference(
     // `engines/common.zig` deliberately avoided.
     const structured = std.mem.eql(u8, args[1], "chat");
     switch (probeArchitecture(arena, io, path)) {
+        .inkling2_loop => {
+            if (projector != null or spec_mtp) {
+                try err_out.writeAll("inkling2_loop: 当前支持文本推理，未接入视觉投影器或草稿头\n");
+                return error.UnsupportedOption;
+            }
+            var e: houtou.engines.inkling2_loop.Engine = undefined;
+            e.load(arena, path, io, n_threads, backend_kind, kv_type) catch |err| {
+                try err_out.print("inkling2_loop: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            defer e.deinit();
+            e.sampler = engine.Sampler.init(.{ .temperature = temp, .top_k = top_k, .top_p = top_p, .seed = seed });
+            var tok = try houtou.tokenizer.Tokenizer.initFromGguf(arena, &e.g);
+            defer tok.deinit();
+            if (serving) return @import("server/openai.zig").serve(arena, io, &e, &tok, model, host, port, null);
+            if (structured) return runStructuredChat(arena, io, &e, &tok, prompt_text, n_predict, out, err_out);
+            const context = try std.json.Stringify.valueAlloc(arena, .{ .messages = .{.{ .role = "user", .content = prompt_text }}, .add_generation_prompt = true }, .{});
+            const parts = try renderChat(arena, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, try std.json.parseFromSliceLeaky(std.json.Value, arena, context, .{}), err_out);
+            const prompt = try tok.encodeParts(arena, parts);
+            var stream = StreamCtx{ .out = out, .tok = &tok, .arena = arena };
+            const result = try e.generate(arena, prompt, n_predict, StreamCtx.onToken, &stream);
+            try out.print("\nPrefill: {d} tokens in {d:.3} s\nGenerate: {d} tokens in {d:.3} s\n", .{ prompt.len, result.prefill_ms / 1000, result.tokens.len, result.decode_ms / 1000 });
+            return;
+        },
         .qwen3 => if (structured or serving) {
-            try err_out.writeAll("chat: structured generation currently supports qwen35\n");
+            try err_out.writeAll("chat: structured generation currently supports qwen35 and inkling2_loop\n");
             return error.UnsupportedArchitecture;
         } else return runInferenceQwen3(arena, io, path, prompt_text, n_predict, temp, top_k, top_p, seed, n_threads, backend_kind, out, err_out),
         .qwen35 => {},
         .unknown => |name| {
             try err_out.print(
-                "error: '{s}' declares general.architecture = \"{s}\", which no engine in this build handles (qwen35, qwen3)\n",
+                "error: '{s}' declares general.architecture = \"{s}\", which no engine in this build handles (qwen35, qwen3, inkling2_loop)\n",
                 .{ path, name },
             );
             try err_out.flush();
@@ -1180,7 +1206,7 @@ const ChatStream = struct {
     }
 };
 
-fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: *houtou.engine.Engine, tok: *houtou.tokenizer.Tokenizer, path: []const u8, n_predict: usize, out: *Io.Writer, err_out: *Io.Writer) !void {
+fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.tokenizer.Tokenizer, path: []const u8, n_predict: usize, out: *Io.Writer, err_out: *Io.Writer) !void {
     const data = try Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
     var context = try std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{});
     if (context != .object) return error.ExpectedChatContext;
@@ -1193,7 +1219,7 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: *houtou.engine.Engine,
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
     const prefix = try std.fmt.allocPrint(arena, "call_{x}", .{&nonce});
-    var stream = ChatStream{ .parser = houtou.chat_output.Parser.init(arena, .qwen35, tools, prefix, thinking == .bool and thinking.bool), .tokenizer = tok };
+    var stream = ChatStream{ .parser = houtou.chat_output.Parser.init(arena, if (@TypeOf(e.*) == houtou.engine.Engine) .qwen35 else .inkling, tools, prefix, thinking == .bool and thinking.bool), .tokenizer = tok };
     const result = try e.generate(arena, prompt, n_predict, ChatStream.consume, &stream);
     if (stream.failure) |err| return err;
     const message = try stream.parser.finish(!result.hit_eos);

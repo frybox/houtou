@@ -68,7 +68,7 @@ const Input = struct {
         var obj = value;
         if (obj != .object) return error.ExpectedRequestObject;
         for (obj.object.keys()) |key| {
-            for ([_]Bytes{ "model", "messages", "tools", "tool_choice", "temperature", "top_p", "seed", "stream", "stream_options", "max_tokens", "max_completion_tokens", "n", "stop" }) |allowed| {
+            for ([_]Bytes{ "model", "messages", "tools", "tool_choice", "temperature", "top_p", "seed", "stream", "stream_options", "max_tokens", "max_completion_tokens", "n", "stop", "reasoning_effort" }) |allowed| {
                 if (eq(u8, key, allowed)) break;
             } else return error.UnsupportedRequestField;
         }
@@ -269,13 +269,12 @@ const Run = struct {
 };
 const Service = struct {
     encoder: ?*vision.Encoder,
-    e: *Engine,
     tok: *Tokenizer,
     template: houtou.chat_template.Template,
     model: Bytes,
     io: Io,
     store: responses.Store = .{},
-    fn handle(s: *Service, req: *Request, a: Allocator) !void {
+    fn handle(s: *Service, e: anytype, req: *Request, a: Allocator) !void {
         const target = req.head.target;
         const anthropic = eq(u8, target, "/v1/messages");
         const route_prefix = "/v1/responses/";
@@ -309,18 +308,19 @@ const Service = struct {
         var session: responses.Session = undefined;
         if (is_response) session = responses.Session.init(a, &s.store, data) catch |err| return problem(req, a, if (err == error.ResponseNotFound) .not_found else .bad_request, @errorName(err), anthropic);
         const input = (if (anthropic) Input.fromValue(a, anth.chat, s.model) else if (is_response) Input.fromValue(a, session.chat, s.model) else Input.parse(a, data, s.model)) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err), anthropic);
+        if (@TypeOf(e.*) == Engine and input.context.object.contains("reasoning_effort")) return problem(req, a, .bad_request, "UnsupportedRequestField", anthropic);
         var diag: houtou.chat_template.Diagnostic = .{};
         const parts = s.template.render(a, input.context, &diag) catch return problem(req, a, .bad_request, diag.message, anthropic);
         const ids = try s.tok.encodeParts(a, parts);
         const prepared = vision.prepare(a, s.encoder, ids, input.images, s.tok) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
         const prompt = prepared.ids;
-        if (prompt.len == 0 or prompt.len >= Engine.max_seq) return problem(req, a, .bad_request, "prompt exceeds model context", anthropic);
+        if (prompt.len == 0 or prompt.len >= (if (@TypeOf(e.*) == Engine) Engine.max_seq else e.limit)) return problem(req, a, .bad_request, "prompt exceeds model context", anthropic);
         var nonce: [16]u8 = undefined;
         s.io.random(&nonce);
         const id = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "msg_") else if (is_response) @as(Bytes, "resp_") else @as(Bytes, "chatcmpl-"), &nonce });
-        s.e.sampler = houtou.engine.Sampler.init(.{ .temperature = input.temperature, .top_p = input.top_p, .seed = if (get(input.context, "seed") == .null) std.mem.readInt(u64, nonce[0..8], .little) else input.seed, .top_k = if (anthropic) anth.top_k else 0 });
+        e.sampler = houtou.engine.Sampler.init(.{ .temperature = input.temperature, .top_p = input.top_p, .seed = if (get(input.context, "seed") == .null) std.mem.readInt(u64, nonce[0..8], .little) else input.seed, .top_k = if (anthropic) anth.top_k else 0 });
         const prefix = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "toolu_") else @as(Bytes, "call_"), &nonce });
-        var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = houtou.chat_output.Parser.init(a, .qwen35, get(input.context, "tools"), prefix, false) };
+        var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = houtou.chat_output.Parser.init(a, if (@TypeOf(e.*) == Engine) .qwen35 else .inkling, get(input.context, "tools"), prefix, false) };
         if (is_response) {
             session.id = id;
             session.created = run.created;
@@ -338,7 +338,7 @@ const Service = struct {
             run.body = &body;
             if (anthropic) try anth.start(&body) else if (is_response) try session.start(&body) else try run.event(.{ .role = "assistant", .content = "" }, null);
         }
-        s.generate(req, a, input, prepared, &run) catch |err| {
+        s.generate(e, req, a, input, prepared, &run) catch |err| {
             if (err == error.WriteFailed) return err;
             if (!input.stream) return problem(req, a, .internal_server_error, @errorName(err), anthropic);
             if (anthropic) {
@@ -357,9 +357,9 @@ const Service = struct {
             try body.end();
         };
     }
-    fn generate(s: *Service, req: *Request, a: Allocator, input: Input, prepared: vision.Prompt, run: *Run) !void {
+    fn generate(s: *Service, e: anytype, req: *Request, a: Allocator, input: Input, prepared: vision.Prompt, run: *Run) !void {
         const prompt = prepared.ids;
-        const res = try s.e.generateRows(a, prompt, prepared.rows, prepared.next, input.limit, Run.consume, run, &run.halt);
+        const res = try e.generateRows(a, prompt, prepared.rows, prepared.next, input.limit, Run.consume, run, &run.halt);
         if (run.failure) |err| return err;
         const msg = try run.parser.finish(!res.hit_eos);
         const reason: Bytes = if (run.halt) "stop" else if (!res.hit_eos) "length" else if (msg.tool_calls.len > 0) "tool_calls" else "stop";
@@ -396,10 +396,10 @@ const Service = struct {
     }
 };
 
-pub fn serve(a: Allocator, io: Io, e: *Engine, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !void {
+pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !void {
     var diag: houtou.chat_template.Diagnostic = .{};
     const template = try houtou.chat_template.Template.compile(a, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, &diag);
-    var service: Service = .{ .encoder = encoder, .io = io, .e = e, .tok = tok, .model = model, .template = template };
+    var service: Service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .template = template };
     defer service.store.deinit();
     const addr = try Io.net.IpAddress.parse(host, port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
@@ -416,7 +416,7 @@ pub fn serve(a: Allocator, io: Io, e: *Engine, tok: *Tokenizer, model: Bytes, ho
         var w = conn.writer(io, &wb);
         var http = std.http.Server.init(&r.interface, &w.interface);
         var req = http.receiveHead() catch continue;
-        service.handle(&req, arena.allocator()) catch |err| {
+        service.handle(e, &req, arena.allocator()) catch |err| {
             if (err != error.WriteFailed) std.debug.print("HTTP: {s}\n", .{@errorName(err)});
         };
     }
