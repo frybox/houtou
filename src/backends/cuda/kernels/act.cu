@@ -1,3 +1,4 @@
+#include <math_constants.h>
 // act.cu -- the activation slots (silu, mulSilu, mulSigmoid, swiglu, softmax)
 // moved off the CPU in P2b batch 2, and the GDN causal convolution
 // (convStep).
@@ -321,5 +322,41 @@ __global__ static void selected_situ(const float *pair, float *gate, int ff, Q35
 extern "C" int q35_launch_situ_rows(const float *pair, float *out, int ff, int count,
                                    Q35RowScales scales, float beta, float limit) {
     selected_situ<<<dim3((ff + 255) / 256, count), 256>>>(pair, out, ff, scales, beta, limit);
+    return cudaGetLastError();
+}
+
+// 路由按加偏置的 sigmoid 排序，混合权重取选中项加偏置前的分数。
+static __global__ void sigmoid_topk(const float *x, const float *bias, int n, int k,
+        int *ids, float *weights, const float *up, const float *down, float *us, float scale) {
+    x += blockIdx.x*n; ids += blockIdx.x*k; weights += blockIdx.x*k; us += blockIdx.x*k;
+    extern __shared__ float ranked[];
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        ranked[i] = 1.f / (1.f + expf(-x[i])) + (bias ? bias[i] : 0.f);
+    __syncthreads();
+    if (threadIdx.x) return;
+    float total = 0;
+    for (int j = 0; j < k; ++j) {
+        int best = 0;
+        for (int i = 1; i < n; ++i) if (ranked[i] > ranked[best]) best = i;
+        ranked[best] = -CUDART_INF_F;
+        ids[j] = best;
+        us[j] = up ? up[best] : 1;
+        total += weights[j] = 1.f / (1.f + expf(-x[best]));
+    }
+    for (int j = 0; j < k; ++j) weights[j] *= scale / fmaxf(total,1e-20f) * (down ? down[ids[j]] : 1);
+}
+extern "C" int q35_graph_route(const float *x,const float *bias,int n,int k,int *ids,float *weights,
+        const float *up,const float *down,float *us,float scale,int tokens,cudaStream_t stream) {
+    sigmoid_topk<<<tokens,128,n*sizeof(float),stream>>>(x,bias,n,k,ids,weights,up,down,us,scale);
+    return cudaGetLastError();
+}
+static __global__ void situ_device_scales(const float *p,float *out,int width,const float *s,float beta,float limit) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x, i = blockIdx.y;
+    if (j >= width) return;
+    float g = p[2*i*width+j]*s[i], u = p[(2*i+1)*width+j]*s[i];
+    out[i*width+j] = beta*tanhf(g/beta)/(1+expf(-g))*limit*tanhf(u/limit);
+}
+extern "C" int q35_graph_situ(const float *x,float *out,int ff,int k,const float *s,float beta,float limit,cudaStream_t stream) {
+    situ_device_scales<<<dim3((ff+255)/256,k),256,0,stream>>>(x,out,ff,s,beta,limit);
     return cudaGetLastError();
 }

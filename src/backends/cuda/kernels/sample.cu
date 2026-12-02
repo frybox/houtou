@@ -777,3 +777,24 @@ int q35_launch_sample(const float *logits, int n, int *ctl, void *scratch, void 
 }
 
 } // extern "C"
+
+// 条件句柄在每次 GraphLaunch 时重置，循环终止条件由本次设备采样结果决定。
+extern "C" int q35_graph_begin_loop(cudaStream_t stream,cudaGraph_t *parent,cudaGraphConditionalHandle *handle){
+    cudaError_t rc=cudaGraphCreate(parent,0);if(rc)return rc;
+    rc=cudaGraphConditionalHandleCreate(handle,*parent,1,cudaGraphCondAssignDefault);
+    cudaGraphNodeParams params{};params.type=cudaGraphNodeTypeConditional;
+    params.conditional.handle=*handle;params.conditional.type=cudaGraphCondTypeWhile;params.conditional.size=1;
+    cudaGraphNode_t loop;
+    if(!rc)rc=cudaGraphAddNode(&loop,*parent,nullptr,nullptr,0,&params);
+    if(!rc)rc=cudaStreamBeginCaptureToGraph(stream,params.conditional.phGraph_out[0],nullptr,nullptr,0,cudaStreamCaptureModeRelaxed);
+    if(rc){cudaGraphDestroy(*parent);*parent=nullptr;}return rc;
+}
+static __global__ void verify_prefix(cudaGraphConditionalHandle handle,int *committed,const int *chain,int length,
+        int *output,int const *sample,int eos){
+    int i=*committed;int next=*sample;
+    if(i<length && next==chain[i]){output[i]=next;*committed=i+1;cudaGraphSetConditional(handle,next!=eos);}
+    else cudaGraphSetConditional(handle,0);
+}
+extern "C" int q35_graph_verify_end(cudaGraphConditionalHandle handle,int *count,const int *chain,int length,int *out,const int *sample,int eos,cudaStream_t s){
+    verify_prefix<<<1,1,0,s>>>(handle,count,chain,length,out,sample,eos);return cudaGetLastError();
+}

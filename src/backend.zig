@@ -33,6 +33,7 @@ const sampler = @import("sampler.zig");
 
 const cpu_ops = @import("backends/cpu/backend.zig");
 const cuda_ops = @import("backends/cuda/backend.zig");
+pub const row_graph = @import("backends/cuda/row_graph.zig");
 const cuda_built = @import("build_options").cuda_linked;
 pub const loadTensorF32 = cpu_ops.loadTensorF32;
 pub const relative_attention = @import("backends/relative_attention.zig");
@@ -1176,6 +1177,13 @@ pub const MatvecContext = union(Kind) {
             .cuda => |*c| if (cuda_built) c.deinit(),
         }
     }
+    /// 返回所选后端地址空间中的权重，CUDA 端由模型上下文统一释放。
+    pub fn loadVector(o: *MatvecContext, a: std.mem.Allocator, g: *const gguf.File, t: *const gguf.Tensor) ![]const f32 {
+        return switch (o.*) {
+            .cpu => cpu_ops.loadTensorF32(a, g, t.name),
+            .cuda => |*c| if (cuda_built) c.loadVector(try g.tensorData(t), t.ttype, @intCast(t.nElems())) else error.CudaNotBuilt,
+        };
+    }
     pub fn upload(o: *MatvecContext, data: []const u8) !?[*]u8 {
         return switch (o.*) {
             .cpu => null,
@@ -1285,5 +1293,45 @@ test "NVFP4 专家下投影按 1152 列切行和专家平面" {
         var out: [rows]f32 = undefined;
         try m.apply(&o, &out, &x, 1);
         for (out, reference) |value, expected| try std.testing.expectApproxEqRel(expected, value, 1e-5);
+    }
+}
+
+test "按专家索引的 IQ 短行点积与标量逐块对拍" {
+    if (!cuda_built) return;
+    const ref = @import("quant_dequant.zig");
+    const a = std.testing.allocator;
+    const blocks = 9;
+    const cols = blocks * 256;
+    const rows = 3;
+    const ids = [_]c_int{ 2, 0, 1, 2 };
+    var x: [2 * cols]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = if (i % 256 == 0) 127 else @floatFromInt(@as(i32, @intCast((i * 7) % 241)) - 120);
+    var ctx = try MatvecContext.init(a, std.testing.io, .cuda, 1, cols, rows);
+    defer ctx.deinit();
+    var out: [ids.len * rows]f32 = undefined;
+    const work = try ctx.workspace(a, x.len + out.len);
+    defer ctx.releaseWorkspace(a, work);
+    const input = work.span(0, x.len);
+    const output = work.span(x.len, out.len);
+    try ctx.put(input, &x);
+    inline for (.{ gguf.TensorType.iq3_xxs, gguf.TensorType.iq2_s, gguf.TensorType.iq2_xxs, gguf.TensorType.iq2_xs }, .{ ref.rowDotIQ3XXS, ref.rowDotIQ2S, ref.rowDotIQ2XXS, ref.rowDotIQ2XS }) |kind, dot| {
+        const bytes = comptime gguf.blockBytes(kind);
+        var weights: [3 * rows * blocks * bytes]u8 = undefined;
+        for (&weights, 0..) |*v, i| v.* = switch (i % bytes) {
+            0 => 0,
+            1 => 0x24,
+            else => @truncate(i * 53 + i / bytes),
+        };
+        const matrix: Matrix = .{ .bytes = &weights, .device = try ctx.upload(&weights), .cols = cols, .rows = rows, .planes = 3, .kind = kind };
+        try ctx.mulMatVecId(matrix, &ids, input, output);
+        try ctx.get(&out, output);
+        for (ids, 0..) |id, slot| for (0..rows) |r| {
+            var expected: f32 = 0;
+            for (0..blocks) |b| {
+                const block = (@as(usize, @intCast(id)) * rows + r) * blocks + b;
+                expected += dot(weights[block * bytes ..][0..bytes], x[(slot / 2) * cols + b * 256 ..][0..256]);
+            }
+            try std.testing.expectApproxEqAbs(expected, out[slot * rows + r], 0.01);
+        };
     }
 }

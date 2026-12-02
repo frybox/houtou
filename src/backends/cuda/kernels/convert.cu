@@ -811,11 +811,11 @@ extern "C" void *q35_func_kv_quant(void) { return (void *)&q35_k_kv_quant; }
 //
 // 只实现 `kind == 0`（f16，本仓库 decode 的默认 KV 类型）。其它类型由调用方
 // 回退到 host-slot 的 `q35_launch_kv_quant`，那条路本来就带 graph 重定向。
-extern "C" __global__ void q35_k_kv_quant_dslot(const float *__restrict__ x,
+__device__ void write_kv_slot(const float *__restrict__ x,
                                      unsigned char *__restrict__ out_base,
                                      const int *__restrict__ d_slot,
                                      int nblocks_per_row, int rows_this,
-                                     int row_bytes, int kind)
+                                     int row_bytes, int kind, int cap)
 {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = nblocks_per_row * rows_this;
@@ -823,7 +823,7 @@ extern "C" __global__ void q35_k_kv_quant_dslot(const float *__restrict__ x,
     const int row = b / nblocks_per_row;
     const int bi = b - row * nblocks_per_row;
     // `d_slot` 指向每步控制块（xd.h），读到的是本步的 KV 起始行。
-    const int slot = d_slot[XD_CTL_KV_SLOT] + row;
+    const int slot = cap ? (*d_slot + row) % cap : d_slot[XD_CTL_KV_SLOT] + row;
     const float *xb = x + (size_t)b * Q35_QK8_0;
     // 块字节数随 kind 变（f16 64 / q8_0 34 / q4_0 18），所以先按 `bi` 定位
     // 块内偏移，再按 kind 决定块的写法；算术逐字照抄 `q35_k_kv_quant`。
@@ -879,6 +879,24 @@ extern "C" __global__ void q35_k_kv_quant_dslot(const float *__restrict__ x,
     }
 }
 
+extern "C" __global__ void q35_k_kv_quant_dslot(const float *x,unsigned char *out,const int *ctl,int nb,int rows,int bytes,int kind){
+    write_kv_slot(x,out,ctl,nb,rows,bytes,kind,0);
+}
+static __global__ void ring_store(const float *x,unsigned char *out,const int *pos,int nb,int bytes,int kind,int cap,int tokens){
+    write_kv_slot(x,out,pos,nb,tokens,bytes,kind,cap);
+}
+static __global__ void ring_plain(const float *x,unsigned char *out,const int *pos,int n,int kind,int cap){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    size_t index=(size_t)((*pos+int(blockIdx.y))%cap)*n+i;
+    x+=blockIdx.y*n;
+    if(kind<0)((float *)out)[index]=x[i];else ((unsigned short *)out)[index]=q35_st_scale_bits(x[i]);
+}
+extern "C" int q35_graph_store(const float *x,unsigned char *out,const int *pos,int n,int bytes,int kind,int cap,int tokens,cudaStream_t s){
+    if(kind<=0) ring_plain<<<dim3((n+255)/256,tokens),256,0,s>>>(x,out,pos,n,kind,cap);
+    else ring_store<<<(tokens*(n/32)+127)/128,128,0,s>>>(x,out,pos,n/32,bytes,kind,cap,tokens);
+    return cudaGetLastError();
+}
 extern "C" int q35_launch_kv_quant_dslot(const float *d_x, void *d_out_base,
                                          const int *d_slot, int nblocks_per_row,
                                          int rows_this, int row_bytes, int kind,
@@ -1229,4 +1247,15 @@ extern "C" int q35_launch_quantize_q8_1_mmq(const float *d_x, void *d_y_v,
     dim3 grid((unsigned)blocks, (unsigned)nrows);
     q35_k_quantize_q8_1_mmq<<<grid, threads, 0, stream>>>(d_x, d_y, nblocks_k, nrows);
     return (int)cudaGetLastError();
+}
+
+static __global__ void gather_plain(const void *w,float *out,const int *id,int n,int type){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;
+    size_t j=(size_t)*id*n+i;
+    if(type==Q35_TT_F32)out[i]=((const float*)w)[j];
+    else {unsigned u=((const unsigned short*)w)[j];out[i]=type==Q35_TT_F16?__half2float(__ushort_as_half(u)):__uint_as_float(u<<16);}
+}
+extern "C" int q35_graph_gather(int type,const void *w,float *out,int n,int bytes,const int *ctl,int *scratch,cudaStream_t s){
+    if(type==Q35_TT_F32||type==Q35_TT_F16||type==Q35_TT_BF16){gather_plain<<<(n+255)/256,256,0,s>>>(w,out,ctl+XD_CTL_TOK,n,type);return cudaGetLastError();}
+    return q35_launch_dequantize_rows_ctl(type,w,out,n,bytes,ctl,1,scratch,n,s);
 }

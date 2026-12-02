@@ -44,7 +44,7 @@ const Loader = struct {
         const name_ = try l.name(&buf, key, suffix);
         const t = l.g.findTensor(name_) orelse return error.MissingVector;
         if (t.nElems() != n) return error.InvalidVectorShape;
-        return backend.loadTensorF32(l.a, l.g, name_);
+        return l.o.loadVector(l.a, l.g, t);
     }
     fn optional(l: Loader, key: Bytes, suffix: Bytes, n: usize) !?[]const f32 {
         var buf: [128]u8 = undefined;
@@ -71,7 +71,6 @@ const Layer = struct {
     clipq: []const f32,
     clipr: []const f32,
     rel_bias: []const f32,
-    device_bias: ?[*]const u8 = null,
     conv: [4][]const f32,
     dynamic: ?[2]Matrix,
     aq: ?[]const f32,
@@ -261,7 +260,7 @@ pub const Engine = struct {
         e.o = try backend.MatvecContext.init(a, io, kind, threads, maxwidth, @max(maxwidth, padded, e.experts));
         errdefer e.o.deinit();
         var l = Loader{ .g = g, .o = &e.o, .a = a, .base = "" };
-        e.embed = try Matrix.load(&e.o, g, g.findTensor("token_embd.weight") orelse return error.MissingMatrix, d, padded, 1, false);
+        e.embed = try Matrix.load(&e.o, g, g.findTensor("token_embd.weight") orelse return error.MissingMatrix, d, padded, 1, kind == .cuda);
         if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
         e.head = try l.matrix("output", d, padded, 1);
         e.enorm = try l.vector("token_embd_norm", "weight", d);
@@ -310,7 +309,6 @@ pub const Engine = struct {
                 .us = try l.optional("ffn_gate_up_exps", "scale", e.experts),
                 .ds = try l.optional("ffn_down_exps", "scale", e.experts),
             };
-            w.device_bias = try e.o.upload(std.mem.sliceAsBytes(w.rel_bias));
             if ((w.up.kind == .nvfp4 and w.us == null) or (w.down.kind == .nvfp4 and w.ds == null)) return error.MissingExpertScale;
             if (swa) {
                 w.norm[1] = w.norm[0];
@@ -339,6 +337,9 @@ pub const Engine = struct {
         e.map.destroy(e.io);
         e.arena.deinit();
     }
+    pub fn layerVisit(e: *const Engine, i: usize) Visit {
+        return visit(i, e.start, e.end, e.passes);
+    }
     fn initState(e: *Engine, a: A, length: usize) ![]State {
         const result = try a.alloc(State, e.layers.len + (e.passes - 1) * (e.end - e.start));
         var initialized: usize = 0;
@@ -348,7 +349,7 @@ pub const Engine = struct {
             const l = e.layers[v.layer];
             const k = l.kv * e.hd;
             const cap = if (l.swa) @min(length, e.window) else length;
-            s.* = .{ .cache = try backend.relative_attention.Cache.init(a, std.meta.activeTag(e.o), e.kv_type, cap, l.heads, l.kv, e.hd, e.rd), .hist = undefined };
+            s.* = .{ .cache = try backend.relative_attention.Cache.init(a, &e.o, e.kv_type, cap, l.kv, e.hd), .hist = undefined };
             initialized += 1;
             for (&s.hist, [_]usize{ k, k, e.d, e.d }) |*hist, n| {
                 hist.* = try a.alloc(f32, n * (e.taps - 1));
@@ -360,7 +361,7 @@ pub const Engine = struct {
     fn convolve(e: *Engine, l: *const Layer, s: *State, i: usize, x: []f32, dynamic: ?[]const f32) void {
         ops.q35_host_residual_short_conv(x.ptr, s.hist[i].ptr, l.conv[i].ptr, if (dynamic) |v| v.ptr else null, ci(x.len), ci(e.taps), ci(if (dynamic != null) l.kv else 1));
     }
-    fn attentionRow(e: *Engine, a: A, l: *const Layer, s: *State, pos: usize, q: []f32, k: []f32, val: []f32, r: []f32, sink: []f32, gate: []f32, attn: []f32) !void {
+    fn normalizeAttention(e: *Engine, l: *const Layer, pos: usize, q: []f32, k: []f32, val: []f32, r: []f32) void {
         const tau = if (l.swa) 1 else 1 + e.alpha * @log(@max(1, @as(f32, @floatFromInt(pos + 1)) / @as(f32, @floatFromInt(e.floor))));
         ops.q35_host_clip_head_norm(q.ptr, l.clipq.ptr, ci(e.hd), ci(l.heads), e.qclip, tau);
         ops.q35_host_clip_head_norm(k.ptr, null, ci(e.hd), ci(l.kv), e.qclip, 1);
@@ -369,7 +370,6 @@ pub const Engine = struct {
             const v = val[h * e.hd ..][0..e.hd];
             norm(v, v, null, e.eps);
         }
-        try s.cache.attend(a, pos, k, val, .{ .q = q, .rel = r, .sink = sink, .gate = gate, .bias = l.rel_bias, .kv = l.kv, .out = attn }, l.device_bias);
     }
     fn layerRows(e: *Engine, a: A, token_arena: A, l: *const Layer, s: *State, ip: usize, pos: usize, lanes: []Lane, verify: ?Verify, visit_id: usize, nvis: usize) !void {
         const d = e.d;
@@ -397,6 +397,8 @@ pub const Engine = struct {
         const ats = try a.alloc(f32, qs.len);
         const kd = if (l.dynamic) |w| try projectRows(a, o, w[0], inputs[1]) else null;
         const vd = if (l.dynamic) |w| try projectRows(a, o, w[1], inputs[2]) else null;
+        const attention: backend.relative_attention.Input = .{ .q = qs, .rel = rs, .sink = sinks, .gate = gates, .bias = l.rel_bias, .kv = l.kv, .out = ats };
+        const save_undo = if (verify) |v| v.undo != null else false;
         for (0..n) |t| {
             if (verify) |v| if (v.undo) |undo| {
                 if (t > 0) undo[t * nvis + visit_id] = try Undo.save(token_arena, s, pos + t);
@@ -405,8 +407,10 @@ pub const Engine = struct {
             const value = row(vs, t, l.v.rows);
             e.convolve(l, s, 0, k, if (kd) |x| row(x, t, l.kv * e.taps) else null);
             e.convolve(l, s, 1, value, if (vd) |x| row(x, t, l.kv * e.taps) else null);
-            try e.attentionRow(a, l, s, pos + t, row(qs, t, l.q.rows), k, value, row(rs, t, l.r.rows), row(sinks, t, l.sink.rows), row(gates, t, l.gate.rows), row(ats, t, l.q.rows));
+            e.normalizeAttention(l, pos + t, row(qs, t, l.q.rows), k, value, row(rs, t, l.r.rows));
+            if (save_undo) try s.cache.attend(a, pos + t, k, value, attention.rows(t, 1, n), null);
         }
+        if (!save_undo) try s.cache.attendRows(a, pos, ks, vs, attention, null, n);
         const residuals = try projectRows(a, o, l.out, ats);
         const ff = try a.alloc(f32, n * d);
         for (lanes, 0..) |*lane, t| {
@@ -495,6 +499,7 @@ pub const Engine = struct {
         _ = next;
         if (rows.len != 0) return error.UnsupportedImageInput;
         if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
+        if (@import("build_options").cuda_linked and e.o == .cuda) return GraphSession.generate(e, a, prompt, n, progress, ctx, halt);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -512,7 +517,7 @@ pub const Engine = struct {
         while (prefill_pos < prompt.len) {
             _ = round_arena.reset(.retain_capacity);
             const tmp = round_arena.allocator();
-            const nrows: usize = @min(4, prompt.len - prefill_pos);
+            const nrows: usize = @min(backend.relative_attention.batch_rows, prompt.len - prefill_pos);
             const taps: ?Verify = if (draft) |ss| .{ .undo = null, .features = try tmp.alloc(f32, nrows * ss.features.len), .ids = ss.model.taps } else null;
             try e.forwardRows(tmp, state, prompt[prefill_pos..][0..nrows], prefill_pos, if (prefill_pos + nrows == prompt.len) logits else null, taps);
             if (draft) |ss| for (0..nrows) |t| {
@@ -577,6 +582,288 @@ pub const Engine = struct {
         const ms = @as(f64, @floatFromInt(middle.durationTo(end).raw.nanoseconds)) / 1e6;
         const total = generated.items.len;
         return .{ .tokens = try generated.toOwnedSlice(a), .spec_rounds = rounds, .spec_proposed = proposed, .spec_accepted = accepted, .prefill_ms = @as(f64, @floatFromInt(start.durationTo(middle).raw.nanoseconds)) / 1e6, .decode_ms = ms, .ms_per_token = ms / @as(f64, @floatFromInt(@max(total, 1))), .hit_eos = eos, .hit_context_limit = !eos and total == e.limit - prompt.len };
+    }
+};
+
+// 每种图形状独立录制；位置、专家路由和草稿接受长度在设备端随重放更新。
+const GraphSession = struct {
+    const rg = backend.row_graph;
+    const G = rg.Graph;
+    const Vec = rg.Vec;
+    const GraphState = struct { cap: usize, slots: usize, rb: usize, k: Vec, v: Vec, hist: [4]Vec };
+    const Phase = enum { prefill, last, decode, verify };
+
+    e: *Engine,
+    a: A,
+    state: []GraphState,
+    prompt: Vec,
+    chain: Vec,
+    accepted: Vec,
+    results: Vec,
+    draft: ?dspark.DeviceSession,
+    phase: Phase = .prefill,
+    n: usize = 0,
+    batch: usize = 1,
+    fn mixStates(g: *G, blocks: []const Vec, cur: Vec, q: []const f32, tokens: usize) !Vec {
+        const d = cur.len;
+        const x = g.tmp((blocks.len + 1) * d);
+        for (blocks, 0..) |v, i| try g.copy(x[(blocks.len - 1 - i) * d ..][0..d], v);
+        try g.norm(x[blocks.len * d ..], cur, null, d / tokens, 1e-6);
+        return g.mix(x, q, d / tokens, tokens);
+    }
+    fn control(g: *G, c: anytype, x: Vec, msg: Vec, d: usize) !void {
+        const mark = g.cursor;
+        const pair = g.tmp(2 * x.len);
+        const normals = if (x.len == d) pair else g.tmp(2 * x.len);
+        try g.norm(normals[0..x.len], x, null, d, 1e-6);
+        try g.norm(normals[x.len..], msg, null, d, 1e-6);
+        if (x.len > d) {
+            try g.copyRows(pair, 2 * d, normals, d, d, x.len / d);
+            try g.copyRows(pair[d..], 2 * d, normals[x.len..], d, d, x.len / d);
+        }
+        const code = try g.proj(c.down, pair, c.down.rows);
+        try g.update(x, msg, try g.proj(c.gain, code, c.gain.rows), try g.proj(c.forget, code, c.forget.rows));
+        g.cursor = mark;
+    }
+    fn target(s: *GraphSession, g: *G) !void {
+        const e = s.e;
+        const d = e.d;
+        const tokens = s.batch;
+        const width = d * tokens;
+        const base = g.ctl;
+        const controls = if (tokens > 1) g.tmp(tokens * base.len) else base;
+        const cur_rows = g.tmp(width);
+        for (0..tokens) |t| {
+            const ctl = controls[t * base.len ..][0..base.len];
+            if (tokens > 1) {
+                try g.copy(ctl[0..1], if (t == 0) base[0..1] else controls[(t - 1) * base.len ..][0..1]);
+                if (t > 0) try rg.advance(g, ctl[0..1]);
+            }
+            g.ctl = ctl;
+            if (s.phase == .prefill or s.phase == .last) try rg.loadId(g, s.prompt, g.field("pos"), g.field("tok")) else try g.copy(g.field("tok"), g.field("token_out"));
+            try g.copy(cur_rows[t * d ..][0..d], try g.gather(e.embed, ctl));
+        }
+        g.ctl = base;
+        var cur = cur_rows;
+        const features = if (s.draft) |draft| g.tmp(draft.features.len * tokens) else null;
+        try g.norm(cur, cur, e.enorm, d, e.eps);
+        var blocks: std.ArrayList(Vec) = .empty;
+        var bank: []const Vec = &.{};
+        var bank_out: Vec = undefined;
+        var prelude: Vec = undefined;
+        var prefix_len: usize = 0;
+        for (s.state, 0..) |st, i| {
+            const v = e.layerVisit(i);
+            const l = &e.layers[v.layer];
+            if (v.layer == e.start) {
+                if (v.pass == 0) {
+                    prelude = cur;
+                    prefix_len = blocks.items.len;
+                } else {
+                    bank = try s.a.dupe(Vec, blocks.items[prefix_len + 1 ..]);
+                    bank_out = cur;
+                    blocks.shrinkRetainingCapacity(prefix_len);
+                    cur = prelude;
+                }
+            }
+            if (s.draft) |*draft| try draft.tapRows(g, features.?, i, cur, tokens);
+            const next = g.tmp(width);
+            const saved = if (v.layer % e.block == 0) g.tmp(width) else null;
+            const mark = g.cursor;
+            const msg = if (v.pass > 0) try mixStates(g, bank, bank_out, l.loop.?.query, tokens) else null;
+            const mixed = if (l.aq) |q| try mixStates(g, blocks.items, cur, q, tokens) else cur;
+            var ins: [3]Vec = undefined;
+            for (&ins, 0..) |*x, j| {
+                x.* = g.tmp(width);
+                try g.copy(x.*, if (l.swa or l.aq == null) mixed else mixed[j * width ..][0..width]);
+                if (msg) |m| try control(g, l.loop.?.ctrl[j], x.*, m[j * width ..][0..width], d);
+                try g.norm(x.*, x.*, l.norm[j], d, e.eps);
+            }
+            const q = try g.proj(l.q, ins[0], l.q.rows);
+            const k = try g.proj(l.k, ins[1], l.k.rows);
+            const val = try g.proj(l.v, ins[2], l.v.rows);
+            const r = try g.proj(l.r, ins[0], l.r.rows);
+            const sink = try g.proj(l.sink, ins[0], l.sink.rows);
+            const gate = try g.proj(l.gate, ins[0], l.gate.rows);
+            for ([_]Vec{ k, val }, 0..) |x, j| {
+                const dyn = if (l.dynamic) |w| try g.proj(w[j], ins[j + 1], w[j].rows) else null;
+                try g.conv(x, st.hist[j], l.conv[j], dyn, e.taps, l.kv);
+            }
+            try g.clip(q, l.clipq, e.hd, e.qclip, if (l.swa) 0 else e.alpha, e.floor, tokens);
+            try g.clip(k, null, e.hd, e.qclip, 0, 1, tokens);
+            try g.clip(r, l.clipr, e.rd, e.rclip, if (l.swa) 0 else e.alpha, e.floor, tokens);
+            try g.norm(val, val, null, e.hd, e.eps);
+            const kind: c_int = switch (e.kv_type) {
+                .f32 => -1,
+                .f16 => 0,
+                .q8_0 => 1,
+                .q4_0 => 2,
+            };
+            try g.store(k, st.k, st.rb, kind, st.slots, tokens);
+            try g.store(val, st.v, st.rb, kind, st.slots, tokens);
+            const attention_input = g.tmp(q.len + r.len + sink.len + gate.len);
+            var off: usize = 0;
+            for ([_]Vec{ q, r, sink, gate }) |x| {
+                const size = x.len / tokens;
+                try g.copyRows(attention_input[off..], attention_input.len / tokens, x, size, size, tokens);
+                off += size;
+            }
+            const att = try g.relative(st.k, st.v, attention_input, l.rel_bias, st.cap, l.heads, l.kv, e.hd, e.rd, kind, st.slots, tokens);
+            const res = try g.proj(l.out, att, d);
+            try g.conv(res, st.hist[2], l.conv[2], null, e.taps, 1);
+            if (saved) |x| {
+                try g.norm(x, cur, null, d, 1e-6);
+                try blocks.append(s.a, x);
+            } else try g.add(res, cur);
+            const ff = try mixStates(g, blocks.items, res, l.fq, tokens);
+            if (msg) |m| try control(g, l.loop.?.ctrl[3], ff, m[3 * width ..][0..width], d);
+            try g.norm(ff, ff, l.fnorm, d, e.eps);
+            const ids = g.tmp(tokens * l.top);
+            const us = g.tmp(tokens * l.top);
+            const ds = g.tmp(tokens * l.top);
+            try g.route(try g.proj(l.router, ff, e.experts), l.bias, ids, ds, l.us, l.ds, us, e.scale, tokens);
+            const pair = try g.indexed(l.up, ff, ids, l.top);
+            const act = try g.situ(pair, us, e.beta, e.lb);
+            const vals = try g.indexed(l.down, act, ids, 1);
+            try g.weighted(next, vals, ds, tokens);
+            try g.conv(next, st.hist[3], l.conv[3], null, e.taps, 1);
+            try g.add(next, res);
+            g.cursor = mark;
+            cur = next;
+        }
+        if (s.phase != .prefill or s.draft != null) {
+            const hidden = try mixStates(g, blocks.items, cur, e.query, tokens);
+            try g.norm(hidden, hidden, e.onorm, d, e.eps);
+            if (s.draft) |*draft| {
+                try draft.tapRows(g, features.?, s.state.len, hidden, tokens);
+                try draft.ingestRows(g, features.?, controls, tokens);
+            }
+            if (s.phase != .prefill) {
+                const logits = try g.proj(e.head, hidden, e.vocab);
+                try g.softcap(logits, e.cap);
+                try g.sample(logits, e.sampler.temperature <= 0);
+                if (e.sampler.temperature > 0) {
+                    try g.copy(g.field("rng_lo"), g.field("rng_out_lo"));
+                    try g.copy(g.field("rng_hi"), g.field("rng_out_hi"));
+                }
+            }
+        }
+        if (tokens > 1) try g.copy(base[0..1], controls[(tokens - 1) * base.len ..][0..1]);
+        try rg.advance(g, g.field("pos"));
+        if (s.phase == .verify) try g.verifyEnd(s.accepted, s.chain[0..s.n], s.results, e.eos);
+    }
+    fn predict(s: *GraphSession, g: *G) !void {
+        try g.zero(s.accepted);
+        try s.draft.?.propose(g, s.e.embed, s.e.head, s.chain[0..s.n]);
+    }
+
+    fn generate(e: *Engine, a: A, prompt: []const u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !shared.GenResult {
+        for (prompt) |token| if (token >= e.vocab) return error.UnknownToken;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        var g = try G.init(tmp);
+        defer g.deinit();
+        const count = @min(n, e.limit - prompt.len);
+        const capacity = prompt.len + count;
+        const visits = e.layers.len + (e.passes - 1) * (e.end - e.start);
+        const states = try tmp.alloc(GraphState, visits);
+        const batch: usize = if (@import("../process_env.zig").get("QWEN35_NO_BATCH") != null) 1 else @min(32, prompt.len);
+        for (states, 0..) |*st, i| {
+            const l = e.layers[e.layerVisit(i).layer];
+            const cap = if (l.swa) @min(e.window, capacity) else capacity;
+            const kd = l.kv * e.hd;
+            const rb = backend.kvRowBytes(kd, e.kv_type);
+            // 同批后续行可以先写 KV；额外槽位保留较早行仍需读取的滑窗历史。
+            const slots = @min(capacity, cap + batch - 1);
+            st.* = .{ .cap = cap, .slots = slots, .rb = rb, .k = try g.alloc((rb * slots + 3) / 4), .v = try g.alloc((rb * slots + 3) / 4), .hist = undefined };
+            for (&st.hist, [_]usize{ kd, kd, e.d, e.d }) |*h, w| {
+                h.* = try g.alloc((e.taps - 1) * w);
+                try g.clear(h.*);
+            }
+        }
+        const max = if (e.draft) |m| @min(e.draft_max, m.block - 1) else 0;
+        var s = GraphSession{ .e = e, .a = tmp, .state = states, .prompt = try g.upload(std.mem.sliceAsBytes(prompt)), .chain = try g.alloc(@max(1, max)), .accepted = try g.alloc(1), .results = try g.alloc(@max(1, max)), .draft = if (e.draft) |*m| try dspark.DeviceSession.init(tmp, &g, m, capacity) else null };
+        var ctl = backend.GraphCtl{ .vocab = @intCast(e.vocab), .temperature_bits = @bitCast(e.sampler.temperature), .top_k = @intCast(@min(e.vocab, e.sampler.top_k)), .top_p_bits = @bitCast(e.sampler.top_p), .rng_lo = @bitCast(@as(u32, @truncate(e.sampler.state))), .rng_hi = @bitCast(@as(u32, @truncate(e.sampler.state >> 32))) };
+        try g.put(g.ctl, std.mem.asBytes(&ctl));
+        var pre: rg.Slot = .{};
+        var last: rg.Slot = .{};
+        var decode: rg.Slot = .{};
+        const drafts = try tmp.alloc(rg.Slot, max + 1);
+        const verifies = try tmp.alloc(rg.Slot, max + 1);
+        @memset(drafts, .{});
+        @memset(verifies, .{ .loop = true });
+        const begin = std.Io.Clock.Timestamp.now(e.io, .awake);
+        s.batch = batch;
+        var rest = prompt.len - 1;
+        while (rest >= batch) : (rest -= batch) try g.run(&pre, &s, GraphSession.target);
+        if (rest > 0) {
+            var tail: rg.Slot = .{};
+            s.batch = rest;
+            try g.run(&tail, &s, GraphSession.target);
+        }
+        s.batch = 1;
+        s.phase = .last;
+        try g.run(&last, &s, GraphSession.target);
+        var token: u32 = 0;
+        try g.get(std.mem.asBytes(&token), g.field("token_out"));
+        const middle = std.Io.Clock.Timestamp.now(e.io, .awake);
+        var output: std.ArrayList(u32) = .empty;
+        errdefer output.deinit(a);
+        var rounds: usize = 0;
+        var proposed: usize = 0;
+        var accepted: usize = 0;
+        var eos = false;
+        const accepted_tokens = try tmp.alloc(u32, max);
+        outer: while (output.items.len < count) {
+            if (token == e.eos) {
+                eos = true;
+                break;
+            }
+            try output.append(a, token);
+            if (progress) |cb| cb(ctx, token);
+            if (output.items.len == count or (halt != null and halt.?.*)) break;
+            // 温度采样给整链接受后的目标 token 留一位，避免达到预算后再推进随机状态。
+            const remaining = count - output.items.len;
+            const candidates = if (e.sampler.temperature > 0) remaining - 1 else remaining;
+            if (max != 0 and candidates != 0) {
+                s.n = @min(max, candidates);
+                try g.run(&drafts[s.n], &s, GraphSession.predict);
+                s.phase = .verify;
+                try g.run(&verifies[s.n], &s, GraphSession.target);
+                var kept: u32 = 0;
+                try g.get(std.mem.asBytes(&kept), s.accepted);
+                if (kept > s.n) return error.InvalidVerifyCount;
+                rounds += 1;
+                proposed += s.n;
+                accepted += kept;
+                if (kept > 0) {
+                    try g.get(std.mem.sliceAsBytes(accepted_tokens[0..kept]), s.results);
+                    for (accepted_tokens[0..kept]) |id| {
+                        if (id == e.eos) {
+                            eos = true;
+                            break :outer;
+                        }
+                        try output.append(a, id);
+                        if (progress) |cb| cb(ctx, id);
+                        if (output.items.len == count or (halt != null and halt.?.*)) break :outer;
+                    }
+                }
+            } else {
+                s.phase = .decode;
+                try g.run(&decode, &s, GraphSession.target);
+            }
+            try g.get(std.mem.asBytes(&token), g.field("token_out"));
+        }
+        if (e.sampler.temperature > 0) {
+            try g.get(std.mem.asBytes(&ctl.rng_lo), g.field("rng_lo"));
+            try g.get(std.mem.asBytes(&ctl.rng_hi), g.field("rng_hi"));
+            e.sampler.state = (@as(u64, @as(u32, @bitCast(ctl.rng_hi))) << 32) | @as(u32, @bitCast(ctl.rng_lo));
+        }
+        const end = std.Io.Clock.Timestamp.now(e.io, .awake);
+        const ms = @as(f64, @floatFromInt(middle.durationTo(end).raw.nanoseconds)) / 1e6;
+        const total = output.items.len;
+        return .{ .tokens = try output.toOwnedSlice(a), .spec_rounds = rounds, .spec_proposed = proposed, .spec_accepted = accepted, .prefill_ms = @as(f64, @floatFromInt(begin.durationTo(middle).raw.nanoseconds)) / 1e6, .decode_ms = ms, .ms_per_token = ms / @as(f64, @floatFromInt(@max(1, total))), .hit_eos = eos, .hit_context_limit = !eos and total == e.limit - prompt.len };
     }
 };
 

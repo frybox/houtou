@@ -7986,6 +7986,8 @@ pub const vtable = backend.Exec.VTable{
 
 };
 
+extern fn cudaMemset([*]u8, c_int, usize) c_int;
+extern fn cudaStreamSynchronize(?*anyopaque) c_int;
 extern fn cudaMalloc(*?[*]u8, usize) c_int;
 extern fn cudaFree(?[*]u8) c_int;
 extern fn cudaMemcpy([*]u8, [*]const u8, usize, c_int) c_int;
@@ -8008,6 +8010,26 @@ pub const MatvecContext = struct {
         o.y = try o.allocDevice(4 * rows * 4);
         try o.reserveQuant(4 * (292 * ((cols + 255) / 256) + 34));
         return o;
+    }
+    pub fn loadVector(o: *MatvecContext, bytes: []const u8, kind: gguf.TensorType, n: usize) ![]const f32 {
+        if (kind == .f32) {
+            if (bytes.len != n * 4) return error.InvalidVectorShape;
+            const ptr: [*]const f32 = @ptrCast(@alignCast(try o.upload(bytes)));
+            return ptr[0..n];
+        }
+        const half = kind == .f16 or kind == .bf16;
+        const layout = kind.blockLayout() orelse return error.UnsupportedTensorType;
+        if (n % layout.elems != 0 or bytes.len != n / layout.elems * layout.bytes) return error.InvalidVectorShape;
+        // convert.cu 的半精度转换每线程处理 32 个元素，短偏置向量也保留完整尾块。
+        const padded = if (half) std.mem.alignForward(usize, n, 32) else n;
+        const tail = (padded - n) * 2;
+        try o.reserveQuant(bytes.len + tail);
+        if (cudaMemcpy(o.q.?, bytes.ptr, bytes.len, 1) != 0) return error.CudaUploadFailed;
+        if (tail != 0 and cudaMemset(o.q.? + bytes.len, 0, tail) != 0) return error.CudaUploadFailed;
+        const out: [*]f32 = @ptrCast(@alignCast(try o.allocDevice(padded * 4)));
+        if (Launch.dequantize_row(@intCast(@backingInt(kind)), o.q.?, out, @intCast(padded), null) != 0) return error.CudaLaunchFailed;
+        if (cudaStreamSynchronize(null) != 0) return error.CudaLaunchFailed;
+        return out[0..n];
     }
     pub fn upload(o: *MatvecContext, data: []const u8) ![*]u8 {
         const dev = try o.allocDevice(data.len);

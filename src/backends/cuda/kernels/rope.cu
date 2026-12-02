@@ -47,6 +47,7 @@
 // `$QWEN35_CUDA_ROPE=host` reverts to the CPU body (bit-exact) for exactly this
 // A/B; see the note there.
 #include "common.cuh"
+#include "api.h"
 #include "xd.h"  // XD_CTL_POS / XD_CTL_BASE_BITS
 
 namespace {
@@ -364,4 +365,15 @@ extern "C" int q35_launch_rope64(float *d_x, int heads, int hd, int pos, float b
     const int blocks = (heads + kHeadsPerBlock - 1) / kHeadsPerBlock;
     k_rope64<<<blocks, threads, 0, stream>>>(d_x, heads, hd, pos, base);
     return (int)cudaGetLastError();
+}
+
+// 先按头做带权 RMSNorm，再以设备位置和块内偏移做 NEOX 旋转。
+static __global__ void rotate_position(float *x,int hd,const int *pos,int offset,float base){
+    int i=threadIdx.x; x+=blockIdx.x*hd;
+    for(;i<hd/2;i+=blockDim.x){float angle=(*pos+offset)*powf(base,-2.f*i/hd),s,c;sincosf(angle,&s,&c);
+        float a=x[i],b=x[i+hd/2];x[i]=a*c-b*s;x[i+hd/2]=a*s+b*c;}
+}
+extern "C" int q35_graph_rope(float *x,const float *w,int hd,int heads,const int *pos,int off,float base,float eps,cudaStream_t s){
+    int rc=q35_launch_rmsnorm(x,x,w,heads,hd,eps,s);if(rc)return rc;
+    rotate_position<<<heads,128,0,s>>>(x,hd,pos,off,base);return cudaGetLastError();
 }

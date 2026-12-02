@@ -634,3 +634,51 @@ extern "C" int q35_launch_weighted_sum_rows(const float *x, float *out, int widt
     selected_sum<<<dim3((width + 255) / 256, tokens), 256>>>(x, out, width, top, scales);
     return cudaGetLastError();
 }
+
+// 控制器和短卷积与 CPU host_ops.c 使用相同的历史顺序。
+static __global__ void tanh_update(float *x,const float *msg,const float *g,const float *f,int n) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n) x[i]=(1-tanhf(f[i]))*x[i]+tanhf(g[i])*msg[i];
+}
+extern "C" int q35_graph_update(float *x,const float *m,const float *g,const float *f,int n,cudaStream_t s) {
+    tanh_update<<<(n+255)/256,256,0,s>>>(x,m,g,f,n); return cudaGetLastError();
+}
+static __global__ void residual_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int width,int tokens) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    hist+=i*(taps-1); w+=i*taps;
+    // 同一通道的卷积历史随 token 顺序推进，通道之间独立。
+    for(int t=0;t<tokens;++t){
+    float raw=x[t*n+i], sum=raw;
+    for(int j=0;j<taps;++j){float v=j+1==taps?raw:hist[j]; sum+=v*w[j]; if(dyn)sum+=v*dyn[(t*(n/width)+i/width)*taps+taps-1-j]; if(j)hist[j-1]=v;}
+    x[t*n+i]=sum*rsqrtf(float(1+taps*(dyn?2:1)));
+    }
+}
+extern "C" int q35_graph_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int heads,int tokens,cudaStream_t s){
+    residual_conv<<<(n+255)/256,256,0,s>>>(x,hist,w,dyn,n,taps,n/heads,tokens);return cudaGetLastError();
+}
+static __global__ void weighted_rows(const float *x,float *out,const float *scales,int n,int k,int weight_stride){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    x+=blockIdx.y*k*n; out+=blockIdx.y*n; scales+=blockIdx.y*weight_stride;
+    if(i<n){float sum=0;for(int j=0;j<k;++j)sum+=scales[j]*x[j*n+i];out[i]=sum;}
+}
+extern "C" int q35_graph_weighted(const float *x,float *out,const float *w,int n,int k,int tokens,int weight_stride,cudaStream_t s){
+    weighted_rows<<<dim3((n+255)/256,tokens),256,0,s>>>(x,out,w,n,k,weight_stride);return cudaGetLastError();
+}
+static __global__ void softcap_values(float *x,int n,float cap){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)x[i]=cap*tanhf(x[i]/cap);}
+extern "C" int q35_graph_softcap(float *x,int n,float cap,cudaStream_t s){if(cap>0)softcap_values<<<(n+255)/256,256,0,s>>>(x,n,cap);return cudaGetLastError();}
+
+static __global__ void scatter_at_position(const float *x,float *dst,const int *pos,int width){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<width)dst[(size_t)*pos*width+i]=x[i];
+}
+extern "C" int q35_graph_scatter(const float *x,float *dst,const int *pos,int width,cudaStream_t s){scatter_at_position<<<(width+255)/256,256,0,s>>>(x,dst,pos,width);return cudaGetLastError();}
+static __global__ void gated_state(float *x,float *joint,const float *bias,int n){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;
+    float g=1/(1+expf(-joint[i]-bias[i])),c=tanhf(joint[i+n]+bias[i+n]);
+    x[i]=c+g*(x[i]-c);joint[2*n+i]=tanhf(joint[2*n+i]+bias[2*n+i]);
+}
+extern "C" int q35_graph_gated_state(float *x,float *joint,const float *bias,int n,cudaStream_t s){gated_state<<<(n+255)/256,256,0,s>>>(x,joint,bias,n);return cudaGetLastError();}
+static __global__ void advance_position(int *pos){++*pos;}
+extern "C" int q35_graph_advance(int *pos,cudaStream_t s){advance_position<<<1,1,0,s>>>(pos);return cudaGetLastError();}
+static __global__ void load_token(const int *tokens,const int *at,int *dst){*dst=tokens[*at];}
+extern "C" int q35_graph_load_id(const int *tokens,const int *at,int *dst,cudaStream_t s){load_token<<<1,1,0,s>>>(tokens,at,dst);return cudaGetLastError();}

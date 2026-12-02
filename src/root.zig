@@ -105,6 +105,7 @@ test {
 test {
     _ = @import("engines/inkling2_loop.zig");
     _ = @import("backends/relative_attention.zig");
+    _ = @import("backends/cuda/row_graph.zig");
     _ = @import("backends/cpu/host_ops.zig");
     _ = @import("tests/kv_tests.zig");
 }

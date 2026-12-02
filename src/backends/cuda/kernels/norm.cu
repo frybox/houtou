@@ -1,3 +1,4 @@
+#include <math_constants.h>
 // norm.cu -- the two normalisation slots (rmsnorm, l2norm) moved off the CPU in
 // P2b batch 2.  Both are "one small reduction, then a per-element scale", so
 // they are the first kernels in this backend that do NOT reduce bit-exactly:
@@ -113,7 +114,7 @@ extern "C" __global__ void k_rmsnorm(float *__restrict__ out, const float *__res
     // operations, applied to a differently-ordered sum.
     const float scale = 1.0f / sqrtf(block_reduce(ss) / (float)n + eps);
     for (int i = threadIdx.x; i < n; i += stride)
-        orow[i] = __fmul_rn(__fmul_rn(xr[i], scale), w[i]);
+        orow[i] = __fmul_rn(__fmul_rn(xr[i], scale), w ? w[i] : 1.f);
 }
 
 __global__ void k_l2norm(float *__restrict__ x, int n, float eps) {
@@ -227,4 +228,34 @@ extern "C" int q35_launch_l2norm_strided(float *d_x, int row_offset, int rows, i
     k_l2norm_strided<<<grid, kThreads, 0, stream>>>(
         d_x + (size_t)row_offset, n, eps, rows, row_stride);
     return (int)cudaGetLastError();
+}
+
+static __global__ void clip_head(float *x,const float *w,int n,float threshold,float alpha,int floor,const int *pos){
+    x+=(blockIdx.y*gridDim.x+blockIdx.x)*n; if(w)w+=blockIdx.x*n;
+    float ss=0;
+    for(int i=threadIdx.x;i<n;i+=blockDim.x){float v=x[i]*(w?w[i]:1);x[i]=v;ss+=v*v;}
+    float norm=sqrtf(block_reduce(ss));
+    float tau=1+alpha*logf(fmaxf(1.f,float(*pos+int(blockIdx.y)+1)/floor));
+    float factor=tau*threshold/fmaxf(threshold,norm);
+    for(int i=threadIdx.x;i<n;i+=blockDim.x)x[i]*=factor;
+}
+extern "C" int q35_graph_clip(float *x,const float *w,int n,int h,float threshold,float alpha,int floor,const int *pos,int tokens,cudaStream_t s){
+    clip_head<<<dim3(h,tokens),kThreads,0,s>>>(x,w,n,threshold,alpha,floor,pos);return cudaGetLastError();
+}
+// 残差库的查询和状态按行连续存放，softmax 在状态维度上计算。
+static __global__ void mix_scores(const float *x,const float *q,float *scores,int n,int count){
+    float sum=0; x+=(blockIdx.x*gridDim.z+blockIdx.z)*n;q+=blockIdx.y*n;
+    for(int i=threadIdx.x;i<n;i+=blockDim.x)sum+=x[i]*q[i];
+    sum=block_reduce(sum); if(!threadIdx.x)scores[(blockIdx.y*gridDim.z+blockIdx.z)*count+blockIdx.x]=sum*rsqrtf(float(n));
+}
+static __global__ void mix_states(const float *x,float *out,const float *scores,int n,int count){
+    int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=n)return;
+    scores+=(blockIdx.y*gridDim.z+blockIdx.z)*count; float peak=-CUDART_INF_F;
+    for(int j=0;j<count;++j)peak=fmaxf(peak,scores[j]);
+    float acc=0,sum=0;for(int j=0;j<count;++j){float w=expf(scores[j]-peak);sum+=w;acc+=w*x[(j*gridDim.z+blockIdx.z)*n+i];}
+    out[(blockIdx.y*gridDim.z+blockIdx.z)*n+i]=acc/sum;
+}
+extern "C" int q35_graph_mix(const float *x,const float *q,float *out,float *scores,int n,int count,int nq,int tokens,cudaStream_t s){
+    mix_scores<<<dim3(count,nq,tokens),kThreads,0,s>>>(x,q,scores,n,count);
+    mix_states<<<dim3((n+255)/256,nq,tokens),256,0,s>>>(x,out,scores,n,count);return cudaGetLastError();
 }

@@ -123,3 +123,37 @@ pub fn relativeAttention(a: std.mem.Allocator, pos: usize, cap: usize, kind: bac
     const rd = input.rel.len / heads;
     q35_host_gated_relative_attention(input.out.ptr, input.q.ptr, keys.ptr, values.ptr, input.rel.ptr, input.bias.ptr, input.sink.ptr, input.gate.ptr, @intCast(pos), @intCast(cap), @intCast(heads), @intCast(input.kv), @intCast(width / input.kv), @intCast(rd), @intCast(input.bias.len / rd), scores.ptr);
 }
+
+test "循环门控在饱和区和零点附近匹配标量 tanh" {
+    var x: [1025]f32 = undefined;
+    var msg: [x.len]f32 = undefined;
+    var gain: [x.len]f32 = undefined;
+    var forget: [x.len]f32 = undefined;
+    var expected: [x.len]f32 = undefined;
+    for (0..x.len) |i| {
+        gain[i] = (@as(f32, @floatFromInt(i)) - 512) / 32;
+        forget[i] = gain[i] * -0.75;
+        msg[i] = @sin(gain[i]);
+        x[i] = @cos(gain[i]);
+        expected[i] = (1 - std.math.tanh(forget[i])) * x[i] + std.math.tanh(gain[i]) * msg[i];
+    }
+    q35_host_tanh_gated_update(&x, &msg, &gain, &forget, x.len);
+    for (x, expected) |actual, want| try std.testing.expectApproxEqAbs(want, actual, 5e-7);
+}
+
+test "四 tap 短卷积按头复用动态系数并更新每个通道的历史" {
+    const weights = [_]f32{ 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4 };
+    const dynamic = [_]f32{ 4, 3, 2, 1, -2, -1, 0, 1 };
+    for ([_]bool{ false, true }) |use_dyn| {
+        var x = [_]f32{ 4, 5, 6, 7 };
+        var hist = [_]f32{ 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3 };
+        const raw = x;
+        q35_host_residual_short_conv(&x, &hist, &weights, if (use_dyn) &dynamic else null, 4, 4, 2);
+        for (raw, 0..) |v, i| {
+            var expected = v;
+            for ([_]f32{ 1, 2, 3, v }, 0..) |sample, j| expected += sample * (weights[i * 4 + j] + if (use_dyn) dynamic[(i / 2) * 4 + 3 - j] else 0);
+            try std.testing.expectApproxEqAbs(expected / @sqrt(@as(f32, if (use_dyn) 9 else 5)), x[i], 2e-5);
+            try std.testing.expectEqualSlices(f32, &.{ 2, 3, v }, hist[3 * i ..][0..3]);
+        }
+    }
+}

@@ -24,12 +24,23 @@ void q35_host_softmax_mix(float *dst, const float *const *states, int count, con
         for (int i = 0; i < n; i++)
             dst[i] += states[j][i] * (score[j] / sum);
 }
+// 将输入缩小四倍后用 tanh 的 [7/6] Padé 近似，再按二倍角公式还原。
+// |x| >= 10 时 tanh 已舍入到 ±1，限幅也防止大数在多项式中溢出。
+static inline float gate_tanh(float x) {
+    x = (x > 10 ? 10 : x < -10 ? -10 : x) * 0.25f;
+    float z = x * x;
+    float p = x * (135135 + z * (17325 + z * (378 + z)));
+    float q = 135135 + z * (62370 + z * (3150 + 28 * z));
+    float t = p / q;
+    t = (2 * t) / (1 + t * t);
+    return (2 * t) / (1 + t * t);
+}
 void q35_host_tanh_gated_update(float *dst, const float *msg, const float *gain, const float *forget, int n) {
     for (int i = 0; i < n; i++)
-        dst[i] = (1 - tanhf(forget[i])) * dst[i] + tanhf(gain[i]) * msg[i];
+        dst[i] = (1 - gate_tanh(forget[i])) * dst[i] + gate_tanh(gain[i]) * msg[i];
 }
 // 静态卷积核最早一项在前，动态卷积核按 lag=0 起算，历史保存卷积前的输入。
-void q35_host_residual_short_conv(float *x, float *history, const float *w, const float *dynamic, int n, int taps,
+static inline __attribute__((always_inline)) void residual_short_conv(float *x, float *history, const float *w, const float *dynamic, int n, int taps,
               int heads) {
     float scale = 1 / sqrtf((dynamic ? 2 : 1) * taps + 1);
     for (int i = 0; i < n; i++) {
@@ -44,6 +55,20 @@ void q35_host_residual_short_conv(float *x, float *history, const float *w, cons
         memmove(h, h + 1, (taps - 2) * sizeof(float));
         h[taps - 2] = raw;
         x[i] = sum * scale;
+    }
+}
+void q35_host_residual_short_conv(float *x, float *history, const float *w, const float *dynamic,
+                                  int n, int taps, int heads) {
+    if (taps == 4) {
+        // 每个头共用动态系数，固定四个 tap 使编译器展开历史移位。
+        int width = n / heads;
+        for (int h = 0; h < heads; ++h) {
+            int at = h * width;
+            residual_short_conv(x + at, history + 3 * at, w + 4 * at,
+                                dynamic ? dynamic + 4 * h : NULL, width, 4, 1);
+        }
+    } else {
+        residual_short_conv(x, history, w, dynamic, n, taps, heads);
     }
 }
 void q35_host_clip_head_norm(float *x, const float *weight, int n, int heads, float threshold, float tau) {

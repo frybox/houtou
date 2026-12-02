@@ -40,7 +40,7 @@ const Loader = struct {
         const k = try l.name(key);
         const t = l.g.findTensor(k) orelse return error.MissingDraftWeight;
         if (t.dims.len != 1 or t.dims[0] != n) return error.InvalidDraftShape;
-        return backend.loadTensorF32(l.a, l.g, k);
+        return l.o.loadVector(l.a, l.g, t);
     }
 };
 fn size(g: *const gguf.File, comptime key: []const u8) !usize {
@@ -130,12 +130,12 @@ pub const Model = struct {
         m.o = try backend.MatvecContext.init(a, io, kind, threads, @max(ff, joint_width, qdim), @max(ff, vocab, qdim, 3 * m.rank));
         errdefer m.o.deinit();
         var l = Loader{ .a = a, .g = &g, .o = &m.o };
-        m.masks = try l.mat("mask_embd.weight", d, m.block - 1, false);
+        m.masks = try l.mat("mask_embd.weight", d, m.block - 1, kind == .cuda);
         m.tnorm = try l.vec("token_embd_norm.weight", d);
         m.onorm = try l.vec("output_norm.weight", d);
         m.rmix = try l.vec("markov_ctx_mix.weight", m.taps.len);
         m.rnorm = try l.vec("markov_ctx_norm.weight", d);
-        m.w1 = try l.mat("markov_w1.weight", m.rank, vocab, false);
+        m.w1 = try l.mat("markov_w1.weight", m.rank, vocab, kind == .cuda);
         if (!m.masks.canReadRow() or !m.w1.canReadRow()) return error.UnsupportedDraftLayout;
         m.w2 = try l.mat("markov_w2.weight", m.rank, vocab, true);
         m.w2bias = try l.vec("markov_w2.bias", vocab);
@@ -262,6 +262,121 @@ pub const Session = struct {
             add(logits, m.w2bias, 1);
             tok.* = @intCast(std.mem.indexOfMax(f32, logits));
             prev = tok.*;
+        }
+    }
+};
+
+const Graph = backend.row_graph.Graph;
+const Vec = backend.row_graph.Vec;
+pub const DeviceSession = struct {
+    model: *Model,
+    capacity: usize,
+    cache: []KV,
+    features: Vec,
+    context: Vec,
+    pub fn init(a: A, g: *Graph, m: *Model, capacity: usize) !DeviceSession {
+        const cache = try a.alloc(KV, m.layers.len);
+        for (cache) |*c| {
+            c.* = .{ .k = try g.alloc(capacity * m.kv * m.hd), .v = try g.alloc(capacity * m.kv * m.hd) };
+        }
+        return .{ .model = m, .capacity = capacity, .cache = cache, .features = try g.alloc(m.d * m.taps.len), .context = try g.alloc(m.d) };
+    }
+    pub fn tapRows(s: *DeviceSession, g: *Graph, features: Vec, visit: usize, x: Vec, tokens: usize) !void {
+        const d = s.model.d;
+        for (s.model.taps, 0..) |id, i| if (id == visit) try g.copyRows(features[i * d ..], s.features.len, x, d, d, tokens);
+    }
+    pub fn ingestRows(s: *DeviceSession, g: *Graph, features: Vec, controls: Vec, tokens: usize) !void {
+        const m = s.model;
+        const mark = g.cursor;
+        const base = g.ctl;
+        defer g.ctl = base;
+        const x = g.tmp(tokens * m.d);
+        const layer_mark = g.cursor;
+        for (m.layers, s.cache) |l, c| {
+            try g.mixWeights(x, features, l.mix, tokens);
+            try g.norm(x, x, l.ctx_norm, m.d, m.eps);
+            const k = try g.proj(l.kctx, x, l.kctx.rows);
+            const v = try g.proj(l.vctx, x, l.vctx.rows);
+            for (0..tokens) |t| {
+                g.ctl = controls[t * base.len ..][0..base.len];
+                const key = part(k, t, l.kctx.rows);
+                try g.rope(key, l.kcn, m.hd, 0, m.base, m.eps);
+                try g.scatter(key, c.k);
+                try g.scatter(part(v, t, l.vctx.rows), c.v);
+            }
+            g.cursor = layer_mark;
+        }
+        // 草稿预测只使用本批最后一个已提交 token 的上下文向量。
+        try g.mixWeights(s.context, features[(tokens - 1) * s.features.len ..], m.rmix, 1);
+        try g.norm(s.context, s.context, m.rnorm, m.d, m.eps);
+        g.cursor = mark;
+    }
+    fn projectBatch(g: *Graph, m: Matrix, x: Vec, out: Vec) !void {
+        const mark = g.cursor;
+        for (0..x.len / m.cols) |i| {
+            try g.copy(part(out, i, m.rows), try g.proj(m, part(x, i, m.cols), m.rows));
+            g.cursor = mark;
+        }
+    }
+    pub fn propose(s: *DeviceSession, g: *Graph, embed: Matrix, head: Matrix, chain: Vec) !void {
+        const m = s.model;
+        const rows = chain.len + 1;
+        const x = g.tmp(rows * m.d);
+        const ctl = g.tmp(g.ctl.len);
+        const token = ctl[5..6];
+        try g.copy(token, g.field("token_out"));
+        try g.norm(part(x, 0, m.d), try g.gather(embed, ctl), m.tnorm, m.d, m.eps);
+        try g.zero(token);
+        for (1..rows) |i| {
+            try g.copy(part(x, i, m.d), try g.gather(m.masks, ctl));
+            try backend.row_graph.advance(g, token);
+        }
+        for (m.layers, s.cache) |l, c| {
+            const mark = g.cursor;
+            const input = g.tmp(x.len);
+            try g.norm(input, x, l.norm, m.d, m.eps);
+            const q = g.tmp(rows * l.q.rows);
+            const k = g.tmp(rows * l.k.rows);
+            const v = g.tmp(rows * l.v.rows);
+            try projectBatch(g, l.q, input, q);
+            try projectBatch(g, l.k, input, k);
+            try projectBatch(g, l.v, input, v);
+            for (0..rows) |i| {
+                try g.rope(part(q, i, l.q.rows), l.qn, m.hd, i, m.base, m.eps);
+                try g.rope(part(k, i, l.k.rows), l.kn, m.hd, i, m.base, m.eps);
+            }
+            const att = try g.blockAttention(q, k, v, c.k, c.v, s.capacity, if (l.swa) m.window else s.capacity + 1, m.h, m.kv, m.hd);
+            try projectBatch(g, l.out, att, input);
+            try g.add(x, input);
+            try g.norm(input, x, l.fnorm, m.d, m.eps);
+            const gate = g.tmp(rows * l.gate.rows);
+            const up = g.tmp(gate.len);
+            try projectBatch(g, l.gate, input, gate);
+            try projectBatch(g, l.up, input, up);
+            try g.swiglu(gate, up);
+            try projectBatch(g, l.down, gate, input);
+            try g.add(x, input);
+            g.cursor = mark;
+        }
+        const joint = g.tmp(m.joint.cols);
+        const state = joint[0..m.rank];
+        try g.zero(state);
+        try g.copy(joint[2 * m.rank + m.d ..], s.context);
+        try g.copy(token, g.field("token_out"));
+        for (0..chain.len) |i| {
+            const mark = g.cursor;
+            const hidden = part(x, i + 1, m.d);
+            try g.norm(hidden, hidden, m.onorm, m.d, m.eps);
+            const logits = try g.proj(head, hidden, m.vocab);
+            try g.copy(joint[m.rank..][0..m.rank], try g.gather(m.w1, ctl));
+            try g.copy(joint[2 * m.rank ..][0..m.d], hidden);
+            const gates = try g.proj(m.joint, joint, m.joint.rows);
+            try g.gatedState(state, gates, m.jbias);
+            try g.add(logits, try g.proj(m.w2, gates[2 * m.rank ..], m.vocab));
+            try g.addWeight(logits, m.w2bias);
+            try g.argmax(logits, token);
+            try g.copy(chain[i..][0..1], token);
+            g.cursor = mark;
         }
     }
 };

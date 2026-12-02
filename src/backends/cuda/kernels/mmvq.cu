@@ -1374,47 +1374,48 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
 }
 
 template <int TYPE, int TOK>
-static int launch_rows(const uint8_t *w, const float *x, float *out, int cols, int rows) {
+static int launch_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, cudaStream_t stream) {
     if (TYPE != Q35_TT_NVFP4 && rows <= 512 && cols >= 512)
-        packed_rows<TYPE, TOK, 8><<<rows, 256>>>(w, x, out, cols, rows);
+        packed_rows<TYPE, TOK, 8><<<rows, 256, 0, stream>>>(w, x, out, cols, rows);
     else
-        packed_rows<TYPE, TOK, 1><<<(rows + 3) / 4, 128>>>(w, x, out, cols, rows);
+        packed_rows<TYPE, TOK, 1><<<(rows + 3) / 4, 128, 0, stream>>>(w, x, out, cols, rows);
     return cudaGetLastError();
 }
 template <int TOK>
-static int dense_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, int type) {
+static int dense_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, int type, cudaStream_t stream = nullptr) {
     switch (type) {
     case Q35_TT_F32:
-        return launch_rows<Q35_TT_F32, TOK>(w, x, out, cols, rows);
+        return launch_rows<Q35_TT_F32, TOK>(w, x, out, cols, rows, stream);
     case Q35_TT_F16:
-        return launch_rows<Q35_TT_F16, TOK>(w, x, out, cols, rows);
+        return launch_rows<Q35_TT_F16, TOK>(w, x, out, cols, rows, stream);
     case Q35_TT_BF16:
-        return launch_rows<Q35_TT_BF16, TOK>(w, x, out, cols, rows);
+        return launch_rows<Q35_TT_BF16, TOK>(w, x, out, cols, rows, stream);
     case Q35_TT_NVFP4:
-        return launch_rows<Q35_TT_NVFP4, TOK>(w, x, out, cols, rows);
+        return launch_rows<Q35_TT_NVFP4, TOK>(w, x, out, cols, rows, stream);
     default:
         return cudaErrorInvalidValue;
     }
 }
 static int matvec(const void *w, const float *x, float *out, int cols, int rows, int type,
-                  void *q) {
+                  void *q, cudaStream_t stream = nullptr) {
     int code = 0;
     if (type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16 || type == Q35_TT_NVFP4)
-        return dense_rows<1>((const uint8_t *)w, x, out, cols, rows, type);
+        return dense_rows<1>((const uint8_t *)w, x, out, cols, rows, type, stream);
     {
         int unit = q35_quant_act_block_elems(type);
         if (!unit || cols % unit)
             return cudaErrorInvalidValue;
-        code = unit == 32 ? q35_launch_quantize_q8_0(x, q, cols / 32, nullptr)
-                          : q35_launch_quantize_q8_K(x, q, cols / 256, nullptr);
+        code = unit == 32 ? q35_launch_quantize_q8_0(x, q, cols / 32, stream)
+                          : q35_launch_quantize_q8_K(x, q, cols / 256, stream);
         if (!code)
-            code = q35_launch_mul_mat_vec(w, q, out, rows, cols, 1, type, nullptr);
+            code = q35_launch_mul_mat_vec(w, q, out, rows, cols, 1, type, stream);
     }
     return code;
 }
+template<class Indices>
 __global__ static void selected_dot(const uint8_t *weights, size_t stride, const float *x,
                                     const uint8_t *q, float *out, int cols, int rows, int type,
-                                    Q35Indices selection, int inputs_per_row) {
+                                    Indices selection, int inputs_per_row) {
     int slot = blockIdx.y, row = (blockIdx.x * blockDim.x + threadIdx.x) / 32,
         lane = threadIdx.x % 32;
     if (row >= rows)
@@ -1456,15 +1457,31 @@ __global__ static void selected_dot(const uint8_t *weights, size_t stride, const
     if (!lane)
         out[slot * rows + row] = sum;
 }
-static int quant_rows(const float *x, uint8_t *q, int cols, int tokens, int type) {
+// 每个短行只有少数量化块，八个 lane 共同处理一个块的八组独立点积。
+template<int TYPE, class Indices>
+__global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, const uint8_t *q,
+                                       float *out, int cols, int rows, Indices ids, int repeat) {
+    const int slot = blockIdx.y, row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= rows) return;
+    const int lane = threadIdx.x % 32, blocks = cols / 256;
+    const auto info = q35_quant_info(TYPE);
+    const uint8_t *w = weights + stride * ids.id[slot] + (size_t)row * blocks * info.block_bytes;
+    const uint8_t *a = q + (size_t)(slot / repeat) * blocks * info.act_bytes;
+    float sum = 0;
+    for (int b = lane / 8; b < blocks; b += 4)
+        sum += q35_dot_blk_part(TYPE, w + b * info.block_bytes, a + b * info.act_bytes, lane % 8, 8);
+    for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (!lane) out[slot * rows + row] = sum;
+}
+static int quant_rows(const float *x, uint8_t *q, int cols, int tokens, int type, cudaStream_t stream = nullptr) {
     int unit = q35_quant_act_block_elems(type);
     if (!unit)
         return 0;
     if (cols % unit)
         return cudaErrorInvalidValue;
     int blocks = cols / unit * tokens;
-    return unit == 32 ? q35_launch_quantize_q8_0(x, q, blocks, nullptr)
-                      : q35_launch_quantize_q8_K(x, q, blocks, nullptr);
+    return unit == 32 ? q35_launch_quantize_q8_0(x, q, blocks, stream)
+                      : q35_launch_quantize_q8_K(x, q, blocks, stream);
 }
 extern "C" int q35_launch_matvec_rows(const uint8_t *w, const float *x, float *out, int cols,
                                        int rows, int tokens, int type, uint8_t *q) {
@@ -1503,11 +1520,65 @@ extern "C" int q35_launch_matvec_rows(const uint8_t *w, const float *x, float *o
     return rc;
 }
 
-extern "C" int q35_launch_mul_mat_vec_id(const uint8_t *w, size_t stride, const float *x,
+template<class Indices>
+static int indexed_rows(const uint8_t *w, size_t stride, const float *x,
                                        uint8_t *q, float *out, int cols, int rows, int type,
-                                       Q35Indices ids, int count, int repeat) {
-    int rc = quant_rows(x, q, cols, count / repeat, type);
+                                       Indices ids, int count, int repeat, cudaStream_t stream) {
+    int rc = quant_rows(x, q, cols, count / repeat, type, stream);
     if (rc) return rc;
-    selected_dot<<<dim3((rows + 3) / 4, count), 128>>>(w, stride, x, q, out, cols, rows, type, ids, repeat);
+    const dim3 grid((rows + 3) / 4, count);
+    switch (type) {
+#define Q35_SELECTED_IQ(T) case T: selected_dot_iq<T><<<grid, 128, 0, stream>>>(w, stride, q, out, cols, rows, ids, repeat); break
+        Q35_SELECTED_IQ(Q35_TT_IQ3_XXS);
+        Q35_SELECTED_IQ(Q35_TT_IQ2_S);
+        Q35_SELECTED_IQ(Q35_TT_IQ2_XXS);
+        Q35_SELECTED_IQ(Q35_TT_IQ2_XS);
+#undef Q35_SELECTED_IQ
+        default: selected_dot<<<grid, 128, 0, stream>>>(w, stride, x, q, out, cols, rows, type, ids, repeat);
+    }
     return cudaGetLastError();
+}
+
+extern "C" int q35_launch_mul_mat_vec_id(const uint8_t *w, size_t stride, const float *x,
+        uint8_t *q, float *out, int cols, int rows, int type, Q35Indices ids, int count, int repeat) {
+    return indexed_rows(w, stride, x, q, out, cols, rows, type, ids, count, repeat, nullptr);
+}
+// 专家编号由本次重放的路由节点产生，设备指针在整张图中保持稳定。
+struct DeviceIndices { const int *id; };
+extern "C" int q35_graph_indexed(const uint8_t *w, size_t stride, const float *x, uint8_t *q,
+        float *out, int cols, int rows, int type, const int *ids, int count, int repeat, cudaStream_t stream) {
+    return indexed_rows(w, stride, x, q, out, cols, rows, type, DeviceIndices{ids}, count, repeat, stream);
+}
+// 批次沿 token 维复用权重。量化布局与 Qwen 的 matvecBatchK 分派一致。
+extern "C" int q35_graph_matvec_rows(const uint8_t *w, const float *x, float *out, int cols,
+        int rows, int type, uint8_t *q, int tokens, cudaStream_t stream) {
+    if (type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16 || type == Q35_TT_NVFP4) {
+        for (int at = 0; at < tokens; at += 4) {
+            int rc;
+            switch (min(4, tokens-at)) {
+                case 4: rc = dense_rows<4>(w,x,out,cols,rows,type,stream); break;
+                case 3: rc = dense_rows<3>(w,x,out,cols,rows,type,stream); break;
+                case 2: rc = dense_rows<2>(w,x,out,cols,rows,type,stream); break;
+                default: rc = dense_rows<1>(w,x,out,cols,rows,type,stream);
+            }
+            if (rc) return rc;
+            if (at + 4 < tokens) { x += 4*cols; out += 4*rows; }
+        }
+        return cudaSuccess;
+    }
+    int rc;
+    if (q35_mmq_dp4a_wants(type, tokens)) {
+        const int blocks = (cols / 256) * tokens;
+        uint8_t *reordered = q + ((size_t)blocks * q35_quant_info(type).act_bytes + 15) / 16 * 16;
+        rc = q35_launch_quantize_q8_K_mmq(x, q, reordered, blocks, stream);
+        q = reordered;
+    } else {
+        rc = quant_rows(x, q, cols, tokens, type, stream);
+    }
+    if (rc) return rc;
+    return q35_launch_mul_mat_vec(w,q,out,rows,cols,tokens,type,stream);
+}
+extern "C" int q35_graph_matvec(const void *w, const float *x, float *out, int cols, int rows,
+        int type, void *q, cudaStream_t stream) {
+    return matvec(w, x, out, cols, rows, type, q, stream);
 }
