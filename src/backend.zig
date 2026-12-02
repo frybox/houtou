@@ -31,6 +31,9 @@ const std = @import("std");
 const gguf = @import("gguf.zig");
 const sampler = @import("sampler.zig");
 
+pub const matrix = @import("backends/matrix.zig");
+pub const host_ops = @import("backends/host_ops.zig");
+
 pub const QuantRow = gguf.QuantRow;
 
 /// A 2-D linear weight as the engine sees it: either still packed in its

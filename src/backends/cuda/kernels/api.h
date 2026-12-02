@@ -72,6 +72,7 @@ const char *q35_gpu_name(void);
 #define Q35_TT_IQ2_S    22
 #define Q35_TT_IQ4_XS   23
 #define Q35_TT_BF16     30
+#define Q35_TT_NVFP4    40
 #define Q35_TT_IQ1_M    29
 
 // --- activation quantization (src/backends/cuda/kernels/convert.cu, mmvq.cu) --------

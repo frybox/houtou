@@ -3,13 +3,12 @@
 #include <stdint.h>
 #include <string.h>
 
-// 对应 inkling2.cpp 的 mix：值和键都取 RMS 归一化的块状态。
-void ink_norm(float *dst, const float *src, const float *weight, int n, float eps) {
+void q35_host_rms_norm(float *dst, const float *src, const float *weight, int n, float eps) {
     float inv = 1 / sqrtf(f32_dot_f32(n, src, src) / n + eps);
     for (int i = 0; i < n; i++)
         dst[i] = src[i] * inv * (weight ? weight[i] : 1);
 }
-void ink_mix(float *dst, const float *const *states, int count, const float *query, int n,
+void q35_host_softmax_mix(float *dst, const float *const *states, int count, const float *query, int n,
              float *score) {
     float peak = -INFINITY, sum = 0;
     for (int j = 0; j < count; j++) {
@@ -25,12 +24,12 @@ void ink_mix(float *dst, const float *const *states, int count, const float *que
         for (int i = 0; i < n; i++)
             dst[i] += states[j][i] * (score[j] / sum);
 }
-void ink_control(float *dst, const float *msg, const float *gain, const float *forget, int n) {
+void q35_host_tanh_gated_update(float *dst, const float *msg, const float *gain, const float *forget, int n) {
     for (int i = 0; i < n; i++)
         dst[i] = (1 - tanhf(forget[i])) * dst[i] + tanhf(gain[i]) * msg[i];
 }
 // 静态卷积核最早一项在前，动态卷积核按 lag=0 起算，历史保存卷积前的输入。
-void ink_conv(float *x, float *history, const float *w, const float *dynamic, int n, int taps,
+void q35_host_residual_short_conv(float *x, float *history, const float *w, const float *dynamic, int n, int taps,
               int heads) {
     float scale = 1 / sqrtf((dynamic ? 2 : 1) * taps + 1);
     for (int i = 0; i < n; i++) {
@@ -47,7 +46,7 @@ void ink_conv(float *x, float *history, const float *w, const float *dynamic, in
         x[i] = sum * scale;
     }
 }
-void ink_clip(float *x, const float *weight, int n, int heads, float threshold, float tau) {
+void q35_host_clip_head_norm(float *x, const float *weight, int n, int heads, float threshold, float tau) {
     for (int h = 0; h < heads; h++) {
         float *v = x + h * n;
         if (weight)
@@ -59,7 +58,7 @@ void ink_clip(float *x, const float *weight, int n, int heads, float threshold, 
     }
 }
 // 距离达到 extent 时偏置为零。分母包含可学习的 sink，其值向量为零。
-void ink_attend(float *dst, const float *q, const float *keys, const float *values,
+void q35_host_gated_relative_attention(float *dst, const float *q, const float *keys, const float *values,
                 const float *rel, const float *bias, const float *sink, const float *gate, int pos,
                 int capacity, int heads, int kvheads, int d, int rd, int extent, float *scores) {
     int first = pos >= capacity ? pos - capacity + 1 : 0;
@@ -89,7 +88,7 @@ void ink_attend(float *dst, const float *q, const float *keys, const float *valu
             out[j] /= sum * (1 + expf(-gate[h * d + j]));
     }
 }
-void ink_route(float *score, const float *bias, int n, int k, int *ids, float *weights,
+void q35_host_sigmoid_topk(float *score, const float *bias, int n, int k, int *ids, float *weights,
                float scale) {
     for (int i = 0; i < n; i++)
         score[i] = 1 / (1 + expf(-score[i]));
@@ -112,17 +111,17 @@ void ink_route(float *score, const float *bias, int n, int k, int *ids, float *w
     for (int j = 0; j < k; j++)
         weights[j] *= scale / fmaxf(sum, 1e-20f);
 }
-void ink_situ(float *pair, int n, float scale, float beta, float lb) {
+void q35_host_situ(float *pair, int n, float scale, float beta, float lb) {
     for (int i = 0; i < n; i++) {
         float g = pair[i] * scale, u = pair[n + i] * scale;
         pair[i] = beta * tanhf(g / beta) / (1 + expf(-g)) * lb * tanhf(u / lb);
     }
 }
-void ink_axpy(float *dst, const float *src, int n, float scale) {
+void q35_host_axpy(float *dst, const float *src, int n, float scale) {
     for (int i = 0; i < n; i++)
         dst[i] += scale * src[i];
 }
-void ink_softcap(float *x, int n, float cap) {
+void q35_host_softcap(float *x, int n, float cap) {
     if (cap > 0)
         for (int i = 0; i < n; i++)
             x[i] = cap * tanhf(x[i] / cap);

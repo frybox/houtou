@@ -3,10 +3,8 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-enum { INK_TT_NVFP4 = 40 };
-
 // 每个 warp 归约一行。NVFP4 每 16 个值各有一个 UE4M3 比例，两个半字节相隔八列。
-__global__ static void ink_packed_mv(const uint8_t *weight, const float *x, float *out, int cols,
+__global__ static void q35_packed_matvec(const uint8_t *weight, const float *x, float *out, int cols,
                                      int rows, int type) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
     if (row >= rows)
@@ -14,7 +12,7 @@ __global__ static void ink_packed_mv(const uint8_t *weight, const float *x, floa
     float acc = 0;
     for (int c = lane; c < cols; c += 32) {
         float w;
-        if (type == INK_TT_NVFP4) {
+        if (type == Q35_TT_NVFP4) {
             const uint8_t *b = weight + ((size_t)row * (cols / 64) + c / 64) * 36;
             int sg = c % 64 / 16, e = b[sg], nib = b[4 + sg * 8 + c % 8];
             nib = c % 16 < 8 ? nib & 15 : nib >> 4;
@@ -36,14 +34,14 @@ __global__ static void ink_packed_mv(const uint8_t *weight, const float *x, floa
     if (!lane)
         out[row] = acc;
 }
-extern "C" int ink_gpu_mat(const void *w, const float *host, float *dst, int cols, int rows,
+extern "C" int q35_matvec_host_io(const void *w, const float *host, float *dst, int cols, int rows,
                            int type, float *x, void *q, float *out) {
     cudaError_t rc = cudaMemcpy(x, host, cols * sizeof(float), cudaMemcpyHostToDevice);
     if (rc)
         return rc;
     int code = 0;
-    if (type == INK_TT_NVFP4 || type == Q35_TT_F16 || type == Q35_TT_BF16) {
-        ink_packed_mv<<<(rows + 3) / 4, 128>>>((const uint8_t *)w, x, out, cols, rows, type);
+    if (type == Q35_TT_NVFP4 || type == Q35_TT_F16 || type == Q35_TT_BF16) {
+        q35_packed_matvec<<<(rows + 3) / 4, 128>>>((const uint8_t *)w, x, out, cols, rows, type);
         code = cudaGetLastError();
     } else if (type == Q35_TT_F32)
         code = q35_launch_mul_mat_vec_f32((const float *)w, x, out, rows, cols, 1, nullptr);

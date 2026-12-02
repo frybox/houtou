@@ -2,9 +2,9 @@
 const std = @import("std");
 const gguf = @import("../gguf.zig");
 const backend = @import("../backend.zig");
-const ops = @import("../backends/inkling.zig");
+const ops = backend.host_ops;
 const shared = @import("qwen35.zig");
-const Matrix = ops.Matrix;
+const Matrix = backend.matrix.Matrix;
 const A = std.mem.Allocator;
 const Bytes = []const u8;
 const prefix = "inkling2_loop.";
@@ -28,7 +28,7 @@ fn at(g: *const gguf.File, comptime name: Bytes, index: usize, n: usize) !usize 
 }
 const Loader = struct {
     g: *const gguf.File,
-    o: *ops.Ops,
+    o: *backend.matrix.Context,
     a: A,
     base: Bytes,
     fn name(l: Loader, buf: []u8, key: Bytes, suffix: Bytes) !Bytes {
@@ -36,7 +36,7 @@ const Loader = struct {
     }
     fn matrix(l: Loader, key: Bytes, n: usize, m: usize, planes: usize) !Matrix {
         var buf: [128]u8 = undefined;
-        return Matrix.load(l.o, l.g, try l.name(&buf, key, "weight"), n, m, planes, true);
+        return Matrix.load(l.o, l.g, l.g.findTensor(try l.name(&buf, key, "weight")) orelse return error.MissingMatrix, n, m, planes, true);
     }
     fn vector(l: Loader, key: Bytes, suffix: Bytes, n: usize) ![]const f32 {
         var buf: [128]u8 = undefined;
@@ -95,7 +95,7 @@ fn ci(n: usize) c_int {
     return @intCast(n);
 }
 fn norm(dst: []f32, src: []const f32, w: ?[]const f32, eps: f32) void {
-    ops.ink_norm(dst.ptr, src.ptr, if (w) |v| v.ptr else null, ci(dst.len), eps);
+    ops.q35_host_rms_norm(dst.ptr, src.ptr, if (w) |v| v.ptr else null, ci(dst.len), eps);
 }
 fn mix(a: A, blocks: []const []const f32, cur: []const f32, queries: []const f32) ![]f32 {
     const d = cur.len;
@@ -106,10 +106,10 @@ fn mix(a: A, blocks: []const []const f32, cur: []const f32, queries: []const f32
     states[blocks.len] = tmp.ptr;
     for (blocks, 0..) |b, i| states[blocks.len - 1 - i] = b.ptr;
     const scores = try a.alloc(f32, states.len);
-    for (0..queries.len / d) |j| ops.ink_mix(out.ptr + j * d, states.ptr, ci(states.len), queries.ptr + j * d, ci(d), scores.ptr);
+    for (0..queries.len / d) |j| ops.q35_host_softmax_mix(out.ptr + j * d, states.ptr, ci(states.len), queries.ptr + j * d, ci(d), scores.ptr);
     return out;
 }
-fn control(a: A, o: *ops.Ops, c: Controller, cur: []f32, msg: []const f32) !void {
+fn control(a: A, o: *backend.matrix.Context, c: Controller, cur: []f32, msg: []const f32) !void {
     const d = cur.len;
     const pair = try a.alloc(f32, 2 * d);
     norm(pair[0..d], cur, null, 1e-6);
@@ -117,9 +117,9 @@ fn control(a: A, o: *ops.Ops, c: Controller, cur: []f32, msg: []const f32) !void
     const code = try project(a, o, c.down, pair);
     const gain = try project(a, o, c.gain, code);
     const forget = try project(a, o, c.forget, code);
-    ops.ink_control(cur.ptr, msg.ptr, gain.ptr, forget.ptr, ci(d));
+    ops.q35_host_tanh_gated_update(cur.ptr, msg.ptr, gain.ptr, forget.ptr, ci(d));
 }
-fn project(a: A, o: *ops.Ops, m: Matrix, x: []const f32) ![]f32 {
+fn project(a: A, o: *backend.matrix.Context, m: Matrix, x: []const f32) ![]f32 {
     const y = try a.alloc(f32, m.rows);
     try m.apply(o, y, x, 0);
     return y;
@@ -133,7 +133,7 @@ pub const Engine = struct {
     io: std.Io,
     map: std.Io.File.MemoryMap,
     g: gguf.File,
-    o: ops.Ops,
+    o: backend.matrix.Context,
     kv_type: backend.KvType,
     sampler: shared.Sampler = undefined,
     d: usize,
@@ -210,10 +210,10 @@ pub const Engine = struct {
         if (tokens.* != .array or tokens.array.count != e.vocab) return error.InvalidVocabulary;
         var maxwidth = @max(d * 2, rank);
         for (0..depth) |i| maxwidth = @max(maxwidth, (try at(g, "attention.head_count", i, depth)) * @max(e.rd, e.hd), (try at(g, "expert_feed_forward_length", i, depth)) * 2);
-        e.o = try ops.Ops.init(a, io, kind, threads, maxwidth, @max(maxwidth, padded, e.experts));
+        e.o = try backend.matrix.Context.init(a, io, kind, threads, maxwidth, @max(maxwidth, padded, e.experts));
         errdefer e.o.deinit();
         var l = Loader{ .g = g, .o = &e.o, .a = a, .base = "" };
-        e.embed = try Matrix.load(&e.o, g, "token_embd.weight", d, padded, 1, false);
+        e.embed = try Matrix.load(&e.o, g, g.findTensor("token_embd.weight") orelse return error.MissingMatrix, d, padded, 1, false);
         if (e.embed.kind != .f32 and @import("../backends/cpu/backend.zig").dequantRowFnFor(e.embed.kind) == null) return error.UnsupportedEmbedding;
         e.head = try l.matrix("output", d, padded, 1);
         e.enorm = try l.vector("token_embd_norm", "weight", d);
@@ -300,7 +300,7 @@ pub const Engine = struct {
         return result;
     }
     fn convolve(e: *Engine, l: *const Layer, s: *State, i: usize, x: []f32, dynamic: ?[]const f32) void {
-        ops.ink_conv(x.ptr, s.hist[i].ptr, l.conv[i].ptr, if (dynamic) |v| v.ptr else null, ci(x.len), ci(e.taps), ci(if (dynamic != null) l.kv else 1));
+        ops.q35_host_residual_short_conv(x.ptr, s.hist[i].ptr, l.conv[i].ptr, if (dynamic) |v| v.ptr else null, ci(x.len), ci(e.taps), ci(if (dynamic != null) l.kv else 1));
     }
     fn layer(e: *Engine, a: A, token_arena: A, l: *const Layer, s: *State, ip: usize, pos: usize, cur: []f32, blocks: *std.ArrayList([]const f32), msg: ?[]f32) ![]f32 {
         const d = e.d;
@@ -319,9 +319,9 @@ pub const Engine = struct {
         e.convolve(l, s, 0, k, if (l.dynamic) |w| try project(a, o, w[0], inputs[1]) else null);
         e.convolve(l, s, 1, val, if (l.dynamic) |w| try project(a, o, w[1], inputs[2]) else null);
         const tau = if (l.swa) 1 else 1 + e.alpha * @log(@max(1, @as(f32, @floatFromInt(pos + 1)) / @as(f32, @floatFromInt(e.floor))));
-        ops.ink_clip(q.ptr, l.clipq.ptr, ci(e.hd), ci(l.heads), e.qclip, tau);
-        ops.ink_clip(k.ptr, null, ci(e.hd), ci(l.kv), e.qclip, 1);
-        ops.ink_clip(r.ptr, l.clipr.ptr, ci(e.rd), ci(l.heads), e.rclip, tau);
+        ops.q35_host_clip_head_norm(q.ptr, l.clipq.ptr, ci(e.hd), ci(l.heads), e.qclip, tau);
+        ops.q35_host_clip_head_norm(k.ptr, null, ci(e.hd), ci(l.kv), e.qclip, 1);
+        ops.q35_host_clip_head_norm(r.ptr, l.clipr.ptr, ci(e.rd), ci(l.heads), e.rclip, tau);
         for (0..l.kv) |h| {
             const v = val[h * e.hd ..][0..e.hd];
             norm(v, v, null, e.eps);
@@ -339,21 +339,21 @@ pub const Engine = struct {
         const gate = try project(a, o, l.gate, inputs[0]);
         const scores = try a.alloc(f32, used);
         const attn = try a.alloc(f32, q.len);
-        ops.ink_attend(attn.ptr, q.ptr, keys.ptr, values.ptr, r.ptr, l.rel_bias.ptr, sink.ptr, gate.ptr, ci(pos), ci(s.cap), ci(l.heads), ci(l.kv), ci(e.hd), ci(e.rd), ci(if (l.swa) e.window else e.extent), scores.ptr);
+        ops.q35_host_gated_relative_attention(attn.ptr, q.ptr, keys.ptr, values.ptr, r.ptr, l.rel_bias.ptr, sink.ptr, gate.ptr, ci(pos), ci(s.cap), ci(l.heads), ci(l.kv), ci(e.hd), ci(e.rd), ci(if (l.swa) e.window else e.extent), scores.ptr);
         const residual = try project(a, o, l.out, attn);
         e.convolve(l, s, 2, residual, null);
         if (ip % e.block == 0) {
             const saved = try token_arena.alloc(f32, d);
             norm(saved, cur, null, 1e-6);
             try blocks.append(token_arena, saved);
-        } else ops.ink_axpy(residual.ptr, cur.ptr, ci(d), 1);
+        } else ops.q35_host_axpy(residual.ptr, cur.ptr, ci(d), 1);
         const f = try mix(a, blocks.items, residual, l.fq);
         if (msg) |m| try control(a, o, l.loop.?.ctrl[3], f, m[3 * d ..]);
         norm(f, f, l.fnorm, e.eps);
         const logits = try project(a, o, l.router, f);
         const ids = try a.alloc(c_int, l.top);
         const weights = try a.alloc(f32, l.top);
-        ops.ink_route(logits.ptr, if (l.bias) |b| b.ptr else null, ci(e.experts), ci(l.top), ids.ptr, weights.ptr, e.scale);
+        ops.q35_host_sigmoid_topk(logits.ptr, if (l.bias) |b| b.ptr else null, ci(e.experts), ci(l.top), ids.ptr, weights.ptr, e.scale);
         const pair = try a.alloc(f32, 2 * l.ff);
         const down = try a.alloc(f32, d);
         const out = try token_arena.alloc(f32, d);
@@ -361,12 +361,12 @@ pub const Engine = struct {
         for (ids, weights) |id, weight| {
             const j: usize = @intCast(id);
             try l.up.apply(o, pair, f, j);
-            ops.ink_situ(pair.ptr, ci(l.ff), factors(l.us, j), e.beta, e.lb);
+            ops.q35_host_situ(pair.ptr, ci(l.ff), factors(l.us, j), e.beta, e.lb);
             try l.down.apply(o, down, pair[0..l.ff], j);
-            ops.ink_axpy(out.ptr, down.ptr, ci(d), weight * factors(l.ds, j));
+            ops.q35_host_axpy(out.ptr, down.ptr, ci(d), weight * factors(l.ds, j));
         }
         e.convolve(l, s, 3, out, null);
-        ops.ink_axpy(out.ptr, residual.ptr, ci(d), 1);
+        ops.q35_host_axpy(out.ptr, residual.ptr, ci(d), 1);
         return out;
     }
     fn forwardToken(e: *Engine, state: []State, token: u32, pos: usize, logits: ?[]f32) !void {
@@ -408,7 +408,7 @@ pub const Engine = struct {
             const mixed = try mix(a, blocks.items, cur, e.query);
             norm(mixed, mixed, e.onorm, e.eps);
             try e.head.apply(&e.o, output, mixed, 0);
-            ops.ink_softcap(output.ptr, ci(output.len), e.cap);
+            ops.q35_host_softcap(output.ptr, ci(output.len), e.cap);
         }
     }
     pub fn generate(e: *Engine, a: A, prompt: []const u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque) !shared.Engine.GenResult {
