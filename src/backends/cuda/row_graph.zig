@@ -599,3 +599,42 @@ test "BatchK 的投影、残差查询、短卷积和跨滑窗注意力匹配逐�
         } else reference = actual;
     }
 }
+
+test "宽 Q8_0 批量投影与标量点积一致，覆盖 K 的余块和 token 尾块" {
+    if (!@import("build_options").cuda_linked) return;
+    const rows = 272;
+    const blocks = 9;
+    const cols = blocks * 32;
+    const tokens = 11;
+    var weights: [rows * blocks * 34]u8 = undefined;
+    var input: [tokens * cols]f32 = undefined;
+    for (0..rows * blocks) |i| {
+        const w = weights[i * 34 ..][0..34];
+        const scale: f16 = @floatFromInt(1 + i % 5);
+        std.mem.writeInt(u16, w[0..2], @bitCast(scale), .little);
+        for (w[2..], 0..) |*v, j| v.* = @bitCast(@as(i8, @intCast((i * 7 + j * 11) % 31)) - 15);
+    }
+    for (&input, 0..) |*x, i| {
+        const scale: f32 = @floatFromInt(1 + (i / 32) % 4);
+        const q: i32 = if (i % 32 == 0) 127 else @as(i32, @intCast((i * 13) % 121)) - 60;
+        x.* = scale * @as(f32, @floatFromInt(q));
+    }
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const w = try g.upload(&weights);
+    const x = try g.upload(std.mem.asBytes(&input));
+    const out = try g.alloc(rows * tokens);
+    const scratch = try g.alloc(input.len + 64);
+    try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, cols, rows, @backingInt(@import("../../gguf.zig").TensorType.q8_0), scratch.ptr, tokens, g.stream));
+    var result: [tokens * rows]f32 = undefined;
+    try g.get(std.mem.asBytes(&result), out);
+    for (0..tokens) |t| for (0..rows) |r| {
+        var expected: f32 = 0;
+        for (0..blocks) |k| {
+            const wb = weights[(r * blocks + k) * 34 ..][0..34];
+            const dw: f16 = @bitCast(std.mem.readInt(u16, wb[0..2], .little));
+            for (wb[2..], input[t * cols + k * 32 ..][0..32]) |q, v| expected += @as(f32, dw) * @as(f32, @floatFromInt(@as(i8, @bitCast(q)))) * v;
+        }
+        try std.testing.expectEqual(expected, result[t * rows + r]);
+    };
+}

@@ -319,6 +319,54 @@ __device__ __forceinline__ int q35_mma_w8(int ttype, const unsigned char *wb, in
     }
 }
 
+// 每个 CTA 算 16 行权重 × 8 行激活。四个 warp 分担 K 块；每块各自应用两侧比例。
+// 寄存器坐标对应 PTX mma.m16n8k32 的 A/B fragment。34 字节块仅保证 2 字节对齐。
+static __global__ void q35_mmq_q8_wide(const unsigned char *w, const unsigned char *x,
+                                       float *out, int rows, int blocks, int tokens) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int row = blockIdx.x * 16 + lane / 4;
+    const int token = blockIdx.y * 8 + lane / 4;
+    const int col = 4 * (lane % 4);
+    float acc[4] = {};
+    for (int b = warp; b < blocks; b += 4) {
+        q35_tile<16, 8, int> a, dot;
+        q35_tile<8, 8, int> bfrag;
+        float dw[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const unsigned char *wb = w + ((size_t)(row + 8*i) * blocks + b) * 34;
+            dw[i] = q35_f16_at(wb, 0);
+            a.x[i] = q35_ld_u32(wb + 2 + col);
+            a.x[i+2] = q35_ld_u32(wb + 18 + col);
+        }
+        float dx = 0;
+        if (token < tokens) {
+            const unsigned char *xb = x + ((size_t)token * blocks + b) * 34;
+            dx = q35_f16_at(xb, 0);
+            bfrag.x[0] = q35_ld_u32(xb + 2 + col);
+            bfrag.x[1] = q35_ld_u32(xb + 18 + col);
+        }
+        q35_mma::mma(dot, a, bfrag);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int t = 2 * (lane % 4) + i % 2;
+            float scale = dw[i/2] * __shfl_sync(0xffffffff, dx, 4*t);
+            acc[i] += scale * dot.x[i];
+        }
+    }
+    __shared__ float partial[4][4][32];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) partial[warp][i][lane] = acc[i];
+    __syncthreads();
+    const int t = blockIdx.y * 8 + 2 * (lane % 4) + warp % 2;
+    if (t < tokens) {
+        float sum = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum += partial[j][warp][lane];
+        out[(size_t)t * rows + row + 8 * (warp/2)] = sum;
+    }
+}
+
 __global__ void q35_k_mmq_mma_q32(const unsigned char *__restrict__ w,
                                   const unsigned char *__restrict__ xq,
                                   float *__restrict__ out,
@@ -2153,20 +2201,13 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v
     // (MVCHECK: mismatched=0).  All six 32-elem types route here; the 256-elem
     // family (K/IQ) routes here per-type once each is implemented and verified.
     if (info.block_elems == 32) {
-        // Q8_0 has a real mma kernel here, but the kernel loads its int8 weights
-        // through q35_mma_w8(i) one element at a time: thread i reads row i/32,
-        // so the warp's 32 lanes are `nblk * 34` bytes apart and every load
-        // touches its own sector.  Measured on the 27B model's three 48x5120
-        // q8_0 projections: 497 us per call at 8 tokens AND at 525 tokens --
-        // i.e. a per-block constant, not work, because a 16-row tile is 48
-        // lanes' worth of useful bytes per 5440-byte stride.  The warp-per-row
-        // kernel reads one row's blocks contiguously, so Q8_0 declines to the
-        // caller instead.  Guarded by the same switch as the other types so the
-        // A/B stays possible.
-        // Unconditional: there is no shape where the tile kernel beats
-        // warp-per-row for Q8_0 here, and $QWEN35_CUDA_MMQ=0 already routes the
-        // whole file back to it for A/B.
-        if (ttype == Q35_TT_Q8_0) return -1;
+        if (ttype == Q35_TT_Q8_0) {
+            // 窄投影沿用原分派；宽投影的完整行块直接读入 MMA 寄存器。
+            if (rows < 256 || rows % 16 || cols < 256 || tokens < 8) return -1;
+            q35_mmq_q8_wide<<<dim3(rows / 16, (tokens + 7) / 8), 128, 0, stream>>>(
+                d_w, d_xq, d_out, rows, cols / 32, tokens);
+            return cudaGetLastError();
+        }
         return (int)mmq_mma_launch(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
     }
     // K family (256 elements, per-16 scales).  Gated by QWEN35_CUDA_MMQ_KMM
