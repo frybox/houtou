@@ -26,6 +26,7 @@ extern fn cudaGetErrorString(c_int) [*:0]const u8;
 extern fn q35_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
 extern fn q35_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
+extern fn q35_expert_tile_ints(c_int, c_int, c_int) c_int;
 extern fn q35_grouped_experts([*]const u8, usize, F, F, c_int, c_int, F, c_int, c_int, c_int, c_int, F, F, P) c_int;
 extern fn q35_graph_indexed([*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
 extern fn q35_graph_gather_prompt(c_int, [*]const u8, F, c_int, c_int, F, F, F, c_int, F, P) c_int;
@@ -196,11 +197,10 @@ pub const Graph = struct {
         };
         const grouped_iq4 = m.kind == .iq4_nl and m.cols % 32 == 0;
         if ((grouped_iq or grouped_iq4 or (m.kind == .nvfp4 and m.cols % 64 == 0)) and ids.len >= 64 and m.rows % 64 == 0) {
-            // 每个专家至多有一个不足八槽的尾块；每块保存专家编号和八个原槽位。
-            const tiles = @min(ids.len, ids.len / 8 + m.planes);
-            const scratch = g.tmp(1 + tiles * 9);
+            const kind: c_int = @intCast(@backingInt(m.kind));
+            const scratch = g.tmp(@intCast(q35_expert_tile_ints(ci(ids.len), ci(m.planes), kind)));
             const q = if (grouped_iq) g.tmp(x.len / 256 * 73) else if (grouped_iq4) g.tmp((x.len / 32 * 34 + 3) / 4) else g.tmp(x.len / 2 + x.len / m.cols);
-            if (g.recording) try check(q35_grouped_experts(m.device.?, m.bytes.len / m.planes, x.ptr, out.ptr, ci(m.cols), ci(m.rows), ids.ptr, ci(ids.len), ci(repeat), ci(m.planes), @intCast(@backingInt(m.kind)), q.ptr, scratch.ptr, g.stream));
+            if (g.recording) try check(q35_grouped_experts(m.device.?, m.bytes.len / m.planes, x.ptr, out.ptr, ci(m.cols), ci(m.rows), ids.ptr, ci(ids.len), ci(repeat), ci(m.planes), kind, q.ptr, scratch.ptr, g.stream));
         } else {
             const q = g.tmp(x.len + 64);
             if (g.recording) try check(q35_graph_indexed(m.device.?, m.bytes.len / m.planes, x.ptr, q.ptr, out.ptr, ci(m.cols), ci(m.rows), @intCast(@backingInt(m.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
@@ -738,13 +738,17 @@ test "NVFP4 专家分组与标量点积一致，重用缓冲覆盖稀疏专家�
 
 test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个专家" {
     if (!@import("build_options").cuda_linked) return;
+    try checkGroupedIq(19);
+    try checkGroupedIq(33);
+}
+
+fn checkGroupedIq(comptime tokens: usize) !void {
     const quant = @import("../../quant_dequant.zig");
     const rows = 64;
     // 五个连续 K 块覆盖多轮共享区复用，轮换不同的激活比例。
     const cols = 5 * 256;
     const experts = 7;
     const repeat = 4;
-    const tokens = 19;
     const count = repeat * tokens;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
@@ -763,11 +767,11 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
     var slots: [count]i32 = undefined;
     for (&slots, 0..) |*slot, i| slot.* = @intCast((i + i / repeat) % experts);
     const ids = try g.upload(std.mem.asBytes(&slots));
-    const work = try g.alloc(1 + (count / 8 + experts) * 9);
     const qbuf = try g.alloc(input.len / 256 * 73);
     const out = try g.alloc(rows * count);
     const T = @import("../../gguf.zig").TensorType;
     inline for (.{ T.iq3_xxs, T.iq2_s, T.iq2_xxs, T.iq2_xs, T.iq4_nl }, .{ 98, 82, 66, 74, 144 }) |kind, bytes| {
+        const work = try g.alloc(@intCast(q35_expert_tile_ints(count, experts, @backingInt(kind))));
         const stride = rows * (cols / 256) * bytes;
         const data = try std.testing.allocator.alloc(u8, experts * stride);
         defer std.testing.allocator.free(data);

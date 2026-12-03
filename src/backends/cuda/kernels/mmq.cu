@@ -319,10 +319,11 @@ __device__ __forceinline__ int q35_mma_w8(int ttype, const unsigned char *wb, in
     }
 }
 
-struct ExpertTile {
+template<int Width> struct ExpertSlots {
     int expert;
-    int slots[8];
+    int slots[Width];
 };
+using ExpertTile = ExpertSlots<8>;
 static_assert(sizeof(ExpertTile) == 9 * sizeof(int));
 
 // 每个 CTA 算 16 行权重 × 8 行激活。四个 warp 分担 K 块；每块各自应用两侧比例。
@@ -1196,7 +1197,8 @@ __device__ void Q35Iq1S::group(const unsigned char *wb, int g, int p[8], int ls[
 
 // 对应 ggml-cuda/mmid.cu 的 ids_dst：每个分块记录同一专家的原输出槽。
 // 路由来自设备，同一张图重放时必须重新分组。每个 warp 只为本专家分配一次。
-static __global__ void group_expert_slots(const int *ids, int count, int *tile_count, ExpertTile *tiles) {
+template<int Width>
+static __global__ void group_expert_slots(const int *ids, int count, int *tile_count, ExpertSlots<Width> *tiles) {
     const int lane = threadIdx.x, expert = blockIdx.x;
     int matches = 0;
     for (int base = 0; base < count; base += 32) {
@@ -1205,7 +1207,7 @@ static __global__ void group_expert_slots(const int *ids, int count, int *tile_c
     }
     if (!matches) return;
     int first = 0;
-    if (lane == 0) first = atomicAdd(tile_count, (matches + 7) / 8);
+    if (lane == 0) first = atomicAdd(tile_count, (matches + Width - 1) / Width);
     first = __shfl_sync(0xffffffff, first, 0);
     int offset = 0;
     for (int base = 0; base < count; base += 32) {
@@ -1214,13 +1216,13 @@ static __global__ void group_expert_slots(const int *ids, int count, int *tile_c
         const unsigned mask = __ballot_sync(0xffffffff, hit);
         if (hit) {
             const int j = offset + __popc(mask & ((1u << lane) - 1));
-            auto &tile = tiles[first + j / 8];
-            if (!(j % 8)) tile.expert = expert;
-            tile.slots[j % 8] = i;
+            auto &tile = tiles[first + j / Width];
+            if (!(j % Width)) tile.expert = expert;
+            tile.slots[j % Width] = i;
         }
         offset += __popc(mask);
     }
-    if (matches % 8 && lane >= matches % 8 && lane < 8) tiles[first + matches / 8].slots[lane] = -1;
+    if (matches % Width && lane >= matches % Width && lane < Width) tiles[first + matches / Width].slots[lane] = -1;
 }
 
 // NVFP4 权重在 TF32 中可精确表示；激活保留 FP32 指数，按 TF32 精度舍入。
@@ -1373,22 +1375,25 @@ static __global__ void grouped_nvfp4(const unsigned char *weights, size_t stride
 }
 // 每个 warp 处理同一专家的 16×8 小块。保持原 IQ 解包与 Q8_K 比例，
 // IQ2_S 每 16 列应用一次子比例，IQ3_XXS 每 32 列应用一次。
-template<class IQ>
+template<class IQ, int Groups = 1>
 static __global__ void grouped_iq(const unsigned char *weights, size_t stride, const unsigned char *q,
                                   float *out, int rows, int cols, int repeat,
-                                  const int *tile_count, const ExpertTile *tiles) {
+                                  const int *tile_count, const ExpertSlots<8 * Groups> *tiles) {
     if (blockIdx.y >= *tile_count) return;
-    const ExpertTile &tile = tiles[blockIdx.y];
+    const auto &tile = tiles[blockIdx.y];
     const int lane = threadIdx.x % 32, col = lane % 4;
     const int warp = threadIdx.x / 32, group = lane / 4;
     const int first_row = blockIdx.x * 16, blocks = cols / 256;
     const unsigned char *weight = weights + tile.expert * stride + (size_t)first_row * blocks * IQ::block_bytes;
-    const unsigned char *input = q + (size_t)(max(tile.slots[group], 0) / repeat) * blocks * 292;
+    const unsigned char *input[Groups];
+#pragma unroll
+    for (int t = 0; t < Groups; ++t)
+        input[t] = q + (size_t)(max(tile.slots[8*t + group], 0) / repeat) * blocks * 292;
     // 每个 warp 解包 16 行的两个子组，也消费这两个子组。共享区按 warp
     // 划分，各 K 块之间只需 warp 内同步；比例和 d 通过 shuffle 传递。
     __shared__ int packed[4][2][16][9];
-    __shared__ float partial[4][4][32];
-    float acc[4] = {};
+    __shared__ float partial[Groups][4][4][32];
+    float acc[Groups][4] = {};
     for (int b = 0; b < blocks; ++b) {
         const int wr = lane / 2, wg = 2 * warp + lane % 2;
         const unsigned char *wb = weight + ((size_t)wr * blocks + b) * IQ::block_bytes;
@@ -1398,52 +1403,69 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
         for (int k = 0; k < 8; ++k) packed[warp][lane%2][wr][k] = words[k];
         const float d = IQ::d_of(wb);
         __syncwarp();
-        const unsigned char *yb = input + b * 292;
-        int sum[4] = {};
+        // 两个八槽小块共享本轮解包的权重，各自保留激活比例和累加顺序。
 #pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-            const int g = warp * 2 + sub;
+        for (int t = 0; t < Groups; ++t) {
+            const unsigned char *yb = input[t] + b * 292;
+            int sum[4] = {};
 #pragma unroll
-            for (int h = 0; h < (IQ::scale16 ? 2 : 1); ++h) {
-                q35_tile<16,8,int> dot;
-                if constexpr (IQ::scale16) {
-                    q35_tile<16,4,int> a;
-                    q35_tile<8,4,int> y;
-                    a.x[0] = packed[warp][sub][group][col + 4*h]; a.x[1] = packed[warp][sub][group+8][col + 4*h];
-                    y.x[0] = q35_ld_u32(yb + 4 + g*32 + h*16 + col*4);
-                    q35_mma::mma(dot, a, y);
-                } else {
-                    q35_tile<16,8,int> a;
-                    q35_tile<8,8,int> y;
+            for (int sub = 0; sub < 2; ++sub) {
+                const int g = warp * 2 + sub;
 #pragma unroll
-                    for (int k = 0; k < 2; ++k) {
-                        a.x[2*k] = packed[warp][sub][group][col + 4*k]; a.x[2*k+1] = packed[warp][sub][group+8][col + 4*k];
-                        y.x[k] = q35_ld_u32(yb + 4 + g*32 + k*16 + col*4);
+                for (int h = 0; h < (IQ::scale16 ? 2 : 1); ++h) {
+                    q35_tile<16,8,int> dot;
+                    if constexpr (IQ::scale16) {
+                        q35_tile<16,4,int> a;
+                        q35_tile<8,4,int> y;
+                        a.x[0] = packed[warp][sub][group][col + 4*h]; a.x[1] = packed[warp][sub][group+8][col + 4*h];
+                        y.x[0] = q35_ld_u32(yb + 4 + g*32 + h*16 + col*4);
+                        q35_mma::mma(dot, a, y);
+                    } else {
+                        q35_tile<16,8,int> a;
+                        q35_tile<8,8,int> y;
+#pragma unroll
+                        for (int k = 0; k < 2; ++k) {
+                            a.x[2*k] = packed[warp][sub][group][col + 4*k]; a.x[2*k+1] = packed[warp][sub][group+8][col + 4*k];
+                            y.x[k] = q35_ld_u32(yb + 4 + g*32 + k*16 + col*4);
+                        }
+                        q35_mma::mma(dot, a, y);
                     }
-                    q35_mma::mma(dot, a, y);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) sum[i] += dot.x[i] * __shfl_sync(0xffffffff, factors[h], 2*(group + 8*(i/2))+sub);
                 }
-#pragma unroll
-                for (int i = 0; i < 4; ++i) sum[i] += dot.x[i] * __shfl_sync(0xffffffff, factors[h], 2*(group + 8*(i/2))+sub);
             }
-        }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float dx = __shfl_sync(0xffffffff, q35_q8k_d(yb), 4*(2*col + i%2));
-            const float dw = __shfl_sync(0xffffffff, d, 2*(group + 8*(i/2)));
-            acc[i] += dx * dw * (1.f / IQ::out_scale_den) * sum[i];
+            for (int i = 0; i < 4; ++i) {
+                const float dx = __shfl_sync(0xffffffff, q35_q8k_d(yb), 4*(2*col + i%2));
+                const float dw = __shfl_sync(0xffffffff, d, 2*(group + 8*(i/2)));
+                acc[t][i] += dx * dw * (1.f / IQ::out_scale_den) * sum[i];
+            }
         }
         __syncwarp();
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) partial[warp][i][lane] = acc[i];
-    __syncthreads();
-    const int dst = tile.slots[2*col + warp%2];
-    if (dst >= 0) {
-        float total = 0;
+    for (int t = 0; t < Groups; ++t) {
 #pragma unroll
-        for (int w = 0; w < 4; ++w) total += partial[w][warp][lane];
-        out[(size_t)dst * rows + first_row + group + 8*(warp/2)] = total;
+        for (int i = 0; i < 4; ++i) partial[t][warp][i][lane] = acc[t][i];
     }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < Groups; ++t) {
+        const int dst = tile.slots[8*t + 2*col + warp%2];
+        if (dst >= 0) {
+            float total = 0;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) total += partial[t][w][warp][lane];
+            out[(size_t)dst * rows + first_row + group + 8*(warp/2)] = total;
+        }
+    }
+}
+static int expert_tile_width(int count, int experts, int type) {
+    return (type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ2_S) && count / experts >= 16 ? 16 : 8;
+}
+extern "C" int q35_expert_tile_ints(int count, int experts, int type) {
+    const int width = expert_tile_width(count, experts, type);
+    return 1 + min(count, count / width + experts) * (width + 1);
 }
 extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const float *x, float *out,
                                  int cols, int rows, const int *ids, int count, int repeat,
@@ -1451,10 +1473,13 @@ extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const 
     ExpertTile *tiles = reinterpret_cast<ExpertTile *>(scratch + 1);
     cudaError_t err = cudaMemsetAsync(scratch, 0, sizeof(int), stream);
     if (err != cudaSuccess) return err;
-    group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, tiles);
+    const int width = expert_tile_width(count, experts, type);
+    auto wide_tiles = reinterpret_cast<ExpertSlots<16> *>(scratch + 1);
+    if (width == 16) group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, wide_tiles);
+    else group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, tiles);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
-    const dim3 grid(rows / 16, min(count, count / 8 + experts));
+    const dim3 grid(rows / 16, min(count, count / width + experts));
     if (type == Q35_TT_NVFP4) {
         const int tokens = count / repeat;
         auto packed = reinterpret_cast<__half *>(q);
@@ -1473,7 +1498,11 @@ extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const 
         // 同一输入若被多个专家选中，只做一次 Q8_K 量化。
         int rc = q35_launch_quantize_q8_K(x, q, (count / repeat) * (cols / 256), stream);
         if (rc) return rc;
-        if (type == Q35_TT_IQ3_XXS)
+        if (width == 16 && type == Q35_TT_IQ3_XXS)
+            grouped_iq<Q35Iq3Xxs, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
+        else if (width == 16 && type == Q35_TT_IQ2_S)
+            grouped_iq<Q35Iq2S, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
+        else if (type == Q35_TT_IQ3_XXS)
             grouped_iq<Q35Iq3Xxs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
         else if (type == Q35_TT_IQ2_S)
             grouped_iq<Q35Iq2S><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
