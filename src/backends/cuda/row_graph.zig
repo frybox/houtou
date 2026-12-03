@@ -46,10 +46,10 @@ extern fn q35_launch_argmax_batch(F, c_int, c_int, F, P) c_int;
 extern fn q35_launch_sample_init(*P, *P) c_int;
 extern fn q35_launch_sample(F, c_int, F, P, P) c_int;
 extern fn q35_launch_swiglu(F, F, c_int, P) c_int;
-extern fn q35_graph_rope(F, C, c_int, c_int, F, c_int, f32, f32, P) c_int;
+extern fn q35_graph_rope(F, C, c_int, c_int, c_int, F, c_int, f32, f32, P) c_int;
 extern fn q35_graph_block_attn(F, F, F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_gated_state(F, F, C, c_int, P) c_int;
-extern fn q35_graph_scatter(F, F, F, c_int, P) c_int;
+extern fn q35_graph_scatter(F, F, F, c_int, c_int, P) c_int;
 pub fn ci(x: usize) c_int {
     return @intCast(x);
 }
@@ -300,12 +300,12 @@ pub const Graph = struct {
     pub fn swiglu(g: *Graph, x: Vec, up: Vec) !void {
         if (g.recording) try check(q35_launch_swiglu(x.ptr, up.ptr, ci(x.len), g.stream));
     }
-    pub fn rope(g: *Graph, x: Vec, w: []const f32, hd: usize, offset: usize, base: f32, eps: f32) !void {
+    pub fn rope(g: *Graph, x: Vec, w: []const f32, hd: usize, tokens: usize, offset: usize, base: f32, eps: f32) !void {
         const dw = weight(w);
-        if (g.recording) try check(q35_graph_rope(x.ptr, dw, ci(hd), ci(x.len / hd), g.ctl.ptr, ci(offset), base, eps, g.stream));
+        if (g.recording) try check(q35_graph_rope(x.ptr, dw, ci(hd), ci(x.len / hd / tokens), ci(tokens), g.ctl.ptr, ci(offset), base, eps, g.stream));
     }
-    pub fn scatter(g: *Graph, x: Vec, dst: Vec) !void {
-        if (g.recording) try check(q35_graph_scatter(x.ptr, dst.ptr, g.ctl.ptr, ci(x.len), g.stream));
+    pub fn scatter(g: *Graph, x: Vec, dst: Vec, width: usize) !void {
+        if (g.recording) try check(q35_graph_scatter(x.ptr, dst.ptr, g.ctl.ptr, ci(width), ci(x.len), g.stream));
     }
     pub fn blockAttention(g: *Graph, q: Vec, k: Vec, v: Vec, ck: Vec, cv: Vec, cap: usize, window: usize, h: usize, kv: usize, hd: usize) !Vec {
         const out = g.tmp(q.len);
@@ -496,7 +496,7 @@ test "残差混合与草稿块的旋转、双向注意力和 Markov 输出对拍
         const bias = [_]f32{ 0.3, 0.8, -0.1, -0.2, 0.4, 0.1 };
         fn record(c: *@This(), g: *Graph) !void {
             try g.copy(c.mixed, try g.mix(c.states, c.query_device, 4, 1));
-            try g.rope(c.q, c.normal_device, 4, 1, 10000, 1e-5);
+            try g.rope(c.q, c.normal_device, 4, 1, 1, 10000, 1e-5);
             try g.copy(c.att, try g.blockAttention(c.q, c.k, c.v, c.ck, c.cv, 4, 2, 2, 1, 4));
             try g.gatedState(c.state, c.joint, c.bias_device);
         }
@@ -1058,5 +1058,44 @@ test "批量嵌入按图重放的位置读取重复和乱序词元，输出与�
                 try std.testing.expectEqualSlices(f32, reference[@as(usize, @intCast(id)) * Case.cols ..][0..Case.cols], got[i * Case.cols ..][0..Case.cols]);
             }
         }
+    }
+}
+
+test "连续多行的旋转与缓存写入在图重放时按新起点定位" {
+    if (!@import("build_options").cuda_linked) return;
+    const Case = struct {
+        const hd = 8;
+        const heads = 2;
+        const rows = 5;
+        const width = heads * hd;
+        input: Vec,
+        w: Vec,
+        cache: Vec,
+        fn record(c: *@This(), g: *Graph) !void {
+            try g.rope(c.input, c.w, hd, rows, 0, 10000, 1e-5);
+            try g.scatter(c.input, c.cache, width);
+        }
+    };
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var input: [Case.rows * Case.width]f32 = undefined;
+    for (&input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 17)) - 6.25;
+    const w = [_]f32{ 1, 0.5, 0.7, 1.1, 0.8, -0.2, 1.3, -1 };
+    var got: [(Case.rows + 7) * Case.width]f32 = undefined;
+    var c = Case{ .input = try g.alloc(input.len), .w = try g.upload(std.mem.asBytes(&w)), .cache = try g.alloc(got.len) };
+    var slot: Slot = .{};
+    for ([_]u32{ 1, 6 }) |pos| {
+        var expected: [got.len]f32 = @splat(0);
+        for (0..Case.rows) |t| {
+            const row = expected[(pos + t) * Case.width ..][0..Case.width];
+            for (0..Case.heads) |h| b.host_ops.q35_host_rms_norm(row[h * Case.hd ..].ptr, input[t * Case.width + h * Case.hd ..].ptr, &w, Case.hd, 1e-5);
+            b.host_ops.q35_host_rope_neox(row.ptr, Case.heads, Case.hd, @intCast(pos + t), 10000);
+        }
+        try g.clear(c.cache);
+        try g.put(c.input, std.mem.asBytes(&input));
+        try g.put(g.field("pos"), std.mem.asBytes(&pos));
+        try g.run(&slot, &c, Case.record);
+        try g.get(std.mem.asBytes(&got), c.cache);
+        for (expected, got) |want, actual| try std.testing.expectApproxEqAbs(want, actual, 2e-6);
     }
 }

@@ -701,10 +701,14 @@ extern "C" int q35_graph_weighted(const float *x,float *out,const float *w,int n
 static __global__ void softcap_values(float *x,int n,float cap){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)x[i]=cap*tanhf(x[i]/cap);}
 extern "C" int q35_graph_softcap(float *x,int n,float cap,cudaStream_t s){if(cap>0)softcap_values<<<(n+255)/256,256,0,s>>>(x,n,cap);return cudaGetLastError();}
 
-static __global__ void scatter_at_position(const float *x,float *dst,const int *pos,int width){
-    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<width)dst[(size_t)*pos*width+i]=x[i];
+static __global__ void scatter_at_position(const float *x, float *dst, const int *pos, int width, int elements) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < elements) dst[(size_t)*pos * width + i] = x[i];
 }
-extern "C" int q35_graph_scatter(const float *x,float *dst,const int *pos,int width,cudaStream_t s){scatter_at_position<<<(width+255)/256,256,0,s>>>(x,dst,pos,width);return cudaGetLastError();}
+extern "C" int q35_graph_scatter(const float *x, float *dst, const int *pos, int width, int elements, cudaStream_t stream) {
+    scatter_at_position<<<(elements + 255) / 256, 256, 0, stream>>>(x, dst, pos, width, elements);
+    return cudaGetLastError();
+}
 static __global__ void gated_state(float *x,float *joint,const float *bias,int n){
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;
     float g=1/(1+expf(-joint[i]-bias[i])),c=tanhf(joint[i+n]+bias[i+n]);

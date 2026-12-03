@@ -368,12 +368,21 @@ extern "C" int q35_launch_rope64(float *d_x, int heads, int hd, int pos, float b
 }
 
 // 先按头做带权 RMSNorm，再以设备位置和块内偏移做 NEOX 旋转。
-static __global__ void rotate_position(float *x,int hd,const int *pos,int offset,float base){
-    int i=threadIdx.x; x+=blockIdx.x*hd;
-    for(;i<hd/2;i+=blockDim.x){float angle=(*pos+offset)*powf(base,-2.f*i/hd),s,c;sincosf(angle,&s,&c);
-        float a=x[i],b=x[i+hd/2];x[i]=a*c-b*s;x[i+hd/2]=a*s+b*c;}
+static __global__ void rotate_position(float *x, int hd, const int *pos, int offset, float base) {
+    x += ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * hd;
+    const int position = *pos + offset + (int)blockIdx.y;
+    for (int i = threadIdx.x; i < hd / 2; i += blockDim.x) {
+        float sn, cs;
+        sincosf(position * powf(base, -2.f * i / hd), &sn, &cs);
+        const float a = x[i], b = x[i + hd / 2];
+        x[i] = a * cs - b * sn;
+        x[i + hd / 2] = a * sn + b * cs;
+    }
 }
-extern "C" int q35_graph_rope(float *x,const float *w,int hd,int heads,const int *pos,int off,float base,float eps,cudaStream_t s){
-    int rc=q35_launch_rmsnorm(x,x,w,heads,hd,eps,s);if(rc)return rc;
-    rotate_position<<<heads,128,0,s>>>(x,hd,pos,off,base);return cudaGetLastError();
+extern "C" int q35_graph_rope(float *x, const float *w, int hd, int heads, int tokens, const int *pos,
+                              int offset, float base, float eps, cudaStream_t stream) {
+    int rc = q35_launch_rmsnorm(x, x, w, heads * tokens, hd, eps, stream);
+    if (rc) return rc;
+    rotate_position<<<dim3(heads, tokens), 128, 0, stream>>>(x, hd, pos, offset, base);
+    return cudaGetLastError();
 }

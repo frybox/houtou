@@ -666,9 +666,12 @@ const GraphSession = struct {
             var ins: [3]Vec = undefined;
             for (&ins, 0..) |*x, j| {
                 x.* = g.tmp(width);
-                try g.copy(x.*, if (l.swa or l.aq == null) mixed else mixed[j * width ..][0..width]);
-                if (msg) |m| try control(g, l.loop.?.ctrl[j], x.*, m[j * width ..][0..width], d);
-                try g.norm(x.*, x.*, l.norm[j], d, e.eps);
+                const src = if (l.swa or l.aq == null) mixed else mixed[j * width ..][0..width];
+                if (msg) |m| {
+                    try g.copy(x.*, src);
+                    try control(g, l.loop.?.ctrl[j], x.*, m[j * width ..][0..width], d);
+                }
+                try g.norm(x.*, if (msg != null) x.* else src, l.norm[j], d, e.eps);
             }
             const q = try g.proj(l.q, ins[0], l.q.rows);
             const k = try g.proj(l.k, ins[1], l.k.rows);
@@ -727,10 +730,11 @@ const GraphSession = struct {
             try g.norm(hidden, hidden, e.onorm, d, e.eps);
             if (s.draft) |*draft| {
                 try draft.tapRows(g, features.?, s.state.len, hidden, tokens);
-                try draft.ingestRows(g, features.?, controls, tokens);
+                try draft.ingestRows(g, features.?, tokens);
             }
             if (s.phase != .prefill) {
-                const logits = try g.proj(e.head, hidden, e.vocab);
+                // 提示末批只用最后一行采样；草稿器仍接收上面的全部行。
+                const logits = try g.proj(e.head, hidden[hidden.len - d ..], e.vocab);
                 try g.softcap(logits, e.cap);
                 try g.sample(logits, e.sampler.temperature <= 0);
                 if (e.sampler.temperature > 0) {
@@ -785,17 +789,17 @@ const GraphSession = struct {
         @memset(drafts, .{});
         @memset(verifies, .{ .loop = true });
         const begin = std.Io.Clock.Timestamp.now(e.io, .awake);
-        var rest = prompt.len - 1;
-        s.batch = @min(batch, rest);
+        var rest = prompt.len;
+        s.batch = batch;
         while (rest > 0) {
-            if (rest < s.batch) {
-                pre = .{};
-                s.batch = rest;
-            }
-            g.run(&pre, &s, GraphSession.target) catch |err| switch (err) {
+            s.batch = @min(s.batch, rest);
+            s.phase = if (s.batch == rest) .last else .prefill;
+            g.run(if (s.phase == .last) &last else &pre, &s, GraphSession.target) catch |err| switch (err) {
                 // 临时区在录图和推进位置之前分配，失败时从同一位置缩批重试。
                 error.CudaOutOfMemory => {
                     if (s.batch == 1) return err;
+                    // 末批录图失败后也可能重新进入预填充，旧图的行数已失效。
+                    pre = .{};
                     s.batch = @max(1, s.batch / 2);
                     continue;
                 },
@@ -804,8 +808,7 @@ const GraphSession = struct {
             rest -= s.batch;
         }
         s.batch = 1;
-        s.phase = .last;
-        try g.run(&last, &s, GraphSession.target);
+
         var token: u32 = 0;
         try g.get(std.mem.asBytes(&token), g.field("token_out"));
         const middle = std.Io.Clock.Timestamp.now(e.io, .awake);

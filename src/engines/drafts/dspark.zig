@@ -285,11 +285,9 @@ pub const DeviceSession = struct {
         const d = s.model.d;
         for (s.model.taps, 0..) |id, i| if (id == visit) try g.copyRows(features[i * d ..], s.features.len, x, d, d, tokens);
     }
-    pub fn ingestRows(s: *DeviceSession, g: *Graph, features: Vec, controls: Vec, tokens: usize) !void {
+    pub fn ingestRows(s: *DeviceSession, g: *Graph, features: Vec, tokens: usize) !void {
         const m = s.model;
         const mark = g.cursor;
-        const base = g.ctl;
-        defer g.ctl = base;
         const x = g.tmp(tokens * m.d);
         const layer_mark = g.cursor;
         for (m.layers, s.cache) |l, c| {
@@ -297,13 +295,10 @@ pub const DeviceSession = struct {
             try g.norm(x, x, l.ctx_norm, m.d, m.eps);
             const k = try g.proj(l.kctx, x, l.kctx.rows);
             const v = try g.proj(l.vctx, x, l.vctx.rows);
-            for (0..tokens) |t| {
-                g.ctl = controls[t * base.len ..][0..base.len];
-                const key = part(k, t, l.kctx.rows);
-                try g.rope(key, l.kcn, m.hd, 0, m.base, m.eps);
-                try g.scatter(key, c.k);
-                try g.scatter(part(v, t, l.vctx.rows), c.v);
-            }
+            // 同批词元占据连续位置，图重放时从设备控制块读取起点。
+            try g.rope(k, l.kcn, m.hd, tokens, 0, m.base, m.eps);
+            try g.scatter(k, c.k, l.kctx.rows);
+            try g.scatter(v, c.v, l.vctx.rows);
             g.cursor = layer_mark;
         }
         // 草稿预测只使用本批最后一个已提交 token 的上下文向量。
@@ -342,8 +337,8 @@ pub const DeviceSession = struct {
             try projectBatch(g, l.k, input, k);
             try projectBatch(g, l.v, input, v);
             for (0..rows) |i| {
-                try g.rope(part(q, i, l.q.rows), l.qn, m.hd, i, m.base, m.eps);
-                try g.rope(part(k, i, l.k.rows), l.kn, m.hd, i, m.base, m.eps);
+                try g.rope(part(q, i, l.q.rows), l.qn, m.hd, 1, i, m.base, m.eps);
+                try g.rope(part(k, i, l.k.rows), l.kn, m.hd, 1, i, m.base, m.eps);
             }
             const att = try g.blockAttention(q, k, v, c.k, c.v, s.capacity, if (l.swa) m.window else s.capacity + 1, m.h, m.kv, m.hd);
             try projectBatch(g, l.out, att, input);
