@@ -768,7 +768,7 @@ const GraphSession = struct {
         const capacity = prompt.len + count;
         const visits = e.layers.len + (e.passes - 1) * (e.end - e.start);
         const states = try tmp.alloc(GraphState, visits);
-        const batch: usize = if (@import("../process_env.zig").get("QWEN35_NO_BATCH") != null) 1 else @min(32, prompt.len);
+        const batch: usize = if (@import("../process_env.zig").get("QWEN35_NO_BATCH") != null) 1 else @min(128, prompt.len);
         for (states, 0..) |*st, i| {
             const l = e.layers[e.layerVisit(i).layer];
             const cap = if (l.swa) @min(e.window, capacity) else capacity;

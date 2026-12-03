@@ -1160,6 +1160,193 @@ __device__ void Q35Iq1S::group(const unsigned char *wb, int g, int p[8], int ls[
     ls[0] = ls[1] = 2 * (int)((qh >> 12) & 7u) + 1;
 }
 
+// 对应 ggml-cuda/mmid.cu 的 ids_dst：每个分块记录同一专家的原输出槽。
+// 路由来自设备，同一张图重放时必须重新分组。每个 warp 只为本专家分配一次。
+struct ExpertTile {
+    int expert;
+    int slots[8];
+};
+static_assert(sizeof(ExpertTile) == 9 * sizeof(int));
+
+static __global__ void group_expert_slots(const int *ids, int count, int *tile_count, ExpertTile *tiles) {
+    const int lane = threadIdx.x, expert = blockIdx.x;
+    int matches = 0;
+    for (int base = 0; base < count; base += 32) {
+        const int i = base + lane;
+        matches += __popc(__ballot_sync(0xffffffff, i < count && ids[i] == expert));
+    }
+    if (!matches) return;
+    int first = 0;
+    if (lane == 0) first = atomicAdd(tile_count, (matches + 7) / 8);
+    first = __shfl_sync(0xffffffff, first, 0);
+    int offset = 0;
+    for (int base = 0; base < count; base += 32) {
+        const int i = base + lane;
+        const bool hit = i < count && ids[i] == expert;
+        const unsigned mask = __ballot_sync(0xffffffff, hit);
+        if (hit) {
+            const int j = offset + __popc(mask & ((1u << lane) - 1));
+            auto &tile = tiles[first + j / 8];
+            if (!(j % 8)) tile.expert = expert;
+            tile.slots[j % 8] = i;
+        }
+        offset += __popc(mask);
+    }
+    if (matches % 8 && lane >= matches % 8 && lane < 8) tiles[first + matches / 8].slots[lane] = -1;
+}
+
+// NVFP4 权重在 TF32 中可精确表示；激活保留 FP32 指数，按 TF32 精度舍入。
+// 一个 warp 计算 16 个权重行 × 8 个路由槽，分组后解码的权重由这八列共用。
+static __global__ void grouped_nvfp4(const unsigned char *weights, size_t stride, const float *x,
+                                     float *out, int rows, int cols, int repeat,
+                                     const int *tile_count, const ExpertTile *tiles) {
+    if (blockIdx.y >= *tile_count) return;
+    const ExpertTile &tile = tiles[blockIdx.y];
+    const int lane = threadIdx.x % 32, group = lane / 4, col = lane % 4;
+    const int row = blockIdx.x * 64 + threadIdx.x / 32 * 16 + group;
+    const int slot = tile.slots[group];
+    const unsigned char *w = weights + tile.expert * stride + (size_t)row * (cols / 64) * 36;
+    const float *v = x + (size_t)(max(slot, 0) / repeat) * cols;
+    float acc[4] = {};
+    for (int b = 0; b < cols / 64; ++b) {
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            unsigned packed[2];
+            float scale[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const unsigned char *wb = w + (size_t)r * 8 * (cols / 64) * 36 + b * 36;
+                const unsigned e = wb[sub], exp = (e >> 3) & 15;
+                scale[r] = e == 127 ? 0 : (exp ? __uint_as_float(((exp + 119) << 23) | ((e & 7) << 20)) : (e & 7) / 1024.f);
+                packed[r] = wb[4 + sub * 8 + col] | (wb[8 + sub * 8 + col] << 8);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                unsigned a[4], act[2];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int q = (packed[i % 2] >> ((i / 2) * 8 + h * 4)) & 15;
+                    int n = (0xc8643210u >> (4 * (q & 7))) & 15;
+                    a[i] = __float_as_uint((q & 8 ? -n : n) * scale[i % 2]);
+                }
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    float value = v[b * 64 + sub * 16 + h * 8 + i * 4 + col];
+                    asm("cvt.rna.tf32.f32 %0,%1;" : "=r"(act[i]) : "f"(value));
+                }
+                asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(act[0]), "r"(act[1]));
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int dst = tile.slots[col * 2 + i % 2];
+        if (dst >= 0) out[(size_t)dst * rows + row + i / 2 * 8] = acc[i];
+    }
+}
+// 每个 warp 处理同一专家的 16×8 小块。保持原 IQ 解包与 Q8_K 比例，
+// IQ2_S 每 16 列应用一次子比例，IQ3_XXS 每 32 列应用一次。
+template<class IQ>
+static __global__ void grouped_iq(const unsigned char *weights, size_t stride, const unsigned char *q,
+                                  float *out, int rows, int cols, int repeat,
+                                  const int *tile_count, const ExpertTile *tiles) {
+    if (blockIdx.y >= *tile_count) return;
+    const ExpertTile &tile = tiles[blockIdx.y];
+    const int lane = threadIdx.x % 32, col = lane % 4;
+    const int warp = threadIdx.x / 32, group = lane / 4;
+    const int first_row = blockIdx.x * 16, blocks = cols / 256;
+    const unsigned char *weight = weights + tile.expert * stride + (size_t)first_row * blocks * IQ::block_bytes;
+    const unsigned char *input = q + (size_t)(max(tile.slots[group], 0) / repeat) * blocks * 292;
+    // 128 个线程分担 16 个权重行 × 8 个子组，同一行的相邻线程读相邻子组。
+    // 每个子组只解包一次；填充一列以错开各行访问的共享存储体。
+    __shared__ int packed[16][8][9], scales[16][8][2];
+    __shared__ float d[16], partial[4][4][32];
+    float acc[4] = {};
+    for (int b = 0; b < blocks; ++b) {
+        int wr = threadIdx.x / 8, wg = threadIdx.x % 8;
+        const unsigned char *wb = weight + ((size_t)wr * blocks + b) * IQ::block_bytes;
+        int words[8], factors[2];
+        IQ::group(wb, wg, words, factors);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) packed[wr][wg][k] = words[k];
+        scales[wr][wg][0] = factors[0];
+        scales[wr][wg][1] = factors[1];
+        if (!wg) d[wr] = IQ::d_of(wb);
+        __syncthreads();
+        const unsigned char *yb = input + b * 292;
+        int sum[4] = {};
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int g = warp * 2 + sub;
+#pragma unroll
+            for (int h = 0; h < (IQ::scale16 ? 2 : 1); ++h) {
+                q35_tile<16,8,int> dot;
+                if constexpr (IQ::scale16) {
+                    q35_tile<16,4,int> a;
+                    q35_tile<8,4,int> y;
+                    a.x[0] = packed[group][g][col + 4*h]; a.x[1] = packed[group+8][g][col + 4*h];
+                    y.x[0] = q35_ld_u32(yb + 4 + g*32 + h*16 + col*4);
+                    q35_mma::mma(dot, a, y);
+                } else {
+                    q35_tile<16,8,int> a;
+                    q35_tile<8,8,int> y;
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        a.x[2*k] = packed[group][g][col + 4*k]; a.x[2*k+1] = packed[group+8][g][col + 4*k];
+                        y.x[k] = q35_ld_u32(yb + 4 + g*32 + k*16 + col*4);
+                    }
+                    q35_mma::mma(dot, a, y);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sum[i] += dot.x[i] * scales[group + 8*(i/2)][g][h];
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float dx = __shfl_sync(0xffffffff, q35_q8k_d(yb), 4*(2*col + i%2));
+            const float dw = d[group + 8*(i/2)];
+            acc[i] += dx * dw * (1.f / IQ::out_scale_den) * sum[i];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) partial[warp][i][lane] = acc[i];
+    __syncthreads();
+    const int dst = tile.slots[2*col + warp%2];
+    if (dst >= 0) {
+        float total = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) total += partial[w][warp][lane];
+        out[(size_t)dst * rows + first_row + group + 8*(warp/2)] = total;
+    }
+}
+extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const float *x, float *out,
+                                 int cols, int rows, const int *ids, int count, int repeat,
+                                 int experts, int type, unsigned char *q, int *scratch, cudaStream_t stream) {
+    ExpertTile *tiles = reinterpret_cast<ExpertTile *>(scratch + 1);
+    cudaError_t err = cudaMemsetAsync(scratch, 0, sizeof(int), stream);
+    if (err != cudaSuccess) return err;
+    group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, tiles);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    const dim3 grid(rows / (type == Q35_TT_NVFP4 ? 64 : 16), min(count, count / 8 + experts));
+    if (type == Q35_TT_NVFP4) {
+        grouped_nvfp4<<<grid, 128, 0, stream>>>(w, stride, x, out, rows, cols, repeat, scratch, tiles);
+    } else {
+        // 同一输入若被多个专家选中，只做一次 Q8_K 量化。
+        int rc = q35_launch_quantize_q8_K(x, q, (count / repeat) * (cols / 256), stream);
+        if (rc) return rc;
+        if (type == Q35_TT_IQ3_XXS)
+            grouped_iq<Q35Iq3Xxs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+        else if (type == Q35_TT_IQ2_S)
+            grouped_iq<Q35Iq2S><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+        else return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
+}
+
 // NWARPS is a template argument, not a constant, so the launch shape can be
 // shrunk to buy OCCUPANCY.  The tile is 16 rows per warp, so the row tile per
 // block is NWARPS*16: 8 warps -> 128 rows (the original shape) gives the 27B

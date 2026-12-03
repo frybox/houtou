@@ -26,6 +26,7 @@ extern fn cudaGetErrorString(c_int) [*:0]const u8;
 extern fn q35_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
 extern fn q35_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
+extern fn q35_grouped_experts([*]const u8, usize, F, F, c_int, c_int, F, c_int, c_int, c_int, c_int, F, F, P) c_int;
 extern fn q35_graph_indexed([*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
 extern fn q35_graph_gather(c_int, [*]const u8, F, c_int, c_int, F, F, P) c_int;
 extern fn q35_launch_rmsnorm(F, F, C, c_int, c_int, f32, P) c_int;
@@ -180,8 +181,17 @@ pub const Graph = struct {
     pub fn indexed(g: *Graph, m: b.Matrix, x: Vec, ids: Vec, repeat: usize) !Vec {
         const out = g.tmp(ids.len * m.rows);
         const mark = g.cursor;
-        const q = g.tmp(x.len + 64);
-        if (g.recording) try check(q35_graph_indexed(m.device.?, m.bytes.len / m.planes, x.ptr, q.ptr, out.ptr, ci(m.cols), ci(m.rows), @intCast(@backingInt(m.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
+        const grouped_iq = (m.kind == .iq3_xxs or m.kind == .iq2_s) and m.cols % 256 == 0;
+        if ((grouped_iq or (m.kind == .nvfp4 and m.cols % 64 == 0)) and ids.len >= 64 and m.rows % 64 == 0) {
+            // 每个专家至多有一个不足八槽的尾块；每块保存专家编号和八个原槽位。
+            const tiles = @min(ids.len, ids.len / 8 + m.planes);
+            const scratch = g.tmp(1 + tiles * 9);
+            const q = if (grouped_iq) g.tmp(x.len / 256 * 73) else scratch;
+            if (g.recording) try check(q35_grouped_experts(m.device.?, m.bytes.len / m.planes, x.ptr, out.ptr, ci(m.cols), ci(m.rows), ids.ptr, ci(ids.len), ci(repeat), ci(m.planes), @intCast(@backingInt(m.kind)), q.ptr, scratch.ptr, g.stream));
+        } else {
+            const q = g.tmp(x.len + 64);
+            if (g.recording) try check(q35_graph_indexed(m.device.?, m.bytes.len / m.planes, x.ptr, q.ptr, out.ptr, ci(m.cols), ci(m.rows), @intCast(@backingInt(m.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
+        }
         g.cursor = mark;
         return out;
     }
@@ -637,4 +647,111 @@ test "宽 Q8_0 批量投影与标量点积一致，覆盖 K 的余块和 token �
         }
         try std.testing.expectEqual(expected, result[t * rows + r]);
     };
+}
+
+test "NVFP4 专家分组与标量点积一致，重用缓冲覆盖稀疏专家及不满八行的尾块" {
+    if (!@import("build_options").cuda_linked) return;
+    const rows = 64;
+    const cols = 128;
+    const experts = 11;
+    const count = 72;
+    const stride = rows * (cols / 64) * 36;
+    var weights: [experts * stride]u8 = undefined;
+    const scales = [_]u8{ 0, 3, 55, 63, 127 };
+    for (0..weights.len / 36) |bidx| {
+        const w = weights[bidx * 36 ..][0..36];
+        for (0..4) |j| w[j] = scales[(bidx + j) % scales.len];
+        for (w[4..], 0..) |*v, j| v.* = @truncate((j + bidx) * 139);
+    }
+    var input: [count * cols]f32 = undefined;
+    for (&input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / cols) % 65)) - 32)) / 16;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const w = try g.upload(&weights);
+    const x = try g.upload(std.mem.asBytes(&input));
+    const ids = try g.alloc(count);
+    const out = try g.alloc(count * rows);
+    const work = try g.alloc(1 + (count / 8 + experts) * 9);
+    for ([_]usize{ 1, 8 }) |repeat| {
+        var route: [count]i32 = undefined;
+        for (&route, 0..) |*v, i| v.* = @intCast(if (repeat == 1 and i % 2 == 0) 1 else (i * 7 + i / 8) % (experts - 1));
+        try g.put(ids, std.mem.asBytes(&route));
+        try check(q35_grouped_experts(@ptrCast(w.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, ci(repeat), experts, @backingInt(@import("../../gguf.zig").TensorType.nvfp4), work.ptr, work.ptr, g.stream));
+        var got: [count * rows]f32 = undefined;
+        try g.get(std.mem.asBytes(&got), out);
+        const values = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
+        for (route, 0..) |expert, slot| for (0..rows) |r| {
+            var want: f32 = 0;
+            for (0..cols) |c| {
+                const base = @as(usize, @intCast(expert)) * stride + (r * (cols / 64) + c / 64) * 36;
+                const sub = c % 64 / 16;
+                const scale: f32 = switch (weights[base + sub]) {
+                    3 => 0.005859375,
+                    55 => 0.9375,
+                    63 => 1.875,
+                    else => 0,
+                };
+                const pair = weights[base + 4 + sub * 8 + c % 8];
+                const q = if (c % 16 < 8) pair & 15 else pair >> 4;
+                const v = values[q & 7] * scale;
+                want += input[slot / repeat * cols + c] * (if (q < 8) v else -v);
+            }
+            try std.testing.expectApproxEqAbs(want, got[slot * rows + r], 1e-4);
+        };
+    }
+}
+
+test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个专家" {
+    if (!@import("build_options").cuda_linked) return;
+    const quant = @import("../../quant_dequant.zig");
+    const rows = 64;
+    const cols = 512;
+    const experts = 7;
+    const repeat = 4;
+    const tokens = 19;
+    const count = repeat * tokens;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const Tables = struct {
+        extern fn q35_launch_init_tables(P) c_int;
+        extern fn q35_launch_deinit_tables() void;
+    };
+    try check(Tables.q35_launch_init_tables(g.stream));
+    defer Tables.q35_launch_deinit_tables();
+    var input: [tokens * cols]f32 = undefined;
+    for (&input, 0..) |*v, i| {
+        const q: i32 = if (i % 256 == 0) 127 else @as(i32, @intCast((i + i / cols * 11) % 29)) - 14;
+        v.* = @as(f32, @floatFromInt(q)) / (if (i / 256 % 2 == 0) @as(f32, 64) else @as(f32, 32));
+    }
+    const x = try g.upload(std.mem.asBytes(&input));
+    var slots: [count]i32 = undefined;
+    for (&slots, 0..) |*slot, i| slot.* = @intCast((i + i / repeat) % experts);
+    const ids = try g.upload(std.mem.asBytes(&slots));
+    const work = try g.alloc(1 + (count / 8 + experts) * 9);
+    const qbuf = try g.alloc(input.len / 256 * 73);
+    const out = try g.alloc(rows * count);
+    const T = @import("../../gguf.zig").TensorType;
+    inline for (.{ T.iq3_xxs, T.iq2_s }, .{ 98, 82 }) |kind, bytes| {
+        const stride = rows * (cols / 256) * bytes;
+        const data = try std.testing.allocator.alloc(u8, experts * stride);
+        defer std.testing.allocator.free(data);
+        for (0..data.len / bytes) |i| {
+            const block = data[i * bytes ..][0..bytes];
+            std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, 0.03125)), .little);
+            for (block[2..], 0..) |*v, j| v.* = @truncate((i + 13 * j) * 21);
+        }
+        const weight = try g.upload(data);
+        try check(q35_grouped_experts(@ptrCast(weight.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, repeat, experts, @backingInt(kind), qbuf.ptr, work.ptr, g.stream));
+        var got: [count * rows]f32 = undefined;
+        try g.get(std.mem.asBytes(&got), out);
+        for (slots, 0..) |expert, slot| for (0..rows) |row| {
+            var want: f32 = 0;
+            for (0..cols / 256) |bidx| {
+                const w = data[@as(usize, @intCast(expert)) * stride + (row * (cols / 256) + bidx) * bytes ..][0..bytes];
+                const a = input[(slot / repeat) * cols + bidx * 256 ..][0..256];
+                want += if (kind == .iq3_xxs) quant.rowDotIQ3XXS(w, a) else quant.rowDotIQ2S(w, a);
+            }
+            try std.testing.expectApproxEqAbs(want, got[slot * rows + row], 1e-4);
+        };
+    }
 }
