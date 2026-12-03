@@ -1551,11 +1551,12 @@ struct RelativeInputs {
     int q_stride, rel_stride, sink_stride;
 };
 // 按历史位置切块；每片保存局部最大值、指数和与未归一化的 V 加权和。
-template<bool SPLIT>
+template<bool SPLIT, bool F16Decode = false>
 __global__ static void relative_attention(const unsigned char *keys, const unsigned char *values,
                                           RelativeInputs inputs, const float *bias, float *dst,
                                           int base, int cap, int heads, int kv, int hd, int rd,
                                           int extent, int kind, const int *position = nullptr, int slots = 0) {
+    if constexpr (F16Decode) { hd = 128; rd = 16; kind = 0; }
     extern __shared__ float scores[];
     const int h = blockIdx.x, kh = h / (heads / kv), warp = threadIdx.x / 32,
               lane = threadIdx.x % 32, row = blockIdx.z, pos = (position ? *position : base) + row;
@@ -1567,8 +1568,13 @@ __global__ static void relative_attention(const unsigned char *keys, const unsig
     const int history = min(pos + 1, cap), offset_t = SPLIT ? 32 * blockIdx.y : 0;
     const int used = SPLIT ? min(32, history - offset_t) : history;
     const int first = pos + 1 - history + offset_t;
+    const int first_slot = F16Decode ? first % slots : 0;
+    auto slot_at = [&](int t) {
+        if constexpr (F16Decode) return first_slot + t >= slots ? first_slot + t - slots : first_slot + t;
+        return (first + t) % slots;
+    };
     for (int t = warp; t < used; t += blockDim.x / 32) {
-        const int distance = history - 1 - offset_t - t, offset = (((first + t) % slots) * kv + kh) * hd;
+        const int distance = history - 1 - offset_t - t, offset = (slot_at(t) * kv + kh) * hd;
         float dot = 0, relative = 0;
         for (int j = lane; j < hd; j += 32)
             dot += q[j] * relative_cache_value(keys, offset + j, kind);
@@ -1584,7 +1590,19 @@ __global__ static void relative_attention(const unsigned char *keys, const unsig
     }
     __syncthreads();
     __shared__ float denom, peak;
-    if (threadIdx.x == 0) {
+    if constexpr (F16Decode) {
+        // 每片至多 32 个历史位置，首片另计零值 sink 的分母贡献。
+        if (warp == 0) {
+            const float score = lane < used ? scores[lane] : -CUDART_INF_F;
+            float m = blockIdx.y == 0 ? fmaxf(score, sink[h]) : score;
+            for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
+            const float w = lane < used ? expf(score - m) : 0;
+            scores[lane] = w;
+            float sum = w;
+            for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+            if (!lane) { peak = m; denom = sum + (blockIdx.y == 0 ? expf(sink[h] - m) : 0); }
+        }
+    } else if (threadIdx.x == 0) {
         peak = blockIdx.y == 0 ? sink[h] : -CUDART_INF_F;
         for (int t = 0; t < used; ++t)
             peak = fmaxf(peak, scores[t]);
@@ -1601,7 +1619,7 @@ __global__ static void relative_attention(const unsigned char *keys, const unsig
         float sum = 0;
         for (int t = 0; t < used; ++t)
             sum += scores[t] *
-                   relative_cache_value(values, (((first + t) % slots) * kv + kh) * hd + j, kind);
+                   relative_cache_value(values, (slot_at(t) * kv + kh) * hd + j, kind);
         dst[j] = SPLIT ? sum : sum / (denom * (1 + expf(-gate[j])));
     }
 }
@@ -1815,7 +1833,10 @@ extern "C" int q35_graph_relative(const unsigned char *k,const unsigned char *v,
         if (rc) return rc;
         relative_attention_merge<true><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits,pos,cap);
     } else {
-        relative_attention<true><<<dim3(h,splits,tokens),128,32*sizeof(float),s>>>(k,v,inputs,bias,partial,0,cap,h,kv,hd,rd,extent,kind,pos,slots);
+        if (tokens == 1 && kind == 0 && hd == 128 && rd == 16)
+            relative_attention<true, true><<<dim3(h,splits),128,32*sizeof(float),s>>>(k,v,inputs,bias,partial,0,cap,h,kv,hd,rd,extent,kind,pos,slots);
+        else
+            relative_attention<true><<<dim3(h,splits,tokens),128,32*sizeof(float),s>>>(k,v,inputs,bias,partial,0,cap,h,kv,hd,rd,extent,kind,pos,slots);
         relative_attention_merge<false><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits);
     }
     return cudaGetLastError();

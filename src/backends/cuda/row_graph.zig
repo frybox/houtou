@@ -669,6 +669,10 @@ test "宽 Q8_0 批量投影与标量点积一致，覆盖 K 的余块和 token �
     const out = try g.alloc(rows * tokens);
     const scratch = try g.alloc(input.len + 64);
     try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, cols, rows, @backingInt(@import("../../gguf.zig").TensorType.q8_0), scratch.ptr, tokens, g.stream));
+    const single = try g.alloc(rows - 1);
+    try check(q35_graph_matvec(@ptrCast(w.ptr), x.ptr, single.ptr, cols, rows - 1, @backingInt(@import("../../gguf.zig").TensorType.q8_0), scratch.ptr, g.stream));
+    var decoded: [rows - 1]f32 = undefined;
+    try g.get(std.mem.asBytes(&decoded), single);
     var result: [tokens * rows]f32 = undefined;
     try g.get(std.mem.asBytes(&result), out);
     for (0..tokens) |t| for (0..rows) |r| {
@@ -678,12 +682,14 @@ test "宽 Q8_0 批量投影与标量点积一致，覆盖 K 的余块和 token �
             const dw: f16 = @bitCast(std.mem.readInt(u16, wb[0..2], .little));
             for (wb[2..], input[t * cols + k * 32 ..][0..32]) |q, v| expected += @as(f32, dw) * @as(f32, @floatFromInt(@as(i8, @bitCast(q)))) * v;
         }
+        if (t == 0 and r < decoded.len) try std.testing.expectEqual(expected, decoded[r]);
         try std.testing.expectEqual(expected, result[t * rows + r]);
     };
 }
 
 test "NVFP4 专家分组与标量点积一致，重用缓冲覆盖稀疏专家及不满八行的尾块" {
     if (!@import("build_options").cuda_linked) return;
+    try checkGroupedNvfp4(8);
     try checkGroupedNvfp4(72);
     try checkGroupedNvfp4(184);
 }
@@ -705,7 +711,7 @@ fn checkGroupedNvfp4(comptime count: usize) !void {
     for (&input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / cols) % 65)) - 32)) / 16;
     // 两个指数相距很远的非零值触发 TF32 回退，其余行验证 F16 的指数恢复。
     input[0] = 0x1p-40;
-    input[17 * cols + 1] = 0x1p-40;
+    if (count > 17) input[17 * cols + 1] = 0x1p-40;
     for (input[cols .. 2 * cols]) |*v| v.* *= 0x1p20;
     for (input[2 * cols .. 3 * cols]) |*v| v.* *= 0x1p-20;
     @memset(input[3 * cols .. 4 * cols], 0);
@@ -721,7 +727,11 @@ fn checkGroupedNvfp4(comptime count: usize) !void {
         var route: [count]i32 = undefined;
         for (&route, 0..) |*v, i| v.* = @intCast(if (repeat == 1 and i % 2 == 0) 1 else (i * 7 + i / 8) % (experts - 1));
         try g.put(ids, std.mem.asBytes(&route));
-        try check(q35_grouped_experts(@ptrCast(w.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, ci(repeat), experts, nvfp4, packed_x.ptr, work.ptr, g.stream));
+        if (count == 8) {
+            try check(q35_graph_indexed(@ptrCast(w.ptr), stride, x.ptr, packed_x.ptr, out.ptr, cols, rows, nvfp4, ids.ptr, count, ci(repeat), g.stream));
+        } else {
+            try check(q35_grouped_experts(@ptrCast(w.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, ci(repeat), experts, nvfp4, packed_x.ptr, work.ptr, g.stream));
+        }
         var got: [count * rows]f32 = undefined;
         try g.get(std.mem.asBytes(&got), out);
         const values = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
@@ -743,6 +753,20 @@ fn checkGroupedNvfp4(comptime count: usize) !void {
             }
             try std.testing.expectApproxEqAbs(want, got[slot * rows + r], 1e-4);
         };
+    }
+    if (count == 8) {
+        // 零比例必须先消掉权重，避免大激活乘上未缩放的编码值而溢出。
+        for (0..weights.len / 36) |i| {
+            @memset(weights[i * 36 ..][0..4], 0);
+            @memset(weights[i * 36 + 4 ..][0..32], 0x77);
+        }
+        @memset(&input, std.math.floatMax(f32));
+        try g.put(w, &weights);
+        try g.put(x, std.mem.asBytes(&input));
+        try check(q35_graph_indexed(@ptrCast(w.ptr), stride, x.ptr, packed_x.ptr, out.ptr, cols, rows, nvfp4, ids.ptr, count, 1, g.stream));
+        var got: [count * rows]f32 = undefined;
+        try g.get(std.mem.asBytes(&got), out);
+        for (got) |v| try std.testing.expectEqual(@as(f32, 0), v);
     }
 }
 
@@ -818,17 +842,17 @@ fn checkGroupedIq(comptime tokens: usize) !void {
 
 test "相对注意力 TF32 分块与双精度逐行一致，覆盖滑窗、尾块、相对偏置和 sink" {
     if (!@import("build_options").cuda_linked) return;
-    try checkRelativeTile(7, &.{ 0, 23, 49 });
-    try checkRelativeTile(57, &.{ 0, 51, 117 });
-    try checkRelativeTile(1031, &.{ 0, 1016, 2097 });
+    try checkRelativeTile(19, 7, &.{ 0, 23, 49 });
+    try checkRelativeTile(19, 57, &.{ 0, 51, 117 });
+    try checkRelativeTile(1, 1031, &.{ 0, 32, 743, 2097 });
+    try checkRelativeTile(19, 1031, &.{ 0, 1016, 2097 });
 }
 
-fn checkRelativeTile(comptime cap: usize, starts: []const i32) !void {
+fn checkRelativeTile(comptime tokens: usize, comptime cap: usize, starts: []const i32) !void {
     const hd = 128;
     const rd = 16;
     const heads = 4;
     const kv = 2;
-    const tokens = 19;
     const slots = cap + tokens - 1;
     const extent = 31;
     const stride = heads * (2 * hd + rd + 1);
@@ -1172,6 +1196,47 @@ test "残差混合在地址表边界两侧重放并与逐词元标量结果一�
                     for (want, got[(k * tokens + t) * width ..][0..width]) |ref, actual| try std.testing.expectApproxEqAbs(ref, actual, 1e-6);
                 }
             }
+        }
+    }
+}
+
+test "单词元一百二十八专家的八路选择与标量排序和权重一致" {
+    if (!@import("build_options").cuda_linked) return;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var scores: [128]f32 = undefined;
+    var bias: [128]f32 = undefined;
+    var up: [128]f32 = undefined;
+    var down: [128]f32 = undefined;
+    for (&bias, &up, &down, 0..) |*bval, *u, *d, i| {
+        bval.* = @as(f32, @floatFromInt(i % 5)) / 16;
+        u.* = @as(f32, @floatFromInt(i)) / 64;
+        d.* = 2 - u.*;
+    }
+    const x = try g.alloc(scores.len);
+    const db = try g.upload(std.mem.asBytes(&bias));
+    const du = try g.upload(std.mem.asBytes(&up));
+    const dd = try g.upload(std.mem.asBytes(&down));
+    const ids = try g.alloc(8);
+    const us = try g.alloc(8);
+    const ds = try g.alloc(8);
+    for ([_]bool{ false, true }) |scaled| {
+        for (&scores, 0..) |*v, i| v.* = if (scaled) @as(f32, @floatFromInt((i * 7) % 11)) - 5 else 1;
+        try g.put(x, std.mem.asBytes(&scores));
+        try check(q35_graph_route(x.ptr, if (scaled) db.ptr else null, 128, 8, ids.ptr, ds.ptr, if (scaled) du.ptr else null, if (scaled) dd.ptr else null, us.ptr, 8, 1, g.stream));
+        var actual: [8]c_int = undefined;
+        var up_result: [8]f32 = undefined;
+        var down_result: [8]f32 = undefined;
+        try g.get(std.mem.asBytes(&actual), ids);
+        try g.get(std.mem.asBytes(&up_result), us);
+        try g.get(std.mem.asBytes(&down_result), ds);
+        var ref: [8]c_int = undefined;
+        var weights: [8]f32 = undefined;
+        b.host_ops.q35_host_sigmoid_topk(&scores, if (scaled) &bias else null, 128, 8, &ref, &weights, 8);
+        try std.testing.expectEqualSlices(c_int, &ref, &actual);
+        for (ref, 0..) |id, i| {
+            try std.testing.expectEqual(if (scaled) up[@intCast(id)] else 1, up_result[i]);
+            try std.testing.expectApproxEqAbs(weights[i] * (if (scaled) down[@intCast(id)] else 1), down_result[i], 2e-6);
         }
     }
 }

@@ -345,9 +345,51 @@ static __global__ void sigmoid_topk(const float *x, const float *bias, int n, in
     }
     for (int j = 0; j < k; ++j) weights[j] *= scale / fmaxf(total,1e-20f) * (down ? down[ids[j]] : 1);
 }
+// 每个 lane 保留四个专家。相同分数按较小编号优先，与顺序扫描一致。
+static __global__ void sigmoid_top8_warp(const float *x, const float *bias, int *ids,
+        float *weights, const float *up, const float *down, float *us, float scale) {
+    const int lane = threadIdx.x;
+    float ranked[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int id = 32 * g + lane;
+        const float rank = 1.f / (1.f + expf(-x[id])) + (bias ? bias[id] : 0.f);
+        // 顺序扫描从编号零开始，其他 NaN 不能赢得比较。
+        ranked[g] = isnan(rank) ? (id == 0 ? CUDART_INF_F : -CUDART_INF_F) : rank;
+    }
+    float total = 0, probability = 0;
+    int chosen = 0;
+    for (int j = 0; j < 8; ++j) {
+        int local = 0;
+#pragma unroll
+        for (int g = 1; g < 4; ++g) if (ranked[g] > ranked[local]) local = g;
+        const float candidate = ranked[local];
+        float best = candidate;
+#pragma unroll
+        for (int d = 16; d; d >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffff, best, d));
+        const int id = 32 * local + lane;
+        int winner = candidate == best ? id : 128;
+#if __CUDA_ARCH__ >= 800
+        winner = __reduce_min_sync(0xffffffff, winner);
+#else
+        for (int d = 16; d; d >>= 1) winner = min(winner, __shfl_xor_sync(0xffffffff, winner, d));
+#endif
+        if (id == winner) ranked[local] = -CUDART_INF_F;
+        const float v = 1.f / (1.f + expf(-x[winner]));
+        total += v;
+        if (lane == j) { chosen = winner; probability = v; }
+    }
+    if (lane < 8) {
+        ids[lane] = chosen;
+        us[lane] = up ? up[chosen] : 1;
+        weights[lane] = probability * (scale / fmaxf(total, 1e-20f) * (down ? down[chosen] : 1));
+    }
+}
 extern "C" int q35_graph_route(const float *x,const float *bias,int n,int k,int *ids,float *weights,
         const float *up,const float *down,float *us,float scale,int tokens,cudaStream_t stream) {
-    sigmoid_topk<<<tokens,128,n*sizeof(float),stream>>>(x,bias,n,k,ids,weights,up,down,us,scale);
+    if (tokens == 1 && n == 128 && k == 8)
+        sigmoid_top8_warp<<<1,32,0,stream>>>(x,bias,ids,weights,up,down,us,scale);
+    else sigmoid_topk<<<tokens,128,n*sizeof(float),stream>>>(x,bias,n,k,ids,weights,up,down,us,scale);
     return cudaGetLastError();
 }
 static __global__ void situ_device_scales(const float *p,float *out,int width,const float *s,float beta,float limit) {

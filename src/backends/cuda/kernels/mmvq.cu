@@ -1460,6 +1460,41 @@ __global__ static void selected_dot(const uint8_t *weights, size_t stride, const
     if (!lane)
         out[slot * rows + row] = sum;
 }
+// 八个 lane 解一块 64 列 NVFP4，每个 lane 连读四个打包字节。
+// 先还原权重再乘激活，极小和零比例的权重也保持原来的指数范围。
+template<class Indices>
+__global__ static void selected_nvfp4(const uint8_t *weights, size_t stride, const float *x,
+                                       float *out, int cols, int rows, Indices ids, int repeat) {
+    const int slot = blockIdx.y, row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= rows) return;
+    const int lane = threadIdx.x % 32, sub = (lane % 8) / 2, offset = (lane % 2) * 4;
+    const int blocks = cols / 64;
+    const uint8_t *w = weights + stride * ids.id[slot] + (size_t)row * blocks * 36;
+    x += (size_t)(slot / repeat) * cols;
+    float sum = 0;
+    for (int b = lane / 8; b < blocks; b += 4) {
+        const uint8_t *block = w + b * 36;
+        const unsigned e = block[sub], exp = (e >> 3) & 15;
+        const float scale = e == 127 ? 0.f : 0.5f * (exp ? __uint_as_float(((exp + 120) << 23) | ((e & 7) << 20)) : (e & 7) / 512.f);
+        unsigned packed = q35_ld_u32(block + 4 + sub * 8 + offset);
+        const float *v = x + b * 64 + sub * 16 + offset;
+        const float4 lower = *reinterpret_cast<const float4 *>(v);
+        const float4 upper = *reinterpret_cast<const float4 *>(v + 8);
+        const float lo_x[] = {lower.x, lower.y, lower.z, lower.w};
+        const float hi_x[] = {upper.x, upper.y, upper.z, upper.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int lo = (0xc8643210u >> (4 * (packed & 7))) & 15;
+            const int hi = (0xc8643210u >> (4 * ((packed >> 4) & 7))) & 15;
+            const float lo_w = (packed & 8 ? -scale : scale) * lo;
+            const float hi_w = (packed & 128 ? -scale : scale) * hi;
+            sum += lo_w * lo_x[j] + hi_w * hi_x[j];
+            packed >>= 8;
+        }
+    }
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (!lane) out[(size_t)slot * rows + row] = sum;
+}
 // 每个短行只有少数量化块，八个 lane 共同处理一个块的八组独立点积。
 template<int TYPE, class Indices>
 __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, const uint8_t *q,
@@ -1530,6 +1565,10 @@ static int indexed_rows(const uint8_t *w, size_t stride, const float *x,
     int rc = quant_rows(x, q, cols, count / repeat, type, stream);
     if (rc) return rc;
     const dim3 grid((rows + 3) / 4, count);
+    if (type == Q35_TT_NVFP4 && count <= 8 && cols % 64 == 0 && ((uintptr_t)x & 15) == 0) {
+        selected_nvfp4<<<grid, 128, 0, stream>>>(w, stride, x, out, cols, rows, ids, repeat);
+        return cudaGetLastError();
+    }
     switch (type) {
 #define Q35_SELECTED_IQ(T) case T: selected_dot_iq<T><<<grid, 128, 0, stream>>>(w, stride, q, out, cols, rows, ids, repeat); break
         Q35_SELECTED_IQ(Q35_TT_IQ3_XXS);
@@ -1647,7 +1686,42 @@ extern "C" int q35_graph_matvec_rows(const uint8_t *w, const float *x, float *ou
     if (rc) return rc;
     return q35_launch_mul_mat_vec(w,q,out,rows,cols,tokens,type,stream);
 }
+// 四个 lane 共同读取一个 34 字节块，先合并整数点积再应用块比例。
+static __global__ void q8_row_dot(const unsigned char *weights, const unsigned char *x,
+                                   float *out, int blocks, int rows) {
+    const int lane = threadIdx.x % 32, row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= rows) return;
+    const int part = lane % 4;
+    weights += (size_t)row * blocks * 34;
+    float acc = 0;
+    for (int base = 0; base < blocks; base += 8) {
+        const int b = base + lane / 4;
+        int dot = 0;
+        float scale = 0;
+        if (b < blocks) {
+            const unsigned char *w = weights + 34 * b, *a = x + 34 * b;
+            scale = q35_f16_at(w, 0) * q35_f16_at(a, 0);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int i = 2 + 8 * part + 4 * j;
+                dot = q35_dp4a(q35_ld_u32(w + i), q35_ld_u32(a + i), dot);
+            }
+        }
+        dot += __shfl_down_sync(0xffffffff, dot, 2, 4);
+        dot += __shfl_down_sync(0xffffffff, dot, 1, 4);
+        if (part == 0) acc = __fadd_rn(acc, __fmul_rn(scale, (float)dot));
+    }
+    for (int d = 16; d >= 4; d >>= 1) acc += __shfl_down_sync(0xffffffff, acc, d);
+    if (!lane) out[row] = acc;
+}
 extern "C" int q35_graph_matvec(const void *w, const float *x, float *out, int cols, int rows,
         int type, void *q, cudaStream_t stream) {
+    if (type == Q35_TT_Q8_0 && cols >= 256 && cols % 32 == 0 && rows > 0) {
+        const int blocks = cols / 32;
+        int rc = q35_launch_quantize_q8_0(x, q, blocks, stream);
+        if (rc) return rc;
+        q8_row_dot<<<(rows + 3) / 4, 128, 0, stream>>>((const unsigned char *)w, (const unsigned char *)q, out, blocks, rows);
+        return cudaGetLastError();
+    }
     return matvec(w, x, out, cols, rows, type, q, stream);
 }
