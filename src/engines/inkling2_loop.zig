@@ -697,14 +697,7 @@ const GraphSession = struct {
             };
             try g.store(k, st.k, st.rb, kind, st.slots, tokens);
             try g.store(val, st.v, st.rb, kind, st.slots, tokens);
-            const attention_input = g.tmp(q.len + r.len + sink.len + gate.len);
-            var off: usize = 0;
-            for ([_]Vec{ q, r, sink, gate }) |x| {
-                const size = x.len / tokens;
-                try g.copyRows(attention_input[off..], attention_input.len / tokens, x, size, size, tokens);
-                off += size;
-            }
-            const att = try g.relative(st.k, st.v, attention_input, l.rel_bias, st.cap, l.heads, l.kv, e.hd, e.rd, kind, st.slots, tokens);
+            const att = try g.relative(st.k, st.v, q, r, sink, gate, l.rel_bias, st.cap, l.heads, l.kv, e.hd, e.rd, kind, st.slots, tokens);
             const res = try g.proj(l.out, att, d);
             try g.conv(res, st.hist[2], l.conv[2], null, e.taps, 1);
             if (saved) |x| {
@@ -765,7 +758,7 @@ const GraphSession = struct {
         const capacity = prompt.len + count;
         const visits = e.layers.len + (e.passes - 1) * (e.end - e.start);
         const states = try tmp.alloc(GraphState, visits);
-        const batch: usize = if (@import("../process_env.zig").get("QWEN35_NO_BATCH") != null) 1 else @min(384, prompt.len);
+        const batch: usize = if (@import("../process_env.zig").get("QWEN35_NO_BATCH") != null) 1 else @min(704, prompt.len);
         for (states, 0..) |*st, i| {
             const l = e.layers[e.layerVisit(i).layer];
             const cap = if (l.swa) @min(e.window, capacity) else capacity;

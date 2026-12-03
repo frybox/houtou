@@ -42,7 +42,7 @@ extern fn q35_graph_situ(F, F, c_int, c_int, F, f32, f32, P) c_int;
 extern fn q35_graph_weighted(F, F, C, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_softcap(F, c_int, f32, P) c_int;
 extern fn q35_graph_store(F, F, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
-extern fn q35_graph_relative(F, F, F, C, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn q35_graph_relative(F, F, F, F, F, F, C, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_launch_argmax_batch(F, c_int, c_int, F, P) c_int;
 extern fn q35_launch_sample_init(*P, *P) c_int;
 extern fn q35_launch_sample(F, c_int, F, P, P) c_int;
@@ -286,13 +286,13 @@ pub const Graph = struct {
     pub fn store(g: *Graph, x: Vec, dst: Vec, rb: usize, kind: c_int, cap: usize, tokens: usize) !void {
         if (g.recording) try check(q35_graph_store(x.ptr, dst.ptr, g.ctl.ptr, ci(x.len / tokens), ci(rb), kind, ci(cap), ci(tokens), g.stream));
     }
-    pub fn relative(g: *Graph, k: Vec, v: Vec, inputs: Vec, bias: []const f32, cap: usize, h: usize, kv: usize, hd: usize, rd: usize, kind: c_int, slots: usize, tokens: usize) !Vec {
+    pub fn relative(g: *Graph, k: Vec, v: Vec, q: Vec, rel: Vec, sink: Vec, gate: Vec, bias: []const f32, cap: usize, h: usize, kv: usize, hd: usize, rd: usize, kind: c_int, slots: usize, tokens: usize) !Vec {
         const out = g.tmp(tokens * h * hd);
         // 同一小块内的 16 个查询，其因果窗口的并集最多比单行多 15 个位置。
         const span = cap + @as(usize, if (kind == 0 and hd == 128 and rd == 16 and tokens >= 16) 15 else 0);
         const p = g.tmp(tokens * h * ((span + 31) / 32) * (hd + 2));
         const w = weight(bias);
-        if (g.recording) try check(q35_graph_relative(k.ptr, v.ptr, inputs.ptr, w, out.ptr, p.ptr, g.ctl.ptr, ci(cap), ci(h), ci(kv), ci(hd), ci(rd), ci(bias.len / rd), kind, ci(slots), ci(tokens), g.stream));
+        if (g.recording) try check(q35_graph_relative(k.ptr, v.ptr, q.ptr, rel.ptr, sink.ptr, gate.ptr, w, out.ptr, p.ptr, g.ctl.ptr, ci(cap), ci(h), ci(kv), ci(hd), ci(rd), ci(bias.len / rd), kind, ci(slots), ci(tokens), g.stream));
         return out;
     }
     pub fn sample(g: *Graph, x: Vec, greedy: bool) !void {
@@ -447,7 +447,7 @@ test "图内按头归一化、相对偏置与环形位置按 CPU 参照重放" {
             try graph.clip(c.input[0 .. heads * hd], null, hd, 0.8, 0.2, 1, 1);
             try graph.store(c.k, c.cachek, rb, 0, cap, 1);
             try graph.store(c.v, c.cachev, rb, 0, cap, 1);
-            try graph.copy(c.out, try graph.relative(c.cachek, c.cachev, c.input, c.bias_device, cap, heads, 1, hd, rd, 0, cap, 1));
+            try graph.copy(c.out, try graph.relative(c.cachek, c.cachev, c.input[0 .. heads * hd], c.input[heads * hd ..][0 .. heads * rd], c.input[heads * (hd + rd) ..][0..heads], c.input[heads * (hd + rd + 1) ..], c.bias_device, cap, heads, 1, hd, rd, 0, cap, 1));
             try advance(graph, graph.field("pos"));
         }
     };
@@ -595,12 +595,16 @@ test "BatchK 的投影、残差查询、短卷积和跨滑窗注意力匹配逐�
                 const mixed = try g.mix(&.{ x, y }, c.mix_query, width, n);
                 for (0..2) |q| try g.copy(c.mixed[(q * batch + start) * width ..][0..y.len], mixed[q * y.len ..][0..y.len]);
                 try g.mixWeights(c.feature_mix[start * width ..][0..y.len], c.pair[start * 2 * width ..][0 .. 2 * y.len], c.bias[0..2], n);
-                const input = g.tmp(n * stride);
-                try g.copy(input, c.pair[start * stride ..][0..input.len]);
-                try g.copyRows(input, stride, y, width, width, n);
+                const input = c.pair[start * stride ..];
+                const rel = g.tmp(n * 2);
+                const sink = g.tmp(n);
+                const gate = g.tmp(n * width);
+                try g.copyRows(rel, 2, input[width..], stride, 2, n);
+                try g.copyRows(sink, 1, input[width + 2 ..], stride, 1, n);
+                try g.copyRows(gate, width, input[width + 3 ..], stride, width, n);
                 try g.store(x, c.key, width * 2, 0, slots, n);
                 try g.store(y, c.value, width * 2, 0, slots, n);
-                const out = try g.relative(c.key, c.value, input, c.bias, cap, 1, 1, width, 2, 0, slots, n);
+                const out = try g.relative(c.key, c.value, y, rel, sink, gate, c.bias, cap, 1, 1, width, 2, 0, slots, n);
                 try g.copy(c.attention[start * width ..][0..y.len], out);
                 for (0..n) |_| try advance(g, g.field("pos"));
                 g.cursor = mark;
@@ -842,14 +846,20 @@ fn checkRelativeTile(comptime cap: usize, starts: []const i32) !void {
     for (&biases, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)) * 0.017);
     const kbuf = try g.upload(std.mem.asBytes(&keys));
     const vbuf = try g.upload(std.mem.asBytes(&values));
-    const xbuf = try g.upload(std.mem.asBytes(&inputs));
+    var parts: [4]Vec = undefined;
+    var field_offset: usize = 0;
+    for ([_]usize{ heads * hd, heads * rd, heads, heads * hd }, &parts) |width, *part| {
+        part.* = try g.alloc(tokens * width);
+        for (0..tokens) |row| try g.put(part.*[row * width ..][0..width], std.mem.sliceAsBytes(inputs[row * stride + field_offset ..][0..width]));
+        field_offset += width;
+    }
     const bias = try g.upload(std.mem.asBytes(&biases));
     const out = try g.alloc(tokens * heads * hd);
     const partial = try g.alloc(tokens * heads * ((cap + 15 + 31) / 32) * (hd + 2));
     const pos = try g.alloc(1);
     for (starts) |start| {
         try g.put(pos, std.mem.asBytes(&start));
-        try check(q35_graph_relative(kbuf.ptr, vbuf.ptr, xbuf.ptr, bias.ptr, out.ptr, partial.ptr, pos.ptr, cap, heads, kv, hd, rd, extent, 0, slots, tokens, g.stream));
+        try check(q35_graph_relative(kbuf.ptr, vbuf.ptr, parts[0].ptr, parts[1].ptr, parts[2].ptr, parts[3].ptr, bias.ptr, out.ptr, partial.ptr, pos.ptr, cap, heads, kv, hd, rd, extent, 0, slots, tokens, g.stream));
         var actual: [tokens * heads * hd]f32 = undefined;
         try g.get(std.mem.asBytes(&actual), out);
         for (0..tokens) |r| for (0..heads) |h| {
@@ -912,7 +922,7 @@ test "四抽头批量卷积与逐行参照一致，覆盖动态系数、尾通�
     if (!@import("build_options").cuda_linked) return;
     const n = 38;
     const heads = 2;
-    const tokens = 385;
+    const tokens = 705;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
     var w: [4 * n]f32 = undefined;

@@ -1545,19 +1545,25 @@ __device__ static float relative_cache_value(const unsigned char *p, int i, int 
         return ((const float *)p)[i];
     return q35_kv_block_elem(p + (i / 32) * q35_kv_stride(kind), i % 32, kind);
 }
+// 图中四个投影各自连续；旧的连续输入接口按同一行跨距引用四个字段。
+struct RelativeInputs {
+    const float *q, *rel, *sink, *gate;
+    int q_stride, rel_stride, sink_stride;
+};
 // 按历史位置切块；每片保存局部最大值、指数和与未归一化的 V 加权和。
 template<bool SPLIT>
 __global__ static void relative_attention(const unsigned char *keys, const unsigned char *values,
-                                          const float *inputs, const float *bias, float *dst,
+                                          RelativeInputs inputs, const float *bias, float *dst,
                                           int base, int cap, int heads, int kv, int hd, int rd,
                                           int extent, int kind, const int *position = nullptr, int slots = 0) {
     extern __shared__ float scores[];
     const int h = blockIdx.x, kh = h / (heads / kv), warp = threadIdx.x / 32,
               lane = threadIdx.x % 32, row = blockIdx.z, pos = (position ? *position : base) + row;
     if (!slots) slots = cap;
-    inputs += row * heads * (2 * hd + rd + 1);
-    const float *q = inputs + h * hd, *rel = inputs + heads * hd + h * rd;
-    const float *sink = inputs + heads * (hd + rd), *gate = sink + heads + h * hd;
+    const float *q = inputs.q + (size_t)row * inputs.q_stride + h * hd;
+    const float *rel = inputs.rel + (size_t)row * inputs.rel_stride + h * rd;
+    const float *sink = inputs.sink + (size_t)row * inputs.sink_stride;
+    const float *gate = inputs.gate + (size_t)row * inputs.q_stride + h * hd;
     const int history = min(pos + 1, cap), offset_t = SPLIT ? 32 * blockIdx.y : 0;
     const int used = SPLIT ? min(32, history - offset_t) : history;
     const int first = pos + 1 - history + offset_t;
@@ -1600,12 +1606,12 @@ __global__ static void relative_attention(const unsigned char *keys, const unsig
     }
 }
 template<bool Tiled>
-__global__ static void relative_attention_merge(const float *partial, const float *inputs,
-                                                 float *dst, int heads, int hd, int rd, int splits,
+__global__ static void relative_attention_merge(const float *partial, RelativeInputs inputs,
+                                                 float *dst, int heads, int hd, int splits,
                                                  const int *position = nullptr, int cap = 0) {
     const int h = blockIdx.x, row = blockIdx.y;
     partial += (row * heads + h) * splits * (hd + 2);
-    const float *gate = inputs + row * heads * (2 * hd + rd + 1) + heads * (hd + rd + 1) + h * hd;
+    const float *gate = inputs.gate + (size_t)row * inputs.q_stride + h * hd;
     if constexpr (Tiled) {
         // 每组 16 行共用首片起点；每行在自身位置截止。行跨距仍取完整的 splits。
         const int tile = row / 16 * 16;
@@ -1672,17 +1678,20 @@ extern "C" int q35_relative_attention(const unsigned char *k, const unsigned cha
                                       const float *x, const float *bias, float *dst, float *partial,
                                       int pos, int rows, int cap, int heads, int kv, int hd, int rd,
                                       int extent, int kind) {
+    const int stride = heads * (2 * hd + rd + 1);
+    const RelativeInputs inputs{x, x + heads * hd, x + heads * (hd + rd),
+                                x + heads * (hd + rd + 1), stride, stride, stride};
     const int used = min(pos + rows, cap);
     if (used <= 64) {
         relative_attention<false><<<dim3(heads,1,rows),128,used*sizeof(float)>>>(
-            k,v,x,bias,dst,pos,cap,heads,kv,hd,rd,extent,kind);
+            k,v,inputs,bias,dst,pos,cap,heads,kv,hd,rd,extent,kind);
     } else {
         const int splits = (used + 31) / 32;
         relative_attention<true><<<dim3(heads,splits,rows),128,32*sizeof(float)>>>(
-            k,v,x,bias,partial,pos,cap,heads,kv,hd,rd,extent,kind);
+            k,v,inputs,bias,partial,pos,cap,heads,kv,hd,rd,extent,kind);
         int rc = cudaGetLastError();
         if (rc) return rc;
-        relative_attention_merge<false><<<dim3(heads,rows),128>>>(partial,x,dst,heads,hd,rd,splits);
+        relative_attention_merge<false><<<dim3(heads,rows),128>>>(partial,inputs,dst,heads,hd,splits);
     }
     return cudaGetLastError();
 }
@@ -1709,7 +1718,7 @@ static __device__ __forceinline__ void load_relative_kv(const __half *src, float
 // 16 个相邻查询共享 32 个历史位置的 K、V。每行保存局部 softmax 的
 // 最大值、分母与加权和，沿用逐行版本的跨片合并，并独立裁剪因果窗口。
 static __global__ void relative_attention_tile(const __half *keys, const __half *values,
-        const float *inputs, const float *bias, float *partial, const int *position,
+        RelativeInputs inputs, const float *bias, float *partial, const int *position,
         int cap, int heads, int kv, int extent, int slots, int tokens) {
     namespace wm = nvcuda::wmma;
     constexpr int D = 128, R = 16, Q = 16, K = 32, pitch = D + 8;
@@ -1719,16 +1728,15 @@ static __global__ void relative_attention_tile(const __half *keys, const __half 
     const int h = blockIdx.x, kh = h / (heads / kv), tile = blockIdx.z * Q;
     const int pos = *position + tile, start = max(0, pos - cap + 1) + blockIdx.y * K;
     const int count = min(Q, tokens - tile), latest = pos + count - 1;
-    const int stride = heads * (2*D + R + 1);
     float *dst = partial + ((size_t)(tile * heads + h) * gridDim.y + blockIdx.y) * (D+2);
     const size_t dst_stride = (size_t)heads * gridDim.y * (D+2);
     // 归并按每行的因果终点取片，整片位于未来时无需写临时区。
     if (start > latest) return;
     for (int r = warp; r < Q; r += 4) {
-        const float *in = inputs + (size_t)(tile + min(r, count-1)) * stride;
+        const size_t row = tile + min(r, count-1);
 #pragma unroll
-        for (int j = lane; j < D; j += 32) qs[r][j] = wm::__float_to_tf32(in[h*D + j]);
-        if (lane < R) rel[r][lane] = in[heads*D + h*R + lane];
+        for (int j = lane; j < D; j += 32) qs[r][j] = wm::__float_to_tf32(inputs.q[row * inputs.q_stride + h*D + j]);
+        if (lane < R) rel[r][lane] = inputs.rel[row * inputs.rel_stride + h*R + lane];
     }
     const int first_slot = start % slots, valid = min(K, latest - start + 1);
     load_relative_kv(keys, cache, first_slot, slots, valid, kv, kh);
@@ -1761,7 +1769,7 @@ static __global__ void relative_attention_tile(const __half *keys, const __half 
             score = scores[r][lane] * rsqrtf(float(D)) + delta;
         }
         float sink = -CUDART_INF_F;
-        if (blockIdx.y == 0 && r < count) sink = inputs[(size_t)(tile+r)*stride + heads*(D+R)+h];
+        if (blockIdx.y == 0 && r < count) sink = inputs.sink[(size_t)(tile+r)*inputs.sink_stride+h];
         float m = fmaxf(sink, score);
         for (int d = 16; d; d /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffff,m,d));
         const float w = live ? expf(score-m) : 0;
@@ -1794,8 +1802,10 @@ static __global__ void relative_attention_tile(const __half *keys, const __half 
     }
 }
 
-extern "C" int q35_graph_relative(const unsigned char *k,const unsigned char *v,const float *inputs,
+extern "C" int q35_graph_relative(const unsigned char *k,const unsigned char *v,
+        const float *q,const float *rel,const float *sink,const float *gate,
         const float *bias,float *out,float *partial,const int *pos,int cap,int h,int kv,int hd,int rd,int extent,int kind,int slots,int tokens,cudaStream_t s){
+    const RelativeInputs inputs{q, rel, sink, gate, h * hd, h * rd, h};
     int splits=(cap+31)/32;
     if (kind == 0 && hd == 128 && rd == 16 && tokens >= 16) {
         splits = (cap + 15 + 31) / 32;
@@ -1803,10 +1813,10 @@ extern "C" int q35_graph_relative(const unsigned char *k,const unsigned char *v,
             (const __half *)k,(const __half *)v,inputs,bias,partial,pos,cap,h,kv,extent,slots,tokens);
         int rc = cudaGetLastError();
         if (rc) return rc;
-        relative_attention_merge<true><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,rd,splits,pos,cap);
+        relative_attention_merge<true><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits,pos,cap);
     } else {
         relative_attention<true><<<dim3(h,splits,tokens),128,32*sizeof(float),s>>>(k,v,inputs,bias,partial,0,cap,h,kv,hd,rd,extent,kind,pos,slots);
-        relative_attention_merge<false><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,rd,splits);
+        relative_attention_merge<false><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits);
     }
     return cudaGetLastError();
 }

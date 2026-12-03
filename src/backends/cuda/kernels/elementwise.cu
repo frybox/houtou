@@ -683,8 +683,8 @@ static __global__ void residual_conv4_batch(float *x, float *history, const floa
     }
 }
 extern "C" int q35_graph_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int heads,int tokens,cudaStream_t s){
-    // 512 行加三行历史占 32960 字节，低于普通 CTA 的 48 KiB 共享内存上限。
-    if (taps == 4 && tokens >= 16 && tokens <= 512) {
+    // 每行 16 个通道，加三行历史后须落在普通 CTA 的 48 KiB 共享内存内。
+    if (taps == 4 && tokens >= 16 && tokens <= 48 * 1024 / (16 * sizeof(float)) - 3) {
         residual_conv4_batch<<<(n+15)/16, 256, (tokens+3)*16*sizeof(float), s>>>(x,hist,w,dyn,n,n/heads,tokens);
         return cudaGetLastError();
     }
