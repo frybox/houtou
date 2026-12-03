@@ -604,12 +604,14 @@ const GraphSession = struct {
     phase: Phase = .prefill,
     n: usize = 0,
     batch: usize = 1,
-    fn mixStates(g: *G, blocks: []const Vec, cur: Vec, q: []const f32, tokens: usize) !Vec {
-        const d = cur.len;
-        const x = g.tmp((blocks.len + 1) * d);
-        for (blocks, 0..) |v, i| try g.copy(x[(blocks.len - 1 - i) * d ..][0..d], v);
-        try g.norm(x[blocks.len * d ..], cur, null, d / tokens, 1e-6);
-        return g.mix(x, q, d / tokens, tokens);
+    fn mixStates(s: *GraphSession, g: *G, blocks: []const Vec, cur: Vec, q: []const f32, tokens: usize) !Vec {
+        const states = try s.a.alloc(Vec, blocks.len + 1);
+        defer s.a.free(states);
+        for (blocks, 0..) |v, i| states[blocks.len - 1 - i] = v;
+        const current = g.tmp(cur.len);
+        try g.norm(current, cur, null, cur.len / tokens, 1e-6);
+        states[blocks.len] = current;
+        return g.mix(states, q, cur.len / tokens, tokens);
     }
     fn control(g: *G, c: anytype, x: Vec, msg: Vec, d: usize) !void {
         const mark = g.cursor;
@@ -661,8 +663,8 @@ const GraphSession = struct {
             const next = g.tmp(width);
             const saved = if (v.layer % e.block == 0) g.tmp(width) else null;
             const mark = g.cursor;
-            const msg = if (v.pass > 0) try mixStates(g, bank, bank_out, l.loop.?.query, tokens) else null;
-            const mixed = if (l.aq) |q| try mixStates(g, blocks.items, cur, q, tokens) else cur;
+            const msg = if (v.pass > 0) try s.mixStates(g, bank, bank_out, l.loop.?.query, tokens) else null;
+            const mixed = if (l.aq) |q| try s.mixStates(g, blocks.items, cur, q, tokens) else cur;
             var ins: [3]Vec = undefined;
             for (&ins, 0..) |*x, j| {
                 x.* = g.tmp(width);
@@ -709,7 +711,7 @@ const GraphSession = struct {
                 try g.norm(x, cur, null, d, 1e-6);
                 try blocks.append(s.a, x);
             } else try g.add(res, cur);
-            const ff = try mixStates(g, blocks.items, res, l.fq, tokens);
+            const ff = try s.mixStates(g, blocks.items, res, l.fq, tokens);
             if (msg) |m| try control(g, l.loop.?.ctrl[3], ff, m[3 * width ..][0..width], d);
             try g.norm(ff, ff, l.fnorm, d, e.eps);
             const ids = g.tmp(tokens * l.top);
@@ -726,7 +728,7 @@ const GraphSession = struct {
             cur = next;
         }
         if (s.phase != .prefill or s.draft != null) {
-            const hidden = try mixStates(g, blocks.items, cur, e.query, tokens);
+            const hidden = try s.mixStates(g, blocks.items, cur, e.query, tokens);
             try g.norm(hidden, hidden, e.onorm, d, e.eps);
             if (s.draft) |*draft| {
                 try draft.tapRows(g, features.?, s.state.len, hidden, tokens);

@@ -242,20 +242,54 @@ static __global__ void clip_head(float *x,const float *w,int n,float threshold,f
 extern "C" int q35_graph_clip(float *x,const float *w,int n,int h,float threshold,float alpha,int floor,const int *pos,int tokens,cudaStream_t s){
     clip_head<<<dim3(h,tokens),kThreads,0,s>>>(x,w,n,threshold,alpha,floor,pos);return cudaGetLastError();
 }
-// 残差库的查询和状态按行连续存放，softmax 在状态维度上计算。
-static __global__ void mix_scores(const float *x,const float *q,float *scores,int n,int count){
-    float sum=0; x+=(blockIdx.x*gridDim.z+blockIdx.z)*n;q+=blockIdx.y*n;
-    for(int i=threadIdx.x;i<n;i+=blockDim.x)sum+=x[i]*q[i];
-    sum=block_reduce(sum); if(!threadIdx.x)scores[(blockIdx.y*gridDim.z+blockIdx.z)*count+blockIdx.x]=sum*rsqrtf(float(n));
+// 地址随核参数录进图。每次重放读取同一地址上的最新状态。
+struct MixRows {
+    const float *rows[32];
+    __device__ const float *at(int j, size_t) const { return rows[j]; }
+};
+struct ContiguousMixRows {
+    const float *base;
+    __device__ const float *at(int j, size_t stride) const { return base + j * stride; }
+};
+template<class Rows>
+static __global__ void mix_scores(Rows states, const float *q, float *scores, int n, int count) {
+    const float *x = states.at(blockIdx.x, (size_t)gridDim.z * n) + (size_t)blockIdx.z * n;
+    q += blockIdx.y * n;
+    float sum = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) sum += x[i] * q[i];
+    sum = block_reduce(sum);
+    if (!threadIdx.x) scores[(blockIdx.y * gridDim.z + blockIdx.z) * count + blockIdx.x] = sum * rsqrtf(float(n));
 }
-static __global__ void mix_states(const float *x,float *out,const float *scores,int n,int count){
-    int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=n)return;
-    scores+=(blockIdx.y*gridDim.z+blockIdx.z)*count; float peak=-CUDART_INF_F;
-    for(int j=0;j<count;++j)peak=fmaxf(peak,scores[j]);
-    float acc=0,sum=0;for(int j=0;j<count;++j){float w=expf(scores[j]-peak);sum+=w;acc+=w*x[(j*gridDim.z+blockIdx.z)*n+i];}
-    out[(blockIdx.y*gridDim.z+blockIdx.z)*n+i]=acc/sum;
+template<class Rows>
+static __global__ void mix_states(Rows states, float *out, const float *scores, int n, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int row = blockIdx.y * gridDim.z + blockIdx.z;
+    scores += row * count;
+    float peak = -CUDART_INF_F;
+    for (int j = 0; j < count; ++j) peak = fmaxf(peak, scores[j]);
+    float acc = 0, sum = 0;
+    for (int j = 0; j < count; ++j) {
+        const float w = expf(scores[j] - peak);
+        sum += w;
+        acc += w * states.at(j, (size_t)gridDim.z * n)[(size_t)blockIdx.z * n + i];
+    }
+    out[(size_t)row * n + i] = acc / sum;
 }
-extern "C" int q35_graph_mix(const float *x,const float *q,float *out,float *scores,int n,int count,int nq,int tokens,cudaStream_t s){
-    mix_scores<<<dim3(count,nq,tokens),kThreads,0,s>>>(x,q,scores,n,count);
-    mix_states<<<dim3((n+255)/256,nq,tokens),256,0,s>>>(x,out,scores,n,count);return cudaGetLastError();
+template<class Rows>
+static int launch_mix(Rows states, const float *q, float *out, float *scores, int n, int count,
+                      int nq, int tokens, cudaStream_t stream) {
+    mix_scores<<<dim3(count, nq, tokens), kThreads, 0, stream>>>(states, q, scores, n, count);
+    cudaError_t rc = cudaGetLastError();
+    if (rc != cudaSuccess) return rc;
+    mix_states<<<dim3((n + 255) / 256, nq, tokens), 256, 0, stream>>>(states, out, scores, n, count);
+    return cudaGetLastError();
+}
+extern "C" int q35_graph_mix(const float *x, const float *const *parts, const float *q, float *out,
+                             float *scores, int n, int count, int nq, int tokens, cudaStream_t stream) {
+    if (x) return launch_mix(ContiguousMixRows{x}, q, out, scores, n, count, nq, tokens, stream);
+    MixRows states{};
+    if (count > (int)(sizeof(states.rows) / sizeof(states.rows[0]))) return cudaErrorInvalidValue;
+    for (int j = 0; j < count; ++j) states.rows[j] = parts[j];
+    return launch_mix(states, q, out, scores, n, count, nq, tokens, stream);
 }

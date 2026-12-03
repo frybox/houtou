@@ -32,7 +32,7 @@ extern fn q35_graph_gather_prompt(c_int, [*]const u8, F, c_int, c_int, F, F, F, 
 extern fn q35_graph_gather(c_int, [*]const u8, F, c_int, c_int, F, F, P) c_int;
 extern fn q35_launch_rmsnorm(F, F, C, c_int, c_int, f32, P) c_int;
 extern fn q35_launch_add_resid(F, F, c_int, P) c_int;
-extern fn q35_graph_mix(F, C, F, F, c_int, c_int, c_int, c_int, P) c_int;
+extern fn q35_graph_mix(C, ?[*]const F, C, F, F, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_conv(F, F, C, C, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_clip(F, C, c_int, c_int, f32, f32, c_int, F, c_int, P) c_int;
 extern fn q35_graph_update(F, F, F, F, c_int, P) c_int;
@@ -235,11 +235,20 @@ pub const Graph = struct {
         const dw = weight(w);
         if (g.recording) try check(q35_launch_add_resid(x.ptr, @constCast(dw.?), ci(x.len), g.stream));
     }
-    pub fn mix(g: *Graph, x: Vec, q: []const f32, n: usize, tokens: usize) !Vec {
+    pub fn mix(g: *Graph, states: []const Vec, q: []const f32, n: usize, tokens: usize) !Vec {
         const out = g.tmp(q.len * tokens);
-        const scores = g.tmp((x.len / n) * (q.len / n));
-        const w = weight(q);
-        if (g.recording) try check(q35_graph_mix(x.ptr, w, out.ptr, scores.ptr, ci(n), ci(x.len / n / tokens), ci(q.len / n), ci(tokens), g.stream));
+        const mark = g.cursor;
+        defer g.cursor = mark;
+        const scores = g.tmp(states.len * tokens * (q.len / n));
+        var parts: [32]F = undefined;
+        // 更长的状态序列仍可按连续布局计算，图参数的大小与模型深度解耦。
+        const width = n * tokens;
+        const contiguous = if (states.len > parts.len) g.tmp(states.len * width) else null;
+        for (states, 0..) |x, j| {
+            std.debug.assert(x.len == width);
+            if (contiguous) |v| try g.copy(v[j * width ..][0..width], x) else parts[j] = x.ptr;
+        }
+        if (g.recording) try check(q35_graph_mix(if (contiguous) |v| v.ptr else null, &parts, weight(q), out.ptr, scores.ptr, ci(n), ci(states.len), ci(q.len / n), ci(tokens), g.stream));
         return out;
     }
     pub fn conv(g: *Graph, x: Vec, hist: Vec, w: []const f32, dyn: ?Vec, taps: usize, heads: usize) !void {
@@ -495,7 +504,7 @@ test "残差混合与草稿块的旋转、双向注意力和 Markov 输出对拍
         const normal = [_]f32{ 1, 0.3, -0.5, 1.3 };
         const bias = [_]f32{ 0.3, 0.8, -0.1, -0.2, 0.4, 0.1 };
         fn record(c: *@This(), g: *Graph) !void {
-            try g.copy(c.mixed, try g.mix(c.states, c.query_device, 4, 1));
+            try g.copy(c.mixed, try g.mix(&.{ c.states[0..4], c.states[4..8], c.states[8..12] }, c.query_device, 4, 1));
             try g.rope(c.q, c.normal_device, 4, 1, 1, 10000, 1e-5);
             try g.copy(c.att, try g.blockAttention(c.q, c.k, c.v, c.ck, c.cv, 4, 2, 2, 1, 4));
             try g.gatedState(c.state, c.joint, c.bias_device);
@@ -583,10 +592,7 @@ test "BatchK 的投影、残差查询、短卷积和跨滑窗注意力匹配逐�
                 const x = c.x[start * width ..][0 .. n * width];
                 const y = try g.proj(c.matrix, x, width);
                 try g.conv(y, c.history, c.conv_weight, null, 4, 1);
-                const stack = g.tmp(2 * y.len);
-                try g.copy(stack[0..y.len], x);
-                try g.copy(stack[y.len..], y);
-                const mixed = try g.mix(stack, c.mix_query, width, n);
+                const mixed = try g.mix(&.{ x, y }, c.mix_query, width, n);
                 for (0..2) |q| try g.copy(c.mixed[(q * batch + start) * width ..][0..y.len], mixed[q * y.len ..][0..y.len]);
                 try g.mixWeights(c.feature_mix[start * width ..][0..y.len], c.pair[start * 2 * width ..][0 .. 2 * y.len], c.bias[0..2], n);
                 const input = g.tmp(n * stride);
@@ -798,11 +804,15 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
 
 test "相对注意力 TF32 分块与双精度逐行一致，覆盖滑窗、尾块、相对偏置和 sink" {
     if (!@import("build_options").cuda_linked) return;
+    try checkRelativeTile(57, &.{ 0, 51, 117 });
+    try checkRelativeTile(1031, &.{ 0, 1016, 2097 });
+}
+
+fn checkRelativeTile(comptime cap: usize, starts: []const i32) !void {
     const hd = 128;
     const rd = 16;
     const heads = 4;
     const kv = 2;
-    const cap = 57;
     const tokens = 19;
     const slots = cap + tokens - 1;
     const extent = 31;
@@ -826,7 +836,7 @@ test "相对注意力 TF32 分块与双精度逐行一致，覆盖滑窗、尾�
     const out = try g.alloc(tokens * heads * hd);
     const partial = try g.alloc(tokens * heads * ((cap + 15 + 31) / 32) * (hd + 2));
     const pos = try g.alloc(1);
-    for ([_]i32{ 0, 51, 117 }) |start| {
+    for (starts) |start| {
         try g.put(pos, std.mem.asBytes(&start));
         try check(q35_graph_relative(kbuf.ptr, vbuf.ptr, xbuf.ptr, bias.ptr, out.ptr, partial.ptr, pos.ptr, cap, heads, kv, hd, rd, extent, 0, slots, tokens, g.stream));
         var actual: [tokens * heads * hd]f32 = undefined;
@@ -1097,5 +1107,50 @@ test "连续多行的旋转与缓存写入在图重放时按新起点定位" {
         try g.run(&slot, &c, Case.record);
         try g.get(std.mem.asBytes(&got), c.cache);
         for (expected, got) |want, actual| try std.testing.expectApproxEqAbs(want, actual, 2e-6);
+    }
+}
+
+test "残差混合在地址表边界两侧重放并与逐词元标量结果一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const width = 16;
+    const tokens = 3;
+    const queries = 2;
+    const Case = struct {
+        states: []const Vec,
+        q: Vec,
+        result: Vec,
+        fn record(c: *@This(), g: *Graph) !void {
+            try g.copy(c.result, try g.mix(c.states, c.q, width, tokens));
+        }
+    };
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var x: [33 * tokens * width]f32 = undefined;
+    var q: [queries * width]f32 = undefined;
+    for (&q, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 9)) * 0.13 - 0.5;
+    const device = try g.alloc(x.len);
+    var states: [33]Vec = undefined;
+    for (&states, 0..) |*v, j| v.* = device[(32 - j) * tokens * width ..][0 .. tokens * width];
+    var got: [queries * tokens * width]f32 = undefined;
+    var c = Case{ .states = &states, .q = try g.upload(std.mem.asBytes(&q)), .result = try g.alloc(got.len) };
+    for ([_]usize{ 32, 33 }) |count| {
+        c.states = states[0..count];
+        var slot: Slot = .{};
+        for (0..2) |pass| {
+            for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 17 + pass * 23) % 71)) / 31 - 1;
+            try g.put(device, std.mem.asBytes(&x));
+            try g.run(&slot, &c, Case.record);
+            try g.get(std.mem.asBytes(&got), c.result);
+            for (0..tokens) |t| {
+                var rows: [33][*]const f32 = undefined;
+                for (rows[0..count], 0..) |*v, j| v.* = x[((32 - j) * tokens + t) * width ..].ptr;
+                for (0..queries) |k| {
+                    var want: [width]f32 = undefined;
+                    var scores: [33]f32 = undefined;
+                    b.host_ops.q35_host_softmax_mix(&want, &rows, ci(count), q[k * width ..].ptr, width, &scores);
+                    for (want, got[(k * tokens + t) * width ..][0..width]) |ref, actual| try std.testing.expectApproxEqAbs(ref, actual, 1e-6);
+                }
+            }
+        }
     }
 }
