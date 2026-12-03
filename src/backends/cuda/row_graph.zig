@@ -181,12 +181,16 @@ pub const Graph = struct {
     pub fn indexed(g: *Graph, m: b.Matrix, x: Vec, ids: Vec, repeat: usize) !Vec {
         const out = g.tmp(ids.len * m.rows);
         const mark = g.cursor;
-        const grouped_iq = (m.kind == .iq3_xxs or m.kind == .iq2_s) and m.cols % 256 == 0;
-        if ((grouped_iq or (m.kind == .nvfp4 and m.cols % 64 == 0)) and ids.len >= 64 and m.rows % 64 == 0) {
+        const grouped_iq = switch (m.kind) {
+            .iq3_xxs, .iq2_s, .iq2_xxs, .iq2_xs => m.cols % 256 == 0,
+            else => false,
+        };
+        const grouped_iq4 = m.kind == .iq4_nl and m.cols % 32 == 0;
+        if ((grouped_iq or grouped_iq4 or (m.kind == .nvfp4 and m.cols % 64 == 0)) and ids.len >= 64 and m.rows % 64 == 0) {
             // 每个专家至多有一个不足八槽的尾块；每块保存专家编号和八个原槽位。
             const tiles = @min(ids.len, ids.len / 8 + m.planes);
             const scratch = g.tmp(1 + tiles * 9);
-            const q = if (grouped_iq) g.tmp(x.len / 256 * 73) else scratch;
+            const q = if (grouped_iq) g.tmp(x.len / 256 * 73) else if (grouped_iq4) g.tmp((x.len / 32 * 34 + 3) / 4) else scratch;
             if (g.recording) try check(q35_grouped_experts(m.device.?, m.bytes.len / m.planes, x.ptr, out.ptr, ci(m.cols), ci(m.rows), ids.ptr, ci(ids.len), ci(repeat), ci(m.planes), @intCast(@backingInt(m.kind)), q.ptr, scratch.ptr, g.stream));
         } else {
             const q = g.tmp(x.len + 64);
@@ -722,7 +726,7 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
     defer Tables.q35_launch_deinit_tables();
     var input: [tokens * cols]f32 = undefined;
     for (&input, 0..) |*v, i| {
-        const q: i32 = if (i % 256 == 0) 127 else @as(i32, @intCast((i + i / cols * 11) % 29)) - 14;
+        const q: i32 = if (i % 32 == 0) 127 else @as(i32, @intCast((i + i / cols * 11) % 29)) - 14;
         v.* = @as(f32, @floatFromInt(q)) / (if (i / 256 % 2 == 0) @as(f32, 64) else @as(f32, 32));
     }
     const x = try g.upload(std.mem.asBytes(&input));
@@ -733,14 +737,17 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
     const qbuf = try g.alloc(input.len / 256 * 73);
     const out = try g.alloc(rows * count);
     const T = @import("../../gguf.zig").TensorType;
-    inline for (.{ T.iq3_xxs, T.iq2_s }, .{ 98, 82 }) |kind, bytes| {
+    inline for (.{ T.iq3_xxs, T.iq2_s, T.iq2_xxs, T.iq2_xs, T.iq4_nl }, .{ 98, 82, 66, 74, 144 }) |kind, bytes| {
         const stride = rows * (cols / 256) * bytes;
         const data = try std.testing.allocator.alloc(u8, experts * stride);
         defer std.testing.allocator.free(data);
         for (0..data.len / bytes) |i| {
             const block = data[i * bytes ..][0..bytes];
-            std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, 0.03125)), .little);
-            for (block[2..], 0..) |*v, j| v.* = @truncate((i + 13 * j) * 21);
+            for (block, 0..) |*v, j| v.* = @truncate((i + 13 * j) * 21);
+            for (0..if (kind == .iq4_nl) @as(usize, 8) else 1) |k| {
+                const scale: f16 = if (k % 2 == 0) 0.03125 else 0.015625;
+                std.mem.writeInt(u16, block[k * 18 ..][0..2], @bitCast(scale), .little);
+            }
         }
         const weight = try g.upload(data);
         try check(q35_grouped_experts(@ptrCast(weight.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, repeat, experts, @backingInt(kind), qbuf.ptr, work.ptr, g.stream));
@@ -751,7 +758,14 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
             for (0..cols / 256) |bidx| {
                 const w = data[@as(usize, @intCast(expert)) * stride + (row * (cols / 256) + bidx) * bytes ..][0..bytes];
                 const a = input[(slot / repeat) * cols + bidx * 256 ..][0..256];
-                want += if (kind == .iq3_xxs) quant.rowDotIQ3XXS(w, a) else quant.rowDotIQ2S(w, a);
+                want += switch (kind) {
+                    .iq3_xxs => quant.rowDotIQ3XXS(w, a),
+                    .iq2_s => quant.rowDotIQ2S(w, a),
+                    .iq2_xxs => quant.rowDotIQ2XXS(w, a),
+                    .iq2_xs => quant.rowDotIQ2XS(w, a),
+                    .iq4_nl => quant.rowDotIQ4NL(w, a),
+                    else => unreachable,
+                };
             }
             try std.testing.expectApproxEqAbs(want, got[slot * rows + row], 1e-4);
         };
@@ -846,5 +860,48 @@ test "稠密批量投影的完整四行组和各长度尾组与单行归约一�
             try g.get(std.mem.asBytes(&got), out);
             try std.testing.expectEqualSlices(f32, ref[0 .. n * rows], got[0 .. n * rows]);
         }
+    }
+}
+
+test "四抽头批量卷积与逐行参照一致，覆盖动态系数、尾通道和连续两批的历史" {
+    if (!@import("build_options").cuda_linked) return;
+    const n = 38;
+    const heads = 2;
+    const tokens = 23;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var w: [4 * n]f32 = undefined;
+    var dynamic: [tokens * heads * 4]f32 = undefined;
+    for (&w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13);
+    for (&dynamic, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.27);
+    const dw = try g.upload(std.mem.asBytes(&w));
+    const dd = try g.upload(std.mem.asBytes(&dynamic));
+    const hist = try g.alloc(n * 3);
+    const x = try g.alloc(tokens * n);
+    var history: [3 * n]f32 = undefined;
+    for (&history, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)));
+    try g.put(hist, std.mem.asBytes(&history));
+    for ([_]bool{ false, true }) |dyn| {
+        var input: [tokens * n]f32 = undefined;
+        for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * (if (dyn) @as(f32, 0.09) else @as(f32, 0.15)));
+        try g.put(x, std.mem.asBytes(&input));
+        try check(q35_graph_conv(x.ptr, hist.ptr, dw.ptr, if (dyn) dd.ptr else null, n, 4, heads, tokens, g.stream));
+        for (0..tokens) |r| for (0..n) |c| {
+            const raw = input[r * n + c];
+            var sum = raw;
+            for (0..4) |j| {
+                const prev = if (j == 3) raw else history[c * 3 + j];
+                sum += prev * w[c * 4 + j];
+                if (dyn) sum += prev * dynamic[(r * heads + c / (n / heads)) * 4 + 3 - j];
+                if (j > 0) history[c * 3 + j - 1] = prev;
+            }
+            input[r * n + c] = sum / @sqrt(if (dyn) @as(f32, 9) else @as(f32, 5));
+        };
+        var got: [tokens * n]f32 = undefined;
+        try g.get(std.mem.asBytes(&got), x);
+        for (input, got) |a, bval| try std.testing.expectApproxEqAbs(a, bval, 1e-6);
+        var state: [3 * n]f32 = undefined;
+        try g.get(std.mem.asBytes(&state), hist);
+        try std.testing.expectEqualSlices(f32, &history, &state);
     }
 }

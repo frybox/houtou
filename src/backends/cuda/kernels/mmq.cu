@@ -319,13 +319,29 @@ __device__ __forceinline__ int q35_mma_w8(int ttype, const unsigned char *wb, in
     }
 }
 
+struct ExpertTile {
+    int expert;
+    int slots[8];
+};
+static_assert(sizeof(ExpertTile) == 9 * sizeof(int));
+
 // 每个 CTA 算 16 行权重 × 8 行激活。四个 warp 分担 K 块；每块各自应用两侧比例。
 // 寄存器坐标对应 PTX mma.m16n8k32 的 A/B fragment。34 字节块仅保证 2 字节对齐。
-static __global__ void q35_mmq_q8_wide(const unsigned char *w, const unsigned char *x,
-                                       float *out, int rows, int blocks, int tokens) {
+template<bool IndexedIQ4>
+static __global__ void q35_mmq_q32_wide(const unsigned char *w, const unsigned char *x,
+                                       float *out, int rows, int blocks, int tokens,
+                                       size_t stride, int repeat, const int *tile_count, const ExpertTile *tiles) {
+    if constexpr (IndexedIQ4) {
+        if (blockIdx.y >= *tile_count) return;
+        w += tiles[blockIdx.y].expert * stride;
+    }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int row = blockIdx.x * 16 + lane / 4;
-    const int token = blockIdx.y * 8 + lane / 4;
+    int token = blockIdx.y * 8 + lane / 4;
+    if constexpr (IndexedIQ4) {
+        const int slot = tiles[blockIdx.y].slots[lane / 4];
+        token = slot >= 0 ? slot / repeat : tokens;
+    }
     const int col = 4 * (lane % 4);
     float acc[4] = {};
     for (int b = warp; b < blocks; b += 4) {
@@ -334,10 +350,17 @@ static __global__ void q35_mmq_q8_wide(const unsigned char *w, const unsigned ch
         float dw[2];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const unsigned char *wb = w + ((size_t)(row + 8*i) * blocks + b) * 34;
+            const unsigned char *wb = w + ((size_t)(row + 8*i) * blocks + b) * (IndexedIQ4 ? 18 : 34);
             dw[i] = q35_f16_at(wb, 0);
-            a.x[i] = q35_ld_u32(wb + 2 + col);
-            a.x[i+2] = q35_ld_u32(wb + 18 + col);
+            if constexpr (IndexedIQ4) {
+                // 低、高半字节分别对应当前 32 列块的前、后 16 列。
+                const int2 packed = q35_iq4nl_lut16(q35_ld_u32(wb + 2 + col), kvalues_iq4nl);
+                a.x[i] = packed.x;
+                a.x[i+2] = packed.y;
+            } else {
+                a.x[i] = q35_ld_u32(wb + 2 + col);
+                a.x[i+2] = q35_ld_u32(wb + 18 + col);
+            }
         }
         float dx = 0;
         if (token < tokens) {
@@ -358,8 +381,9 @@ static __global__ void q35_mmq_q8_wide(const unsigned char *w, const unsigned ch
 #pragma unroll
     for (int i = 0; i < 4; ++i) partial[warp][i][lane] = acc[i];
     __syncthreads();
-    const int t = blockIdx.y * 8 + 2 * (lane % 4) + warp % 2;
-    if (t < tokens) {
+    const int col_out = 2 * (lane % 4) + warp % 2;
+    const int t = IndexedIQ4 ? tiles[blockIdx.y].slots[col_out] : (int)blockIdx.y * 8 + col_out;
+    if (IndexedIQ4 ? t >= 0 : t < tokens) {
         float sum = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) sum += partial[j][warp][lane];
@@ -1162,12 +1186,6 @@ __device__ void Q35Iq1S::group(const unsigned char *wb, int g, int p[8], int ls[
 
 // 对应 ggml-cuda/mmid.cu 的 ids_dst：每个分块记录同一专家的原输出槽。
 // 路由来自设备，同一张图重放时必须重新分组。每个 warp 只为本专家分配一次。
-struct ExpertTile {
-    int expert;
-    int slots[8];
-};
-static_assert(sizeof(ExpertTile) == 9 * sizeof(int));
-
 static __global__ void group_expert_slots(const int *ids, int count, int *tile_count, ExpertTile *tiles) {
     const int lane = threadIdx.x, expert = blockIdx.x;
     int matches = 0;
@@ -1334,6 +1352,12 @@ extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const 
     const dim3 grid(rows / (type == Q35_TT_NVFP4 ? 64 : 16), min(count, count / 8 + experts));
     if (type == Q35_TT_NVFP4) {
         grouped_nvfp4<<<grid, 128, 0, stream>>>(w, stride, x, out, rows, cols, repeat, scratch, tiles);
+    } else if (type == Q35_TT_IQ4_NL) {
+        const int tokens = count / repeat;
+        int rc = q35_launch_quantize_q8_0(x, q, tokens * (cols / 32), stream);
+        if (rc) return rc;
+        q35_mmq_q32_wide<true><<<grid, 128, 0, stream>>>(w, q, out, rows, cols / 32, tokens,
+                                                        stride, repeat, scratch, tiles);
     } else {
         // 同一输入若被多个专家选中，只做一次 Q8_K 量化。
         int rc = q35_launch_quantize_q8_K(x, q, (count / repeat) * (cols / 256), stream);
@@ -1342,6 +1366,10 @@ extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const 
             grouped_iq<Q35Iq3Xxs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
         else if (type == Q35_TT_IQ2_S)
             grouped_iq<Q35Iq2S><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+        else if (type == Q35_TT_IQ2_XXS)
+            grouped_iq<Q35Iq2Xxs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+        else if (type == Q35_TT_IQ2_XS)
+            grouped_iq<Q35Iq2Xs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
         else return cudaErrorInvalidValue;
     }
     return cudaGetLastError();
@@ -2391,8 +2419,8 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v
         if (ttype == Q35_TT_Q8_0) {
             // 窄投影沿用原分派；宽投影的完整行块直接读入 MMA 寄存器。
             if (rows < 256 || rows % 16 || cols < 256 || tokens < 8) return -1;
-            q35_mmq_q8_wide<<<dim3(rows / 16, (tokens + 7) / 8), 128, 0, stream>>>(
-                d_w, d_xq, d_out, rows, cols / 32, tokens);
+            q35_mmq_q32_wide<false><<<dim3(rows / 16, (tokens + 7) / 8), 128, 0, stream>>>(
+                d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
             return cudaGetLastError();
         }
         return (int)mmq_mma_launch(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);

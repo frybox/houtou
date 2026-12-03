@@ -654,7 +654,39 @@ static __global__ void residual_conv(float *x,float *hist,const float *w,const f
     x[t*n+i]=sum*rsqrtf(float(1+taps*(dyn?2:1)));
     }
 }
+// 四抽头短卷积只读取原始输入。每块独占 16 个通道，先暂存整段输入与
+// 三行旧历史，再并行写回各行输出；下一批的历史取自本批最后三行原始输入。
+static __global__ void residual_conv4_batch(float *x, float *history, const float *weights,
+                                            const float *dynamic, int n, int width, int tokens) {
+    constexpr int channels = 16;
+    extern __shared__ float raw[];
+    const int lane = threadIdx.x % channels;
+    const int c = blockIdx.x * channels + lane;
+    const int first = threadIdx.x / channels, step = blockDim.x / channels;
+    if (c < n) {
+        if (first < 3) raw[first * channels + lane] = history[c * 3 + first];
+        for (int r = first; r < tokens; r += step)
+            raw[(r + 3) * channels + lane] = x[(size_t)r * n + c];
+    }
+    __syncthreads();
+    if (c >= n) return;
+    if (first < 3) history[c * 3 + first] = raw[(tokens + first) * channels + lane];
+    for (int r = first; r < tokens; r += step) {
+        float sum = raw[(r + 3) * channels + lane];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float v = raw[(r + j) * channels + lane];
+            sum += v * weights[c * 4 + j];
+            if (dynamic) sum += v * dynamic[(r * (n / width) + c / width) * 4 + 3 - j];
+        }
+        x[(size_t)r * n + c] = sum * rsqrtf(dynamic ? 9.f : 5.f);
+    }
+}
 extern "C" int q35_graph_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int heads,int tokens,cudaStream_t s){
+    if (taps == 4 && tokens >= 16 && tokens <= 128) {
+        residual_conv4_batch<<<(n+15)/16, 256, (tokens+3)*16*sizeof(float), s>>>(x,hist,w,dyn,n,n/heads,tokens);
+        return cudaGetLastError();
+    }
     residual_conv<<<(n+255)/256,256,0,s>>>(x,hist,w,dyn,n,taps,n/heads,tokens);return cudaGetLastError();
 }
 static __global__ void weighted_rows(const float *x,float *out,const float *scales,int n,int k,int weight_stride){
