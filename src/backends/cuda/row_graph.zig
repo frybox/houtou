@@ -258,7 +258,9 @@ pub const Graph = struct {
     }
     pub fn relative(g: *Graph, k: Vec, v: Vec, inputs: Vec, bias: []const f32, cap: usize, h: usize, kv: usize, hd: usize, rd: usize, kind: c_int, slots: usize, tokens: usize) !Vec {
         const out = g.tmp(tokens * h * hd);
-        const p = g.tmp(tokens * h * ((cap + 31) / 32) * (hd + 2));
+        // 同一小块内的 16 个查询，其因果窗口的并集最多比单行多 15 个位置。
+        const span = cap + @as(usize, if (kind == 0 and hd == 128 and rd == 16 and tokens >= 16) 15 else 0);
+        const p = g.tmp(tokens * h * ((span + 31) / 32) * (hd + 2));
         const w = weight(bias);
         if (g.recording) try check(q35_graph_relative(k.ptr, v.ptr, inputs.ptr, w, out.ptr, p.ptr, g.ctl.ptr, ci(cap), ci(h), ci(kv), ci(hd), ci(rd), ci(bias.len / rd), kind, ci(slots), ci(tokens), g.stream));
         return out;
@@ -753,5 +755,96 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
             }
             try std.testing.expectApproxEqAbs(want, got[slot * rows + row], 1e-4);
         };
+    }
+}
+
+test "相对注意力 TF32 分块与双精度逐行一致，覆盖滑窗、尾块、相对偏置和 sink" {
+    if (!@import("build_options").cuda_linked) return;
+    const hd = 128;
+    const rd = 16;
+    const heads = 4;
+    const kv = 2;
+    const cap = 57;
+    const tokens = 19;
+    const slots = cap + tokens - 1;
+    const extent = 31;
+    const stride = heads * (2 * hd + rd + 1);
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var keys: [slots * kv * hd]f16 = undefined;
+    var values: [keys.len]f16 = undefined;
+    for (&keys, &values, 0..) |*k, *v, i| {
+        k.* = @floatCast(@sin(@as(f32, @floatFromInt(i)) * 0.031));
+        v.* = @floatCast(@cos(@as(f32, @floatFromInt(i)) * 0.074));
+    }
+    var inputs: [tokens * stride]f32 = undefined;
+    var biases: [extent * rd]f32 = undefined;
+    for (&inputs, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.057);
+    for (&biases, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)) * 0.017);
+    const kbuf = try g.upload(std.mem.asBytes(&keys));
+    const vbuf = try g.upload(std.mem.asBytes(&values));
+    const xbuf = try g.upload(std.mem.asBytes(&inputs));
+    const bias = try g.upload(std.mem.asBytes(&biases));
+    const out = try g.alloc(tokens * heads * hd);
+    const partial = try g.alloc(tokens * heads * ((cap + 15 + 31) / 32) * (hd + 2));
+    const pos = try g.alloc(1);
+    for ([_]i32{ 0, 51, 117 }) |start| {
+        try g.put(pos, std.mem.asBytes(&start));
+        try check(q35_graph_relative(kbuf.ptr, vbuf.ptr, xbuf.ptr, bias.ptr, out.ptr, partial.ptr, pos.ptr, cap, heads, kv, hd, rd, extent, 0, slots, tokens, g.stream));
+        var actual: [tokens * heads * hd]f32 = undefined;
+        try g.get(std.mem.asBytes(&actual), out);
+        for (0..tokens) |r| for (0..heads) |h| {
+            const end = @as(usize, @intCast(start)) + r + 1;
+            const x = inputs[r * stride ..][0..stride];
+            var sum: [hd]f64 = @splat(0);
+            var denom = @exp(@as(f64, x[heads * (hd + rd) + h]));
+            for (end -| cap..end) |t| {
+                const dist = end - 1 - t;
+                const offset = ((t % slots) * kv + h / (heads / kv)) * hd;
+                var dot: f64 = 0;
+                for (0..hd) |c| dot += @as(f64, keys[offset + c]) * x[h * hd + c];
+                var score = dot / @sqrt(@as(f64, hd));
+                if (dist < extent) for (0..rd) |j| {
+                    score += @as(f64, x[heads * hd + h * rd + j]) * biases[dist * rd + j];
+                };
+                const w = @exp(score);
+                denom += w;
+                for (&sum, 0..) |*v, c| v.* += w * values[offset + c];
+            }
+            for (sum, 0..) |v, c| {
+                const gate = @as(f64, x[heads * (hd + rd + 1) + h * hd + c]);
+                const want = v / (denom * (1 + @exp(-gate)));
+                try std.testing.expectApproxEqAbs(want, @as(f64, actual[(r * heads + h) * hd + c]), 5e-4);
+            }
+        };
+    }
+}
+
+test "稠密批量投影的完整四行组和各长度尾组与单行归约一致" {
+    if (!@import("build_options").cuda_linked) return;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const rows = 7;
+    const cols = 512;
+    const tokens = 11;
+    const kind = @backingInt(@import("../../gguf.zig").TensorType.f32);
+    var weights: [rows * cols]f32 = undefined;
+    var inputs: [tokens * cols]f32 = undefined;
+    for (&weights, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.016);
+    for (&inputs, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.053);
+    const w = try g.upload(std.mem.asBytes(&weights));
+    const x = try g.upload(std.mem.asBytes(&inputs));
+    const out = try g.alloc(rows * tokens);
+    for ([_]usize{ 64, cols }) |width| {
+        for (0..tokens) |i| try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x[i * width ..].ptr, out[i * rows ..].ptr, ci(width), rows, kind, out.ptr, 1, g.stream));
+        var ref: [tokens * rows]f32 = undefined;
+        try g.get(std.mem.asBytes(&ref), out);
+        for (8..tokens + 1) |n| {
+            try g.clear(out);
+            try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, ci(width), rows, kind, out.ptr, ci(n), g.stream));
+            var got: [tokens * rows]f32 = undefined;
+            try g.get(std.mem.asBytes(&got), out);
+            try std.testing.expectEqualSlices(f32, ref[0 .. n * rows], got[0 .. n * rows]);
+        }
     }
 }

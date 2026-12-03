@@ -56,6 +56,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <math_constants.h>
+#include <mma.h>
 #include "xd.h"  // XD_CTL_*: the per-step control block
 
 // Upper bound for the dynamic shared-memory scratch (`scores`, 1 float per
@@ -1651,10 +1652,113 @@ extern "C" int q35_relative_attention(const unsigned char *k, const unsigned cha
     return cudaGetLastError();
 }
 
+// 16 个相邻查询共享 32 个历史位置的 K、V。每行保存局部 softmax 的
+// 最大值、分母与加权和，沿用逐行版本的跨片合并，并独立裁剪因果窗口。
+static __global__ void relative_attention_tile(const __half *keys, const __half *values,
+        const float *inputs, const float *bias, float *partial, const int *position,
+        int cap, int heads, int kv, int extent, int slots, int tokens) {
+    namespace wm = nvcuda::wmma;
+    constexpr int D = 128, R = 16, Q = 16, K = 32, pitch = D + 8;
+    __shared__ __align__(32) float qs[Q][pitch], cache[K][pitch], scores[Q][K];
+    __shared__ float rel[Q][R], peak[Q], denom[Q];
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int h = blockIdx.x, kh = h / (heads / kv), tile = blockIdx.z * Q;
+    const int pos = *position + tile, start = max(0, pos - cap + 1) + blockIdx.y * K;
+    const int count = min(Q, tokens - tile), latest = pos + count - 1;
+    const int stride = heads * (2*D + R + 1);
+    float *dst = partial + ((size_t)(tile * heads + h) * gridDim.y + blockIdx.y) * (D+2);
+    const size_t dst_stride = (size_t)heads * gridDim.y * (D+2);
+    if (start > latest) {
+        for (int r = 0; r < count; ++r) {
+            dst[r * dst_stride + tid] = 0;
+            if (tid < 2) dst[r * dst_stride + D + tid] = tid ? 0 : -CUDART_INF_F;
+        }
+        return;
+    }
+    for (int r = 0; r < Q; ++r) {
+        const float *in = inputs + (size_t)(tile + min(r, count-1)) * stride;
+        qs[r][tid] = wm::__float_to_tf32(in[h*D + tid]);
+        if (tid < R) rel[r][tid] = in[heads*D + h*R + tid];
+    }
+    for (int t = 0; t < K; ++t) {
+        const int offset = (((start+t) % slots)*kv + kh)*D;
+        cache[t][tid] = start+t <= latest ? __half2float(keys[offset + tid]) : 0;
+    }
+    __syncthreads();
+    using A = wm::fragment<wm::matrix_a, 16, 16, 8, wm::precision::tf32, wm::row_major>;
+    using B = wm::fragment<wm::matrix_b, 16, 16, 8, wm::precision::tf32, wm::col_major>;
+    using Acc = wm::fragment<wm::accumulator, 16, 16, 8, float>;
+    if (warp < 2) {
+        Acc dot;
+        wm::fill_fragment(dot, 0.f);
+        for (int j = 0; j < D; j += 8) {
+            A a; B b;
+            wm::load_matrix_sync(a, &qs[0][j], pitch);
+            wm::load_matrix_sync(b, &cache[warp*16][j], pitch);
+            wm::mma_sync(dot, a, b, dot);
+        }
+        wm::store_matrix_sync(&scores[0][warp*16], dot, K, wm::mem_row_major);
+    }
+    __syncthreads();
+    for (int r = warp; r < Q; r += 4) {
+        const int dist = pos+r-start-lane;
+        const bool live = r < count && dist >= 0 && dist < cap;
+        float score = -CUDART_INF_F;
+        if (live) {
+            float delta = 0;
+            if (dist < extent) {
+#pragma unroll
+                for (int j = 0; j < R; ++j) delta += rel[r][j] * bias[dist*R+j];
+            }
+            score = scores[r][lane] * rsqrtf(float(D)) + delta;
+        }
+        float sink = -CUDART_INF_F;
+        if (blockIdx.y == 0 && r < count) sink = inputs[(size_t)(tile+r)*stride + heads*(D+R)+h];
+        float m = fmaxf(sink, score);
+        for (int d = 16; d; d /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffff,m,d));
+        const float w = live ? expf(score-m) : 0;
+        float sum = w;
+        for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffff,sum,d);
+        if (lane == 0) {
+            peak[r] = m;
+            denom[r] = sum + (blockIdx.y == 0 && r < count ? expf(sink-m) : 0);
+        }
+        scores[r][lane] = wm::__float_to_tf32(w);
+    }
+    for (int t = 0; t < K; ++t) {
+        const int offset = (((start+t) % slots)*kv + kh)*D;
+        cache[t][tid] = start+t <= latest ? __half2float(values[offset + tid]) : 0;
+    }
+    __syncthreads();
+    for (int j = warp*16; j < D; j += 64) {
+        Acc weighted;
+        wm::fill_fragment(weighted, 0.f);
+        for (int t = 0; t < K; t += 8) {
+            A a;
+            wm::fragment<wm::matrix_b, 16, 16, 8, wm::precision::tf32, wm::row_major> b;
+            wm::load_matrix_sync(a, &scores[0][t], K);
+            wm::load_matrix_sync(b, &cache[t][j], pitch);
+            wm::mma_sync(weighted, a, b, weighted);
+        }
+        wm::store_matrix_sync(&qs[0][j], weighted, pitch, wm::mem_row_major);
+    }
+    __syncthreads();
+    for (int r = 0; r < count; ++r) {
+        dst[r * dst_stride + tid] = qs[r][tid];
+        if (tid < 2) dst[r * dst_stride + D + tid] = tid ? denom[r] : peak[r];
+    }
+}
+
 extern "C" int q35_graph_relative(const unsigned char *k,const unsigned char *v,const float *inputs,
         const float *bias,float *out,float *partial,const int *pos,int cap,int h,int kv,int hd,int rd,int extent,int kind,int slots,int tokens,cudaStream_t s){
     int splits=(cap+31)/32;
-    relative_attention<true><<<dim3(h,splits,tokens),128,32*sizeof(float),s>>>(k,v,inputs,bias,partial,0,cap,h,kv,hd,rd,extent,kind,pos,slots);
+    if (kind == 0 && hd == 128 && rd == 16 && tokens >= 16) {
+        splits = (cap + 15 + 31) / 32;
+        relative_attention_tile<<<dim3(h,splits,(tokens+15)/16),128,0,s>>>(
+            (const __half *)k,(const __half *)v,inputs,bias,partial,pos,cap,h,kv,extent,slots,tokens);
+        int rc = cudaGetLastError();
+        if (rc) return rc;
+    } else relative_attention<true><<<dim3(h,splits,tokens),128,32*sizeof(float),s>>>(k,v,inputs,bias,partial,0,cap,h,kv,hd,rd,extent,kind,pos,slots);
     relative_attention_merge<<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,rd,splits);
     return cudaGetLastError();
 }

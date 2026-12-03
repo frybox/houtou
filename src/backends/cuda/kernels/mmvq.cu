@@ -1324,6 +1324,9 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
     int row = WARPS == 1 ? blockIdx.x * (blockDim.x / 32) + warp : blockIdx.x;
     if (row >= rows)
         return;
+    // 同一发射的 y 维遍历独立 token 小组；各组沿用原点积归约顺序。
+    x += (size_t)blockIdx.y * TOK * cols;
+    out += (size_t)blockIdx.y * TOK * rows;
     float acc[TOK] = {};
     if constexpr (TYPE == Q35_TT_NVFP4) {
         for (int b = 0; b < cols / 64; ++b) {
@@ -1374,24 +1377,24 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
 }
 
 template <int TYPE, int TOK>
-static int launch_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, cudaStream_t stream) {
+static int launch_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, cudaStream_t stream, int groups) {
     if (TYPE != Q35_TT_NVFP4 && rows <= 512 && cols >= 512)
-        packed_rows<TYPE, TOK, 8><<<rows, 256, 0, stream>>>(w, x, out, cols, rows);
+        packed_rows<TYPE, TOK, 8><<<dim3(rows, groups), 256, 0, stream>>>(w, x, out, cols, rows);
     else
-        packed_rows<TYPE, TOK, 1><<<(rows + 3) / 4, 128, 0, stream>>>(w, x, out, cols, rows);
+        packed_rows<TYPE, TOK, 1><<<dim3((rows + 3) / 4, groups), 128, 0, stream>>>(w, x, out, cols, rows);
     return cudaGetLastError();
 }
 template <int TOK>
-static int dense_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, int type, cudaStream_t stream = nullptr) {
+static int dense_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, int type, cudaStream_t stream = nullptr, int groups = 1) {
     switch (type) {
     case Q35_TT_F32:
-        return launch_rows<Q35_TT_F32, TOK>(w, x, out, cols, rows, stream);
+        return launch_rows<Q35_TT_F32, TOK>(w, x, out, cols, rows, stream, groups);
     case Q35_TT_F16:
-        return launch_rows<Q35_TT_F16, TOK>(w, x, out, cols, rows, stream);
+        return launch_rows<Q35_TT_F16, TOK>(w, x, out, cols, rows, stream, groups);
     case Q35_TT_BF16:
-        return launch_rows<Q35_TT_BF16, TOK>(w, x, out, cols, rows, stream);
+        return launch_rows<Q35_TT_BF16, TOK>(w, x, out, cols, rows, stream, groups);
     case Q35_TT_NVFP4:
-        return launch_rows<Q35_TT_NVFP4, TOK>(w, x, out, cols, rows, stream);
+        return launch_rows<Q35_TT_NVFP4, TOK>(w, x, out, cols, rows, stream, groups);
     default:
         return cudaErrorInvalidValue;
     }
@@ -1553,18 +1556,22 @@ extern "C" int q35_graph_indexed(const uint8_t *w, size_t stride, const float *x
 extern "C" int q35_graph_matvec_rows(const uint8_t *w, const float *x, float *out, int cols,
         int rows, int type, uint8_t *q, int tokens, cudaStream_t stream) {
     if (type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16 || type == Q35_TT_NVFP4) {
-        for (int at = 0; at < tokens; at += 4) {
-            int rc;
-            switch (min(4, tokens-at)) {
-                case 4: rc = dense_rows<4>(w,x,out,cols,rows,type,stream); break;
-                case 3: rc = dense_rows<3>(w,x,out,cols,rows,type,stream); break;
-                case 2: rc = dense_rows<2>(w,x,out,cols,rows,type,stream); break;
-                default: rc = dense_rows<1>(w,x,out,cols,rows,type,stream);
-            }
+        int groups = tokens / 4;
+        // CUDA 网格 y 维最多 65535 个块。
+        while (groups > 0) {
+            const int n = min(groups, 65535);
+            int rc = dense_rows<4>(w, x, out, cols, rows, type, stream, n);
             if (rc) return rc;
-            if (at + 4 < tokens) { x += 4*cols; out += 4*rows; }
+            groups -= n;
+            x += (size_t)n * 4 * cols;
+            out += (size_t)n * 4 * rows;
         }
-        return cudaSuccess;
+        switch (tokens % 4) {
+            case 3: return dense_rows<3>(w, x, out, cols, rows, type, stream);
+            case 2: return dense_rows<2>(w, x, out, cols, rows, type, stream);
+            case 1: return dense_rows<1>(w, x, out, cols, rows, type, stream);
+            default: return cudaSuccess;
+        }
     }
     int rc;
     if (q35_mmq_dp4a_wants(type, tokens)) {
