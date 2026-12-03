@@ -680,10 +680,15 @@ test "宽 Q8_0 批量投影与标量点积一致，覆盖 K 的余块和 token �
 
 test "NVFP4 专家分组与标量点积一致，重用缓冲覆盖稀疏专家及不满八行的尾块" {
     if (!@import("build_options").cuda_linked) return;
+    try checkGroupedNvfp4(72);
+    try checkGroupedNvfp4(184);
+}
+
+fn checkGroupedNvfp4(comptime count: usize) !void {
     const rows = 64;
-    const cols = 128;
+    const cols = 320;
     const experts = 11;
-    const count = 72;
+    const nvfp4 = @backingInt(@import("../../gguf.zig").TensorType.nvfp4);
     const stride = rows * (cols / 64) * 36;
     var weights: [experts * stride]u8 = undefined;
     const scales = [_]u8{ 0, 3, 55, 63, 127 };
@@ -696,6 +701,7 @@ test "NVFP4 专家分组与标量点积一致，重用缓冲覆盖稀疏专家�
     for (&input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / cols) % 65)) - 32)) / 16;
     // 两个指数相距很远的非零值触发 TF32 回退，其余行验证 F16 的指数恢复。
     input[0] = 0x1p-40;
+    input[17 * cols + 1] = 0x1p-40;
     for (input[cols .. 2 * cols]) |*v| v.* *= 0x1p20;
     for (input[2 * cols .. 3 * cols]) |*v| v.* *= 0x1p-20;
     @memset(input[3 * cols .. 4 * cols], 0);
@@ -705,13 +711,13 @@ test "NVFP4 专家分组与标量点积一致，重用缓冲覆盖稀疏专家�
     const x = try g.upload(std.mem.asBytes(&input));
     const ids = try g.alloc(count);
     const out = try g.alloc(count * rows);
-    const work = try g.alloc(1 + (count / 8 + experts) * 9);
+    const work = try g.alloc(@intCast(q35_expert_tile_ints(count, experts, nvfp4)));
     const packed_x = try g.alloc(input.len / 2 + count);
     for ([_]usize{ 1, 8 }) |repeat| {
         var route: [count]i32 = undefined;
         for (&route, 0..) |*v, i| v.* = @intCast(if (repeat == 1 and i % 2 == 0) 1 else (i * 7 + i / 8) % (experts - 1));
         try g.put(ids, std.mem.asBytes(&route));
-        try check(q35_grouped_experts(@ptrCast(w.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, ci(repeat), experts, @backingInt(@import("../../gguf.zig").TensorType.nvfp4), packed_x.ptr, work.ptr, g.stream));
+        try check(q35_grouped_experts(@ptrCast(w.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, ci(repeat), experts, nvfp4, packed_x.ptr, work.ptr, g.stream));
         var got: [count * rows]f32 = undefined;
         try g.get(std.mem.asBytes(&got), out);
         const values = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };

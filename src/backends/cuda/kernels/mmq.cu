@@ -1229,11 +1229,11 @@ static __global__ void group_expert_slots(const int *ids, int count, int *tile_c
 // 一个 warp 计算 16 个权重行 × 8 个路由槽，分组后解码的权重由这八列共用。
 static __device__ void grouped_nvfp4_tf32(const unsigned char *weights, size_t stride, const float *x,
                                      float *out, int rows, int cols, int repeat,
-                                     const ExpertTile &tile) {
+                                     int expert, const int *slots) {
     const int lane = threadIdx.x % 32, group = lane / 4, col = lane % 4;
     const int row = blockIdx.x * 16 + group;
-    const int slot = tile.slots[group];
-    const unsigned char *w = weights + tile.expert * stride + (size_t)row * (cols / 64) * 36;
+    const int slot = slots[group];
+    const unsigned char *w = weights + expert * stride + (size_t)row * (cols / 64) * 36;
     const float *v = x + (size_t)(max(slot, 0) / repeat) * cols;
     float acc[4] = {};
     for (int b = 0; b < cols / 64; ++b) {
@@ -1270,7 +1270,7 @@ static __device__ void grouped_nvfp4_tf32(const unsigned char *weights, size_t s
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        int dst = tile.slots[col * 2 + i % 2];
+        int dst = slots[col * 2 + i % 2];
         if (dst >= 0) out[(size_t)dst * rows + row + i / 2 * 8] = acc[i];
     }
 }
@@ -1319,23 +1319,35 @@ static __device__ unsigned nvfp4_pair(unsigned q, __half2 scale) {
     return out;
 }
 
+template<int Groups>
 static __global__ void grouped_nvfp4(const unsigned char *weights, size_t stride, const float *x,
-        float *out, int rows, int cols, int repeat, const int *tile_count, const ExpertTile *tiles,
+        float *out, int rows, int cols, int repeat, const int *tile_count, const ExpertSlots<8 * Groups> *tiles,
         const __half *packed, const float *restore) {
     if (blockIdx.y >= *tile_count) return;
-    const ExpertTile &tile = tiles[blockIdx.y];
+    const auto &tile = tiles[blockIdx.y];
     const int lane = threadIdx.x % 32, group = lane / 4, col = lane % 4;
-    const int slot = tile.slots[group], token = max(slot, 0) / repeat;
-    const float factor = restore[token];
-    if (__any_sync(0xffffffff, slot >= 0 && factor == 0.f)) {
-        if (threadIdx.x < 32) grouped_nvfp4_tf32(weights, stride, x, out, rows, cols, repeat, tile);
-        return;
+    const unsigned *v[Groups];
+    float factor[Groups];
+    bool live[Groups];
+    int fallback = 0;
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        const int slot = tile.slots[8 * g + group];
+        const int token = max(slot, 0) / repeat;
+        live[g] = slot >= 0;
+        factor[g] = restore[token];
+        if (__any_sync(0xffffffff, slot >= 0 && factor[g] == 0.f)) {
+            fallback |= 1 << g;
+            if (threadIdx.x < 32) grouped_nvfp4_tf32(weights, stride, x, out, rows, cols, repeat,
+                                                      tile.expert, tile.slots + 8 * g);
+        }
+        v[g] = reinterpret_cast<const unsigned *>(packed + (size_t)token * cols);
     }
+    if (fallback == (1 << Groups) - 1) return;
     const int row = blockIdx.x * 16 + group;
     const int blocks = cols / 64;
     const unsigned char *w = weights + tile.expert * stride + (size_t)row * blocks * 36;
-    const unsigned *v = (const unsigned *)(packed + (size_t)token * cols);
-    float acc[4] = {};
+    float acc[Groups][4] = {};
     for (int b = threadIdx.x / 32; b < blocks; b += 4) {
 #pragma unroll
         for (int sub = 0; sub < 4; ++sub) {
@@ -1350,27 +1362,39 @@ static __global__ void grouped_nvfp4(const unsigned char *weights, size_t stride
                 a[r] = nvfp4_pair(q, scale);
                 a[r+2] = nvfp4_pair(q >> 4, scale);
             }
-            unsigned x0 = slot >= 0 ? v[b*32 + sub*8 + col] : 0;
-            unsigned x1 = slot >= 0 ? v[b*32 + sub*8 + col+4] : 0;
-            asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(x0), "r"(x1));
+            // 解包一次供两个八槽小块复用；指数超出 F16 范围的小块已单独写回。
+#pragma unroll
+            for (int g = 0; g < Groups; ++g) {
+                if (Groups > 1 && (fallback & (1 << g))) continue;
+                unsigned x0 = live[g] ? v[g][b*32 + sub*8 + col] : 0;
+                unsigned x1 = live[g] ? v[g][b*32 + sub*8 + col+4] : 0;
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(acc[g][0]), "+f"(acc[g][1]), "+f"(acc[g][2]), "+f"(acc[g][3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(x0), "r"(x1));
+            }
         }
     }
     // 四个 warp 沿 64 列块分担 K，固定顺序合并四份 FP32 部分和。
     const int warp = threadIdx.x / 32;
-    __shared__ float partial[4][4][32];
+    __shared__ float partial[Groups][4][4][32];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) partial[warp][i][lane] = acc[i];
+    for (int g = 0; g < Groups; ++g) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) partial[g][warp][i][lane] = acc[g][i];
+    }
     __syncthreads();
     const int t = col * 2 + warp % 2;
-    const float scale = __shfl_sync(0xffffffff, factor, t * 4);
-    const int dst = tile.slots[t];
-    if (dst >= 0) {
-        float sum = 0;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) sum += partial[i][warp][lane];
-        out[(size_t)dst * rows + row + warp / 2 * 8] = sum * scale;
+    for (int g = 0; g < Groups; ++g) {
+        if (Groups > 1 && (fallback & (1 << g))) continue;
+        const float scale = __shfl_sync(0xffffffff, factor[g], t * 4);
+        const int dst = tile.slots[8 * g + t];
+        if (dst >= 0) {
+            float sum = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sum += partial[g][i][warp][lane];
+            out[(size_t)dst * rows + row + warp / 2 * 8] = sum * scale;
+        }
     }
 }
 // 每个 warp 处理同一专家的 16×8 小块。保持原 IQ 解包与 Q8_K 比例，
@@ -1461,7 +1485,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     }
 }
 static int expert_tile_width(int count, int experts, int type) {
-    return (type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ2_S) && count / experts >= 16 ? 16 : 8;
+    return (type == Q35_TT_NVFP4 || type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ2_S) && count / experts >= 16 ? 16 : 8;
 }
 extern "C" int q35_expert_tile_ints(int count, int experts, int type) {
     const int width = expert_tile_width(count, experts, type);
@@ -1487,7 +1511,10 @@ extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const 
         pack_scaled_half<<<tokens, 128, 0, stream>>>(x, packed, restore, cols);
         err = cudaGetLastError();
         if (err != cudaSuccess) return err;
-        grouped_nvfp4<<<grid, 128, 0, stream>>>(w, stride, x, out, rows, cols, repeat, scratch, tiles, packed, restore);
+        if (width == 16)
+            grouped_nvfp4<2><<<grid, 128, 0, stream>>>(w, stride, x, out, rows, cols, repeat, scratch, wide_tiles, packed, restore);
+        else
+            grouped_nvfp4<1><<<grid, 128, 0, stream>>>(w, stride, x, out, rows, cols, repeat, scratch, tiles, packed, restore);
     } else if (type == Q35_TT_IQ4_NL) {
         const int tokens = count / repeat;
         int rc = q35_launch_quantize_q8_0(x, q, tokens * (cols / 32), stream);
