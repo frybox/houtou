@@ -1374,22 +1374,20 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     const int first_row = blockIdx.x * 16, blocks = cols / 256;
     const unsigned char *weight = weights + tile.expert * stride + (size_t)first_row * blocks * IQ::block_bytes;
     const unsigned char *input = q + (size_t)(max(tile.slots[group], 0) / repeat) * blocks * 292;
-    // 128 个线程分担 16 个权重行 × 8 个子组，同一行的相邻线程读相邻子组。
-    // 每个子组只解包一次；填充一列以错开各行访问的共享存储体。
-    __shared__ int packed[16][8][9], scales[16][8][2];
-    __shared__ float d[16], partial[4][4][32];
+    // 每个 warp 解包 16 行的两个子组，也消费这两个子组。共享区按 warp
+    // 划分，各 K 块之间只需 warp 内同步；比例和 d 通过 shuffle 传递。
+    __shared__ int packed[4][2][16][9];
+    __shared__ float partial[4][4][32];
     float acc[4] = {};
     for (int b = 0; b < blocks; ++b) {
-        int wr = threadIdx.x / 8, wg = threadIdx.x % 8;
+        const int wr = lane / 2, wg = 2 * warp + lane % 2;
         const unsigned char *wb = weight + ((size_t)wr * blocks + b) * IQ::block_bytes;
         int words[8], factors[2];
         IQ::group(wb, wg, words, factors);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) packed[wr][wg][k] = words[k];
-        scales[wr][wg][0] = factors[0];
-        scales[wr][wg][1] = factors[1];
-        if (!wg) d[wr] = IQ::d_of(wb);
-        __syncthreads();
+        for (int k = 0; k < 8; ++k) packed[warp][lane%2][wr][k] = words[k];
+        const float d = IQ::d_of(wb);
+        __syncwarp();
         const unsigned char *yb = input + b * 292;
         int sum[4] = {};
 #pragma unroll
@@ -1401,7 +1399,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
                 if constexpr (IQ::scale16) {
                     q35_tile<16,4,int> a;
                     q35_tile<8,4,int> y;
-                    a.x[0] = packed[group][g][col + 4*h]; a.x[1] = packed[group+8][g][col + 4*h];
+                    a.x[0] = packed[warp][sub][group][col + 4*h]; a.x[1] = packed[warp][sub][group+8][col + 4*h];
                     y.x[0] = q35_ld_u32(yb + 4 + g*32 + h*16 + col*4);
                     q35_mma::mma(dot, a, y);
                 } else {
@@ -1409,22 +1407,22 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
                     q35_tile<8,8,int> y;
 #pragma unroll
                     for (int k = 0; k < 2; ++k) {
-                        a.x[2*k] = packed[group][g][col + 4*k]; a.x[2*k+1] = packed[group+8][g][col + 4*k];
+                        a.x[2*k] = packed[warp][sub][group][col + 4*k]; a.x[2*k+1] = packed[warp][sub][group+8][col + 4*k];
                         y.x[k] = q35_ld_u32(yb + 4 + g*32 + k*16 + col*4);
                     }
                     q35_mma::mma(dot, a, y);
                 }
 #pragma unroll
-                for (int i = 0; i < 4; ++i) sum[i] += dot.x[i] * scales[group + 8*(i/2)][g][h];
+                for (int i = 0; i < 4; ++i) sum[i] += dot.x[i] * __shfl_sync(0xffffffff, factors[h], 2*(group + 8*(i/2))+sub);
             }
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float dx = __shfl_sync(0xffffffff, q35_q8k_d(yb), 4*(2*col + i%2));
-            const float dw = d[group + 8*(i/2)];
+            const float dw = __shfl_sync(0xffffffff, d, 2*(group + 8*(i/2)));
             acc[i] += dx * dw * (1.f / IQ::out_scale_den) * sum[i];
         }
-        __syncthreads();
+        __syncwarp();
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) partial[warp][i][lane] = acc[i];

@@ -1553,8 +1553,70 @@ extern "C" int q35_graph_indexed(const uint8_t *w, size_t stride, const float *x
     return indexed_rows(w, stride, x, q, out, cols, rows, type, DeviceIndices{ids}, count, repeat, stream);
 }
 // 批次沿 token 维复用权重。量化布局与 Qwen 的 matvecBatchK 分派一致。
+// FP32 批量点积。每次装入 32×32 的权重和激活，各线程交叉计算 4×4 个输出。
+// 较窄的长投影沿输入列切分，补足行、词元两个方向上的并行度。
+static __global__ void dense_f32_tiles(const float *w, const float *x, float *out,
+                                       int rows, int cols, int tokens) {
+    const int tid = threadIdx.x, lane = tid % 32;
+    const int row0 = blockIdx.x * 32, token0 = blockIdx.y * 32;
+    const int tiles = cols / 32, begin = tiles * blockIdx.z / gridDim.z;
+    const int end = tiles * (blockIdx.z + 1) / gridDim.z;
+    __shared__ float weights[32][33], inputs[32][33];
+    float acc[4][4] = {};
+    for (int b = begin; b < end; ++b) {
+        for (int j = tid / 32; j < 32; j += 2) {
+            const int k = b * 32 + lane;
+            weights[lane][j] = w[(size_t)(row0+j) * cols + k];
+            inputs[lane][j] = token0+j < tokens ? x[(size_t)(token0+j) * cols + k] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            float a[4], y[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                a[i] = weights[k][tid % 8 + i*8];
+                y[i] = inputs[k][tid / 8 + i*8];
+            }
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+#pragma unroll
+                for (int r = 0; r < 4; ++r) acc[t][r] += y[t] * a[r];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int token = token0 + tid / 8 + t*8;
+        if (token >= tokens) break;
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            out[((size_t)blockIdx.z * tokens + token)*rows + row0 + tid % 8 + r*8] = acc[t][r];
+    }
+}
+
+static __global__ void dense_f32_sum(const float *partial, float *out, size_t n, int parts) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float sum = 0;
+    for (int j = 0; j < parts; ++j) sum += partial[(size_t)j*n+i];
+    out[i] = sum;
+}
+
 extern "C" int q35_graph_matvec_rows(const uint8_t *w, const float *x, float *out, int cols,
         int rows, int type, uint8_t *q, int tokens, cudaStream_t stream) {
+    if (type == Q35_TT_F32 && rows % 32 == 0 && cols % 32 == 0 && tokens >= 16 && tokens <= 65535) {
+        // 临时区有 tokens*cols 个 float，所有部分和合计必须容纳在其中。
+        const int parts = rows <= 512 ? max(1, min(32, min(cols/256, cols/rows))) : 1;
+        float *partial = parts == 1 ? out : (float *)q;
+        dense_f32_tiles<<<dim3(rows/32,(tokens+31)/32,parts),64,0,stream>>>(
+            (const float *)w, x, partial, rows, cols, tokens);
+        int rc = cudaGetLastError();
+        if (rc || parts == 1) return rc;
+        size_t n = (size_t)tokens * rows;
+        dense_f32_sum<<<(n+255)/256,256,0,stream>>>(partial, out, n, parts);
+        return cudaGetLastError();
+    }
     if (type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16 || type == Q35_TT_NVFP4) {
         int groups = tokens / 4;
         // CUDA 网格 y 维最多 65535 个块。

@@ -717,7 +717,8 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
     if (!@import("build_options").cuda_linked) return;
     const quant = @import("../../quant_dequant.zig");
     const rows = 64;
-    const cols = 512;
+    // 五个连续 K 块覆盖多轮共享区复用，轮换不同的激活比例。
+    const cols = 5 * 256;
     const experts = 7;
     const repeat = 4;
     const tokens = 19;
@@ -909,5 +910,32 @@ test "四抽头批量卷积与逐行参照一致，覆盖动态系数、尾通�
         var state: [3 * n]f32 = undefined;
         try g.get(std.mem.asBytes(&state), hist);
         try std.testing.expectEqualSlices(f32, &history, &state);
+    }
+}
+
+test "FP32 分块投影与双精度逐行点积一致，覆盖词元尾块和不等长 K 切片" {
+    if (!@import("build_options").cuda_linked) return;
+    const rows = 96;
+    const cols = 1056;
+    const tokens = 35;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var weights: [rows * cols]f32 = undefined;
+    var input: [tokens * cols]f32 = undefined;
+    for (&weights, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.037);
+    for (&input, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.087);
+    const w = try g.upload(std.mem.asBytes(&weights));
+    const x = try g.upload(std.mem.asBytes(&input));
+    const out = try g.alloc(rows * tokens);
+    const tmp = try g.alloc(cols * tokens);
+    for ([_]usize{ 64, cols }) |width| {
+        try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, ci(width), rows, @backingInt(@import("../../gguf.zig").TensorType.f32), tmp.ptr, tokens, g.stream));
+        var got: [tokens * rows]f32 = undefined;
+        try g.get(std.mem.asBytes(&got), out);
+        for (0..tokens) |t| for (0..rows) |r| {
+            var want: f64 = 0;
+            for (0..width) |k| want += @as(f64, input[t * width + k]) * weights[r * width + k];
+            try std.testing.expectApproxEqAbs(want, @as(f64, got[t * rows + r]), 6e-5);
+        };
     }
 }
