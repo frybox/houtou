@@ -28,6 +28,7 @@ extern fn q35_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
 extern fn q35_grouped_experts([*]const u8, usize, F, F, c_int, c_int, F, c_int, c_int, c_int, c_int, F, F, P) c_int;
 extern fn q35_graph_indexed([*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
+extern fn q35_graph_gather_prompt(c_int, [*]const u8, F, c_int, c_int, F, F, F, c_int, F, P) c_int;
 extern fn q35_graph_gather(c_int, [*]const u8, F, c_int, c_int, F, F, P) c_int;
 extern fn q35_launch_rmsnorm(F, F, C, c_int, c_int, f32, P) c_int;
 extern fn q35_launch_add_resid(F, F, c_int, P) c_int;
@@ -65,6 +66,7 @@ pub const Graph = struct {
     graphs: std.ArrayList(P) = .empty,
     recording: bool = false,
     base: F = undefined,
+    scratch: ?Vec = null,
     cursor: usize = 0,
     peak: usize = 0,
     handle: u64 = 0,
@@ -90,7 +92,9 @@ pub const Graph = struct {
     }
     pub fn alloc(g: *Graph, n: usize) !Vec {
         var p: P = null;
-        try check(cudaMalloc(&p, n * 4));
+        const rc = cudaMalloc(&p, n * 4);
+        if (rc == 2) return error.CudaOutOfMemory;
+        try check(rc);
         errdefer _ = cudaFree(p);
         try g.allocs.append(g.a, p);
         return @as(F, @ptrCast(@alignCast(p.?)))[0..n];
@@ -121,7 +125,12 @@ pub const Graph = struct {
             g.peak = 0;
             g.base = @ptrFromInt(4096);
             try build(ctx, g);
-            g.base = (try g.alloc(@max(1, g.peak))).ptr;
+            // 同一会话的图只在同一条流上顺序执行。永久状态单独分配，临时区
+            // 可从头复用；扩容时旧地址由 allocs 保留，已有图仍能重放。
+            if (g.scratch == null or g.scratch.?.len < g.peak) {
+                g.scratch = try g.alloc(@max(1, g.peak));
+            }
+            g.base = g.scratch.?.ptr;
             g.cursor = 0;
             var parent: P = null;
             defer if (parent != null) {
@@ -204,6 +213,14 @@ pub const Graph = struct {
         const mark = g.cursor;
         const scratch = g.tmp(m.cols);
         if (g.recording) try check(q35_graph_gather(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), ctl.ptr, scratch.ptr, g.stream));
+        g.cursor = mark;
+        return out;
+    }
+    pub fn gatherPrompt(g: *Graph, m: b.Matrix, ids: Vec, controls: Vec, tokens: usize) !Vec {
+        const out = g.tmp(tokens * m.cols);
+        const mark = g.cursor;
+        const offsets = g.tmp(tokens * ((m.cols + 31) / 32));
+        if (g.recording) try check(q35_graph_gather_prompt(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), ids.ptr, g.ctl.ptr, controls.ptr, ci(tokens), offsets.ptr, g.stream));
         g.cursor = mark;
         return out;
     }
@@ -621,7 +638,7 @@ test "宽 Q8_0 批量投影与标量点积一致，覆盖 K 的余块和 token �
     const rows = 272;
     const blocks = 9;
     const cols = blocks * 32;
-    const tokens = 11;
+    const tokens = 43;
     var weights: [rows * blocks * 34]u8 = undefined;
     var input: [tokens * cols]f32 = undefined;
     for (0..rows * blocks) |i| {
@@ -874,7 +891,7 @@ test "四抽头批量卷积与逐行参照一致，覆盖动态系数、尾通�
     if (!@import("build_options").cuda_linked) return;
     const n = 38;
     const heads = 2;
-    const tokens = 23;
+    const tokens = 385;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
     var w: [4 * n]f32 = undefined;
@@ -937,5 +954,109 @@ test "FP32 分块投影与双精度逐行点积一致，覆盖词元尾块和不
             for (0..width) |k| want += @as(f64, input[t * width + k]) * weights[r * width + k];
             try std.testing.expectApproxEqAbs(want, @as(f64, got[t * rows + r]), 6e-5);
         };
+    }
+}
+
+test "Q8_0 批量激活量化与逐块结果逐字节一致，覆盖零块、半整数和尾子组" {
+    if (!@import("build_options").cuda_linked) return;
+    const Quant = struct {
+        extern fn q35_launch_quantize_q8_0(F, F, c_int, P) c_int;
+    };
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const blocks = 1031;
+    var input: [blocks * 32]f32 = undefined;
+    for (&input, 0..) |*v, i| {
+        const bidx = i / 32;
+        const value: f32 = if (i % 32 == 0) 127 else @as(f32, @floatFromInt(@as(i32, @intCast(i % 113)) - 56)) + 0.5;
+        v.* = switch (bidx % 4) {
+            0 => 0,
+            1 => value,
+            2 => -value * 0.00173,
+            else => value * 0x1p-17,
+        };
+    }
+    const x = try g.upload(std.mem.asBytes(&input));
+    const batch = try g.alloc((blocks * 34 + 3) / 4);
+    const single = try g.alloc(batch.len);
+    try check(Quant.q35_launch_quantize_q8_0(x.ptr, batch.ptr, blocks, g.stream));
+    for (0..3) |chunk| {
+        const first = chunk * 512;
+        try check(Quant.q35_launch_quantize_q8_0(x[first * 32 ..].ptr, single[first * 34 / 4 ..].ptr, ci(@min(512, blocks - first)), g.stream));
+    }
+    var actual: [blocks * 34]u8 = undefined;
+    var expected: [actual.len]u8 = undefined;
+    try g.get(&actual, batch);
+    try g.get(&expected, single);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+}
+
+test "批量嵌入按图重放的位置读取重复和乱序词元，输出与原始嵌入行一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const T = @import("../../gguf.zig").TensorType;
+    const Case = struct {
+        const cols = 64;
+        const rows = 19;
+        kind: T,
+        bytes: usize,
+        table: Vec,
+        prompt: Vec,
+        controls: Vec,
+        out: Vec,
+        offsets: Vec,
+        fn record(c: *@This(), g: *Graph) !void {
+            if (g.recording) try check(q35_graph_gather_prompt(@intCast(@backingInt(c.kind)), @ptrCast(c.table.ptr), c.out.ptr, cols, ci(c.bytes), c.prompt.ptr, g.ctl.ptr, c.controls.ptr, rows, c.offsets.ptr, g.stream));
+        }
+    };
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const vocab = 11;
+    var ids: [Case.rows * 2]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + i / 3) % vocab);
+    var c = Case{ .kind = .f32, .bytes = 0, .table = undefined, .prompt = try g.upload(std.mem.asBytes(&ids)), .controls = try g.alloc(Case.rows * g.ctl.len), .out = try g.alloc(Case.rows * Case.cols), .offsets = try g.alloc(Case.rows * 2) };
+    var reference: [vocab * Case.cols]f32 = undefined;
+    inline for (.{ T.f32, T.f16, T.bf16, T.q8_0 }) |kind| {
+        const row_bytes = switch (kind) {
+            .f32 => 256,
+            .q8_0 => 68,
+            else => 128,
+        };
+        var data: [row_bytes * vocab]u8 = undefined;
+        for (&reference, 0..) |*v, i| {
+            const value: i8 = @intCast(@as(i32, @intCast((i * 17) % 123)) - 61);
+            v.* = @floatFromInt(value);
+            switch (kind) {
+                .f32 => std.mem.writeInt(u32, data[i * 4 ..][0..4], @bitCast(v.*), .little),
+                .f16 => std.mem.writeInt(u16, data[i * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v.*))), .little),
+                .bf16 => std.mem.writeInt(u16, data[i * 2 ..][0..2], @truncate(@as(u32, @bitCast(v.*)) >> 16), .little),
+                .q8_0 => {
+                    const off = i / 32 * 34;
+                    const scale: f16 = if (i / 32 % 2 == 0) 0.5 else 2;
+                    if (i % 32 == 0) std.mem.writeInt(u16, data[off..][0..2], @bitCast(scale), .little);
+                    data[off + 2 + i % 32] = @bitCast(value);
+                    v.* *= scale;
+                },
+                else => unreachable,
+            }
+        }
+        c.kind = kind;
+        c.bytes = row_bytes;
+        c.table = try g.upload(&data);
+        var slot: Slot = .{};
+        for ([_]u32{ 0, Case.rows }) |start| {
+            try g.put(g.field("pos"), std.mem.asBytes(&start));
+            try g.run(&slot, &c, Case.record);
+            var got: [Case.rows * Case.cols]f32 = undefined;
+            var ctl: [Case.rows]b.GraphCtl = undefined;
+            try g.get(std.mem.asBytes(&got), c.out);
+            try g.get(std.mem.asBytes(&ctl), c.controls);
+            for (ctl, 0..) |rc, i| {
+                const pos = start + @as(u32, @intCast(i));
+                const id = ids[@intCast(pos)];
+                try std.testing.expectEqual(pos, rc.pos);
+                try std.testing.expectEqual(id, rc.tok[0]);
+                try std.testing.expectEqualSlices(f32, reference[@as(usize, @intCast(id)) * Case.cols ..][0..Case.cols], got[i * Case.cols ..][0..Case.cols]);
+            }
+        }
     }
 }

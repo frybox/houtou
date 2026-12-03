@@ -327,7 +327,7 @@ static_assert(sizeof(ExpertTile) == 9 * sizeof(int));
 
 // 每个 CTA 算 16 行权重 × 8 行激活。四个 warp 分担 K 块；每块各自应用两侧比例。
 // 寄存器坐标对应 PTX mma.m16n8k32 的 A/B fragment。34 字节块仅保证 2 字节对齐。
-template<bool IndexedIQ4>
+template<bool IndexedIQ4, int NT = 1>
 static __global__ void q35_mmq_q32_wide(const unsigned char *w, const unsigned char *x,
                                        float *out, int rows, int blocks, int tokens,
                                        size_t stride, int repeat, const int *tile_count, const ExpertTile *tiles) {
@@ -337,16 +337,15 @@ static __global__ void q35_mmq_q32_wide(const unsigned char *w, const unsigned c
     }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int row = blockIdx.x * 16 + lane / 4;
-    int token = blockIdx.y * 8 + lane / 4;
+    int token = blockIdx.y * (8 * NT) + lane / 4;
     if constexpr (IndexedIQ4) {
         const int slot = tiles[blockIdx.y].slots[lane / 4];
         token = slot >= 0 ? slot / repeat : tokens;
     }
     const int col = 4 * (lane % 4);
-    float acc[4] = {};
+    float acc[NT][4] = {};
     for (int b = warp; b < blocks; b += 4) {
-        q35_tile<16, 8, int> a, dot;
-        q35_tile<8, 8, int> bfrag;
+        q35_tile<16, 8, int> a;
         float dw[2];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -362,32 +361,43 @@ static __global__ void q35_mmq_q32_wide(const unsigned char *w, const unsigned c
                 a.x[i+2] = q35_ld_u32(wb + 18 + col);
             }
         }
-        float dx = 0;
-        if (token < tokens) {
-            const unsigned char *xb = x + ((size_t)token * blocks + b) * 34;
-            dx = q35_f16_at(xb, 0);
-            bfrag.x[0] = q35_ld_u32(xb + 2 + col);
-            bfrag.x[1] = q35_ld_u32(xb + 18 + col);
-        }
-        q35_mma::mma(dot, a, bfrag);
+        // 多个八行激活小块复用同一份权重寄存器，K 块与浮点归约次序保持一致。
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int t = 2 * (lane % 4) + i % 2;
-            float scale = dw[i/2] * __shfl_sync(0xffffffff, dx, 4*t);
-            acc[i] += scale * dot.x[i];
+        for (int t8 = 0; t8 < NT; ++t8) {
+            q35_tile<16, 8, int> dot;
+            q35_tile<8, 8, int> bfrag;
+            float dx = 0;
+            if (token + t8*8 < tokens) {
+                const unsigned char *xb = x + ((size_t)(token + t8*8) * blocks + b) * 34;
+                dx = q35_f16_at(xb, 0);
+                bfrag.x[0] = q35_ld_u32(xb + 2 + col);
+                bfrag.x[1] = q35_ld_u32(xb + 18 + col);
+            }
+            q35_mma::mma(dot, a, bfrag);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int t = 2 * (lane % 4) + i % 2;
+                float scale = dw[i/2] * __shfl_sync(0xffffffff, dx, 4*t);
+                acc[t8][i] += scale * dot.x[i];
+            }
         }
     }
-    __shared__ float partial[4][4][32];
+    __shared__ float partial[NT][4][4][32];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) partial[warp][i][lane] = acc[i];
+    for (int t8 = 0; t8 < NT; ++t8)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) partial[t8][warp][i][lane] = acc[t8][i];
     __syncthreads();
     const int col_out = 2 * (lane % 4) + warp % 2;
-    const int t = IndexedIQ4 ? tiles[blockIdx.y].slots[col_out] : (int)blockIdx.y * 8 + col_out;
-    if (IndexedIQ4 ? t >= 0 : t < tokens) {
-        float sum = 0;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) sum += partial[j][warp][lane];
-        out[(size_t)t * rows + row + 8 * (warp/2)] = sum;
+    for (int t8 = 0; t8 < NT; ++t8) {
+        const int t = IndexedIQ4 ? tiles[blockIdx.y].slots[col_out] : (int)blockIdx.y * (8*NT) + t8*8 + col_out;
+        if (IndexedIQ4 ? t >= 0 : t < tokens) {
+            float sum = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sum += partial[t8][j][warp][lane];
+            out[(size_t)t * rows + row + 8 * (warp/2)] = sum;
+        }
     }
 }
 
@@ -2520,6 +2530,11 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v
         if (ttype == Q35_TT_Q8_0) {
             // 窄投影沿用原分派；宽投影的完整行块直接读入 MMA 寄存器。
             if (rows < 256 || rows % 16 || cols < 256 || tokens < 8) return -1;
+            if (tokens >= 32) {
+                q35_mmq_q32_wide<false,4><<<dim3(rows / 16, (tokens + 31) / 32), 128, 0, stream>>>(
+                    d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
+                return cudaGetLastError();
+            }
             q35_mmq_q32_wide<false><<<dim3(rows / 16, (tokens + 7) / 8), 128, 0, stream>>>(
                 d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
             return cudaGetLastError();

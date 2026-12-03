@@ -632,19 +632,10 @@ const GraphSession = struct {
         const width = d * tokens;
         const base = g.ctl;
         const controls = if (tokens > 1) g.tmp(tokens * base.len) else base;
-        const cur_rows = g.tmp(width);
-        for (0..tokens) |t| {
-            const ctl = controls[t * base.len ..][0..base.len];
-            if (tokens > 1) {
-                try g.copy(ctl[0..1], if (t == 0) base[0..1] else controls[(t - 1) * base.len ..][0..1]);
-                if (t > 0) try rg.advance(g, ctl[0..1]);
-            }
-            g.ctl = ctl;
+        var cur = if (tokens > 1) try g.gatherPrompt(e.embed, s.prompt, controls, tokens) else cur: {
             if (s.phase == .prefill or s.phase == .last) try rg.loadId(g, s.prompt, g.field("pos"), g.field("tok")) else try g.copy(g.field("tok"), g.field("token_out"));
-            try g.copy(cur_rows[t * d ..][0..d], try g.gather(e.embed, ctl));
-        }
-        g.ctl = base;
-        var cur = cur_rows;
+            break :cur try g.gather(e.embed, base);
+        };
         const features = if (s.draft) |draft| g.tmp(draft.features.len * tokens) else null;
         try g.norm(cur, cur, e.enorm, d, e.eps);
         var blocks: std.ArrayList(Vec) = .empty;
@@ -768,7 +759,7 @@ const GraphSession = struct {
         const capacity = prompt.len + count;
         const visits = e.layers.len + (e.passes - 1) * (e.end - e.start);
         const states = try tmp.alloc(GraphState, visits);
-        const batch: usize = if (@import("../process_env.zig").get("QWEN35_NO_BATCH") != null) 1 else @min(128, prompt.len);
+        const batch: usize = if (@import("../process_env.zig").get("QWEN35_NO_BATCH") != null) 1 else @min(384, prompt.len);
         for (states, 0..) |*st, i| {
             const l = e.layers[e.layerVisit(i).layer];
             const cap = if (l.swa) @min(e.window, capacity) else capacity;
@@ -794,13 +785,23 @@ const GraphSession = struct {
         @memset(drafts, .{});
         @memset(verifies, .{ .loop = true });
         const begin = std.Io.Clock.Timestamp.now(e.io, .awake);
-        s.batch = batch;
         var rest = prompt.len - 1;
-        while (rest >= batch) : (rest -= batch) try g.run(&pre, &s, GraphSession.target);
-        if (rest > 0) {
-            var tail: rg.Slot = .{};
-            s.batch = rest;
-            try g.run(&tail, &s, GraphSession.target);
+        s.batch = @min(batch, rest);
+        while (rest > 0) {
+            if (rest < s.batch) {
+                pre = .{};
+                s.batch = rest;
+            }
+            g.run(&pre, &s, GraphSession.target) catch |err| switch (err) {
+                // 临时区在录图和推进位置之前分配，失败时从同一位置缩批重试。
+                error.CudaOutOfMemory => {
+                    if (s.batch == 1) return err;
+                    s.batch = @max(1, s.batch / 2);
+                    continue;
+                },
+                else => return err,
+            };
+            rest -= s.batch;
         }
         s.batch = 1;
         s.phase = .last;

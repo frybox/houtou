@@ -73,6 +73,34 @@ __global__ void q35_k_quantize_q8_0(const float *__restrict__ x,
     }
 }
 
+// 批量 Q8_0：八个 lane 合作处理一个 32 元素块，每个 lane 连续读四个数。
+// 同一子组的最大值经 shuffle 广播，scale 与舍入表达式对应上面的逐块版本。
+static __global__ void quantize_q8_0_batch(const float *x, unsigned char *out, int blocks) {
+    const int b = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
+    if (b >= blocks) return;
+    const int lane = threadIdx.x % 8;
+    const float *src = x + (size_t)b * 32 + lane * 4;
+    float v[4], peak = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = src[i];
+        peak = fmaxf(peak, fabsf(v[i]));
+    }
+    const unsigned mask = 0xffu << (threadIdx.x % 32 & ~7);
+#pragma unroll
+    for (int d = 4; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(mask, peak, d, 8));
+    const float scale = peak > 0 ? peak / 127.f : 1.f;
+    const float inv = peak > 0 ? 1.f / scale : 0.f;
+    unsigned char *dst = out + (size_t)b * Q35_Q8_0_BLOCK_BYTES;
+    if (!lane) q35_store_scale(dst, scale);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float z = v[i] * inv;
+        int quant = (int)(z + (z >= 0 ? 0.5f : -0.5f));
+        dst[2 + lane*4 + i] = (unsigned char)max(-128, min(127, quant));
+    }
+}
+
 // KV-cache quantizer: f32 rows -> the cache byte layout, ONE thread per
 // 32-element block.  `kind` selects the format -- 0 = f16 (64 B/block, no
 // header), 1 = block_q8_0 (34 B, d@0 + 32 x int8 @2), 2 = block_q4_0
@@ -791,6 +819,10 @@ extern "C" int q35_launch_quantize_q8_0(const float *d_x, void *d_out_v,
     cudaStream_t stream = (cudaStream_t)stream_v;
     if (nblocks <= 0) return (int)cudaSuccess;
     const int threads = 128;
+    if (nblocks >= 1024) {
+        quantize_q8_0_batch<<<(nblocks - 1) / (threads / 8) + 1, threads, 0, stream>>>(d_x, d_out, nblocks);
+        return (int)cudaGetLastError();
+    }
     const int blocks = (nblocks + threads - 1) / threads;
     q35_k_quantize_q8_0<<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks);
     return (int)cudaGetLastError();
@@ -1249,13 +1281,44 @@ extern "C" int q35_launch_quantize_q8_1_mmq(const float *d_x, void *d_y_v,
     return (int)cudaGetLastError();
 }
 
-static __global__ void gather_plain(const void *w,float *out,const int *id,int n,int type){
+static __global__ void gather_plain(const void *w,float *out,const int *id,int n,int type,int stride){
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;
-    size_t j=(size_t)*id*n+i;
+    size_t j=(size_t)id[blockIdx.y*stride]*n+i;
+    out += (size_t)blockIdx.y*n;
     if(type==Q35_TT_F32)out[i]=((const float*)w)[j];
     else {unsigned u=((const unsigned short*)w)[j];out[i]=type==Q35_TT_F16?__half2float(__ushort_as_half(u)):__uint_as_float(u<<16);}
 }
 extern "C" int q35_graph_gather(int type,const void *w,float *out,int n,int bytes,const int *ctl,int *scratch,cudaStream_t s){
-    if(type==Q35_TT_F32||type==Q35_TT_F16||type==Q35_TT_BF16){gather_plain<<<(n+255)/256,256,0,s>>>(w,out,ctl+XD_CTL_TOK,n,type);return cudaGetLastError();}
+    if(type==Q35_TT_F32||type==Q35_TT_F16||type==Q35_TT_BF16){gather_plain<<<(n+255)/256,256,0,s>>>(w,out,ctl+XD_CTL_TOK,n,type,0);return cudaGetLastError();}
     return q35_launch_dequantize_rows_ctl(type,w,out,n,bytes,ctl,1,scratch,n,s);
+}
+
+// 图重放时从设备端起点取词元。逐行控制块供后续草稿上下文使用，
+// 量化嵌入沿用同一张原始 GGUF 表，偏移单位与逐行反量化相同。
+static __global__ void prompt_offsets(const int *ids, const int *base, int *controls, int blocks,
+                                      int row_bytes, int block_bytes, int *offsets) {
+    const int row = blockIdx.x, pos = *base + row, id = ids[pos];
+    if (!threadIdx.x) {
+        controls[row*XD_CTL_INTS + XD_CTL_POS] = pos;
+        controls[row*XD_CTL_INTS + XD_CTL_TOK] = id;
+    }
+    for (int i = threadIdx.x; i < blocks; i += blockDim.x)
+        offsets[row*blocks+i] = id*row_bytes + i*block_bytes;
+}
+
+extern "C" int q35_graph_gather_prompt(int type, const void *w, float *out, int cols, int row_bytes,
+                                       const int *ids, const int *base, int *controls, int rows,
+                                       int *offsets, cudaStream_t stream) {
+    const bool plain = type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16;
+    int elems = 1, bytes = 0;
+    if (!plain && (!q35_quant_geom(type, &elems, &bytes) || cols % elems)) return cudaErrorInvalidValue;
+    const int blocks = plain ? 0 : cols / elems;
+    prompt_offsets<<<rows,32,0,stream>>>(ids,base,controls,blocks,row_bytes,bytes,offsets);
+    cudaError_t rc = cudaGetLastError();
+    if (rc != cudaSuccess) return rc;
+    if (plain) {
+        gather_plain<<<dim3((cols+255)/256,rows),256,0,stream>>>(w,out,controls+XD_CTL_TOK,cols,type,XD_CTL_INTS);
+        return cudaGetLastError();
+    }
+    return q35_launch_dequantize_impl_off(type, (const unsigned char *)w, out, rows*blocks, offsets, stream);
 }
