@@ -190,7 +190,7 @@ pub const Graph = struct {
             // 每个专家至多有一个不足八槽的尾块；每块保存专家编号和八个原槽位。
             const tiles = @min(ids.len, ids.len / 8 + m.planes);
             const scratch = g.tmp(1 + tiles * 9);
-            const q = if (grouped_iq) g.tmp(x.len / 256 * 73) else if (grouped_iq4) g.tmp((x.len / 32 * 34 + 3) / 4) else scratch;
+            const q = if (grouped_iq) g.tmp(x.len / 256 * 73) else if (grouped_iq4) g.tmp((x.len / 32 * 34 + 3) / 4) else g.tmp(x.len / 2 + x.len / m.cols);
             if (g.recording) try check(q35_grouped_experts(m.device.?, m.bytes.len / m.planes, x.ptr, out.ptr, ci(m.cols), ci(m.rows), ids.ptr, ci(ids.len), ci(repeat), ci(m.planes), @intCast(@backingInt(m.kind)), q.ptr, scratch.ptr, g.stream));
         } else {
             const q = g.tmp(x.len + 64);
@@ -671,6 +671,11 @@ test "NVFP4 专家分组与标量点积一致，重用缓冲覆盖稀疏专家�
     }
     var input: [count * cols]f32 = undefined;
     for (&input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / cols) % 65)) - 32)) / 16;
+    // 两个指数相距很远的非零值触发 TF32 回退，其余行验证 F16 的指数恢复。
+    input[0] = 0x1p-40;
+    for (input[cols .. 2 * cols]) |*v| v.* *= 0x1p20;
+    for (input[2 * cols .. 3 * cols]) |*v| v.* *= 0x1p-20;
+    @memset(input[3 * cols .. 4 * cols], 0);
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
     const w = try g.upload(&weights);
@@ -678,11 +683,12 @@ test "NVFP4 专家分组与标量点积一致，重用缓冲覆盖稀疏专家�
     const ids = try g.alloc(count);
     const out = try g.alloc(count * rows);
     const work = try g.alloc(1 + (count / 8 + experts) * 9);
+    const packed_x = try g.alloc(input.len / 2 + count);
     for ([_]usize{ 1, 8 }) |repeat| {
         var route: [count]i32 = undefined;
         for (&route, 0..) |*v, i| v.* = @intCast(if (repeat == 1 and i % 2 == 0) 1 else (i * 7 + i / 8) % (experts - 1));
         try g.put(ids, std.mem.asBytes(&route));
-        try check(q35_grouped_experts(@ptrCast(w.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, ci(repeat), experts, @backingInt(@import("../../gguf.zig").TensorType.nvfp4), work.ptr, work.ptr, g.stream));
+        try check(q35_grouped_experts(@ptrCast(w.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, ci(repeat), experts, @backingInt(@import("../../gguf.zig").TensorType.nvfp4), packed_x.ptr, work.ptr, g.stream));
         var got: [count * rows]f32 = undefined;
         try g.get(std.mem.asBytes(&got), out);
         const values = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
