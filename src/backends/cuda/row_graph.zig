@@ -814,6 +814,7 @@ fn checkGroupedIq(comptime tokens: usize) !void {
 
 test "相对注意力 TF32 分块与双精度逐行一致，覆盖滑窗、尾块、相对偏置和 sink" {
     if (!@import("build_options").cuda_linked) return;
+    try checkRelativeTile(7, &.{ 0, 23, 49 });
     try checkRelativeTile(57, &.{ 0, 51, 117 });
     try checkRelativeTile(1031, &.{ 0, 1016, 2097 });
 }

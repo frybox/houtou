@@ -1687,6 +1687,25 @@ extern "C" int q35_relative_attention(const unsigned char *k, const unsigned cha
     return cudaGetLastError();
 }
 
+// 每个 warp 搬一行 128 维 KV，每个 lane 连读四个半精度值。
+// 环形下标从当前片的起始槽递增，避免为每一行重复计算取模。
+static __device__ __forceinline__ void load_relative_kv(const __half *src, float (*cache)[136],
+        int first_slot, int slots, int valid, int kv, int head) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    for (int t = warp; t < 32; t += 4) {
+        float4 v = {};
+        if (t < valid) {
+            const int slot = first_slot + t;
+            const size_t row = (size_t)(slot >= slots ? slot - slots : slot) * kv + head;
+            const uint2 bits = reinterpret_cast<const uint2 *>(src + row * 128)[lane];
+            const float2 lo = __half22float2(__half2(__ushort_as_half(bits.x), __ushort_as_half(bits.x >> 16)));
+            const float2 hi = __half22float2(__half2(__ushort_as_half(bits.y), __ushort_as_half(bits.y >> 16)));
+            v = make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
+        reinterpret_cast<float4 *>(cache[t])[lane] = v;
+    }
+}
+
 // 16 个相邻查询共享 32 个历史位置的 K、V。每行保存局部 softmax 的
 // 最大值、分母与加权和，沿用逐行版本的跨片合并，并独立裁剪因果窗口。
 static __global__ void relative_attention_tile(const __half *keys, const __half *values,
@@ -1705,15 +1724,14 @@ static __global__ void relative_attention_tile(const __half *keys, const __half 
     const size_t dst_stride = (size_t)heads * gridDim.y * (D+2);
     // 归并按每行的因果终点取片，整片位于未来时无需写临时区。
     if (start > latest) return;
-    for (int r = 0; r < Q; ++r) {
+    for (int r = warp; r < Q; r += 4) {
         const float *in = inputs + (size_t)(tile + min(r, count-1)) * stride;
-        qs[r][tid] = wm::__float_to_tf32(in[h*D + tid]);
-        if (tid < R) rel[r][tid] = in[heads*D + h*R + tid];
+#pragma unroll
+        for (int j = lane; j < D; j += 32) qs[r][j] = wm::__float_to_tf32(in[h*D + j]);
+        if (lane < R) rel[r][lane] = in[heads*D + h*R + lane];
     }
-    for (int t = 0; t < K; ++t) {
-        const int offset = (((start+t) % slots)*kv + kh)*D;
-        cache[t][tid] = start+t <= latest ? __half2float(keys[offset + tid]) : 0;
-    }
+    const int first_slot = start % slots, valid = min(K, latest - start + 1);
+    load_relative_kv(keys, cache, first_slot, slots, valid, kv, kh);
     __syncthreads();
     using A = wm::fragment<wm::matrix_a, 16, 16, 8, wm::precision::tf32, wm::row_major>;
     using B = wm::fragment<wm::matrix_b, 16, 16, 8, wm::precision::tf32, wm::col_major>;
@@ -1755,10 +1773,7 @@ static __global__ void relative_attention_tile(const __half *keys, const __half 
         }
         scores[r][lane] = wm::__float_to_tf32(w);
     }
-    for (int t = 0; t < K; ++t) {
-        const int offset = (((start+t) % slots)*kv + kh)*D;
-        cache[t][tid] = start+t <= latest ? __half2float(values[offset + tid]) : 0;
-    }
+    load_relative_kv(values, cache, first_slot, slots, valid, kv, kh);
     __syncthreads();
     for (int j = warp*16; j < D; j += 64) {
         Acc weighted;
