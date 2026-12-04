@@ -91,6 +91,8 @@
 | `backends/cpu/` | CPU 执行、线程池，指令集相关绑定和 C kernel 放在 `x86/` |
 | `backends/cuda/` | CUDA 执行、运行时绑定和显式图，CUDA kernel 与 C 接口放在 `kernels/` |
 
+**后端不得包含模型信息。** `backend.zig` 与 `backends/` 只提供按算子语义、数据布局和硬件能力定义的接口与 kernel。模型名称、架构识别、张量名、权重拆分、头映射、门控选择和前向组合均归 `engines/`。新增模型时优先复用已有算子，确需新增的算子按数学运算命名。不要在后端新增以模型命名的文件、符号或分支，也不要只改名而保留模型专用流程。
+
 新增 CPU 指令集实现放在 `backends/cpu/` 下与 `x86/` 平级。使用独立设备运行时的后端与 `cuda/` 平级。新增模型架构放在 `engines/` 中，共享的 IQ 表定义见 §1.0。
 
 - `QuantRow.blocks_per_row` 的**单位是 row-block**：`q8_0` 是 32 元素，**其余类型一律 256 元素**
