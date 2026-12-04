@@ -77,7 +77,7 @@ zig-out/bin/houtou run "$model" '2+2 等于几？' --backend cpu --no-spec --thr
 
 引擎按 GGUF 声明复用循环层权重，每次层访问独立维护 KV 和短卷积历史。当前上下文上限为 4096 token，包含输入和输出。CUDA 后端在设备上执行矩阵投影、目标模型相对注意力，以及选中专家的上投影、SiTU、下投影和加权求和。KV 常驻显存，主机保留环形槽的备份以支持回滚。路由、短卷积和采样在 CPU 上执行。`chat` 的模板上下文和 Chat Completions 请求可以传 `reasoning_effort`，省略时采用模型模板默认值。当前多模态支持范围仍限于 Qwen3.5。
 
-`run`、`chat`、`serve` 在 CUDA 构建中默认使用 CUDA，CPU 构建使用 CPU。Inkling 默认从目标模型目录加载 `dspark-Inkling-2-Mini-Q8_0.gguf`，也可用 `--dspark FILE` 指定路径。带 nextn 头的 Qwen 默认启用 MTP。`--backend cpu` 或 `WUKONG_BACKEND=cpu` 可单独切换到 CPU，`--no-spec` 或 `WUKONG_SPEC=0` 可单独关闭推测解码。`--draft-max N` 可限制每轮草稿数，CUDA 默认 1，CPU 默认 2，上限取决于草稿模型的块宽。草稿模型读取目标模型的四路隐藏状态，使用自身的三层注意力和 Markov 头提出候选。目标模型批量验证，从左往右按用户的采样配置取 token，遇到首个分歧就采用目标 token 并截断状态。流式接口只发布已确认的 token。`run` 结束时的 `Spec` 行给出轮数、提出数和接受数。
+`run`、`chat`、`serve` 在 CUDA 构建中默认使用 CUDA，CPU 构建使用 CPU。Inkling 默认从目标模型目录加载 `dspark-Inkling-2-Mini-Q8_0.gguf`，也可用 `--dspark FILE` 指定路径。带 nextn 头的 `qwen35` 架构默认启用 MTP。`--backend cpu` 或 `WUKONG_BACKEND=cpu` 可单独切换到 CPU，`--no-spec` 或 `WUKONG_SPEC=0` 可单独关闭推测解码。`--draft-max N` 可限制每轮草稿数，CUDA 默认 1，CPU 默认 2，上限取决于草稿模型的块宽。草稿模型读取目标模型的四路隐藏状态，使用自身的三层注意力和 Markov 头提出候选。目标模型批量验证，从左往右按用户的采样配置取 token，遇到首个分歧就采用目标 token 并截断状态。流式接口只发布已确认的 token。`run` 结束时的 `Spec` 行给出轮数、提出数和接受数。
 
 ## OpenAI Chat Completions
 
@@ -155,3 +155,15 @@ python3 tests/check_multimodal.py --model qwen
 支持内联 PNG、JPEG 和多图。OpenAI 的 `detail` 可省略或设为 `auto`。请求体上限为 8 MiB，单图最多 1600 万像素，视觉处理器最多分配 1024 个视觉 token。模板边界、文本和展开的图像行共同占用 4096 行上下文，三个接口都按实际行数返回输入用量。Responses 保存原始图片块，可用 `previous_response_id` 续轮。
 
 `--mmproj` 选用与语言模型配套的投影器。服务检查投影器类型和嵌入宽度。视觉编码在 CPU 执行，houtou 的语言后端按模板顺序预填充文本与视觉行；图像使用时间、高度、宽度三个交错的位置坐标。未配置投影器的服务对图片返回 HTTP 400。语音和视频输入暂未接入。
+
+### Qwen4-35B-A3B 文本推理
+
+Qwen4-35B-A3B 的引擎架构名为 `qwen4_moe`。GGUF 声明 `qwen4_moe` 或别名 `qwen4exp` 时均加载同一引擎，超参数按文件声明的架构名前缀读取。`run`、`chat` 和 `serve` 均接收第一片路径，其余分片按同目录的标准 GGUF 名称加载。例如：
+
+```sh
+model=/mnt/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+zig-out/bin/houtou run "$model" '用一句话介绍杭州。' -n 64
+zig-out/bin/houtou serve "$model" --model qwen4 --port 8080
+```
+
+本引擎实现文本主干的逐词元解码。CUDA 模式将投影和专家矩阵驻留在设备，PLE 表留在宿主映射中按行读取，循环状态、路由与稀疏注意力在 CPU 上计算。当前范围为普通自回归生成；MTP 和视觉编码尚未接入。思考强度通过模型模板的 `reasoning_effort` 字段选择 `off`、`low`、`high` 或 `xhigh`。

@@ -224,7 +224,7 @@ const Runtime = struct {
         if (eq(op, "or")) return if (truth(v)) v else r.eval(s, e.b.?);
         if (eq(op, "is") or eq(op, "is not")) {
             const k = e.b.?.text;
-            const ok = if (eq(k, "defined")) v != .missing else if (eq(k, "undefined")) v == .missing else if (eq(k, "none")) v == .none else if (eq(k, "string")) v == .str else if (eq(k, "mapping")) v == .obj else if (eq(k, "true") or eq(k, "false")) v == .boolean and v.boolean == eq(k, "true") else if (eq(k, "sequence") or eq(k, "iterable")) v == .str or v == .obj or v == .list else return error.UnsupportedTest;
+            const ok = if (eq(k, "defined")) v != .missing else if (eq(k, "undefined")) v == .missing else if (eq(k, "none")) v == .none else if (eq(k, "string")) v == .str else if (eq(k, "boolean")) v == .boolean else if (eq(k, "mapping")) v == .obj else if (eq(k, "true") or eq(k, "false")) v == .boolean and v.boolean == eq(k, "true") else if (eq(k, "sequence") or eq(k, "iterable")) v == .str or v == .obj or v == .list else return error.UnsupportedTest;
             return .{ .boolean = ok != eq(op, "is not") };
         }
         const w = try r.eval(s, e.b.?);
@@ -273,11 +273,32 @@ const Runtime = struct {
             try r.json(&out, v, sorted, comma, colon);
             return r.string(out.items, true);
         }
-        if (eq(k, "dictsort")) {
+        if (eq(k, "default")) {
+            if (e.args.len > 2) return error.InvalidArguments;
+            if (v != .missing and (e.args.len < 2 or !truth(try r.eval(s, e.args[1].expr)) or truth(v))) return v;
+            return if (e.args.len == 0) r.string("", false) else r.eval(s, e.args[0].expr);
+        }
+        if (eq(k, "sort")) {
+            if (e.args.len != 1 or !eq(e.args[0].name, "attribute")) return error.InvalidArguments;
+            const key = try r.eval(s, e.args[0].expr);
+            if (key != .str) return error.ExpectedString;
+            const list = try r.a.dupe(Value, try r.items(v));
+            for (list) |item| if (lookup(item, key.str.bytes) != .int) return error.ExpectedInteger;
+            std.mem.sort(Value, list, key.str.bytes, struct {
+                fn lt(attr: Bytes, left: Value, right: Value) bool {
+                    return lookup(left, attr).int < lookup(right, attr).int;
+                }
+            }.lt);
+            return .{ .list = list };
+        }
+        if (eq(k, "dictsort") or eq(k, "items")) {
             if (v != .obj) return error.ExpectedObject;
-            if (e.args.len != 1 or !eq(e.args[0].name, "case_sensitive") or !truth(try r.eval(s, e.args[0].expr))) return error.InvalidArguments;
+            const sorted = eq(k, "dictsort");
+            if (sorted) {
+                if (e.args.len != 1 or !eq(e.args[0].name, "case_sensitive") or !truth(try r.eval(s, e.args[0].expr))) return error.InvalidArguments;
+            } else if (e.args.len != 0) return error.InvalidArguments;
             const l = try r.a.alloc(Value, v.obj.count());
-            for (l, try r.keys(v.obj, true)) |*x, key| {
+            for (l, try r.keys(v.obj, sorted)) |*x, key| {
                 const pair = try r.a.alloc(Value, 2);
                 pair[0] = try r.string(key, true);
                 pair[1] = v.obj.get(key).?;
@@ -305,6 +326,12 @@ const Runtime = struct {
         const func = e.a.?;
         if (func.kind == .attr) {
             const self = try r.eval(s, func.a.?);
+            if (eq(func.text, "get") and self == .obj) {
+                if (e.args.len < 1 or e.args.len > 2) return error.InvalidArguments;
+                const key = try r.eval(s, e.args[0].expr);
+                if (key != .str) return error.ExpectedString;
+                return self.obj.get(key.str.bytes) orelse if (e.args.len == 2) try r.eval(s, e.args[1].expr) else .none;
+            }
             if (self != .str or e.args.len != 1) return error.InvalidArguments;
             const arg = try r.eval(s, e.args[0].expr);
             if (arg != .str) return error.ExpectedString;

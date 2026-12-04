@@ -120,6 +120,7 @@ pub const TensorType = enum(u32) {
     nvfp4 = 40,
     q1_0 = 41,
     q2_0 = 42,
+    f8_e4m3 = 43,
     _,
 
     pub fn name(self: TensorType) []const u8 {
@@ -159,6 +160,7 @@ pub const TensorType = enum(u32) {
             .nvfp4 => "NVFP4",
             .q1_0 => "Q1_0",
             .q2_0 => "Q2_0",
+            .f8_e4m3 => "F8_E4M3",
             _ => "UNKNOWN",
         };
     }
@@ -171,7 +173,7 @@ pub const TensorType = enum(u32) {
             .f16 => .{ .elems = 1, .bytes = 2 },
             .bf16 => .{ .elems = 1, .bytes = 2 },
             .f64 => .{ .elems = 1, .bytes = 8 },
-            .i8 => .{ .elems = 1, .bytes = 1 },
+            .i8, .f8_e4m3 => .{ .elems = 1, .bytes = 1 },
             .i16 => .{ .elems = 1, .bytes = 2 },
             .i32 => .{ .elems = 1, .bytes = 4 },
             .i64 => .{ .elems = 1, .bytes = 8 },

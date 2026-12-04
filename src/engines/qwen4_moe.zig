@@ -1,0 +1,712 @@
+//! Qwen4 MoE 与 Flash-Next 的 GGUF 文本主干，对应 llama.cpp 的 qwen4exp.cpp。
+const std = @import("std");
+const gguf = @import("../gguf.zig");
+const backend = @import("../backend.zig");
+const common = @import("common.zig");
+const ops = backend.host_ops;
+const A = std.mem.Allocator;
+const Bytes = []const u8;
+const Matrix = backend.Matrix;
+const Sampler = @import("../sampler.zig").Sampler;
+extern fn f32_dot_f32(c_int, [*]const f32, [*]const f32) f32;
+fn ci(x: usize) c_int {
+    return @intCast(x);
+}
+fn sigmoid(x: f32) f32 {
+    return 1 / (1 + @exp(-x));
+}
+
+fn inject(res: [*]f32, value: [*]const f32, gates: [*]const f32, width: usize, streams: usize) void {
+    for (0..streams) |s| {
+        const gain = 2 * sigmoid(gates[s] / @as(f32, @floatFromInt(streams)));
+        ops.q35_host_axpy(res + s * width, value, ci(width), gain);
+    }
+}
+
+fn applyPle(res: [*]f32, key: [*]f32, value: [*]const f32, kn: [*]const f32, qn: [*]const f32, cn: [*]const f32, weights: [*]const f32, history: [*]f32, tmp: [*]f32, width: usize, streams: usize, taps: usize, dilation: usize, pos: usize, eps: f32) void {
+    const n = ci(width);
+    for (0..streams) |s| {
+        const off = s * width;
+        ops.q35_host_rms_norm(tmp, res + off, qn + off, n, eps);
+        ops.q35_host_rms_norm(key + off, key + off, kn + off, n, eps);
+        const dot = f32_dot_f32(n, key + off, tmp) / @sqrt(@as(f32, @floatFromInt(width)));
+        const gate = sigmoid(if (dot == 0) 0 else std.math.copysign(@sqrt(@max(@abs(dot), 1e-6)), dot));
+        ops.q35_host_scale_copy(tmp, value, n, gate);
+        ops.q35_host_rms_norm(key + off, tmp, cn + off, n, eps);
+        ops.q35_host_conv_silu(key + off, key + off, history, weights + off * taps, n, ci(width * streams), ci(off), ci(pos), ci(taps), ci(dilation));
+        ops.q35_host_axpy(tmp, key + off, n, 1);
+        ops.q35_host_axpy(res + off, tmp, n, 1);
+    }
+}
+
+fn applyRecurrent(out: [*]f32, qkv: [*]f32, z: [*]const f32, ba: [*]const f32, dt: [*]const f32, decay: [*]const f32, weights: [*]const f32, norm: [*]const f32, history: [*]f32, state: [*]f32, pos: usize, taps: usize, dim: usize, nk: usize, nv: usize, eps: f32) void {
+    const channels = ci((2 * nk + nv) * dim);
+    ops.q35_host_conv_silu(qkv, qkv, history, weights, channels, channels, 0, ci(pos), ci(taps), 1);
+    for (0..2 * nk) |h| {
+        const x = qkv + h * dim;
+        ops.q35_host_scale_copy(x, x, ci(dim), 1 / @sqrt(f32_dot_f32(ci(dim), x, x) + eps));
+    }
+    // 转换器按交错顺序存放值头，见 qwen4exp.cpp 的线性注意力路径。
+    for (0..nv) |h| {
+        const kh = h % nk;
+        const alpha = ba[nv + h] + dt[h];
+        const gamma = @exp(decay[h] * (@max(alpha, 0) + std.math.log1p(@exp(-@abs(alpha)))));
+        const y = out + h * dim;
+        ops.q35_host_delta_step(y, state + h * dim * dim, qkv + kh * dim, qkv + (nk + kh) * dim, qkv + (2 * nk + h) * dim, ci(dim), gamma, sigmoid(ba[h]));
+        ops.q35_host_rms_norm(y, y, norm, ci(dim), eps);
+        ops.q35_host_mul_sigmoid(y, z + h * dim, ci(dim));
+    }
+}
+
+// GGUF 的超参数键使用文件声明的架构名前缀，两个名字共享同一套前向计算。
+const MetadataPrefix = enum {
+    qwen4_moe,
+    qwen4exp,
+
+    fn key(self: MetadataPrefix, comptime suffix: Bytes) Bytes {
+        return switch (self) {
+            inline else => |prefix| @tagName(prefix) ++ "." ++ suffix,
+        };
+    }
+};
+
+fn uint(g: *const gguf.File, prefix: MetadataPrefix, comptime key: Bytes) !usize {
+    const x = g.getUint(prefix.key(key)) orelse return error.MissingConfig;
+    if (x == 0 or x > std.math.maxInt(i32)) return error.InvalidConfig;
+    return @intCast(x);
+}
+fn arr(a: A, g: *const gguf.File, prefix: MetadataPrefix, comptime key: Bytes) ![]u64 {
+    const v = g.findKey(prefix.key(key)) orelse return error.MissingConfig;
+    if (v.* != .array) return error.InvalidConfig;
+    const x = try a.alloc(u64, v.array.count);
+    var r = gguf.arrayReader(g, v.array);
+    for (x) |*z| z.* = try gguf.arrayElemU64(&r, v.array.element_type);
+    return x;
+}
+fn zeros(a: A, n: usize) ![]f32 {
+    const x = try a.alloc(f32, n);
+    @memset(x, 0);
+    return x;
+}
+fn projected(a: A, o: *backend.MatvecContext, m: Matrix, x: []const f32, plane: usize) ![]f32 {
+    const y = try a.alloc(f32, m.rows);
+    try m.apply(o, y, x, plane);
+    return y;
+}
+fn rms(x: []f32, y: []const f32, w: []const f32, eps: f32) void {
+    ops.q35_host_rms_norm(x.ptr, y.ptr, w.ptr, ci(x.len), eps);
+}
+const Source = struct { g: *const gguf.File, t: *const gguf.Tensor };
+const Loader = struct {
+    a: A,
+    o: *backend.MatvecContext,
+    files: []const gguf.File,
+    base: Bytes = "",
+    fn find(l: Loader, name: Bytes) !?Source {
+        var buf: [160]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "{s}{s}", .{ l.base, name });
+        for (l.files) |*g| if (g.findTensor(key)) |t| return .{ .g = g, .t = t };
+        return null;
+    }
+    fn src(l: Loader, name: Bytes) !Source {
+        return try l.find(name) orelse error.MissingTensor;
+    }
+    fn matrix(l: Loader, name: Bytes, n: usize, m: usize, planes: usize) !Matrix {
+        const s = try l.src(name);
+        return Matrix.load(l.o, s.g, s.t, n, m, planes, true);
+    }
+    fn vec(l: Loader, name: Bytes, n: usize) ![]const f32 {
+        const s = try l.src(name);
+        if (s.t.nElems() != n) return error.InvalidVectorShape;
+        return @import("../backends/cpu/backend.zig").loadTensorF32(l.a, s.g, s.t.name);
+    }
+    fn pair(l: Loader, comptime fused: Bytes, comptime first: Bytes, comptime second: Bytes, n: usize, p: usize, q: usize, planes: usize) !Pair {
+        if (try l.find(fused ++ ".weight") != null) return .{ .a = try l.matrix(fused ++ ".weight", n, p + q, planes), .split = p };
+        return .{ .a = try l.matrix(first ++ ".weight", n, p, planes), .b = try l.matrix(second ++ ".weight", n, q, planes), .split = p };
+    }
+};
+const Pair = struct {
+    a: Matrix,
+    b: ?Matrix = null,
+    split: usize,
+    fn apply(p: Pair, a: A, o: *backend.MatvecContext, x: []const f32, plane: usize) ![]f32 {
+        if (p.b) |b| {
+            const y = try a.alloc(f32, p.a.rows + b.rows);
+            try p.a.apply(o, y[0..p.split], x, plane);
+            try b.apply(o, y[p.split..], x, plane);
+            return y;
+        }
+        return projected(a, o, p.a, x, plane);
+    }
+};
+const HC = struct {
+    norm: []const f32,
+    down: Pair,
+    up: Matrix,
+    fn load(l: Loader, comptime prefix: Bytes, d: usize, hc: usize, r: usize, head: bool) !HC {
+        return .{
+            .norm = try l.vec(prefix ++ "_norm.weight", d * hc),
+            .up = try l.matrix(prefix ++ "_up.weight", r, d * hc, 1),
+            .down = if (head) .{ .a = try l.matrix(prefix ++ "_down.weight", d * hc, r, 1), .split = r } else try l.pair(prefix ++ "_down_inject", prefix ++ "_down", prefix ++ "_inject", d * hc, r, hc, 1),
+        };
+    }
+    fn mix(h: HC, a: A, e: *Engine, res: []const f32) !struct { x: []f32, inject: []const f32 } {
+        const xn = try a.alloc(f32, res.len);
+        for (0..e.hc) |s| {
+            const i = s * e.d;
+            rms(xn[i..][0..e.d], res[i..][0..e.d], h.norm[i..][0..e.d], e.eps);
+        }
+        const lo = try h.down.apply(a, &e.o, xn, 0);
+        ops.q35_host_silu_div(lo.ptr, ci(h.down.split), @floatFromInt(e.hc));
+        const gates = try projected(a, &e.o, h.up, lo[0..h.down.split], 0);
+        const x = try a.alloc(f32, e.d);
+        ops.q35_host_sigmoid_weighted_mean(x.ptr, xn.ptr, gates.ptr, ci(e.d), ci(e.hc));
+        return .{ .x = x, .inject = lo[h.down.split..] };
+    }
+};
+const Linear = struct { qkvz: Pair, ba: Pair, out: Matrix, conv: []const f32, dt: []const f32, decay: []const f32, norm: []const f32 };
+const Attn = struct { q: Matrix, k: Matrix, v: Matrix, out: Matrix, qn: []const f32, kn: []const f32, iq: Matrix, ik: Matrix, iqn: []const f32, ikn: []const f32, ratio: usize };
+const Layer = struct { pre: HC, post: HC, mixer: union(enum) { linear: Linear, attn: Attn }, router: Matrix, experts: Pair, down: Matrix, shared_gate: []const f32, sg: Matrix, su: Matrix, sd: Matrix };
+const Ple = struct { layer: usize, table: Matrix, scale: f32, mul: []const u64, sizes: []const u64, offsets: []const u64, per: usize, eos: u32, taps: usize, key: Matrix, value: Matrix, kn: []const f32, qn: []const f32, cn: []const f32, conv: []const f32 };
+const State = struct { hist: []f32 = &.{}, delta: []f32 = &.{}, keys: []u8 = &.{}, values: []u8 = &.{}, pooled: []f32 = &.{}, partial: []f32 = &.{} };
+fn mapFile(io: std.Io, path: Bytes) !std.Io.File.MemoryMap {
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    return f.createMemoryMap(io, .{ .len = @intCast((try f.stat(io)).size), .protection = .{ .read = true } });
+}
+pub const Engine = struct {
+    arena: std.heap.ArenaAllocator,
+    io: std.Io,
+    maps: []std.Io.File.MemoryMap,
+    g: gguf.File,
+    o: backend.MatvecContext,
+    sampler: Sampler,
+    limit: usize,
+    eos: u32,
+    d: usize,
+    hc: usize,
+    heads: usize,
+    kv: usize,
+    hd: usize,
+    rd: usize,
+    nk: usize,
+    nv: usize,
+    dim: usize,
+    taps: usize,
+    ih: usize,
+    idim: usize,
+    budget: usize,
+    top: usize,
+    eps: f32,
+    theta: f32,
+    expert_scale: f32,
+    kt: backend.KvType,
+    embed: Matrix,
+    head: Matrix,
+    final: HC,
+    layers: []Layer,
+    ple: ?Ple,
+    pub fn load(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType) !void {
+        e.arena = .init(parent);
+        errdefer e.arena.deinit();
+        const a = e.arena.allocator();
+        e.io = io;
+        e.kt = kt;
+        e.ple = null;
+        var first = try mapFile(io, path);
+        errdefer first.destroy(io);
+        e.g = try gguf.parse(a, first.memory);
+        const g = &e.g;
+        const arch = g.getString("general.architecture") orelse return error.MissingArchitecture;
+        const prefix = std.meta.stringToEnum(MetadataPrefix, arch) orelse return error.UnsupportedArchitecture;
+        const count = g.getUint("split.count") orelse 1;
+        if (count == 0 or count > 99999 or (g.getUint("split.no") orelse 0) != 0) return error.ExpectedFirstShard;
+        e.maps = try a.alloc(std.Io.File.MemoryMap, count);
+        const files = try a.alloc(gguf.File, count);
+        files[0] = g.*;
+        e.maps[0] = first;
+        var opened: usize = 1;
+        errdefer for (e.maps[1..opened]) |*m| m.destroy(io);
+        if (count > 1) {
+            const suffix = try std.fmt.allocPrint(a, "-00001-of-{d:0>5}.gguf", .{count});
+            if (!std.mem.endsWith(u8, path, suffix)) return error.InvalidShardName;
+            var total = g.tensors.len;
+            for (1..count) |i| {
+                const other = try std.fmt.allocPrint(a, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ path[0 .. path.len - suffix.len], i + 1, count });
+                e.maps[i] = try mapFile(io, other);
+                opened += 1;
+                files[i] = try gguf.parse(a, e.maps[i].memory);
+                if (files[i].getUint("split.no") != i or files[i].getUint("split.count") != count) return error.InvalidShard;
+                total += files[i].tensors.len;
+            }
+            if (g.getUint("split.tensors.count") != total) return error.InvalidShard;
+        }
+        e.d = try uint(g, prefix, "embedding_length");
+        e.hc = try uint(g, prefix, "hyper_connection.count");
+        const rank = try uint(g, prefix, "hyper_connection.low_rank");
+        e.heads = try uint(g, prefix, "attention.head_count");
+        e.kv = try uint(g, prefix, "attention.head_count_kv");
+        e.hd = try uint(g, prefix, "attention.key_length");
+        e.rd = try uint(g, prefix, "rope.dimension_count");
+        e.nk = try uint(g, prefix, "ssm.group_count");
+        e.nv = try uint(g, prefix, "ssm.time_step_rank");
+        e.dim = try uint(g, prefix, "ssm.state_size");
+        e.taps = try uint(g, prefix, "ssm.conv_kernel");
+        e.ih = try uint(g, prefix, "attention.indexer.head_count");
+        e.idim = try uint(g, prefix, "attention.indexer.key_length");
+        e.budget = try uint(g, prefix, "attention.indexer.top_k");
+        e.top = try uint(g, prefix, "expert_used_count");
+        const ne = try uint(g, prefix, "expert_count");
+        const ff = try uint(g, prefix, "expert_feed_forward_length");
+        const sf = try uint(g, prefix, "expert_shared_feed_forward_length");
+        e.eps = @floatCast(g.getFloat(prefix.key("attention.layer_norm_rms_epsilon")) orelse return error.MissingConfig);
+        e.theta = @floatCast(g.getFloat(prefix.key("rope.freq_base")) orelse return error.MissingConfig);
+        e.expert_scale = @floatCast(g.getFloat(prefix.key("expert_weights_scale")) orelse 1);
+        e.eos = @intCast(g.getUint("tokenizer.ggml.eos_token_id") orelse return error.MissingConfig);
+        e.limit = try uint(g, prefix, "context_length");
+        const all = try uint(g, prefix, "block_count");
+        const mtp = g.getUint(prefix.key("nextn_predict_layers")) orelse 0;
+        const recur = try arr(a, g, prefix, "attention.recurrent_layers");
+        const ratios = try arr(a, g, prefix, "attention.compress_ratios");
+        if (mtp >= all or recur.len != all or ratios.len != all or e.hc < 2 or e.top > ne or e.rd % 2 != 0 or e.rd > @min(e.idim, e.hd) or e.heads % e.kv != 0 or e.nv % e.nk != 0 or !backend.kvTypeFits(e.hd * e.kv, kt)) return error.InvalidConfig;
+        const tokens = g.findKey("tokenizer.ggml.tokens") orelse return error.MissingConfig;
+        if (tokens.* != .array or tokens.array.count <= e.eos) return error.InvalidConfig;
+        const vocab = tokens.array.count;
+        const wide = e.hc * e.d;
+        const conv = (2 * e.nk + e.nv) * e.dim;
+        e.o = try backend.MatvecContext.init(a, io, kind, threads, @max(wide, conv, ff, sf, e.nv * e.dim, e.heads * e.hd), @max(vocab, conv + e.nv * e.dim, wide, ne, 2 * ff));
+        errdefer e.o.deinit();
+        var l = Loader{ .a = a, .o = &e.o, .files = files };
+        const em = try l.src("token_embd.weight");
+        e.embed = try Matrix.load(&e.o, em.g, em.t, e.d, vocab, 1, false);
+        if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
+        e.head = try l.matrix(if (try l.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, vocab, 1);
+        e.final = try HC.load(l, "output_hc", e.d, e.hc, rank, true);
+        e.layers = try a.alloc(Layer, all - mtp);
+        for (e.layers, 0..) |*w, i| {
+            var buf: [40]u8 = undefined;
+            l.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{i});
+            w.pre = try HC.load(l, "hc_attn", e.d, e.hc, rank, false);
+            w.post = try HC.load(l, "hc_ffn", e.d, e.hc, rank, false);
+            w.router = try l.matrix("ffn_gate_inp.weight", e.d, ne, 1);
+            w.experts = try l.pair("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne);
+            w.down = try l.matrix("ffn_down_exps.weight", ff, e.d, ne);
+            w.shared_gate = try l.vec("ffn_gate_inp_shexp.weight", e.d);
+            w.sg = try l.matrix("ffn_gate_shexp.weight", e.d, sf, 1);
+            w.su = try l.matrix("ffn_up_shexp.weight", e.d, sf, 1);
+            w.sd = try l.matrix("ffn_down_shexp.weight", sf, e.d, 1);
+            if (recur[i] != 0) {
+                w.mixer = .{
+                    .linear = .{
+                        .qkvz = try l.pair("attn_qkv_gate", "attn_qkv", "attn_gate", e.d, conv, e.nv * e.dim, 1),
+                        .ba = try l.pair("ssm_beta_alpha", "ssm_beta", "ssm_alpha", e.d, e.nv, e.nv, 1),
+                        .out = try l.matrix("ssm_out.weight", e.nv * e.dim, e.d, 1),
+                        .conv = try l.vec("ssm_conv1d.weight", conv * e.taps),
+                        .dt = try l.vec("ssm_dt.bias", e.nv),
+                        .decay = try l.vec("ssm_a", e.nv),
+                        .norm = try l.vec("ssm_norm.weight", e.dim),
+                    },
+                };
+            } else {
+                const ratio = ratios[i];
+                if (ratio < 2 or e.budget % ratio != 0) return error.InvalidConfig;
+                w.mixer = .{
+                    .attn = .{
+                        .ratio = ratio,
+                        .q = try l.matrix("attn_q.weight", e.d, 2 * e.heads * e.hd, 1),
+                        .k = try l.matrix("attn_k.weight", e.d, e.kv * e.hd, 1),
+                        .v = try l.matrix("attn_v.weight", e.d, e.kv * e.hd, 1),
+                        .out = try l.matrix("attn_output.weight", e.heads * e.hd, e.d, 1),
+                        .qn = try l.vec("attn_q_norm.weight", e.hd),
+                        .kn = try l.vec("attn_k_norm.weight", e.hd),
+                        .iq = try l.matrix("indexer.q_proj.weight", e.d, e.ih * e.idim, 1),
+                        .ik = try l.matrix("indexer.k_proj.weight", e.d, e.idim, 1),
+                        .iqn = try l.vec("indexer.q_norm.weight", e.idim),
+                        .ikn = try l.vec("indexer.k_norm.weight", e.idim),
+                    },
+                };
+            }
+        }
+        if (g.findKey(prefix.key("ple.layers")) != null) {
+            const ids = try arr(a, g, prefix, "ple.layers");
+            if (ids.len != 1 or ids[0] >= e.layers.len) return error.InvalidConfig;
+            l.base = "";
+            const s = try l.src("per_layer_token_embd.weight");
+            const width = try uint(g, prefix, "embedding_length_per_layer_input");
+            if (s.t.dims.len != 2 or s.t.dims[0] != width) return error.InvalidMatrixShape;
+            const table: Matrix = if (s.t.ttype == .f8_e4m3) .{ .bytes = try s.g.tensorData(s.t), .cols = width, .rows = @intCast(s.t.dims[1]), .planes = 1, .kind = .f8_e4m3 } else try Matrix.load(&e.o, s.g, s.t, width, @intCast(s.t.dims[1]), 1, false);
+            if (table.kind != .f8_e4m3 and !table.canReadRow()) return error.UnsupportedEmbedding;
+            const scale = if (try l.find("per_layer_token_embd.scale") != null) (try l.vec("per_layer_token_embd.scale", 1))[0] else 1;
+            const sizes = try arr(a, g, prefix, "ple.head_vocab_sizes");
+            const offsets = try arr(a, g, prefix, "ple.head_offsets");
+            const mul = try arr(a, g, prefix, "ple.layer_multipliers");
+            const per = try uint(g, prefix, "ple.heads_per_ngram");
+            const taps = try uint(g, prefix, "ple.conv_kernel");
+            if (mul.len != try uint(g, prefix, "ple.ngram_size") or mul.len < 2 or sizes.len != (mul.len - 1) * per or offsets.len != sizes.len or sizes.len * width != e.d) return error.InvalidConfig;
+            for (sizes, offsets) |sz, off| if (sz == 0 or off > table.rows or sz > table.rows - off) return error.InvalidConfig;
+            var buf: [40]u8 = undefined;
+            l.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{ids[0]});
+            e.ple = .{
+                .layer = ids[0],
+                .scale = scale,
+                .mul = mul,
+                .sizes = sizes,
+                .offsets = offsets,
+                .table = table,
+                .per = per,
+                .eos = @intCast(g.getUint(prefix.key("ple.eos_token_id")) orelse return error.InvalidConfig),
+                .taps = taps,
+                .key = try l.matrix("ple_key.weight", e.d, wide, 1),
+                .value = try l.matrix("ple_value.weight", e.d, e.d, 1),
+                .kn = try l.vec("ple_norm_key.weight", wide),
+                .qn = try l.vec("ple_norm_query.weight", wide),
+                .cn = try l.vec("ple_norm_conv.weight", wide),
+                .conv = try l.vec("ple_conv1d.weight", wide * taps),
+            };
+        }
+    }
+    pub fn deinit(e: *Engine) void {
+        e.o.deinit();
+        for (e.maps) |*m| m.destroy(e.io);
+        e.arena.deinit();
+    }
+    fn attention(e: *Engine, a: A, w: Attn, s: *State, x: []const f32, pos: usize) ![]f32 {
+        const ratio = w.ratio;
+        const pools = (pos + 1) / ratio;
+        const keep = @min(pools, e.budget / ratio);
+        const tail = (pos + 1) % ratio;
+        const ik = try projected(a, &e.o, w.ik, x, 0);
+        ops.q35_host_axpy(s.partial.ptr, ik.ptr, ci(e.idim), 1 / @as(f32, @floatFromInt(ratio)));
+        if (tail == 0) {
+            const p = s.pooled[(pools - 1) * e.idim ..][0..e.idim];
+            rms(p, s.partial, w.ikn, e.eps);
+            ops.q35_host_rope_neox(p.ptr, 1, ci(e.rd), ci(pos + 1 - ratio), e.theta);
+            @memset(s.partial, 0);
+        }
+        const selected = try a.alloc(c_int, keep);
+        if (keep < pools) {
+            const iq = try projected(a, &e.o, w.iq, x, 0);
+            for (0..e.ih) |h| {
+                const q = iq[h * e.idim ..][0..e.idim];
+                rms(q, q, w.iqn, e.eps);
+                ops.q35_host_rope_neox(q.ptr, 1, ci(e.rd), ci(pos), e.theta);
+            }
+            const scores = try a.alloc(f32, pools);
+            ops.q35_host_relu_dot_scores(scores.ptr, iq.ptr, s.pooled.ptr, ci(pools), ci(e.ih), ci(e.idim));
+            ops.q35_host_topk_softmax(scores.ptr, ci(pools), selected.ptr, (try a.alloc(f32, keep)).ptr, ci(keep));
+        } else for (selected, 0..) |*j, i| j.* = ci(i);
+        const qg = try projected(a, &e.o, w.q, x, 0);
+        const k = try projected(a, &e.o, w.k, x, 0);
+        const v = try projected(a, &e.o, w.v, x, 0);
+        const width = e.kv * e.hd;
+        const rb = backend.kvRowBytes(width, e.kt);
+        for (0..e.kv) |h| {
+            const key = k[h * e.hd ..][0..e.hd];
+            rms(key, key, w.kn, e.eps);
+            ops.q35_host_rope_neox(key.ptr, 1, ci(e.rd), ci(pos), e.theta);
+        }
+        ops.storeKV(e.kt, s.keys[pos * rb ..][0..rb], k);
+        ops.storeKV(e.kt, s.values[pos * rb ..][0..rb], v);
+        const n = keep * ratio + tail;
+        const keys = try a.alloc(f32, n * width);
+        const values = try a.alloc(f32, n * width);
+        for (0..n) |j| {
+            const idx = if (j < keep * ratio) @as(usize, @intCast(selected[j / ratio])) * ratio + j % ratio else pools * ratio + j - keep * ratio;
+            ops.unpackKV(e.kt, s.keys[idx * rb ..][0..rb], keys[j * width ..][0..width]);
+            ops.unpackKV(e.kt, s.values[idx * rb ..][0..rb], values[j * width ..][0..width]);
+        }
+        const q = try a.alloc(f32, e.heads * e.hd);
+        const gate = try a.alloc(f32, q.len);
+        for (0..e.heads) |h| {
+            const z = q[h * e.hd ..][0..e.hd];
+            rms(z, qg[2 * h * e.hd ..][0..e.hd], w.qn, e.eps);
+            ops.q35_host_rope_neox(z.ptr, 1, ci(e.rd), ci(pos), e.theta);
+            @memcpy(gate[h * e.hd ..][0..e.hd], qg[(2 * h + 1) * e.hd ..][0..e.hd]);
+        }
+        const y = try a.alloc(f32, q.len);
+        ops.q35_host_block_attention(y.ptr, q.ptr, keys.ptr, values.ptr, ci(n), keys.ptr, values.ptr, 0, ci(e.heads), ci(e.kv), ci(e.hd), (try a.alloc(f32, n)).ptr);
+        ops.q35_host_mul_sigmoid(y.ptr, gate.ptr, ci(y.len));
+        return projected(a, &e.o, w.out, y, 0);
+    }
+    fn forward(e: *Engine, session: A, state: []State, history: []const u32, ple_hist: []f32, logits: ?[]f32) !void {
+        const pos = history.len - 1;
+        const tok = history[pos];
+        if (tok >= e.embed.rows) return error.InvalidToken;
+        const res = try session.alloc(f32, e.d * e.hc);
+        e.embed.row(res[0..e.d], tok);
+        for (1..e.hc) |i| @memcpy(res[i * e.d ..][0..e.d], res[0..e.d]);
+        var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer work.deinit();
+        for (e.layers, state, 0..) |w, *s, i| {
+            _ = work.reset(.retain_capacity);
+            const a = work.allocator();
+            if (e.ple) |p| {
+                if (i == p.layer) {
+                    const emb = try a.alloc(f32, e.d);
+                    const indices = try a.alloc(usize, p.sizes.len);
+                    hashRows(indices, history, p.eos, p.mul, p.sizes, p.offsets, p.per);
+                    for (indices, 0..) |id, h| {
+                        const row = emb[h * p.table.cols ..][0..p.table.cols];
+                        if (p.table.kind == .f8_e4m3) ops.q35_host_decode_e4m3fn(row.ptr, p.table.bytes[id * p.table.cols ..].ptr, ci(row.len), p.scale) else {
+                            p.table.row(row, id);
+                            if (p.scale != 1) {
+                                const t = try zeros(a, row.len);
+                                ops.q35_host_axpy(t.ptr, row.ptr, ci(row.len), p.scale);
+                                @memcpy(row, t);
+                            }
+                        }
+                    }
+                    const k = try projected(a, &e.o, p.key, emb, 0);
+                    const v = try projected(a, &e.o, p.value, emb, 0);
+                    applyPle(res.ptr, k.ptr, v.ptr, p.kn.ptr, p.qn.ptr, p.cn.ptr, p.conv.ptr, ple_hist.ptr, (try a.alloc(f32, e.d)).ptr, e.d, e.hc, p.taps, p.mul.len, pos, e.eps);
+                }
+            }
+            const pre = try w.pre.mix(a, e, res);
+            const out = switch (w.mixer) {
+                .linear => |l| out: {
+                    const qz = try l.qkvz.apply(a, &e.o, pre.x, 0);
+                    const ba = try l.ba.apply(a, &e.o, pre.x, 0);
+                    const y = try a.alloc(f32, e.nv * e.dim);
+                    applyRecurrent(y.ptr, qz.ptr, qz[l.qkvz.split..].ptr, ba.ptr, l.dt.ptr, l.decay.ptr, l.conv.ptr, l.norm.ptr, s.hist.ptr, s.delta.ptr, pos, e.taps, e.dim, e.nk, e.nv, e.eps);
+                    break :out try projected(a, &e.o, l.out, y, 0);
+                },
+                .attn => |at| try e.attention(a, at, s, pre.x, pos),
+            };
+            inject(res.ptr, out.ptr, pre.inject.ptr, e.d, e.hc);
+            const post = try w.post.mix(a, e, res);
+            const x = post.x;
+            const router = try projected(a, &e.o, w.router, x, 0);
+            const ids = try a.alloc(c_int, e.top);
+            const weights = try a.alloc(f32, e.top);
+            ops.q35_host_topk_softmax(router.ptr, ci(router.len), ids.ptr, weights.ptr, ci(e.top));
+            const sg = try projected(a, &e.o, w.sg, x, 0);
+            const su = try projected(a, &e.o, w.su, x, 0);
+            ops.q35_host_swiglu(sg.ptr, su.ptr, ci(sg.len));
+            const sum = try projected(a, &e.o, w.sd, sg, 0);
+            const g = f32_dot_f32(ci(e.d), w.shared_gate.ptr, x.ptr);
+            const shared_weight = 1 / (1 + @exp(-g));
+            const mixed = try zeros(a, e.d);
+            ops.q35_host_axpy(mixed.ptr, sum.ptr, ci(e.d), shared_weight);
+            for (ids, weights) |id, weight| {
+                const plane: usize = @intCast(id);
+                const pair = try w.experts.apply(a, &e.o, x, plane);
+                const f = w.experts.split;
+                ops.q35_host_swiglu(pair.ptr, pair[f..].ptr, ci(f));
+                const y = try projected(a, &e.o, w.down, pair[0..f], plane);
+                ops.q35_host_axpy(mixed.ptr, y.ptr, ci(e.d), weight * e.expert_scale);
+            }
+            inject(res.ptr, mixed.ptr, post.inject.ptr, e.d, e.hc);
+        }
+        if (logits) |dst| {
+            _ = work.reset(.retain_capacity);
+            const end = try e.final.mix(work.allocator(), e, res);
+            try e.head.apply(&e.o, dst, end.x, 0);
+        }
+    }
+    fn initState(e: *Engine, mem: A, cap: usize) !struct { layers: []State, ple_history: []f32 } {
+        const st = try mem.alloc(State, e.layers.len);
+        for (st, e.layers) |*s, w| {
+            s.* = .{};
+            switch (w.mixer) {
+                .linear => {
+                    s.hist = try zeros(mem, (e.taps - 1) * (2 * e.nk + e.nv) * e.dim);
+                    s.delta = try zeros(mem, e.nv * e.dim * e.dim);
+                },
+                .attn => |at| {
+                    const bytes = cap * backend.kvRowBytes(e.kv * e.hd, e.kt);
+                    s.keys = try mem.alloc(u8, bytes);
+                    s.values = try mem.alloc(u8, bytes);
+                    s.pooled = try mem.alloc(f32, cap / at.ratio * e.idim);
+                    s.partial = try zeros(mem, e.idim);
+                },
+            }
+        }
+        const ph = try zeros(mem, if (e.ple) |p| (p.taps - 1) * p.mul.len * e.hc * e.d else 0);
+        return .{ .layers = st, .ple_history = ph };
+    }
+    pub fn generate(e: *Engine, a: A, prompt: []const u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque) !common.GenResult {
+        return e.generateRows(a, prompt, &.{}, 0, n, progress, ctx, null);
+    }
+    pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const common.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !common.GenResult {
+        _ = next;
+        if (rows.len != 0) return error.UnsupportedImageInput;
+        if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
+        const count = @min(n, e.limit - prompt.len);
+        const cap = prompt.len + count;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const mem = arena.allocator();
+        const state = try e.initState(mem, cap);
+        const tokens = try mem.alloc(u32, cap);
+        @memcpy(tokens[0..prompt.len], prompt);
+        const logits = try mem.alloc(f32, e.embed.rows);
+        const scratch = try mem.alloc(f32, logits.len);
+        var step = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer step.deinit();
+        const start = std.Io.Clock.Timestamp.now(e.io, .awake);
+        for (0..prompt.len) |i| {
+            _ = step.reset(.retain_capacity);
+            try e.forward(step.allocator(), state.layers, tokens[0 .. i + 1], state.ple_history, if (i + 1 == prompt.len) logits else null);
+        }
+        const mid = std.Io.Clock.Timestamp.now(e.io, .awake);
+        var produced: usize = 0;
+        var eos = false;
+        while (produced < count) {
+            const id = e.sampler.sample(logits, scratch);
+            if (id == e.eos) {
+                eos = true;
+                break;
+            }
+            tokens[prompt.len + produced] = id;
+            produced += 1;
+            if (progress) |cb| cb(ctx, id);
+            if (halt) |h| if (h.*) break;
+            if (produced < count) {
+                _ = step.reset(.retain_capacity);
+                try e.forward(step.allocator(), state.layers, tokens[0 .. prompt.len + produced], state.ple_history, logits);
+            }
+        }
+        const ms = @as(f64, @floatFromInt(mid.durationTo(std.Io.Clock.Timestamp.now(e.io, .awake)).raw.nanoseconds)) / 1e6;
+        return .{
+            .tokens = try a.dupe(u32, tokens[prompt.len..][0..produced]),
+            .prefill_ms = @as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6,
+            .decode_ms = ms,
+            .ms_per_token = if (produced > 0) ms / @as(f64, @floatFromInt(produced)) else 0,
+            .hit_eos = eos,
+            .hit_context_limit = count < n and produced == count,
+        };
+    }
+};
+// 当前词元属于本窗口；仅前驱 EOS 截断更早历史，乘法按 uint64 回绕。
+fn hashRows(out: []usize, history: []const u32, eos: u32, mul: []const u64, sizes: []const u64, offsets: []const u64, per: usize) void {
+    var hash = @as(u64, history[history.len - 1]) *% mul[0];
+    var cut = false;
+    for (1..mul.len) |j| {
+        const t = if (!cut and j < history.len) history[history.len - 1 - j] else eos;
+        cut = t == eos;
+        hash ^= @as(u64, t) *% mul[j];
+        for ((j - 1) * per..j * per) |h| out[h] = @intCast(offsets[h] + hash % sizes[h]);
+    }
+}
+
+test "PLE 哈希保持 64 位回绕且只在前驱 EOS 截断" {
+    const m = [_]u64{ 0xf000000000000007, 37, 101 };
+    const sizes = [_]u64{ 97, 89 };
+    const off = [_]u64{ 0, 97 };
+    for ([_]struct { history: []const u32, prev: [2]u32 }{ .{ .history = &.{9}, .prev = .{ 11, 11 } }, .{ .history = &.{ 2, 11, 9 }, .prev = .{ 11, 11 } }, .{ .history = &.{ 2, 9, 11 }, .prev = .{ 9, 2 } } }) |c| {
+        var ids: [2]usize = undefined;
+        hashRows(&ids, c.history, 11, &m, &sizes, &off, 1);
+        const prod: u64 = @truncate(@as(u128, c.history[c.history.len - 1]) * m[0]);
+        const bi = prod ^ (@as(u64, c.prev[0]) * 37);
+        try std.testing.expectEqual(bi % 97, ids[0]);
+        try std.testing.expectEqual(97 + (bi ^ (@as(u64, c.prev[1]) * 101)) % 89, ids[1]);
+    }
+}
+test "HC 的缩放、门控均值与逐流残差符合标量" {
+    const x = [_]f32{ 2, -4, 6, 3 };
+    var gate = [_]f32{ 1, 2, -1, 0 };
+    const raw = gate;
+    ops.q35_host_silu_div(&gate, 4, 2);
+    for (raw, gate) |v, r| try std.testing.expectApproxEqAbs(v / 2 / (1 + @exp(-v / 2)), r, 1e-6);
+    var y: [2]f32 = undefined;
+    ops.q35_host_sigmoid_weighted_mean(&y, &x, &raw, 2, 2);
+    var res = x;
+    inject(&res, &y, &raw, 2, 2);
+    for (0..2) |i| {
+        const z = (x[i] / (1 + @exp(-raw[i])) + x[i + 2] / (1 + @exp(-raw[i + 2]))) / 2;
+        try std.testing.expectApproxEqAbs(z, y[i], 1e-6);
+        for (0..2) |h| try std.testing.expectApproxEqAbs(x[2 * h + i] + 2 * z / (1 + @exp(-raw[h] / 2)), res[2 * h + i], 1e-6);
+    }
+    ops.q35_host_mul_sigmoid(&y, &raw, 2);
+    for (y, 0..) |v, i| try std.testing.expectApproxEqAbs((x[i] / (1 + @exp(-raw[i])) + x[i + 2] / (1 + @exp(-raw[i + 2]))) / 2 / (1 + @exp(-raw[i])), v, 1e-6);
+}
+test "QSA 排序对各头先取正部，路由只在选中专家间归一化" {
+    var scores: [3]f32 = undefined;
+    ops.q35_host_relu_dot_scores(&scores, &.{ 1, 0, -2, 1 }, &.{ 1, 1, 3, 0, 0, -1 }, 3, 2, 2);
+    for (scores, [_]f32{ 1, 3, 0 }) |v, x| try std.testing.expectApproxEqAbs(x / @sqrt(@as(f32, 2)), v, 1e-6);
+    var ids: [2]c_int = undefined;
+    var w: [2]f32 = undefined;
+    ops.q35_host_topk_softmax(&scores, 3, &ids, &w, 2);
+    try std.testing.expectEqualSlices(c_int, &.{ 1, 0 }, &ids);
+    try std.testing.expectApproxEqAbs(1 / (1 + @exp(-@sqrt(@as(f32, 2)))), w[0], 1e-6);
+    try std.testing.expectApproxEqAbs(1 - w[0], w[1], 1e-6);
+}
+test "PLE FP8 行保留次正规数、极值、符号及独立比例" {
+    var out: [6]f32 = undefined;
+    ops.q35_host_decode_e4m3fn(&out, &.{ 0, 1, 0x38, 0x7e, 0xfe, 0xff }, 6, 0.5);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 1.0 / 1024.0, 0.5, 224, -224 }, out[0..5]);
+    try std.testing.expect(std.math.isNan(out[5]));
+}
+test "PLE 门控与膨胀卷积保留不同词元的历史" {
+    var hist = [_]f32{ 0, 0 };
+    const eps: f32 = 0.25;
+    const gate: f32 = 1 / (1 + @exp(-@sqrt(@as(f32, 1) / (1 + eps))));
+    var prior = [_]f32{ 0, 0 };
+    for ([_]f32{ 2, 3, -1, 4 }, 0..) |val, t| {
+        var res = [_]f32{1};
+        var key = [_]f32{1};
+        var tmp: [1]f32 = undefined;
+        applyPle(&res, &key, &.{val}, &.{1}, &.{1}, &.{1}, &.{ 2, 1 }, &hist, &tmp, 1, 1, 2, 2, t, eps);
+        const g = val * gate;
+        const norm = g / @sqrt(g * g + eps);
+        const conv = 2 * prior[t % 2] + norm;
+        try std.testing.expectApproxEqAbs(1 + g + conv / (1 + @exp(-conv)), res[0], 1e-5);
+        prior[t % 2] = norm;
+    }
+}
+test "GDN 输出使用 sigmoid 门并按值头独立推进状态" {
+    var hist: [1]f32 = undefined;
+    var state = [_]f32{ 0.1, 0.2 };
+    var reference = state;
+    const eps: f32 = 0.01;
+    for (0..3) |t| {
+        var qkv = [_]f32{ 1, -1, 2, 3 };
+        const z = [_]f32{ -2, 1 };
+        var y: [2]f32 = undefined;
+        applyRecurrent(&y, &qkv, &z, &.{ 0, 0, 0, 0 }, &.{ 0, 0 }, &.{ -1, -1 }, &.{ 1, 1, 1, 1 }, &.{1}, &hist, &state, t, 1, 1, 1, 2, eps);
+        const qr: f32 = 1 / (1 + @exp(@as(f32, -1)));
+        const kr: f32 = -1 / (1 + @exp(@as(f32, 1)));
+        const q = qr / @sqrt(qr * qr + eps);
+        const k = kr / @sqrt(kr * kr + eps);
+        for (0..2) |h| {
+            const v: f32 = @floatFromInt(h + 2);
+            const old = reference[h] / 2;
+            reference[h] = old + 0.5 * (v / (1 + @exp(-v)) - k * old) * k;
+            const raw = q * reference[h];
+            try std.testing.expectApproxEqAbs(reference[h], state[h], 1e-6);
+            try std.testing.expectApproxEqAbs(raw / @sqrt(raw * raw + eps) / (1 + @exp(-z[h])), y[h], 1e-6);
+        }
+    }
+}
+
+test "双分片主干逐位置对拍 llama.cpp 的全词表 logits，覆盖 QSA 预算和 PLE 历史" {
+    const io = std.testing.io;
+    const path = "testdata/qwen4/ht-q4-tiny-00001-of-00002.gguf";
+    const gold = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/qwen4/logits.f32", std.testing.allocator, .limited(10241));
+    defer std.testing.allocator.free(gold);
+    const tokens = [_]u32{ 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
+    try std.testing.expectEqual(tokens.len * 256 * 4, gold.len);
+    for ([_]backend.Kind{ .cpu, .cuda }) |kind| {
+        if (kind == .cuda and !backend.cuda_built) continue;
+        var e: Engine = undefined;
+        try e.load(std.testing.allocator, path, io, 1, kind, .f16);
+        defer e.deinit();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const state = try e.initState(a, tokens.len);
+        var logits: [256]f32 = undefined;
+        for (0..tokens.len) |i| {
+            try e.forward(a, state.layers, tokens[0 .. i + 1], state.ple_history, &logits);
+            var err: f64 = 0;
+            var power: f64 = 0;
+            for (logits, 0..) |v, j| {
+                const off = (i * 256 + j) * 4;
+                const ref: f32 = @bitCast(std.mem.readInt(u32, gold[off..][0..4], .little));
+                err += @as(f64, v - ref) * (v - ref);
+                power += @as(f64, ref) * ref;
+            }
+            try std.testing.expect(err / power < 1e-5);
+        }
+    }
+}

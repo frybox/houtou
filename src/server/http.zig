@@ -142,8 +142,12 @@ const Service = struct {
         if (anthropic) anth = messages_api.Session.init(a, data) catch |err| return problem(req, a, .bad_request, @errorName(err), true);
         var session: responses.Session = undefined;
         if (is_response) session = responses.Session.init(a, &s.store, data) catch |err| return problem(req, a, if (err == error.ResponseNotFound) .not_found else .bad_request, @errorName(err), anthropic);
-        const input = (if (anthropic) Input.fromValue(a, anth.chat, s.model) else if (is_response) Input.fromValue(a, session.chat, s.model) else Input.parse(a, data, s.model)) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err), anthropic);
+        var input = (if (anthropic) Input.fromValue(a, anth.chat, s.model) else if (is_response) Input.fromValue(a, session.chat, s.model) else Input.parse(a, data, s.model)) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err), anthropic);
         if (@TypeOf(e.*) == Engine and input.context.object.contains("reasoning_effort")) return problem(req, a, .bad_request, "UnsupportedRequestField", anthropic);
+        if (@TypeOf(e.*) == houtou.engines.qwen4_moe.Engine) {
+            // Qwen4 的模板自行协调 effort 与 enable_thinking，包括默认的 high。
+            _ = input.context.object.swapRemove("enable_thinking");
+        }
         var diag: houtou.chat_template.Diagnostic = .{};
         const parts = s.template.render(a, input.context, &diag) catch return problem(req, a, .bad_request, diag.message, anthropic);
         const ids = try s.tok.encodeParts(a, parts);
@@ -155,7 +159,7 @@ const Service = struct {
         const id = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "msg_") else if (is_response) @as(Bytes, "resp_") else @as(Bytes, "chatcmpl-"), &nonce });
         e.sampler = houtou.engine.Sampler.init(.{ .temperature = input.temperature, .top_p = input.top_p, .seed = if (get(input.context, "seed") == .null) std.mem.readInt(u64, nonce[0..8], .little) else input.seed, .top_k = if (anthropic) anth.top_k else 0 });
         const prefix = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "toolu_") else @as(Bytes, "call_"), &nonce });
-        var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = houtou.chat_output.Parser.init(a, if (@TypeOf(e.*) == Engine) .qwen35 else .inkling, get(input.context, "tools"), prefix, false) };
+        var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = houtou.chat_output.Parser.init(a, if (@TypeOf(e.*) == houtou.engines.inkling2_loop.Engine) .inkling else .qwen35, get(input.context, "tools"), prefix, @TypeOf(e.*) == houtou.engines.qwen4_moe.Engine and s.tok.endsInThinking(prompt)) };
         if (is_response) {
             session.id = id;
             session.created = run.created;

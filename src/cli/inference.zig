@@ -77,9 +77,10 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         },
     };
     if (arch == .qwen3 and opts.mode != .run) {
-        try err_out.writeAll("chat: structured generation currently supports qwen35 and inkling2_loop\n");
+        try err_out.writeAll("chat: structured generation currently supports qwen35, qwen4_moe and inkling2_loop\n");
         return error.UnsupportedArchitecture;
     }
+    if (arch == .qwen4_moe and opts.projector != null) return error.UnsupportedImageInput;
     var load = opts.load;
     load.mtp = arch == .qwen35 and opts.speculate and !std.mem.eql(u8, houtou.process_env.get("WUKONG_SPEC_MTP") orelse "1", "0");
     if (!opts.speculate and (load.draft_path != null or load.draft_max != null)) {
@@ -146,7 +147,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
             try spec.check(e, arena, prompt, out, err_out);
             try out.writeAll("Output: ");
         },
-        .inkling2_loop => {},
+        .qwen4_moe, .inkling2_loop => {},
     }
     try out.flush();
     var stream = StreamCtx{ .out = out, .tok = &tok, .arena = arena };
@@ -234,7 +235,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         for (res.tokens) |id| try out.print(" {d}", .{id});
         try out.print("\n", .{});
     }
-    if (houtou.engines.qwen35.prof) {
+    if (arch == .qwen35 and houtou.engines.qwen35.prof) {
         engine.qwen35.profBackendReport();
         houtou.engines.qwen35.profReport();
         houtou.backend_cpu.profReportMatvec();
@@ -293,7 +294,7 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
     const prefix = try std.fmt.allocPrint(arena, "call_{x}", .{&nonce});
-    var stream = ChatStream{ .parser = houtou.chat_output.Parser.init(arena, if (@TypeOf(e.*) == houtou.engines.qwen35.Engine) .qwen35 else .inkling, tools, prefix, thinking == .bool and thinking.bool), .tokenizer = tok };
+    var stream = ChatStream{ .parser = houtou.chat_output.Parser.init(arena, if (@TypeOf(e.*) == houtou.engines.inkling2_loop.Engine) .inkling else .qwen35, tools, prefix, if (@TypeOf(e.*) == houtou.engines.qwen4_moe.Engine) tok.endsInThinking(prompt) else thinking == .bool and thinking.bool), .tokenizer = tok };
     const result = try e.generate(arena, prompt, n_predict, ChatStream.consume, &stream);
     if (stream.failure) |err| return err;
     const message = try stream.parser.finish(!result.hit_eos);

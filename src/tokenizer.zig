@@ -333,6 +333,7 @@ pub const Tokenizer = struct {
     special_map: std.StringHashMapUnmanaged(u32) = .empty,
     vocab_size: u32,
     inkling: bool = false,
+    qwen4: bool = false,
 
     /// Load vocab + merges + special tokens from a parsed GGUF.
     /// `file` must stay alive (and its data stable) for this Tokenizer's life.
@@ -364,6 +365,7 @@ pub const Tokenizer = struct {
             .allocator = allocator,
             .vocab = vocab,
             .vocab_size = @intCast(tokens_arr.count),
+            .qwen4 = std.mem.eql(u8, file.getString("tokenizer.ggml.pre") orelse "", "qwen4"),
             .inkling = std.mem.eql(u8, file.getString("tokenizer.ggml.pre") orelse "", "inkling2"),
         };
         errdefer {
@@ -515,6 +517,10 @@ pub const Tokenizer = struct {
         return first.len;
     }
 
+    pub fn endsInThinking(self: *const Tokenizer, ids: []const u32) bool {
+        return ids.len != 0 and self.special_map.get("<think>") == ids[ids.len - 1];
+    }
+
     fn ordinaryId(self: *const Tokenizer, token: []const u8) ?u32 {
         if (self.special_map.contains(token)) return null;
         return self.token_to_id.get(token);
@@ -539,7 +545,7 @@ pub const Tokenizer = struct {
             parts.appendAssumeCapacity(s);
         }
 
-        if (self.inkling) {
+        if (self.inkling or self.qwen4) {
             const encoded = try std.mem.join(arena, "", parts.items);
             if (self.ordinaryId(encoded)) |id| {
                 try out.append(allocator, id);
@@ -968,4 +974,18 @@ test "chat template renders non-thinking turn" {
         "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
         rendered,
     );
+}
+
+test "Qwen4 预分词块优先整词命中，缺失则使用 BPE" {
+    var tok = Tokenizer{ .allocator = testing.allocator, .vocab = &.{}, .vocab_size = 4, .qwen4 = true };
+    defer tok.token_to_id.deinit(testing.allocator);
+    try tok.token_to_id.put(testing.allocator, "a", 0);
+    try tok.token_to_id.put(testing.allocator, "b", 1);
+    try tok.token_to_id.put(testing.allocator, "ab", 2);
+    const ids = try tok.encode(testing.allocator, "ab");
+    defer testing.allocator.free(ids);
+    try testing.expectEqualSlices(u32, &.{2}, ids);
+    const fallback = try tok.encode(testing.allocator, "ba");
+    defer testing.allocator.free(fallback);
+    try testing.expectEqualSlices(u32, &.{ 1, 0 }, fallback);
 }
