@@ -698,15 +698,34 @@ const GraphSession = struct {
             if (l.dynamic) |w| for (w, 0..) |m, j| {
                 dyn[j] = try g.proj(m, ins[j + 1], m.rows);
             };
-            try g.clip(q, l.clipq, e.hd, e.qclip, if (l.swa) 0 else e.alpha, e.floor, tokens);
-            try g.clip(r, l.clipr, e.rd, e.rclip, if (l.swa) 0 else e.alpha, e.floor, tokens);
             const kind: c_int = switch (e.kv_type) {
                 .f32 => -1,
                 .f16 => 0,
                 .q8_0 => 1,
                 .q4_0 => 2,
             };
-            try g.convNormStore(.{ k, val }, st.hist[0..2].*, l.conv[0..2].*, dyn, .{ st.k, st.v }, e.taps, l.kv, e.hd, st.rb, kind, st.slots, tokens, e.qclip, e.eps);
+            try g.prepareAttention(.{
+                .query = .{ q, r },
+                .clip_weights = .{ l.clipq, l.clipr },
+                .relative_width = e.rd,
+                .relative_threshold = e.rclip,
+                .alpha = if (l.swa) 0 else e.alpha,
+                .floor = e.floor,
+                .kv = .{ k, val },
+                .history = st.hist[0..2].*,
+                .conv_weights = l.conv[0..2].*,
+                .dynamic = dyn,
+                .cache = .{ st.k, st.v },
+                .taps = e.taps,
+                .kv_heads = l.kv,
+                .head_width = e.hd,
+                .row_bytes = st.rb,
+                .kv_kind = kind,
+                .slots = st.slots,
+                .tokens = tokens,
+                .threshold = e.qclip,
+                .eps = e.eps,
+            });
             const att = try g.relative(st.k, st.v, q, r, sink, gate, l.rel_bias, st.cap, l.heads, l.kv, e.hd, e.rd, kind, st.slots, tokens);
             const res = try g.proj(l.out, att, d);
             try g.convAdd(res, res, null, st.hist[2], l.conv[2], if (saved == null) cur else null, e.taps, tokens);

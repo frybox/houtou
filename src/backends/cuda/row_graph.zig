@@ -37,7 +37,8 @@ extern fn q35_launch_rmsnorm(F, F, C, c_int, c_int, f32, P) c_int;
 extern fn q35_launch_add_resid(F, F, c_int, P) c_int;
 extern fn q35_graph_mix(C, ?[*]const F, C, F, F, c_int, c_int, c_int, c_int, P) c_int;
 const ConvCacheRow = extern struct { input: F, history: F, weights: C, dynamic: C, cache: F };
-extern fn q35_graph_conv4_norm_store([*]const ConvCacheRow, F, c_int, c_int, f32, f32, P) c_int;
+const ClipRow = extern struct { input: F, weights: C, width: c_int, threshold: f32 };
+extern fn q35_graph_prepare_attention([*]const ClipRow, [*]const ConvCacheRow, F, c_int, c_int, c_int, f32, c_int, f32, P) c_int;
 extern fn q35_graph_conv(F, F, C, C, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_clip(F, C, c_int, c_int, f32, f32, c_int, F, c_int, P) c_int;
 extern fn q35_graph_rms_pair(F, F, F, c_int, f32, P) c_int;
@@ -294,19 +295,47 @@ pub const Graph = struct {
         const dw = weight(w);
         if (g.recording) try check(q35_graph_conv(x.ptr, hist.ptr, dw, if (dyn) |v| v.ptr else null, ci(w.len / taps), ci(taps), ci(heads), ci(x.len / (w.len / taps)), g.stream));
     }
-    pub fn convNormStore(g: *Graph, pair: [2]Vec, hist: [2]Vec, w: [2][]const f32, dyn: [2]?Vec, cache: [2]Vec, taps: usize, heads: usize, hd: usize, rb: usize, kind: c_int, slots: usize, tokens: usize, threshold: f32, eps: f32) !void {
-        if (tokens == 1 and kind == 0 and taps == 4 and hd == 128) {
+    const AttentionInputs = struct {
+        query: [2]Vec,
+        clip_weights: [2]?[]const f32,
+        relative_width: usize,
+        relative_threshold: f32,
+        alpha: f32,
+        floor: usize,
+        kv: [2]Vec,
+        history: [2]Vec,
+        conv_weights: [2][]const f32,
+        dynamic: [2]?Vec,
+        cache: [2]Vec,
+        taps: usize,
+        kv_heads: usize,
+        head_width: usize,
+        row_bytes: usize,
+        kv_kind: c_int,
+        slots: usize,
+        tokens: usize,
+        threshold: f32,
+        eps: f32,
+    };
+    pub fn prepareAttention(g: *Graph, p: AttentionInputs) !void {
+        if (p.tokens == 1 and p.kv_kind == 0 and p.taps == 4 and p.head_width == 128 and p.relative_width <= 128) {
             if (g.recording) {
                 var args: [2]ConvCacheRow = undefined;
-                for (&args, 0..) |*arg, i| arg.* = .{ .input = pair[i].ptr, .history = hist[i].ptr, .weights = weight(w[i]), .dynamic = weight(dyn[i]), .cache = cache[i].ptr };
-                try check(q35_graph_conv4_norm_store(&args, g.ctl.ptr, ci(slots), ci(heads), threshold, eps, g.stream));
+                for (&args, 0..) |*arg, i| arg.* = .{ .input = p.kv[i].ptr, .history = p.history[i].ptr, .weights = weight(p.conv_weights[i]), .dynamic = weight(p.dynamic[i]), .cache = p.cache[i].ptr };
+                const queries = [2]ClipRow{
+                    .{ .input = p.query[0].ptr, .weights = weight(p.clip_weights[0]), .width = ci(p.head_width), .threshold = p.threshold },
+                    .{ .input = p.query[1].ptr, .weights = weight(p.clip_weights[1]), .width = ci(p.relative_width), .threshold = p.relative_threshold },
+                };
+                try check(q35_graph_prepare_attention(&queries, &args, g.ctl.ptr, ci(p.slots), ci(p.query[0].len / p.head_width), ci(p.kv_heads), p.alpha, ci(p.floor), p.eps, g.stream));
             }
             return;
         }
-        for (pair, 0..) |x, i| try g.conv(x, hist[i], w[i], dyn[i], taps, heads);
-        try g.clip(pair[0], null, hd, threshold, 0, 1, tokens);
-        try g.norm(pair[1], pair[1], null, hd, eps);
-        for (pair, cache) |x, dst| try g.store(x, dst, rb, kind, slots, tokens);
+        try g.clip(p.query[0], p.clip_weights[0], p.head_width, p.threshold, p.alpha, p.floor, p.tokens);
+        try g.clip(p.query[1], p.clip_weights[1], p.relative_width, p.relative_threshold, p.alpha, p.floor, p.tokens);
+        for (p.kv, 0..) |x, i| try g.conv(x, p.history[i], p.conv_weights[i], p.dynamic[i], p.taps, p.kv_heads);
+        try g.clip(p.kv[0], null, p.head_width, p.threshold, 0, 1, p.tokens);
+        try g.norm(p.kv[1], p.kv[1], null, p.head_width, p.eps);
+        for (p.kv, p.cache) |x, dst| try g.store(x, dst, p.row_bytes, p.kv_kind, p.slots, p.tokens);
     }
     pub fn clip(g: *Graph, x: Vec, w: ?[]const f32, n: usize, th: f32, alpha: f32, floor: usize, tokens: usize) !void {
         const dw = weight(w);
@@ -1436,7 +1465,7 @@ test "并列 Q8 投影支持共享输入、混合精度及独立尾行" {
     }
 }
 
-test "融合卷积将归一化键值写入回绕槽并逐步推进原始历史" {
+test "单步注意力分别裁剪两组查询头并将卷积后的键值写入回绕槽" {
     if (!@import("build_options").cuda_linked) return;
     const heads = 2;
     const width = heads * 128;
@@ -1459,6 +1488,16 @@ test "融合卷积将归一化键值写入回绕槽并逐步推进原始历史" 
         cache.* = try g.upload(std.mem.asBytes(&expected[j]));
         arg.* = .{ .input = (try g.alloc(width)).ptr, .history = devhist.ptr, .weights = devw.ptr, .dynamic = null, .cache = cache.ptr };
     }
+    const q_heads = 3;
+    var query_input: [q_heads * 128]f32 = undefined;
+    for (&query_input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.31);
+    const qw = try g.upload(std.mem.asBytes(&query_input));
+    const q = try g.alloc(query_input.len);
+    const r = try g.alloc(q_heads * 16);
+    const queries = [2]ClipRow{
+        .{ .input = q.ptr, .weights = qw.ptr, .width = 128, .threshold = 1.5 },
+        .{ .input = r.ptr, .weights = null, .width = 16, .threshold = 0.8 },
+    };
     for (0..5) |step| {
         const pos: u32 = @intCast(step + 2);
         try g.put(g.field("pos"), std.mem.asBytes(&pos));
@@ -1474,7 +1513,27 @@ test "融合卷积将归一化键值写入回绕槽并逐步推进原始历史" 
             }
             for (x, expected[j][(pos % slots) * width ..][0..width]) |v, *dst| dst.* = @floatCast(v);
         }
-        try check(q35_graph_conv4_norm_store(&args, g.ctl.ptr, slots, heads, 1.5, 1e-6, g.stream));
+        for (queries) |row| try g.put(row.input[0..@intCast(row.width * q_heads)], std.mem.sliceAsBytes(query_input[0..@intCast(row.width * q_heads)]));
+        try check(q35_graph_prepare_attention(&queries, &args, g.ctl.ptr, slots, q_heads, heads, 0.75, 4, 1e-6, g.stream));
+        for (queries) |row| {
+            var want = query_input;
+            var got: @TypeOf(want) = undefined;
+            const n: usize = @intCast(row.width * q_heads);
+            const tau = 1 + 0.75 * @log(@max(1, @as(f32, @floatFromInt(pos + 1)) / 4));
+            const width_q: usize = @intCast(row.width);
+            for (0..q_heads) |h| {
+                const head = want[h * width_q ..][0..width_q];
+                var ss: f64 = 0;
+                for (head, 0..) |*v, j| {
+                    if (row.weights != null) v.* *= query_input[h * width_q + j];
+                    ss += @as(f64, v.*) * v.*;
+                }
+                const scale = tau * row.threshold / @max(row.threshold, @as(f32, @floatCast(@sqrt(ss))));
+                for (head) |*v| v.* *= scale;
+            }
+            try g.get(std.mem.sliceAsBytes(got[0..n]), row.input[0..n]);
+            for (want[0..n], got[0..n]) |ref, v| try std.testing.expectApproxEqAbs(ref, v, 1e-6);
+        }
         for (caches, 0..) |cache, j| {
             var actual: [slots * width]f16 = undefined;
             var actual_hist: [width * 3]f32 = undefined;
