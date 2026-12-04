@@ -202,14 +202,6 @@ pub fn build(b: *std.Build) void {
     // both for this option and for the `if (cuda_enabled)` block below that
     // actually compiles and links the nvcc objects, so "the bit is true" and
     // "the objects are on the link line" cannot drift apart.
-    //
-    // Attached to `mod` (below) rather than to each executable's root module:
-    // `backend_cuda.zig` lives inside `mod`, and the import table of the module
-    // a file belongs to is what `@import("build_options")` resolves against.
-    // `mod` is shared by the CLI, `qwen35-tok` and BOTH test artifacts, so one
-    // `addOptions` covers every compilation of that file -- a target that pulls
-    // in `mod` without the option would otherwise fail with "no module named
-    // 'build_options'" before compiling a single line.
     const cuda_enabled = b.option(bool, "cuda", "Build the CUDA backend kernels (requires nvcc on PATH)") orelse false;
     const build_options = b.addOptions();
     build_options.addOption(bool, "cuda_linked", cuda_enabled);
@@ -235,16 +227,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
-    // `backend_cuda.zig` lives inside `mod`, so its `@import("build_options")`
-    // resolves against `mod`'s import table.  Attaching it here (and not on
-    // each consumer) is what covers every compilation of that file at once: the
-    // CLI, `qwen35-tok` and both test artifacts all pull `mod` in, and none of
-    // them can fail with "no module named 'build_options'".  Doing it twice --
-    // here and again on `exe.root_module` -- would be pointless: `exe` already
-    // imports `mod`, so it sees the same object; a second `addOptions` on the
-    // exe is a re-export of an identical value, not a distinct configuration.
+    // 后端从所属模块读取 CUDA 构建选项。
     mod.addOptions("build_options", build_options);
-    // CUDA 对拍使用独立测试模块，使测试能链接设备对象，同时保持分词工具的依赖范围。
+    // CUDA 对拍使用独立测试模块，用于链接测试所需的设备对象。
     const test_mod = if (cuda_enabled) b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -388,24 +373,6 @@ pub fn build(b: *std.Build) void {
 
     // Link all C kernel units (each built for its own ISA).
     linkKernels(exe, &kernel_libs);
-
-    // Dev-only CLI: drive an engine other than Qwen3.5 directly.  `main.zig`'s
-    // `run` path is still written against the Qwen3.5 engine (spec decoding,
-    // tap ring, nextn); generalising that is the `engines/common.zig` work, so
-    // until then a second engine needs its own entry point.
-    const qwen3_cli = b.addExecutable(.{
-        .name = "houtou-qwen3",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/qwen3_cli.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "houtou", .module = mod },
-            },
-        }),
-    });
-    if (cuda_enabled) linkKernels(qwen3_cli, &kernel_libs);
-    b.installArtifact(qwen3_cli);
 
     // -------------------------------------------------------------------------
     // CUDA kernels for the `--backend cuda` path (src/backends/cuda/kernels/)
@@ -627,7 +594,6 @@ pub fn build(b: *std.Build) void {
             // `q35_host_tables` need not be device-linked, so it goes to the
             // executable directly (nvlink would ignore a host-only object).
             exe.root_module.addObjectFile(host_obj);
-            qwen3_cli.root_module.addObjectFile(host_obj);
             test_mod.addObjectFile(host_obj);
         }
 
@@ -636,15 +602,9 @@ pub fn build(b: *std.Build) void {
         // order the graph lists them.
         for (objs) |o| {
             exe.root_module.addObjectFile(o);
-            // The second engine's CLI links the same module (`mod`), so it
-            // references the same `q35_launch_*` symbols.  Attaching the
-            // objects to both is what keeps that binary linkable under
-            // `-Dcuda=true`.
-            qwen3_cli.root_module.addObjectFile(o);
             test_mod.addObjectFile(o);
         }
         exe.root_module.addObjectFile(dlink_obj);
-        qwen3_cli.root_module.addObjectFile(dlink_obj);
         test_mod.addObjectFile(dlink_obj);
 
         // The CUDA runtime, for the host stubs (`__cudaRegisterFatBinary`,
@@ -662,21 +622,17 @@ pub fn build(b: *std.Build) void {
         // __cxa_guard_abort" without it.
         exe.root_module.linkSystemLibrary("cudart", .{});
         exe.root_module.linkSystemLibrary("c++", .{});
-        qwen3_cli.root_module.linkSystemLibrary("cudart", .{});
         test_mod.linkSystemLibrary("cudart", .{});
-        qwen3_cli.root_module.linkSystemLibrary("c++", .{});
         test_mod.linkSystemLibrary("c++", .{});
         const nvcc_bin_dir = std.fs.path.dirname(nvcc) orelse ".";
         const toolkit_dir = std.fs.path.dirname(nvcc_bin_dir) orelse nvcc_bin_dir;
         const lib64_dir = b.pathJoin(&.{ toolkit_dir, "lib64" });
         if (std.Io.Dir.cwd().access(b.graph.io, lib64_dir, .{})) |_| {
             exe.root_module.addLibraryPath(.{ .cwd_relative = lib64_dir });
-            qwen3_cli.root_module.addLibraryPath(.{ .cwd_relative = lib64_dir });
             test_mod.addLibraryPath(.{ .cwd_relative = lib64_dir });
         } else |_| {
             const libdir = b.pathJoin(&.{ toolkit_dir, "lib" });
             exe.root_module.addLibraryPath(.{ .cwd_relative = libdir });
-            qwen3_cli.root_module.addLibraryPath(.{ .cwd_relative = libdir });
             test_mod.addLibraryPath(.{ .cwd_relative = libdir });
         }
         // A DT_NEEDED on libcudart.so is deliberate: the executable is the only
@@ -689,21 +645,6 @@ pub fn build(b: *std.Build) void {
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
-
-    // Dev-only CLI: tokenization diff tool against HF transformers.
-    const tok_cli = b.addExecutable(.{
-        .name = "houtou-tok",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tok_cli.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "houtou", .module = mod },
-            },
-        }),
-    });
-    b.installArtifact(tok_cli);
-
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
