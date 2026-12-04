@@ -613,18 +613,20 @@ const GraphSession = struct {
         states[blocks.len] = current;
         return g.mix(states, q, cur.len / tokens, tokens);
     }
-    fn control(g: *G, c: anytype, x: Vec, msg: Vec, d: usize) !void {
+    fn control(g: *G, c: anytype, dst: Vec, x: Vec, msg: Vec, d: usize) !void {
         const mark = g.cursor;
         const pair = g.tmp(2 * x.len);
-        const normals = if (x.len == d) pair else g.tmp(2 * x.len);
-        try g.norm(normals[0..x.len], x, null, d, 1e-6);
-        try g.norm(normals[x.len..], msg, null, d, 1e-6);
-        if (x.len > d) {
+        if (x.len == d) {
+            try g.normPair(pair, x, msg, 1e-6);
+        } else {
+            const normals = g.tmp(2 * x.len);
+            try g.norm(normals[0..x.len], x, null, d, 1e-6);
+            try g.norm(normals[x.len..], msg, null, d, 1e-6);
             try g.copyRows(pair, 2 * d, normals, d, d, x.len / d);
             try g.copyRows(pair[d..], 2 * d, normals[x.len..], d, d, x.len / d);
         }
         const code = try g.proj(c.down, pair, c.down.rows);
-        try g.update(x, msg, try g.proj(c.gain, code, c.gain.rows), try g.proj(c.forget, code, c.forget.rows));
+        try g.projectUpdate(dst, x, msg, c.gain, c.forget, code);
         g.cursor = mark;
     }
     fn target(s: *GraphSession, g: *G) !void {
@@ -670,8 +672,7 @@ const GraphSession = struct {
                 x.* = g.tmp(width);
                 const src = if (l.swa or l.aq == null) mixed else mixed[j * width ..][0..width];
                 if (msg) |m| {
-                    try g.copy(x.*, src);
-                    try control(g, l.loop.?.ctrl[j], x.*, m[j * width ..][0..width], d);
+                    try control(g, l.loop.?.ctrl[j], x.*, src, m[j * width ..][0..width], d);
                 }
                 try g.norm(x.*, if (msg != null) x.* else src, l.norm[j], d, e.eps);
             }
@@ -705,7 +706,7 @@ const GraphSession = struct {
                 try blocks.append(s.a, x);
             } else try g.add(res, cur);
             const ff = try s.mixStates(g, blocks.items, res, l.fq, tokens);
-            if (msg) |m| try control(g, l.loop.?.ctrl[3], ff, m[3 * width ..][0..width], d);
+            if (msg) |m| try control(g, l.loop.?.ctrl[3], ff, ff, m[3 * width ..][0..width], d);
             try g.norm(ff, ff, l.fnorm, d, e.eps);
             const ids = g.tmp(tokens * l.top);
             const us = g.tmp(tokens * l.top);

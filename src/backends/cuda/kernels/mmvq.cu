@@ -1376,6 +1376,27 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
     }
 }
 
+// 同一行的两组点积共享输入，直接写门控结果，保持 packed_rows 的 warp 归约顺序。
+static __global__ void dual_project_update(const float *gain, const float *forget, const float *code,
+        const float *src, const float *msg, float *dst, int rows) {
+    const int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= rows) return;
+    const size_t i = (size_t)row * 64 + lane;
+    const float a = code[lane], b = code[lane + 32];
+    float g = fmaf(gain[i + 32], b, gain[i] * a);
+    float f = fmaf(forget[i + 32], b, forget[i] * a);
+    for (int d = 16; d; d >>= 1) {
+        g += __shfl_down_sync(0xffffffff, g, d);
+        f += __shfl_down_sync(0xffffffff, f, d);
+    }
+    if (lane == 0) dst[row] = (1 - tanhf(f)) * src[row] + tanhf(g) * msg[row];
+}
+extern "C" int q35_graph_dual_project_update(const float *gain, const float *forget, const float *code,
+        const float *src, const float *msg, float *dst, int rows, cudaStream_t stream) {
+    dual_project_update<<<(rows + 3) / 4, 128, 0, stream>>>(gain, forget, code, src, msg, dst, rows);
+    return cudaGetLastError();
+}
+
 template <int TYPE, int TOK>
 static int launch_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, cudaStream_t stream, int groups) {
     if (TYPE != Q35_TT_NVFP4 && rows <= 512 && cols >= 512)
@@ -1686,6 +1707,19 @@ extern "C" int q35_graph_matvec_rows(const uint8_t *w, const float *x, float *ou
     if (rc) return rc;
     return q35_launch_mul_mat_vec(w,q,out,rows,cols,tokens,type,stream);
 }
+// 图内这份激活只供紧接着的点积使用。量化字节和半精度比例分开存放，
+// 让每个 lane 能按八字节对齐一次读取自己的两个 dp4a 操作数。
+static __global__ void quantize_q8_planes(const float *x, unsigned char *out, int blocks) {
+    const int b = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (b >= blocks) return;
+    const float v = x[(size_t)b * 32 + lane];
+    float peak = fabsf(v);
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+    const float scale = peak > 0 ? peak / 127.f : 1.f;
+    const float z = v * (peak > 0 ? 1.f / scale : 0.f);
+    out[(size_t)b * 32 + lane] = (unsigned char)max(-128, min(127, (int)(z + (z >= 0 ? 0.5f : -0.5f))));
+    if (!lane) q35_store_scale(out + (size_t)blocks * 32 + 2 * b, scale);
+}
 // 四个 lane 共同读取一个 34 字节块，先合并整数点积再应用块比例。
 static __global__ void q8_row_dot(const unsigned char *weights, const unsigned char *x,
                                    float *out, int blocks, int rows) {
@@ -1699,13 +1733,11 @@ static __global__ void q8_row_dot(const unsigned char *weights, const unsigned c
         int dot = 0;
         float scale = 0;
         if (b < blocks) {
-            const unsigned char *w = weights + 34 * b, *a = x + 34 * b;
-            scale = q35_f16_at(w, 0) * q35_f16_at(a, 0);
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int i = 2 + 8 * part + 4 * j;
-                dot = q35_dp4a(q35_ld_u32(w + i), q35_ld_u32(a + i), dot);
-            }
+            const unsigned char *w = weights + 34 * b;
+            scale = q35_f16_at(w, 0) * q35_f16_at(x + (size_t)blocks * 32, 2 * b);
+            const uint2 a = reinterpret_cast<const uint2 *>(x)[4 * b + part];
+            dot = q35_dp4a(q35_ld_u32(w + 2 + 8 * part), a.x, dot);
+            dot = q35_dp4a(q35_ld_u32(w + 6 + 8 * part), a.y, dot);
         }
         dot += __shfl_down_sync(0xffffffff, dot, 2, 4);
         dot += __shfl_down_sync(0xffffffff, dot, 1, 4);
@@ -1718,7 +1750,8 @@ extern "C" int q35_graph_matvec(const void *w, const float *x, float *out, int c
         int type, void *q, cudaStream_t stream) {
     if (type == Q35_TT_Q8_0 && cols >= 256 && cols % 32 == 0 && rows > 0) {
         const int blocks = cols / 32;
-        int rc = q35_launch_quantize_q8_0(x, q, blocks, stream);
+        quantize_q8_planes<<<(blocks + 3) / 4, 128, 0, stream>>>(x, (unsigned char *)q, blocks);
+        int rc = cudaGetLastError();
         if (rc) return rc;
         q8_row_dot<<<(rows + 3) / 4, 128, 0, stream>>>((const unsigned char *)w, (const unsigned char *)q, out, blocks, rows);
         return cudaGetLastError();

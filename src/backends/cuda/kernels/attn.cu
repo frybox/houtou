@@ -1551,12 +1551,11 @@ struct RelativeInputs {
     int q_stride, rel_stride, sink_stride;
 };
 // 按历史位置切块；每片保存局部最大值、指数和与未归一化的 V 加权和。
-template<bool SPLIT, bool F16Decode = false>
+template<bool SPLIT>
 __global__ static void relative_attention(const unsigned char *keys, const unsigned char *values,
                                           RelativeInputs inputs, const float *bias, float *dst,
                                           int base, int cap, int heads, int kv, int hd, int rd,
                                           int extent, int kind, const int *position = nullptr, int slots = 0) {
-    if constexpr (F16Decode) { hd = 128; rd = 16; kind = 0; }
     extern __shared__ float scores[];
     const int h = blockIdx.x, kh = h / (heads / kv), warp = threadIdx.x / 32,
               lane = threadIdx.x % 32, row = blockIdx.z, pos = (position ? *position : base) + row;
@@ -1568,13 +1567,8 @@ __global__ static void relative_attention(const unsigned char *keys, const unsig
     const int history = min(pos + 1, cap), offset_t = SPLIT ? 32 * blockIdx.y : 0;
     const int used = SPLIT ? min(32, history - offset_t) : history;
     const int first = pos + 1 - history + offset_t;
-    const int first_slot = F16Decode ? first % slots : 0;
-    auto slot_at = [&](int t) {
-        if constexpr (F16Decode) return first_slot + t >= slots ? first_slot + t - slots : first_slot + t;
-        return (first + t) % slots;
-    };
     for (int t = warp; t < used; t += blockDim.x / 32) {
-        const int distance = history - 1 - offset_t - t, offset = (slot_at(t) * kv + kh) * hd;
+        const int distance = history - 1 - offset_t - t, offset = (((first + t) % slots) * kv + kh) * hd;
         float dot = 0, relative = 0;
         for (int j = lane; j < hd; j += 32)
             dot += q[j] * relative_cache_value(keys, offset + j, kind);
@@ -1590,19 +1584,7 @@ __global__ static void relative_attention(const unsigned char *keys, const unsig
     }
     __syncthreads();
     __shared__ float denom, peak;
-    if constexpr (F16Decode) {
-        // 每片至多 32 个历史位置，首片另计零值 sink 的分母贡献。
-        if (warp == 0) {
-            const float score = lane < used ? scores[lane] : -CUDART_INF_F;
-            float m = blockIdx.y == 0 ? fmaxf(score, sink[h]) : score;
-            for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
-            const float w = lane < used ? expf(score - m) : 0;
-            scores[lane] = w;
-            float sum = w;
-            for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
-            if (!lane) { peak = m; denom = sum + (blockIdx.y == 0 ? expf(sink[h] - m) : 0); }
-        }
-    } else if (threadIdx.x == 0) {
+    if (threadIdx.x == 0) {
         peak = blockIdx.y == 0 ? sink[h] : -CUDART_INF_F;
         for (int t = 0; t < used; ++t)
             peak = fmaxf(peak, scores[t]);
@@ -1619,9 +1601,69 @@ __global__ static void relative_attention(const unsigned char *keys, const unsig
         float sum = 0;
         for (int t = 0; t < used; ++t)
             sum += scores[t] *
-                   relative_cache_value(values, (slot_at(t) * kv + kh) * hd + j, kind);
+                   relative_cache_value(values, (((first + t) % slots) * kv + kh) * hd + j, kind);
         dst[j] = SPLIT ? sum : sum / (denom * (1 + expf(-gate[j])));
     }
+}
+// 每个 warp 负责片内八个位置。各 lane 连读一个头的四个通道，
+// 对 V 先在寄存器累加，再把四个 warp 的部分和写为一个分片。
+static __global__ void relative_decode_f16(const __half *keys, const __half *values, RelativeInputs inputs,
+        const float *bias, float *partial, const int *position, int cap, int heads, int kv, int extent, int slots) {
+    const int h = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int pos = *position, history = min(pos + 1, cap), offset = 32 * blockIdx.y;
+    const int used = min(32, history - offset);
+    if (used <= 0) return;
+    const int first = (pos + 1 - history + offset) % slots;
+    const int kh = h / (heads / kv);
+    const float *q = inputs.q + 128 * h;
+    float query[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) query[j] = q[lane + 32 * j];
+    const float rel = lane < 16 ? inputs.rel[h * 16 + lane] : 0;
+    __shared__ float scores[32], mass, peak;
+    __shared__ __align__(16) float parts[4][128];
+    const __half *v = values + kh * 128;
+    for (int t = warp; t < used; t += 4) {
+        const int index = first + t, slot = index < slots ? index : index - slots;
+        const __half *k = keys + ((size_t)slot * kv + kh) * 128;
+        float dot = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) dot += query[j] * __half2float(k[lane + 32 * j]);
+        const int distance = history - offset - t - 1;
+        float r = lane < 16 && distance < extent ? rel * bias[distance * 16 + lane] : 0;
+        for (int d = 16; d; d >>= 1) {
+            dot += __shfl_down_sync(0xffffffff, dot, d);
+            r += __shfl_down_sync(0xffffffff, r, d);
+        }
+        if (!lane) scores[t] = dot * rsqrtf(128.f) + r;
+    }
+    __syncthreads();
+    if (!warp) {
+        float score = lane < used ? scores[lane] : -CUDART_INF_F;
+        float m = offset == 0 ? fmaxf(score, inputs.sink[h]) : score;
+        for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
+        float w = expf(score - m);
+        scores[lane] = w;
+        for (int d = 16; d; d >>= 1) w += __shfl_down_sync(0xffffffff, w, d);
+        if (!lane) { peak = m; mass = w + (offset == 0 ? expf(inputs.sink[h] - m) : 0); }
+    }
+    __syncthreads();
+    float acc[4] = {};
+    for (int t = warp; t < used; t += 4) {
+        const int index = first + t, slot = index < slots ? index : index - slots;
+        const uint2 bits = reinterpret_cast<const uint2 *>(v + (size_t)slot * kv * 128)[lane];
+        const float w = scores[t];
+        acc[0] += w * __half2float(__ushort_as_half(bits.x));
+        acc[1] += w * __half2float(__ushort_as_half(bits.x >> 16));
+        acc[2] += w * __half2float(__ushort_as_half(bits.y));
+        acc[3] += w * __half2float(__ushort_as_half(bits.y >> 16));
+    }
+    reinterpret_cast<float4 *>(parts[warp])[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    __syncthreads();
+    partial += ((size_t)h * gridDim.y + blockIdx.y) * 130;
+    const int j = threadIdx.x;
+    partial[j] = (parts[0][j] + parts[1][j]) + (parts[2][j] + parts[3][j]);
+    if (!j) { partial[128] = peak; partial[129] = mass; }
 }
 template<bool Tiled>
 __global__ static void relative_attention_merge(const float *partial, RelativeInputs inputs,
@@ -1833,11 +1875,15 @@ extern "C" int q35_graph_relative(const unsigned char *k,const unsigned char *v,
         if (rc) return rc;
         relative_attention_merge<true><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits,pos,cap);
     } else {
-        if (tokens == 1 && kind == 0 && hd == 128 && rd == 16)
-            relative_attention<true, true><<<dim3(h,splits),128,32*sizeof(float),s>>>(k,v,inputs,bias,partial,0,cap,h,kv,hd,rd,extent,kind,pos,slots);
-        else
+        if (tokens == 1 && kind == 0 && hd == 128 && rd == 16) {
+            relative_decode_f16<<<dim3(h,splits),128,0,s>>>((const __half *)k,(const __half *)v,inputs,bias,partial,pos,cap,h,kv,extent,slots);
+            int rc = cudaGetLastError();
+            if (rc) return rc;
+            relative_attention_merge<true><<<h,128,0,s>>>(partial,inputs,out,h,hd,splits,pos,cap);
+        } else {
             relative_attention<true><<<dim3(h,splits,tokens),128,32*sizeof(float),s>>>(k,v,inputs,bias,partial,0,cap,h,kv,hd,rd,extent,kind,pos,slots);
-        relative_attention_merge<false><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits);
+            relative_attention_merge<false><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits);
+        }
     }
     return cudaGetLastError();
 }

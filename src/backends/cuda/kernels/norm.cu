@@ -117,6 +117,20 @@ extern "C" __global__ void k_rmsnorm(float *__restrict__ out, const float *__res
         orow[i] = __fmul_rn(__fmul_rn(xr[i], scale), w ? w[i] : 1.f);
 }
 
+// 两个块各自归一化一个来源，结果直接按一对连续行写回。
+static __global__ void rms_pair(float *out, const float *a, const float *b, int n, float eps) {
+    const float *x = blockIdx.x ? b : a;
+    out += blockIdx.x * n;
+    float ss = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += __fmul_rn(x[i], x[i]);
+    const float scale = 1.f / sqrtf(block_reduce(ss) / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * scale;
+}
+extern "C" int q35_graph_rms_pair(float *out, const float *a, const float *b, int n, float eps, cudaStream_t stream) {
+    rms_pair<<<2, kThreads, 0, stream>>>(out, a, b, n, eps);
+    return cudaGetLastError();
+}
+
 __global__ void k_l2norm(float *__restrict__ x, int n, float eps) {
     const int row = blockIdx.x;
     const int stride = blockDim.x;

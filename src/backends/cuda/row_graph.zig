@@ -36,6 +36,8 @@ extern fn q35_launch_add_resid(F, F, c_int, P) c_int;
 extern fn q35_graph_mix(C, ?[*]const F, C, F, F, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_conv(F, F, C, C, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_clip(F, C, c_int, c_int, f32, f32, c_int, F, c_int, P) c_int;
+extern fn q35_graph_rms_pair(F, F, F, c_int, f32, P) c_int;
+extern fn q35_graph_dual_project_update([*]const u8, [*]const u8, F, F, F, F, c_int, P) c_int;
 extern fn q35_graph_update(F, F, F, F, c_int, P) c_int;
 extern fn q35_graph_route(F, C, c_int, c_int, F, F, C, C, F, f32, c_int, P) c_int;
 extern fn q35_graph_situ(F, F, c_int, c_int, F, f32, f32, P) c_int;
@@ -258,6 +260,18 @@ pub const Graph = struct {
     pub fn clip(g: *Graph, x: Vec, w: ?[]const f32, n: usize, th: f32, alpha: f32, floor: usize, tokens: usize) !void {
         const dw = weight(w);
         if (g.recording) try check(q35_graph_clip(x.ptr, dw, ci(n), ci(x.len / n / tokens), th, alpha, ci(floor), g.ctl.ptr, ci(tokens), g.stream));
+    }
+    pub fn normPair(g: *Graph, out: Vec, a: Vec, other: Vec, eps: f32) !void {
+        std.debug.assert(out.len == 2 * a.len and other.len == a.len);
+        if (g.recording) try check(q35_graph_rms_pair(out.ptr, a.ptr, other.ptr, ci(a.len), eps, g.stream));
+    }
+    pub fn projectUpdate(g: *Graph, dst: Vec, src: Vec, msg: Vec, gain: b.Matrix, forget: b.Matrix, code: Vec) !void {
+        if (gain.kind == .f32 and forget.kind == .f32 and gain.cols == 64 and forget.cols == 64 and code.len == 64 and dst.len == gain.rows and dst.len == forget.rows) {
+            if (g.recording) try check(q35_graph_dual_project_update(gain.device.?, forget.device.?, code.ptr, src.ptr, msg.ptr, dst.ptr, ci(dst.len), g.stream));
+            return;
+        }
+        if (dst.ptr != src.ptr) try g.copy(dst, src);
+        try g.update(dst, msg, try g.proj(gain, code, gain.rows), try g.proj(forget, code, forget.rows));
     }
     pub fn update(g: *Graph, x: Vec, msg: Vec, gain: Vec, forget: Vec) !void {
         if (g.recording) try check(q35_graph_update(x.ptr, msg.ptr, gain.ptr, forget.ptr, ci(x.len), g.stream));
@@ -1044,6 +1058,14 @@ test "Q8_0 批量激活量化与逐块结果逐字节一致，覆盖零块、半
     try g.get(&actual, batch);
     try g.get(&expected, single);
     try std.testing.expectEqualSlices(u8, &expected, &actual);
+    // 把同一批输入当作一条宽解码行，逐块核对分开存放的比例和量化字节。
+    const result = try g.alloc(1);
+    try check(q35_graph_matvec(@ptrCast(single.ptr), x.ptr, result.ptr, blocks * 32, 1, @backingInt(@import("../../gguf.zig").TensorType.q8_0), batch.ptr, g.stream));
+    try g.get(&actual, batch);
+    for (0..blocks) |i| {
+        try std.testing.expectEqualSlices(u8, expected[i * 34 ..][0..2], actual[blocks * 32 + i * 2 ..][0..2]);
+        try std.testing.expectEqualSlices(u8, expected[i * 34 + 2 ..][0..32], actual[i * 32 ..][0..32]);
+    }
 }
 
 test "批量嵌入按图重放的位置读取重复和乱序词元，输出与原始嵌入行一致" {
@@ -1238,5 +1260,56 @@ test "单词元一百二十八专家的八路选择与标量排序和权重一�
             try std.testing.expectEqual(if (scaled) up[@intCast(id)] else 1, up_result[i]);
             try std.testing.expectApproxEqAbs(weights[i] * (if (scaled) down[@intCast(id)] else 1), down_result[i], 2e-6);
         }
+    }
+}
+
+test "双输入归一化及双投影门控与标量一致，覆盖输出别名和尾行" {
+    if (!@import("build_options").cuda_linked) return;
+    const n = 259;
+    const rank = 64;
+    var a: [n]f32 = undefined;
+    var m: [n]f32 = undefined;
+    var code: [rank]f32 = undefined;
+    var gain: [n * rank]f32 = undefined;
+    var forget: [n * rank]f32 = undefined;
+    for (&a, &m, 0..) |*x, *y, i| {
+        x.* = @sin(@as(f32, @floatFromInt(i)) * 0.13);
+        y.* = @cos(@as(f32, @floatFromInt(i)) * 0.25);
+    }
+    for (&code, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.1);
+    for (&gain, &forget, 0..) |*gval, *fval, i| {
+        gval.* = @as(f32, @floatFromInt(i % 19)) / 32 - 0.25;
+        fval.* = @as(f32, @floatFromInt(i % 29)) / 64 - 0.25;
+    }
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const src = try g.upload(std.mem.asBytes(&a));
+    const msg = try g.upload(std.mem.asBytes(&m));
+    const pair = try g.alloc(n * 2);
+    try check(q35_graph_rms_pair(pair.ptr, src.ptr, msg.ptr, n, 1e-6, g.stream));
+    var want: [2 * n]f32 = undefined;
+    var got: [2 * n]f32 = undefined;
+    b.host_ops.q35_host_rms_norm(&want, &a, null, n, 1e-6);
+    b.host_ops.q35_host_rms_norm(want[n..].ptr, &m, null, n, 1e-6);
+    try g.get(std.mem.asBytes(&got), pair);
+    for (want, got) |ref, v| try std.testing.expectApproxEqAbs(ref, v, 2e-6);
+    const wg = try g.upload(std.mem.asBytes(&gain));
+    const wf = try g.upload(std.mem.asBytes(&forget));
+    const dv = try g.upload(std.mem.asBytes(&code));
+    var gv: [n]f32 = undefined;
+    var fv: [n]f32 = undefined;
+    for (0..n) |r| {
+        gv[r] = 0;
+        fv[r] = 0;
+        for (code, 0..) |c, i| {
+            gv[r] += c * gain[r * rank + i];
+            fv[r] += c * forget[r * rank + i];
+        }
+    }
+    b.host_ops.q35_host_tanh_gated_update(&a, &m, &gv, &fv, n);
+    for ([_]Vec{ pair[0..n], src }) |dst| {
+        try check(q35_graph_dual_project_update(@ptrCast(wg.ptr), @ptrCast(wf.ptr), dv.ptr, src.ptr, msg.ptr, dst.ptr, n, g.stream));
+        try g.get(std.mem.sliceAsBytes(got[0..n]), dst);
+        for (a, got[0..n]) |ref, v| try std.testing.expectApproxEqAbs(ref, v, 2e-6);
     }
 }
