@@ -285,7 +285,7 @@ pub const DeviceSession = struct {
         const d = s.model.d;
         for (s.model.taps, 0..) |id, i| if (id == visit) try g.copyRows(features[i * d ..], s.features.len, x, d, d, tokens);
     }
-    pub fn ingestRows(s: *DeviceSession, g: *Graph, features: Vec, tokens: usize) !void {
+    pub fn ingestRows(s: *DeviceSession, g: *Graph, features: Vec, tokens: usize, selected: ?Vec) !void {
         const m = s.model;
         const mark = g.cursor;
         const x = g.tmp(tokens * m.d);
@@ -293,8 +293,7 @@ pub const DeviceSession = struct {
         for (m.layers, s.cache) |l, c| {
             try g.mixWeights(x, features, l.mix, tokens);
             try g.norm(x, x, l.ctx_norm, m.d, m.eps);
-            const k = try g.proj(l.kctx, x, l.kctx.rows);
-            const v = try g.proj(l.vctx, x, l.vctx.rows);
+            const k, const v = try g.projections(2, .{ l.kctx, l.vctx }, .{ x, x });
             // 同批词元占据连续位置，图重放时从设备控制块读取起点。
             try g.rope(k, l.kcn, m.hd, tokens, 0, m.base, m.eps);
             try g.scatter(k, c.k, l.kctx.rows);
@@ -302,16 +301,14 @@ pub const DeviceSession = struct {
             g.cursor = layer_mark;
         }
         // 草稿预测只使用本批最后一个已提交 token 的上下文向量。
-        try g.mixWeights(s.context, features[(tokens - 1) * s.features.len ..], m.rmix, 1);
+        const committed = if (selected) |index| blk: {
+            const row = g.tmp(s.features.len);
+            try g.selectRow(row, features, index);
+            break :blk row;
+        } else features[(tokens - 1) * s.features.len ..];
+        try g.mixWeights(s.context, committed, m.rmix, 1);
         try g.norm(s.context, s.context, m.rnorm, m.d, m.eps);
         g.cursor = mark;
-    }
-    fn projectBatch(g: *Graph, m: Matrix, x: Vec, out: Vec) !void {
-        const mark = g.cursor;
-        for (0..x.len / m.cols) |i| {
-            try g.copy(part(out, i, m.rows), try g.proj(m, part(x, i, m.cols), m.rows));
-            g.cursor = mark;
-        }
     }
     pub fn propose(s: *DeviceSession, g: *Graph, embed: Matrix, head: Matrix, chain: Vec) !void {
         const m = s.model;
@@ -330,27 +327,15 @@ pub const DeviceSession = struct {
             const mark = g.cursor;
             const input = g.tmp(x.len);
             try g.norm(input, x, l.norm, m.d, m.eps);
-            const q = g.tmp(rows * l.q.rows);
-            const k = g.tmp(rows * l.k.rows);
-            const v = g.tmp(rows * l.v.rows);
-            try projectBatch(g, l.q, input, q);
-            try projectBatch(g, l.k, input, k);
-            try projectBatch(g, l.v, input, v);
-            for (0..rows) |i| {
-                try g.rope(part(q, i, l.q.rows), l.qn, m.hd, 1, i, m.base, m.eps);
-                try g.rope(part(k, i, l.k.rows), l.kn, m.hd, 1, i, m.base, m.eps);
-            }
+            const q, const k, const v = try g.projections(3, .{ l.q, l.k, l.v }, .{ input, input, input });
+            try g.rope(q, l.qn, m.hd, rows, 0, m.base, m.eps);
+            try g.rope(k, l.kn, m.hd, rows, 0, m.base, m.eps);
             const att = try g.blockAttention(q, k, v, c.k, c.v, s.capacity, if (l.swa) m.window else s.capacity + 1, m.h, m.kv, m.hd);
-            try projectBatch(g, l.out, att, input);
-            try g.add(x, input);
+            try g.add(x, try g.proj(l.out, att, l.out.rows));
             try g.norm(input, x, l.fnorm, m.d, m.eps);
-            const gate = g.tmp(rows * l.gate.rows);
-            const up = g.tmp(gate.len);
-            try projectBatch(g, l.gate, input, gate);
-            try projectBatch(g, l.up, input, up);
+            const gate, const up = try g.projections(2, .{ l.gate, l.up }, .{ input, input });
             try g.swiglu(gate, up);
-            try projectBatch(g, l.down, gate, input);
-            try g.add(x, input);
+            try g.add(x, try g.proj(l.down, gate, l.down.rows));
             g.cursor = mark;
         }
         const joint = g.tmp(m.joint.cols);
@@ -358,11 +343,14 @@ pub const DeviceSession = struct {
         try g.zero(state);
         try g.copy(joint[2 * m.rank + m.d ..], s.context);
         try g.copy(token, g.field("token_out"));
+        // 词表投影只依赖各行隐状态，后续门控偏置仍按上一个草稿词元递推。
+        const hidden_rows = x[m.d..];
+        try g.norm(hidden_rows, hidden_rows, m.onorm, m.d, m.eps);
+        const base_logits = try g.proj(head, hidden_rows, m.vocab);
         for (0..chain.len) |i| {
             const mark = g.cursor;
             const hidden = part(x, i + 1, m.d);
-            try g.norm(hidden, hidden, m.onorm, m.d, m.eps);
-            const logits = try g.proj(head, hidden, m.vocab);
+            const logits = part(base_logits, i, m.vocab);
             try g.copy(joint[m.rank..][0..m.rank], try g.gather(m.w1, ctl));
             try g.copy(joint[2 * m.rank ..][0..m.d], hidden);
             const gates = try g.proj(m.joint, joint, m.joint.rows);

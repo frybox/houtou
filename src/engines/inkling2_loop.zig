@@ -216,7 +216,7 @@ pub const Engine = struct {
         const a = e.arena.allocator();
         e.io = io;
         e.draft = null;
-        e.draft_max = 2;
+        e.draft_max = if (kind == .cuda) 1 else 2;
         e.kv_type = kv_type;
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
@@ -596,10 +596,10 @@ const GraphSession = struct {
     e: *Engine,
     a: A,
     state: []GraphState,
+    history: Vec,
     prompt: Vec,
     chain: Vec,
-    accepted: Vec,
-    results: Vec,
+    reply: Vec,
     draft: ?dspark.DeviceSession,
     bank_queries: ?Vec = null,
     phase: Phase = .prefill,
@@ -617,15 +617,7 @@ const GraphSession = struct {
     fn control(g: *G, c: anytype, dst: Vec, x: Vec, msg: Vec, d: usize) !void {
         const mark = g.cursor;
         const pair = g.tmp(2 * x.len);
-        if (x.len == d) {
-            try g.normPair(pair, x, msg, 1e-6);
-        } else {
-            const normals = g.tmp(2 * x.len);
-            try g.norm(normals[0..x.len], x, null, d, 1e-6);
-            try g.norm(normals[x.len..], msg, null, d, 1e-6);
-            try g.copyRows(pair, 2 * d, normals, d, d, x.len / d);
-            try g.copyRows(pair[d..], 2 * d, normals[x.len..], d, d, x.len / d);
-        }
+        try g.normPair(pair, x, msg, d, 1e-6);
         const code = try g.proj(c.down, pair, c.down.rows);
         try g.projectUpdate(dst, x, msg, c.gain, c.forget, code);
         g.cursor = mark;
@@ -637,6 +629,16 @@ const GraphSession = struct {
         const width = d * tokens;
         const base = g.ctl;
         const controls = if (tokens > 1) g.tmp(tokens * base.len) else base;
+        const verifying = s.phase == .verify;
+        const selected = if (verifying) g.tmp(1) else null;
+        if (verifying) {
+            const ids = g.tmp(tokens);
+            try g.copy(ids[0..1], g.field("token_out"));
+            try g.copy(ids[1..], s.chain[0..s.n]);
+            try g.scatter(ids, s.prompt, 1);
+            g.history_trace = .{ .history = s.history, .rows = g.tmp(tokens * s.history.len) };
+        }
+        defer g.history_trace = null;
         var cur = if (tokens > 1) try g.gatherPrompt(e.embed, s.prompt, controls, tokens) else cur: {
             if (s.phase == .prefill or s.phase == .last) try rg.loadId(g, s.prompt, g.field("pos"), g.field("tok")) else try g.copy(g.field("tok"), g.field("token_out"));
             break :cur try g.gather(e.embed, base);
@@ -660,7 +662,7 @@ const GraphSession = struct {
                     bank = try s.a.dupe(Vec, blocks.items[prefix_len + 1 ..]);
                     bank_out = cur;
                     // 本轮循环内各层查询同一组上轮状态。按层排列四个查询，重放时只混合一次。
-                    if (tokens == 1) if (s.bank_queries) |queries| {
+                    if (tokens == 1 or verifying) if (s.bank_queries) |queries| {
                         messages = try s.mixStates(g, bank, bank_out, queries, tokens);
                     };
                     blocks.shrinkRetainingCapacity(prefix_len);
@@ -691,6 +693,7 @@ const GraphSession = struct {
                 try g.norm(x.*, if (msg != null) x.* else src, l.norm[j], d, e.eps);
             }
             const q, const k, const val, const r, const sink, const gate = try g.projections(
+                6,
                 .{ l.q, l.k, l.v, l.r, l.sink, l.gate },
                 .{ ins[0], ins[1], ins[2], ins[0], ins[0], ins[0] },
             );
@@ -750,12 +753,16 @@ const GraphSession = struct {
         if (s.phase != .prefill or s.draft != null) {
             const hidden = try s.mixStates(g, blocks.items, cur, e.query, tokens);
             try g.norm(hidden, hidden, e.onorm, d, e.eps);
+            if (verifying) {
+                const logits = try g.proj(e.head, hidden, e.vocab);
+                try g.softcap(logits, e.cap);
+                try g.verifyRows(logits, s.chain[0..s.n], e.eos, s.reply[0..1], selected.?, e.sampler.temperature <= 0);
+            }
             if (s.draft) |*draft| {
                 try draft.tapRows(g, features.?, s.state.len, hidden, tokens);
-                try draft.ingestRows(g, features.?, tokens);
+                try draft.ingestRows(g, features.?, tokens, selected);
             }
-            if (s.phase != .prefill) {
-                // 提示末批只用最后一行采样；草稿器仍接收上面的全部行。
+            if (s.phase == .last or s.phase == .decode) {
                 const logits = try g.proj(e.head, hidden[hidden.len - d ..], e.vocab);
                 try g.softcap(logits, e.cap);
                 try g.sample(logits, e.sampler.temperature <= 0);
@@ -765,13 +772,21 @@ const GraphSession = struct {
                 }
             }
         }
-        if (tokens > 1) try g.copy(base[0..1], controls[(tokens - 1) * base.len ..][0..1]);
+        if (selected) |r| {
+            try g.selectRow(s.history, g.history_trace.?.rows, r);
+            const ctl = g.tmp(base.len);
+            try g.selectRow(ctl, controls, r);
+            try g.copy(base[0..1], ctl[0..1]);
+        } else if (tokens > 1) try g.copy(base[0..1], controls[(tokens - 1) * base.len ..][0..1]);
         try rg.advance(g, g.field("pos"));
-        if (s.phase == .verify) try g.verifyEnd(s.accepted, s.chain[0..s.n], s.results, e.eos);
     }
-    fn predict(s: *GraphSession, g: *G) !void {
-        try g.zero(s.accepted);
+    fn draftAndVerify(s: *GraphSession, g: *G) !void {
+        const mark = g.cursor;
         try s.draft.?.propose(g, s.e.embed, s.e.head, s.chain[0..s.n]);
+        // 草稿链已写入常驻缓冲，验证可在同一张图内复用临时区。
+        g.cursor = mark;
+        try s.target(g);
+        try g.copy(s.reply[1..2], g.field("token_out"));
     }
 
     fn generate(e: *Engine, a: A, prompt: []const u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !shared.GenResult {
@@ -786,21 +801,29 @@ const GraphSession = struct {
         const visits = e.layers.len + (e.passes - 1) * (e.end - e.start);
         const states = try tmp.alloc(GraphState, visits);
         const batch: usize = if (@import("../process_env.zig").get("WUKONG_NO_BATCH") != null) 1 else @min(704, prompt.len);
+        const max = if (e.draft) |m| @min(e.draft_max, m.block - 1) else 0;
+        var history_len: usize = 0;
+        for (0..visits) |i| history_len += 2 * (e.taps - 1) * (e.layers[e.layerVisit(i).layer].kv * e.hd + e.d);
+        const history = try g.alloc(history_len);
+        try g.clear(history);
+        var history_offset: usize = 0;
         for (states, 0..) |*st, i| {
             const l = e.layers[e.layerVisit(i).layer];
             const cap = if (l.swa) @min(e.window, capacity) else capacity;
             const kd = l.kv * e.hd;
             const rb = backend.kvRowBytes(kd, e.kv_type);
             // 同批后续行可以先写 KV；额外槽位保留较早行仍需读取的滑窗历史。
-            const slots = @min(capacity, cap + batch - 1);
+            const slots = @min(capacity, cap + @max(batch - 1, max));
             st.* = .{ .cap = cap, .slots = slots, .rb = rb, .k = try g.alloc((rb * slots + 3) / 4), .v = try g.alloc((rb * slots + 3) / 4), .hist = undefined };
             for (&st.hist, [_]usize{ kd, kd, e.d, e.d }) |*h, w| {
-                h.* = try g.alloc((e.taps - 1) * w);
-                try g.clear(h.*);
+                h.* = history[history_offset..][0 .. (e.taps - 1) * w];
+                history_offset += h.len;
             }
         }
-        const max = if (e.draft) |m| @min(e.draft_max, m.block - 1) else 0;
-        var s = GraphSession{ .e = e, .a = tmp, .state = states, .prompt = try g.upload(std.mem.sliceAsBytes(prompt)), .chain = try g.alloc(@max(1, max)), .accepted = try g.alloc(1), .results = try g.alloc(@max(1, max)), .draft = if (e.draft) |*m| try dspark.DeviceSession.init(tmp, &g, m, capacity) else null };
+        const ids = try g.alloc(if (max > 0) capacity else prompt.len);
+        try g.put(ids, std.mem.sliceAsBytes(prompt));
+        const reply = try g.alloc(2 + max);
+        var s = GraphSession{ .e = e, .a = tmp, .state = states, .history = history, .prompt = ids, .chain = reply[2..], .reply = reply, .draft = if (e.draft) |*m| try dspark.DeviceSession.init(tmp, &g, m, capacity) else null };
         const span = e.end - e.start;
         if (e.passes > 1 and span <= 65535 / 4) {
             const parts = try tmp.alloc([]const f32, span);
@@ -815,10 +838,8 @@ const GraphSession = struct {
         var pre: rg.Slot = .{};
         var last: rg.Slot = .{};
         var decode: rg.Slot = .{};
-        const drafts = try tmp.alloc(rg.Slot, max + 1);
         const verifies = try tmp.alloc(rg.Slot, max + 1);
-        @memset(drafts, .{});
-        @memset(verifies, .{ .loop = true });
+        @memset(verifies, .{});
         const begin = std.Io.Clock.Timestamp.now(e.io, .awake);
         var rest = prompt.len;
         s.batch = batch;
@@ -849,7 +870,7 @@ const GraphSession = struct {
         var proposed: usize = 0;
         var accepted: usize = 0;
         var eos = false;
-        const accepted_tokens = try tmp.alloc(u32, max);
+        const round_output = try tmp.alloc(u32, 2 + max);
         outer: while (output.items.len < count) {
             if (token == e.eos) {
                 eos = true;
@@ -863,18 +884,19 @@ const GraphSession = struct {
             const candidates = if (e.sampler.temperature > 0) remaining - 1 else remaining;
             if (max != 0 and candidates != 0) {
                 s.n = @min(max, candidates);
-                try g.run(&drafts[s.n], &s, GraphSession.predict);
                 s.phase = .verify;
-                try g.run(&verifies[s.n], &s, GraphSession.target);
-                var kept: u32 = 0;
-                try g.get(std.mem.asBytes(&kept), s.accepted);
+                s.batch = s.n + 1;
+                try g.run(&verifies[s.n], &s, GraphSession.draftAndVerify);
+                s.batch = 1;
+                try g.get(std.mem.sliceAsBytes(round_output[0 .. 2 + s.n]), s.reply);
+                const kept = round_output[0];
+                token = round_output[1];
                 if (kept > s.n) return error.InvalidVerifyCount;
                 rounds += 1;
                 proposed += s.n;
                 accepted += kept;
                 if (kept > 0) {
-                    try g.get(std.mem.sliceAsBytes(accepted_tokens[0..kept]), s.results);
-                    for (accepted_tokens[0..kept]) |id| {
+                    for (round_output[2..][0..kept]) |id| {
                         if (id == e.eos) {
                             eos = true;
                             break :outer;
@@ -887,8 +909,8 @@ const GraphSession = struct {
             } else {
                 s.phase = .decode;
                 try g.run(&decode, &s, GraphSession.target);
+                try g.get(std.mem.asBytes(&token), g.field("token_out"));
             }
-            try g.get(std.mem.asBytes(&token), g.field("token_out"));
         }
         if (e.sampler.temperature > 0) {
             try g.get(std.mem.asBytes(&ctl.rng_lo), g.field("rng_lo"));
