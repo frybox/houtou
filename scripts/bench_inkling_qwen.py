@@ -44,7 +44,7 @@ def measure(args, model, prompt, mode):
         if not (rounds > 0 and proposed > 0 and accepted <= proposed):
             raise RuntimeError(f'{model.name} 推测统计异常：{spec.group()}')
         stats = f'{rounds} / {accepted}/{proposed}'
-    return inputs, prefill, decode, stats
+    return inputs, inputs / prefill, outputs / decode, stats
 
 
 def main():
@@ -68,13 +68,13 @@ def main():
     samples = {case: [] for case in cases}
     print(f'{args.backend}, f16 KV, greedy, threads={args.threads}, n={args.tokens}, '
           f'prompt={args.prompt_file.name}, repeats={args.repeats}', flush=True)
-    print('轮次  模型                                模式   输入/输出  prefill 秒  decode 秒  推测轮次 / 接受数/提议数', flush=True)
+    print('轮次  模型                                模式   输入/输出  prefill tok/s  decode tok/s  推测轮次 / 接受数/提议数', flush=True)
     for i in range(args.repeats):
         for model, mode in (cases if i % 2 == 0 else reversed(cases)):
             inputs, pp, tg, stats = measure(args, model, prompt, mode)
-            samples[model, mode].append((inputs / pp, args.tokens / tg))
+            samples[model, mode].append((pp, tg))
             print(f'{i+1:>4}  {model.stem:35} {mode:6} {inputs}/{args.tokens} '
-                  f'{pp:10.3f} {tg:10.3f}  {stats}', flush=True)
+                  f'{pp:13.2f} {tg:12.2f}  {stats}', flush=True)
     rates = {case: tuple(map(median, zip(*rows))) for case, rows in samples.items()}
     print('中位数（tok/s）                       模式     prefill     decode  相对本模型普通解码')
     for (model, mode), (pp, tg) in rates.items():
