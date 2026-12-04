@@ -16,7 +16,8 @@ pub fn probeArch(arena: std.mem.Allocator, io: std.Io, path: []const u8) !Probe 
     defer file.close(io);
     const st = try file.stat(io);
     if (st.size == 0) return error.EmptyFile;
-    var mm = try file.createMemoryMap(io, .{ .len = @intCast(st.size), .protection = .{ .read = true } });
+    // 探测只读 GGUF 元数据，单文件模型也可能包含很大的嵌入表。
+    var mm = try file.createMemoryMap(io, .{ .len = @intCast(st.size), .populate = false, .protection = .{ .read = true } });
     defer mm.destroy(io);
     var g = try gguf.parse(arena, mm.memory);
     defer g.deinit();

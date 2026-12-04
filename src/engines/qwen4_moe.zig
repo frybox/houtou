@@ -172,7 +172,8 @@ const State = struct { hist: []f32 = &.{}, delta: []f32 = &.{}, keys: []u8 = &.{
 fn mapFile(io: std.Io, path: Bytes) !std.Io.File.MemoryMap {
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);
-    return f.createMemoryMap(io, .{ .len = @intCast((try f.stat(io)).size), .protection = .{ .read = true } });
+    // ngram 表可能与其他权重同片，按需调页可避免映射时预读整张表。
+    return f.createMemoryMap(io, .{ .len = @intCast((try f.stat(io)).size), .populate = false, .protection = .{ .read = true } });
 }
 pub const Engine = struct {
     arena: std.heap.ArenaAllocator,
