@@ -122,13 +122,12 @@ INKLING_MODEL ?= $(INKLING_DIR)/Inkling-2-Mini-$(fmt_iq3xxs).gguf
 INKLING_DRAFT ?= $(INKLING_DIR)/dspark-Inkling-2-Mini-Q8_0.gguf
 INKLING_TOKENS ?= 48
 
-.PHONY: runinkling runinkling-cuda runinkling-dspark-cuda bench-inkling-qwen27b
-runinkling: ink_backend := cpu
-runinkling-cuda runinkling-dspark-cuda: ink_backend := cuda
+.PHONY: runinkling runinkling-cuda runinkling-dspark-cuda bench
+runinkling-cuda runinkling-dspark-cuda: ink_backend := --backend cuda
 runinkling-dspark-cuda: draft_args = --dspark "$(INKLING_DRAFT)"
 runinkling runinkling-cuda runinkling-dspark-cuda:
-	"$(HOUTOU)" run "$(INKLING_MODEL)" "$(PROMPT)" --backend $(ink_backend) --threads 1 -n $(INKLING_TOKENS) $(draft_args)
+	"$(HOUTOU)" run "$(INKLING_MODEL)" "$(PROMPT)" $(ink_backend) --threads 1 -n $(INKLING_TOKENS) $(draft_args)
 
-bench-inkling-qwen27b:
+bench:
 	python3 scripts/bench_inkling_qwen.py --binary "$(HOUTOU)" --inkling "$(INKLING_MODEL)" \
-	  --qwen "$(MODEL_27)-$(fmt_iq3xxs).gguf" $(BENCH_ARGS)
+	  --dspark "$(INKLING_DRAFT)" --qwen "$(MODEL_27)-$(fmt_iq3xxs).gguf" $(BENCH_ARGS)

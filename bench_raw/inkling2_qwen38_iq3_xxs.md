@@ -11,7 +11,7 @@
 
 ```sh
 make cuda
-CUDA_VISIBLE_DEVICES=5 make bench-inkling-qwen27b
+CUDA_VISIBLE_DEVICES=5 make bench
 ```
 
 `CUDA_VISIBLE_DEVICES` 可设为本机所用卡号。通过 `BENCH_ARGS="--tokens 128 --repeats 5 --prompt-file 路径"` 可更换输出预算、轮数和提示词。脚本在提前 EOS 或计时缺失时会报错，以保持各轮输出长度可比。

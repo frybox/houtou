@@ -37,6 +37,7 @@ pub const Options = struct {
     text: []const u8,
     n_predict: usize = houtou.engines.common.default_context_limit,
     load: houtou.engine.Options = .{},
+    speculate: bool = true,
     projector: ?[]const u8 = null,
     host: []const u8 = "127.0.0.1",
     port: u16 = 8080,
@@ -80,10 +81,23 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         return error.UnsupportedArchitecture;
     }
     var load = opts.load;
-    load.mtp = houtou.process_env.get("WUKONG_SPEC_MTP") != null;
-    if (arch == .inkling2_loop and (opts.projector != null or load.mtp)) {
-        try err_out.writeAll("inkling2_loop: 视觉投影器和 Qwen MTP 不适用于此入口，DSpark 使用 --dspark FILE\n");
+    load.mtp = arch == .qwen35 and opts.speculate and !std.mem.eql(u8, houtou.process_env.get("WUKONG_SPEC_MTP") orelse "1", "0");
+    if (!opts.speculate and (load.draft_path != null or load.draft_max != null)) {
+        try err_out.writeAll("推测解码已关闭，无法使用 --dspark 或 --draft-max\n");
         return error.UnsupportedOption;
+    }
+    if (arch == .inkling2_loop) {
+        if (opts.projector != null) {
+            try err_out.writeAll("Inkling 不支持 --mmproj\n");
+            return error.UnsupportedOption;
+        }
+        if (opts.speculate and load.draft_path == null) {
+            load.draft_path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(opts.path) orelse ".", "dspark-Inkling-2-Mini-Q8_0.gguf" });
+            std.Io.Dir.cwd().access(io, load.draft_path.?, .{}) catch |err| {
+                try err_out.print("无法访问草稿模型 {s} ({s})，可用 --dspark FILE 指定路径或 --no-spec 关闭推测解码\n", .{ load.draft_path.?, @errorName(err) });
+                return err;
+            };
+        }
     }
     var engine: houtou.engine.Engine = undefined;
     engine.load(arch, arena, io, opts.path, load) catch |err| {

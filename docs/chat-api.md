@@ -70,15 +70,14 @@ zig-out/bin/houtou chat /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
 
 ```bash
 model=/mnt/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ3_XXS.gguf
-zig-out/bin/houtou run "$model" '2+2 等于几？' --backend cpu --threads 12 -n 128
-draft=/mnt/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf
-zig-out/bin/houtou run "$model" '2+2 等于几？' --backend cuda --dspark "$draft" -n 128
-zig-out/bin/houtou serve "$model" --model ink --backend cuda --dspark "$draft" --port 8080
+zig-out/bin/houtou run "$model" '2+2 等于几？' -n 128
+zig-out/bin/houtou serve "$model" --model ink --port 8080
+zig-out/bin/houtou run "$model" '2+2 等于几？' --backend cpu --no-spec --threads 12 -n 128
 ```
 
 引擎按 GGUF 声明复用循环层权重，每次层访问独立维护 KV 和短卷积历史。当前上下文上限为 4096 token，包含输入和输出。CUDA 后端在设备上执行矩阵投影、目标模型相对注意力，以及选中专家的上投影、SiTU、下投影和加权求和。KV 常驻显存，主机保留环形槽的备份以支持回滚。路由、短卷积和采样在 CPU 上执行。`chat` 的模板上下文和 Chat Completions 请求可以传 `reasoning_effort`，省略时采用模型模板默认值。当前多模态支持范围仍限于 Qwen3.5。
 
-`run`、`chat`、`serve` 均可用 `--dspark FILE` 加载配套的 `dflash` 布局草稿权重。`--draft-max N` 可限制每轮草稿数，默认 2，上限取决于草稿模型的块宽。草稿模型读取目标模型的四路隐藏状态，使用自身的三层注意力和 Markov 头提出候选。目标模型批量验证，从左往右按用户的采样配置取 token，遇到首个分歧就采用目标 token 并截断状态。流式接口只发布已确认的 token。`run` 结束时的 `Spec` 行给出轮数、提出数和接受数。
+`run`、`chat`、`serve` 在 CUDA 构建中默认使用 CUDA，CPU 构建使用 CPU。Inkling 默认从目标模型目录加载 `dspark-Inkling-2-Mini-Q8_0.gguf`，也可用 `--dspark FILE` 指定路径。带 nextn 头的 Qwen 默认启用 MTP。`--backend cpu` 或 `WUKONG_BACKEND=cpu` 可单独切换到 CPU，`--no-spec` 或 `WUKONG_SPEC=0` 可单独关闭推测解码。`--draft-max N` 可限制每轮草稿数，CUDA 默认 1，CPU 默认 2，上限取决于草稿模型的块宽。草稿模型读取目标模型的四路隐藏状态，使用自身的三层注意力和 Markov 头提出候选。目标模型批量验证，从左往右按用户的采样配置取 token，遇到首个分歧就采用目标 token 并截断状态。流式接口只发布已确认的 token。`run` 结束时的 `Spec` 行给出轮数、提出数和接受数。
 
 ## OpenAI Chat Completions
 

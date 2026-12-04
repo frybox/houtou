@@ -76,9 +76,9 @@ fn runInference(
                 "  -s  PRNG seed for sampling (default 12345)\n" ++
                 "  --threads N  intra-op worker count (0 = default)\n" ++
                 "  --dspark FILE  Inkling 2 Mini DSpark draft GGUF\n" ++
-                "  --draft-max N  maximum DSpark proposals per round (default: 2)\n" ++
-                "  --backend cpu|cuda  execution backend; cuda runs the quantized\n" ++
-                "      matvecs on the GPU and keeps the weights device-resident\n" ++
+                "  --draft-max N  maximum DSpark proposals per round (CUDA default 1, CPU default 2)\n" ++
+                "  --backend cpu|cuda  default: cuda in CUDA builds (WUKONG_BACKEND)\n" ++
+                "  --no-spec  disable automatic DSpark/MTP (WUKONG_SPEC=0)\n" ++
                 "  --kv-type f32|f16|q8_0|q4_0  KV cache format for the\n" ++
                 "      full-attention layers (default: f16)\n",
             .{args[0]},
@@ -92,8 +92,18 @@ fn runInference(
         .text = if (serving) "" else args[3],
         .model = std.fs.path.basename(args[2]),
     };
+    const backend_name = houtou.process_env.get("WUKONG_BACKEND") orelse if (houtou.backend.cuda_built) "cuda" else "cpu";
+    opts.load.backend_kind = std.meta.stringToEnum(houtou.backend.Kind, backend_name) orelse {
+        try err_out.writeAll("WUKONG_BACKEND expects cpu or cuda\n");
+        return error.InvalidArgument;
+    };
+    opts.speculate = !std.mem.eql(u8, houtou.process_env.get("WUKONG_SPEC") orelse "1", "0");
     var i: usize = if (serving) 3 else 4;
     while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--no-spec")) {
+            opts.speculate = false;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--draft-max")) {
             if (i + 1 >= args.len) return error.MissingArgument;
             i += 1;

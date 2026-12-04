@@ -1066,7 +1066,7 @@ pub const Engine = struct {
     /// （草稿链的 `setDraftBuild`），所以引擎不能先"按值返回"再被拷走 ——
     /// 那样指针指向的是 `load` 的栈帧，第一帧就被复用（实测：草稿链第一步
     /// 拿到的引擎地址与真实引擎不同，`draft_src.len` 读到 0，段错误）。
-    pub fn load(out: *Engine, alloc: std.mem.Allocator, path: []const u8, io: std.Io, n_threads: usize, backend_kind: backend.Kind, kv_type: backend.KvType, spec: bool) !void {
+    pub fn load(out: *Engine, alloc: std.mem.Allocator, path: []const u8, io: std.Io, n_threads: usize, backend_kind: backend.Kind, kv_type: backend.KvType, request_spec: bool) !void {
         var nt = n_threads;
         if (nt == 0) {
             const ncpu = std.Thread.getCpuCount() catch 1;
@@ -1129,6 +1129,7 @@ pub const Engine = struct {
             cfg.n_layers = @intCast(v);
             if (g.getUint("qwen35.nextn_predict_layers")) |n| n_nextn = @intCast(n);
         }
+        const spec = request_spec and n_nextn > 0;
         if (n_nextn > 0 and n_nextn < cfg.n_layers) cfg.n_layers -= n_nextn;
         if (g.getUint("qwen35.embedding_length")) |v| cfg.hidden = @intCast(v);
         if (g.getUint("qwen35.feed_forward_length")) |v| cfg.n_ff = @intCast(v);
@@ -3669,17 +3670,14 @@ pub const Engine = struct {
     }
 
     pub fn generateConfigured(e: *Engine, arena: std.mem.Allocator, prompt: []const u32, n_predict: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, out: ?*std.Io.Writer) !GenResult {
-        if (!e.mtp_enabled) return e.generate(arena, prompt, n_predict, on_token, ctx);
-        if (e.nextn == null) {
-            if (out) |writer| try writer.print("\n[spec-mtp: this model has no nextn/MTP block; falling back to plain decode]\n", .{});
-            return e.generate(arena, prompt, n_predict, on_token, ctx);
-        }
+        return e.generateConfiguredUntil(arena, prompt, n_predict, on_token, ctx, out, null);
+    }
+
+    fn generateConfiguredUntil(e: *Engine, arena: std.mem.Allocator, prompt: []const u32, n_predict: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, out: ?*std.Io.Writer, halt: ?*const bool) !GenResult {
+        if (!e.mtp_enabled or e.nextn == null or e.nbatch == 0) return e.generatePlainRows(arena, prompt, &.{}, 0, n_predict, on_token, ctx, halt);
         const cfg = &e.cfg;
         const last_layer: u32 = @intCast(cfg.n_layers - 1);
-        e.specTapEnable(&[_]u32{last_layer}) catch {
-            if (out) |writer| try writer.print("\n[spec-mtp: tap enable failed; falling back to plain decode]\n", .{});
-            return e.generate(arena, prompt, n_predict, on_token, ctx);
-        };
+        if (!std.mem.eql(u32, e.tap_layers, &.{last_layer})) try e.specTapEnable(&.{last_layer});
         // 27B IQ3_XXS 的验证宽度在 2–4 行之间，连续高接受率时扩展到三枚草稿。
         const gguf_mostly_iq3_xxs = 23;
         const tune_27b = e.backendKind() == .cuda and cfg.hidden == 5120 and cfg.n_layers == 64 and
@@ -3695,10 +3693,7 @@ pub const Engine = struct {
                 }
             } else |_| {}
         }
-        const hbuf = e.allocHiddenRow() catch {
-            if (out) |writer| try writer.print("\n[spec-mtp: hidden buffer unavailable; falling back to plain decode]\n", .{});
-            return e.generate(arena, prompt, n_predict, on_token, ctx);
-        };
+        const hbuf = if (e.mtp_history) |h| h.hidden else try e.allocHiddenRow();
         e.spec_trace_dbg = process_env.get("WUKONG_SPEC_TRACE") != null;
         e.spec_posstat = process_env.get("WUKONG_SPEC_POSSTAT") != null;
         // 第二枚草稿置信度过低时只验证第一枚。
@@ -3721,7 +3716,7 @@ pub const Engine = struct {
         };
         if (out) |writer| try writer.print("\n[spec-mtp: draft={d} tokens/round p_min={d:.2}{s}]\n", .{ max_draft, p_min, if (adaptive) " adaptive" else "" });
         if (out) |writer| try writer.flush();
-        return e.generateSpec(
+        return e.generateSpecUntil(
             arena,
             prompt,
             n_predict,
@@ -3731,6 +3726,7 @@ pub const Engine = struct {
             1, // 草稿头只读取末层隐藏行。
             on_token,
             ctx,
+            halt,
         );
     }
 
@@ -3750,6 +3746,11 @@ pub const Engine = struct {
     }
 
     pub fn generateRows(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, rows: []const InputRow, next_position: u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
+        if (rows.len == 0 and next_position == 0) return self.generateConfiguredUntil(alloc, prompt, n_predict, progress, progress_ctx, null, halt);
+        return self.generatePlainRows(alloc, prompt, rows, next_position, n_predict, progress, progress_ctx, halt);
+    }
+
+    fn generatePlainRows(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, rows: []const InputRow, next_position: u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
         if (rows.len != 0 and rows.len != prompt.len) return error.InvalidInputRows;
         // Restart the PRNG at its seed so every `generate` call (and every
         // process started with the same -s) samples identically.  The prompt
@@ -3921,6 +3922,22 @@ pub const Engine = struct {
         progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
         progress_ctx: ?*anyopaque,
     ) !GenResult {
+        return self.generateSpecUntil(alloc, prompt, n_predict, draft_fn, draft_ctx, max_draft, ctx_rows, progress, progress_ctx, null);
+    }
+
+    fn generateSpecUntil(
+        self: *Engine,
+        alloc: std.mem.Allocator,
+        prompt: []const u32,
+        n_predict: usize,
+        draft_fn: DraftFn,
+        draft_ctx: *anyopaque,
+        max_draft: usize,
+        ctx_rows: usize,
+        progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
+        progress_ctx: ?*anyopaque,
+        halt: ?*const bool,
+    ) !GenResult {
         self.sampler.reseed();
         self.reset();
 
@@ -3989,7 +4006,7 @@ pub const Engine = struct {
         const draft_buf = try alloc.alloc(u32, max_draft);
         defer alloc.free(draft_buf);
 
-        while (generated < n_predict) {
+        while (generated < n_predict and (halt == null or !halt.?.*)) {
             if (pos >= max_seq) {
                 hit_context_limit = true;
                 break;
@@ -4003,7 +4020,7 @@ pub const Engine = struct {
             if (progress) |f| f(progress_ctx, next);
             // 已经得到请求的最后一个 token，可以结束本轮；
             // 再做前向只会预测多余的 token，还可能触发首次录图。
-            if (generated + 1 == n_predict) break;
+            if (generated + 1 == n_predict or (halt != null and halt.?.*)) break;
             if (pos + 1 == max_seq) {
                 hit_context_limit = true;
                 break;
@@ -4058,7 +4075,7 @@ pub const Engine = struct {
                         try history.append(alloc, cand);
                         if (progress) |f| f(progress_ctx, cand);
                         committed += 1;
-                        if (generated + 1 + committed >= n_predict) break;
+                        if (generated + 1 + committed >= n_predict or (halt != null and halt.?.*)) break;
                         pending = if (greedy) vpicks[committed] else self.sampleTargetRow(vlogits, committed, pos, cand);
                     }
                     if (self.spec_trace_dbg) {
