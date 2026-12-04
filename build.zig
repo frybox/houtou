@@ -119,6 +119,7 @@ const cuda_sources = [_][]const u8{
     // _swiglu, _softmax, _conv_step) -- P2b, second batch.  ULP-level (the
     // device expf is not glibc's), see the file header.
     "act.cu",
+    "row_ops.cu",
     // P2c: the state-machine kernels that only became device-able once KV and
     // the GDN state are device regions -- q35_launch_attn_decode
     // (scores/softmax/PV/gate) and q35_launch_gdn_step + _gdn_gamma (delta

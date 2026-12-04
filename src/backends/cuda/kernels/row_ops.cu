@@ -1,0 +1,334 @@
+// 行投影图中的门控、膨胀卷积与按行选择。行维度连续，批次维度在最外层。
+#include <cuda_runtime.h>
+#include <cub/block/block_radix_sort.cuh>
+#include <limits.h>
+#include <math_constants.h>
+
+static __device__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+
+static __global__ void sigmoid_mean(const float *x, const float *gate, float *out, int width, int streams) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= width)
+        return;
+    int base = blockIdx.y * width * streams + j;
+    float sum = 0;
+    for (int s = 0; s < streams; ++s)
+        sum += x[base + s * width] * sigmoid(gate[base + s * width]);
+    out[blockIdx.y * width + j] = sum / streams;
+}
+extern "C" int ht_sigmoid_mean(const float *x, const float *gate, float *out, int width, int streams,
+                               int rows, cudaStream_t st) {
+    sigmoid_mean<<<dim3((width + 255) / 256, rows), 256, 0, st>>>(x, gate, out, width, streams);
+    return cudaGetLastError();
+}
+static __global__ void gated_add(float *dst, const float *x, const float *gate, int width, int streams,
+                                 float factor, float gain) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y, t = blockIdx.z;
+    if (j < width)
+        dst[(t * streams + s) * width + j] +=
+            gain * sigmoid(gate[t * streams + s] * factor) * x[t * width + j];
+}
+extern "C" int ht_gated_add(float *dst, const float *x, const float *gate, int width, int streams, int rows,
+                            float factor, float gain, cudaStream_t st) {
+    gated_add<<<dim3((width + 255) / 256, streams, rows), 256, 0, st>>>(dst, x, gate, width, streams, factor,
+                                                                        gain);
+    return cudaGetLastError();
+}
+// 升序扫描使相同分数的专家优先选择较小编号。每行只对选中的元素归一化。
+static __global__ void topk(const float *x, int *ids, float *w, int width, int count, float scale) {
+    int t = blockIdx.x, lane = threadIdx.x;
+    x += t * width;
+    ids += t * count;
+    w += t * count;
+    extern __shared__ float scores[];
+    for (int i = lane; i < width; i += 32)
+        scores[i] = x[i];
+    __syncwarp();
+    float peak = 0, sum = 0;
+    for (int k = 0; k < count; ++k) {
+        float best = -CUDART_INF_F;
+        int id = INT_MAX;
+        for (int i = lane; i < width; i += 32)
+            if (scores[i] > best) {
+                best = scores[i];
+                id = i;
+            }
+        for (int d = 16; d; d >>= 1) {
+            float v = __shfl_xor_sync(~0u, best, d);
+            int j = __shfl_xor_sync(~0u, id, d);
+            if (v > best || (v == best && j < id)) {
+                best = v;
+                id = j;
+            }
+        }
+        if (k == 0)
+            peak = best;
+        float p = expf(best - peak);
+        sum += p;
+        if (lane == 0) {
+            ids[k] = id;
+            w[k] = p;
+            scores[id] = -CUDART_INF_F;
+        }
+        __syncwarp();
+    }
+    for (int i = lane; i < count; i += 32)
+        w[i] *= scale / sum;
+}
+extern "C" int ht_topk_softmax(const float *x, int *ids, float *w, int width, int k, int rows, float scale,
+                               cudaStream_t st) {
+    topk<<<rows, 32, width * sizeof(float), st>>>(x, ids, w, width, k, scale);
+    return cudaGetLastError();
+}
+static __global__ void signed_dot_gate(const float *q, const float *k, const float *v, float *out, int width,
+                                       int streams) {
+    int s = blockIdx.x, t = blockIdx.y, off = (t * streams + s) * width;
+    float sum = 0;
+    for (int j = threadIdx.x; j < width; j += 32)
+        sum += q[off + j] * k[off + j];
+    for (int d = 16; d; d >>= 1)
+        sum += __shfl_xor_sync(~0u, sum, d);
+    float z = sum * rsqrtf(float(width));
+    float g = sigmoid(z == 0 ? 0 : copysignf(sqrtf(fmaxf(fabsf(z), 1e-6f)), z));
+    for (int j = threadIdx.x; j < width; j += 32)
+        out[off + j] = g * v[t * width + j];
+}
+extern "C" int ht_signed_dot_gate(const float *q, const float *k, const float *v, float *out, int width,
+                                  int streams, int rows, cudaStream_t st) {
+    signed_dot_gate<<<dim3(streams, rows), 32, 0, st>>>(q, k, v, out, width, streams);
+    return cudaGetLastError();
+}
+static __global__ void dilated_conv(float *x, float *history, const float *w, int width, int taps, int dil,
+                                    int rows, const int *pos, int offset) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= width)
+        return;
+    int span = (taps - 1) * dil;
+    w += j * taps;
+    for (int r = 0; r < rows; ++r) {
+        int t = *pos + offset + r;
+        float cur = x[r * width + j], z = cur * w[taps - 1];
+        for (int i = 0; i < taps - 1; ++i)
+            z += w[i] * history[((t + i * dil) % span) * width + j];
+        if (span)
+            history[(t % span) * width + j] = cur;
+        x[r * width + j] = z * sigmoid(z);
+    }
+}
+extern "C" int ht_dilated_conv(float *x, float *hist, const float *w, int width, int taps, int dil, int rows,
+                               const int *pos, int offset, cudaStream_t st) {
+    dilated_conv<<<(width + 255) / 256, 256, 0, st>>>(x, hist, w, width, taps, dil, rows, pos, offset);
+    return cudaGetLastError();
+}
+// 一个 warp 持有状态矩阵的一列，多行按因果顺序依次更新，验证时可在首行后保存状态。
+static __global__ void delta_rows(float *state, const float *q, const float *k, const float *v,
+                                  const float *gamma, const float *beta, float *out, float *snap, int dim,
+                                  int nk, int nv, int rows) {
+    int h = blockIdx.y, j = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (j >= dim)
+        return;
+    int off = (h * dim + j) * dim;
+    for (int r = 0; r < rows; ++r) {
+        int ki = (r * nk + h % nk) * dim, vi = (r * nv + h) * dim;
+        float g = gamma[r * nv + h], dot = 0;
+        for (int i = lane; i < dim; i += 32)
+            dot += state[off + i] * k[ki + i];
+        for (int d = 16; d; d >>= 1)
+            dot += __shfl_xor_sync(~0u, dot, d);
+        float delta = beta[r * nv + h] * (v[vi + j] - g * dot);
+        float y = 0;
+        for (int i = lane; i < dim; i += 32) {
+            float z = g * state[off + i] + delta * k[ki + i];
+            state[off + i] = z;
+            y += z * q[ki + i];
+            if (snap && r == 0)
+                snap[off + i] = z;
+        }
+        for (int d = 16; d; d >>= 1)
+            y += __shfl_xor_sync(~0u, y, d);
+        if (!lane)
+            out[vi + j] = y * rsqrtf(float(dim));
+    }
+}
+extern "C" int ht_delta_rows(float *s, const float *q, const float *k, const float *v, const float *g,
+                             const float *b, float *y, float *snap, int dim, int nk, int nv, int rows,
+                             cudaStream_t st) {
+    delta_rows<<<dim3((dim + 3) / 4, nv), 128, 0, st>>>(s, q, k, v, g, b, y, snap, dim, nk, nv, rows);
+    return cudaGetLastError();
+}
+static __global__ void rope_prefix(float *x, int width, int rd, int heads, const int *pos, float base) {
+    int j = threadIdx.x;
+    float *p = x + (blockIdx.y * heads + blockIdx.x) * width;
+    for (; j < rd / 2; j += blockDim.x) {
+        float angle = (*pos + int(blockIdx.y)) * powf(base, -2.f * j / rd);
+        float c = cosf(angle), s = sinf(angle), a = p[j], b = p[j + rd / 2];
+        p[j] = a * c - b * s;
+        p[j + rd / 2] = a * s + b * c;
+    }
+}
+extern "C" int ht_rope_prefix(float *x, int width, int rd, int heads, int rows, const int *pos, float base,
+                              cudaStream_t st) {
+    rope_prefix<<<dim3(heads, rows), 32, 0, st>>>(x, width, rd, heads, pos, base);
+    return cudaGetLastError();
+}
+// 同一批中的各流使用各自的归一化权重，沿流维重复。
+static __global__ void stream_norm(float *out, const float *x, const float *w, int width, int streams,
+                                   float eps) {
+    int row = blockIdx.x, lane = threadIdx.x;
+    x += row * width;
+    out += row * width;
+    w += (row % streams) * width;
+    float sum = 0;
+    for (int j = lane; j < width; j += 128)
+        sum += x[j] * x[j];
+    for (int d = 16; d; d >>= 1)
+        sum += __shfl_down_sync(~0u, sum, d);
+    __shared__ float partial[4];
+    if (lane % 32 == 0)
+        partial[lane / 32] = sum;
+    __syncthreads();
+    float inv = rsqrtf((partial[0] + partial[1] + partial[2] + partial[3]) / width + eps);
+    for (int j = lane; j < width; j += 128)
+        out[j] = x[j] * inv * w[j];
+}
+extern "C" int ht_stream_norm(float *out, const float *x, const float *w, int width, int streams, int rows,
+                              float eps, cudaStream_t st) {
+    stream_norm<<<rows, 128, 0, st>>>(out, x, w, width, streams, eps);
+    return cudaGetLastError();
+}
+
+// 每个已完成的池写一次均值、加权 RMS 和池起始位置的旋转编码。
+static __global__ void pool_keys(const float *raw, float *pool, const float *w, int width, int ratio, int rd,
+                                 float eps, float base, const int *pos) {
+    int end = *pos + blockIdx.x + 1;
+    if (end % ratio)
+        return;
+    int start = end - ratio;
+    float *out = pool + (size_t)(start / ratio) * width;
+    float sum = 0;
+    for (int j = threadIdx.x; j < width; j += 32) {
+        float v = 0;
+        for (int r = start; r < end; ++r)
+            v += raw[(size_t)r * width + j] / ratio;
+        out[j] = v;
+        sum += v * v;
+    }
+    for (int d = 16; d; d >>= 1)
+        sum += __shfl_xor_sync(~0u, sum, d);
+    float inv = rsqrtf(sum / width + eps);
+    for (int j = threadIdx.x; j < width; j += 32)
+        out[j] *= inv * w[j];
+    __syncwarp();
+    for (int j = threadIdx.x; j < rd / 2; j += 32) {
+        float a = out[j], b = out[j + rd / 2], angle = start * powf(base, -2.f * j / rd);
+        out[j] = a * cosf(angle) - b * sinf(angle);
+        out[j + rd / 2] = a * sinf(angle) + b * cosf(angle);
+    }
+}
+extern "C" int ht_pool_keys(const float *raw, float *pool, const float *w, int width, int ratio, int rd,
+                            float eps, float base, const int *pos, int n, cudaStream_t st) {
+    pool_keys<<<n, 32, 0, st>>>(raw, pool, w, width, ratio, rd, eps, base, pos);
+    return cudaGetLastError();
+}
+static __global__ void pool_scores(const float *q, const float *k, float *scores, int width, int heads,
+                                   int ratio, int cap, int keep, const int *pos) {
+    int p = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32, t = blockIdx.y,
+        n = (*pos + t + 1) / ratio;
+    if (p >= n || n <= keep)
+        return;
+    q += (size_t)t * heads * width;
+    k += (size_t)p * width;
+    float sum = 0;
+    for (int h = 0; h < heads; ++h) {
+        float acc = 0;
+        for (int j = lane; j < width; j += 32)
+            acc += q[h * width + j] * k[j];
+        for (int d = 16; d; d >>= 1)
+            acc += __shfl_xor_sync(~0u, acc, d);
+        sum += fmaxf(0.f, acc);
+    }
+    if (!lane)
+        scores[(size_t)t * cap + p] = sum;
+}
+static __global__ void select_pools(float *scores, int *ids, int cap, int keep, int ratio, const int *pos) {
+    int t = blockIdx.x, n = (*pos + t + 1) / ratio;
+    ids += (size_t)t * keep;
+    scores += (size_t)t * cap;
+    if (n <= keep) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x)
+            ids[i] = i;
+        return;
+    }
+    __shared__ int winners[4];
+    for (int j = 0; j < keep; ++j) {
+        int best = INT_MAX;
+        float peak = -CUDART_INF_F;
+        for (int i = threadIdx.x; i < n; i += 128)
+            if (scores[i] > peak) {
+                peak = scores[i];
+                best = i;
+            }
+        for (int d = 16; d; d >>= 1) {
+            int b = __shfl_xor_sync(~0u, best, d);
+            float v = __shfl_xor_sync(~0u, peak, d);
+            if (v > peak || (v == peak && b < best)) {
+                best = b;
+                peak = v;
+            }
+        }
+        if (threadIdx.x % 32 == 0)
+            winners[threadIdx.x / 32] = best;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            best = winners[0];
+            for (int i = 1; i < 4; ++i) {
+                int b = winners[i];
+                if (b < n &&
+                    (best >= n || scores[b] > scores[best] || (scores[b] == scores[best] && b < best)))
+                    best = b;
+            }
+            ids[j] = best;
+            scores[best] = -CUDART_INF_F;
+        }
+        __syncthreads();
+    }
+}
+// 中等上下文的池分数可整行放进一个线程块。稳定排序在同分时保留池的时间顺序。
+static __global__ void sort_pools(const float *scores, int *ids, int cap, int keep, int ratio,
+                                  const int *pos) {
+    constexpr int per_thread = 8;
+    using Sort = cub::BlockRadixSort<float, 128, per_thread, int>;
+    __shared__ typename Sort::TempStorage scratch;
+    const int t = blockIdx.x, n = (*pos + t + 1) / ratio;
+    ids += (size_t)t * keep;
+    if (n <= keep) {
+        for (int j = threadIdx.x; j < n; j += blockDim.x)
+            ids[j] = j;
+        return;
+    }
+    float keys[per_thread];
+    int indices[per_thread];
+    for (int j = 0; j < per_thread; ++j) {
+        int p = threadIdx.x * per_thread + j;
+        indices[j] = p;
+        keys[j] = p < n ? scores[(size_t)t * cap + p] : -CUDART_INF_F;
+    }
+    Sort(scratch).SortDescending(keys, indices);
+    for (int j = 0; j < per_thread; ++j) {
+        int p = threadIdx.x * per_thread + j;
+        if (p < keep)
+            ids[p] = indices[j];
+    }
+}
+extern "C" int ht_select_pools(const float *q, const float *k, float *scores, int *ids, int width, int heads,
+                               int ratio, int cap, int keep, const int *pos, int rows, cudaStream_t st) {
+    pool_scores<<<dim3((cap + 3) / 4, rows), 128, 0, st>>>(q, k, scores, width, heads, ratio, cap, keep, pos);
+    int rc = cudaGetLastError();
+    if (rc)
+        return rc;
+    if (cap <= 1024)
+        sort_pools<<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
+    else
+        select_pools<<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
+    return cudaGetLastError();
+}

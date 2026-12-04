@@ -83,7 +83,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
     }
     if (arch == .qwen4exp and opts.projector != null) return error.UnsupportedImageInput;
     var load = opts.load;
-    load.mtp = arch == .qwen35 and opts.speculate and !std.mem.eql(u8, houtou.process_env.get("WUKONG_SPEC_MTP") orelse "1", "0");
+    load.mtp = (arch == .qwen35 or arch == .qwen4exp) and opts.speculate and !std.mem.eql(u8, houtou.process_env.get("WUKONG_SPEC_MTP") orelse "1", "0");
     if (!opts.speculate and (load.draft_path != null or load.draft_max != null)) {
         try err_out.writeAll("推测解码已关闭，无法使用 --dspark 或 --draft-max\n");
         return error.UnsupportedOption;

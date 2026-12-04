@@ -54,9 +54,8 @@ pub const Engine = union(Architecture) {
                 try self.qwen35.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp);
             },
             .qwen4exp => {
-                if (opts.mtp) return error.UnsupportedOption;
                 self.* = .{ .qwen4exp = undefined };
-                try self.qwen4exp.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type);
+                try self.qwen4exp.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp);
             },
             .inkling2_loop => {
                 if (opts.mtp) return error.UnsupportedOption;

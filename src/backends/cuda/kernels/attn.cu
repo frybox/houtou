@@ -1939,3 +1939,65 @@ extern "C" int q35_graph_block_attn(const float *q,const float *k,const float *v
     block_scores<<<dim3((min(cap,window)+rows+3)/4,h,rows),128,0,s>>>(q,k,ck,scores,pos,cap,window,rows,h,kv,hd);
     block_values<<<dim3(h,rows),128,0,s>>>(v,cv,out,scores,pos,cap,window,rows,h,kv,hd);return cudaGetLastError();
 }
+
+// 已选完整池之后接当前未满池的可见前缀。K/V 的物理行布局与普通注意力相同。
+static __device__ float indexed_kv(const float *p, size_t i, int kind) {
+    if (kind < 0)
+        return p[i];
+    if (!kind)
+        return __half2float(((const half *)p)[i]);
+    return q35_kv_block_elem((const unsigned char *)p + i / 32 * q35_kv_stride(kind), i % 32, kind);
+}
+static __device__ int pool_row(int j, const int *ids, int pools, int keep, int ratio) {
+    if (!ids)
+        return j;
+    return j < keep * ratio ? ids[j / ratio] * ratio + j % ratio : pools * ratio + j - keep * ratio;
+}
+static __global__ void indexed_causal(const float *q, const float *gate, const float *k, const float *v,
+                                      float *out, const int *ids, const int *pos, int h, int kv, int dim,
+                                      int ratio, int budget, int kind) {
+    int t = blockIdx.y, head = blockIdx.x, n = *pos + t + 1, pools = n / ratio,
+        keep = min(budget / ratio, pools), visible = keep * ratio + n % ratio;
+    q += ((size_t)t * h + head) * dim;
+    gate += ((size_t)t * h + head) * dim;
+    out += ((size_t)t * h + head) * dim;
+    if (ids)
+        ids += (size_t)t * (budget / ratio);
+    extern __shared__ float prob[];
+    int lane = threadIdx.x % 32, kh = head / (h / kv);
+    for (int j = threadIdx.x / 32; j < visible; j += 4) {
+        size_t off = ((size_t)pool_row(j, ids, pools, keep, ratio) * kv + kh) * dim;
+        float sum = 0;
+        for (int i = lane; i < dim; i += 32)
+            sum += q[i] * indexed_kv(k, off + i, kind);
+        for (int d = 16; d; d >>= 1)
+            sum += __shfl_down_sync(~0u, sum, d);
+        if (!lane)
+            prob[j] = sum * rsqrtf(float(dim));
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float peak = -CUDART_INF_F, sum = 0;
+        for (int j = 0; j < visible; ++j)
+            peak = fmaxf(peak, prob[j]);
+        for (int j = 0; j < visible; ++j)
+            sum += prob[j] = expf(prob[j] - peak);
+        prob[visible] = 1.f / sum;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < dim; i += 128) {
+        float sum = 0;
+        for (int j = 0; j < visible; ++j) {
+            size_t off = ((size_t)pool_row(j, ids, pools, keep, ratio) * kv + kh) * dim;
+            sum += prob[j] * indexed_kv(v, off + i, kind);
+        }
+        out[i] = sum * prob[visible] / (1.f + expf(-gate[i]));
+    }
+}
+extern "C" int ht_indexed_causal(const float *q, const float *gate, const float *k, const float *v,
+                                 float *out, const int *ids, const int *pos, int h, int kv, int dim,
+                                 int ratio, int budget, int kind, int rows, cudaStream_t st) {
+    indexed_causal<<<dim3(h, rows), 128, (budget + ratio + 1) * sizeof(float), st>>>(
+        q, gate, k, v, out, ids, pos, h, kv, dim, ratio, budget, kind);
+    return cudaGetLastError();
+}

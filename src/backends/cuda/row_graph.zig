@@ -70,6 +70,23 @@ fn check(rc: c_int) !void {
         return error.CudaGraphFailed;
     }
 }
+extern fn ht_pool_keys(F, F, C, c_int, c_int, c_int, f32, f32, F, c_int, P) c_int;
+extern fn ht_select_pools(F, F, F, F, c_int, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
+extern fn ht_indexed_causal(F, F, F, F, F, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn ht_stream_norm(F, F, C, c_int, c_int, c_int, f32, P) c_int;
+extern fn ht_sigmoid_mean(F, F, F, c_int, c_int, c_int, P) c_int;
+extern fn ht_gated_add(F, F, F, c_int, c_int, c_int, f32, f32, P) c_int;
+extern fn ht_topk_softmax(F, F, F, c_int, c_int, c_int, f32, P) c_int;
+extern fn ht_signed_dot_gate(F, F, F, F, c_int, c_int, c_int, P) c_int;
+extern fn ht_dilated_conv(F, F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
+extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, c_int, c_int, c_int, c_int, P) c_int;
+extern fn ht_rope_prefix(F, c_int, c_int, c_int, c_int, F, f32, P) c_int;
+extern fn q35_launch_scale_vec(F, f32, c_int, P) c_int;
+extern fn q35_launch_silu(F, c_int, P) c_int;
+extern fn q35_launch_l2norm(F, c_int, c_int, f32, P) c_int;
+extern fn q35_launch_mul_sigmoid(F, F, c_int, P) c_int;
+extern fn q35_launch_gdn_gamma_rows(F, F, C, C, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn q35_launch_attn_chunk_dyn(F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, f32, c_int, P) c_int;
 pub const Graph = struct {
     a: std.mem.Allocator,
     stream: P = null,
@@ -398,6 +415,81 @@ pub const Graph = struct {
     }
     pub fn weighted(g: *Graph, out: Vec, x: Vec, w: Vec, tokens: usize) !void {
         if (g.recording) try check(q35_graph_weighted(x.ptr, out.ptr, w.ptr, ci(out.len / tokens), ci(w.len / tokens), ci(tokens), ci(w.len / tokens), g.stream));
+    }
+    pub fn persist(g: *Graph, dst: Vec, src: Vec) !void {
+        std.debug.assert(dst.len == src.len);
+        try check(cudaMemcpyAsync(@ptrCast(dst.ptr), @ptrCast(src.ptr), src.len * 4, 3, g.stream));
+    }
+    pub fn streamNorm(g: *Graph, out: Vec, x: Vec, w: []const f32, d: usize, eps: f32) !void {
+        if (g.recording) try check(ht_stream_norm(out.ptr, x.ptr, w.ptr, ci(d), ci(w.len / d), ci(x.len / d), eps, g.stream));
+    }
+    pub fn sigmoidMean(g: *Graph, x: Vec, gates: Vec, width: usize, streams: usize) !Vec {
+        const rows = x.len / (width * streams);
+        const out = g.tmp(rows * width);
+        if (g.recording) try check(ht_sigmoid_mean(x.ptr, gates.ptr, out.ptr, ci(width), ci(streams), ci(rows), g.stream));
+        return out;
+    }
+    pub fn gatedAdd(g: *Graph, dst: Vec, x: Vec, gates: Vec, width: usize, streams: usize, factor: f32, gain: f32) !void {
+        if (g.recording) try check(ht_gated_add(dst.ptr, x.ptr, gates.ptr, ci(width), ci(streams), ci(x.len / width), factor, gain, g.stream));
+    }
+    pub fn topkSoftmax(g: *Graph, x: Vec, ids: Vec, weights: Vec, k: usize, scale: f32) !void {
+        const rows = ids.len / k;
+        if (g.recording) try check(ht_topk_softmax(x.ptr, ids.ptr, weights.ptr, ci(x.len / rows), ci(k), ci(rows), scale, g.stream));
+    }
+    pub fn signedDotGate(g: *Graph, q: Vec, k: Vec, v: Vec, width: usize, streams: usize) !Vec {
+        const out = g.tmp(q.len);
+        if (g.recording) try check(ht_signed_dot_gate(q.ptr, k.ptr, v.ptr, out.ptr, ci(width), ci(streams), ci(v.len / width), g.stream));
+        return out;
+    }
+    pub fn dilatedConv(g: *Graph, x: Vec, hist: Vec, w: []const f32, width: usize, taps: usize, dilation: usize, offset: usize) !void {
+        if (g.recording) try check(ht_dilated_conv(x.ptr, hist.ptr, w.ptr, ci(width), ci(taps), ci(dilation), ci(x.len / width), g.ctl.ptr, ci(offset), g.stream));
+    }
+    pub fn scaleInPlace(g: *Graph, x: Vec, factor: f32) !void {
+        if (g.recording) try check(q35_launch_scale_vec(x.ptr, factor, ci(x.len), g.stream));
+    }
+    pub fn silu(g: *Graph, x: Vec) !void {
+        if (g.recording) try check(q35_launch_silu(x.ptr, ci(x.len), g.stream));
+    }
+    pub fn l2(g: *Graph, x: Vec, width: usize, eps: f32) !void {
+        if (g.recording) try check(q35_launch_l2norm(x.ptr, ci(x.len / width), ci(width), eps, g.stream));
+    }
+    pub fn mulSigmoid(g: *Graph, x: Vec, gate: Vec) !void {
+        if (g.recording) try check(q35_launch_mul_sigmoid(x.ptr, gate.ptr, ci(x.len), g.stream));
+    }
+    pub fn decayRows(g: *Graph, alpha: Vec, beta: Vec, decay: []const f32, dt: []const f32) !Vec {
+        const out = g.tmp(alpha.len);
+        const n = ci(decay.len);
+        if (g.recording) try check(q35_launch_gdn_gamma_rows(alpha.ptr, beta.ptr, decay.ptr, dt.ptr, out.ptr, n, ci(alpha.len / decay.len), n, n, n, g.stream));
+        return out;
+    }
+    pub fn deltaRows(g: *Graph, state: Vec, q: Vec, k: Vec, v: Vec, gamma: Vec, beta: Vec, snap: ?Vec, dim: usize, nk: usize, nv: usize) !Vec {
+        const out = g.tmp(v.len);
+        if (g.recording) try check(ht_delta_rows(state.ptr, q.ptr, k.ptr, v.ptr, gamma.ptr, beta.ptr, out.ptr, if (snap) |s| s.ptr else null, ci(dim), ci(nk), ci(nv), ci(gamma.len / nv), g.stream));
+        return out;
+    }
+    pub fn ropePrefix(g: *Graph, x: Vec, width: usize, rd: usize, heads: usize, base: f32) !void {
+        if (g.recording) try check(ht_rope_prefix(x.ptr, ci(width), ci(rd), ci(heads), ci(x.len / width / heads), g.ctl.ptr, base, g.stream));
+    }
+    pub fn poolKeys(g: *Graph, raw: Vec, pool: Vec, w: []const f32, ratio: usize, rd: usize, eps: f32, theta: f32, rows: usize) !void {
+        if (g.recording) try check(ht_pool_keys(raw.ptr, pool.ptr, w.ptr, ci(w.len), ci(ratio), ci(rd), eps, theta, g.ctl.ptr, ci(rows), g.stream));
+    }
+    pub fn selectPools(g: *Graph, q: Vec, pool: Vec, width: usize, heads: usize, ratio: usize, keep: usize) !Vec {
+        const n = q.len / width / heads;
+        const cap = pool.len / width;
+        const scores = g.tmp(n * cap);
+        const ids = g.tmp(n * keep);
+        if (g.recording) try check(ht_select_pools(q.ptr, pool.ptr, scores.ptr, ids.ptr, ci(width), ci(heads), ci(ratio), ci(cap), ci(keep), g.ctl.ptr, ci(n), g.stream));
+        return ids;
+    }
+    pub fn indexedAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, ids: Vec, h: usize, kv: usize, hd: usize, ratio: usize, budget: usize, kind: c_int) !Vec {
+        const out = g.tmp(q.len);
+        if (g.recording) try check(ht_indexed_causal(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, if (ids.len != 0) ids.ptr else null, g.ctl.ptr, ci(h), ci(kv), ci(hd), ci(ratio), ci(budget), kind, ci(q.len / h / hd), g.stream));
+        return out;
+    }
+    pub fn causalAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, h: usize, kv: usize, hd: usize, kind: c_int) !Vec {
+        const out = g.tmp(q.len);
+        if (g.recording) try check(q35_launch_attn_chunk_dyn(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, g.ctl.ptr, ci(q.len / h / hd), ci(h), ci(h / kv), ci(hd), ci(kv * hd), 1 / @sqrt(@as(f32, @floatFromInt(hd))), kind, g.stream));
+        return out;
     }
     pub fn mixWeights(g: *Graph, out: Vec, x: Vec, w: []const f32, tokens: usize) !void {
         const dw = weight(w);
