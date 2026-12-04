@@ -349,6 +349,10 @@ static __global__ void sigmoid_topk(const float *x, const float *bias, int n, in
 static __global__ void sigmoid_top8_warp(const float *x, const float *bias, int *ids,
         float *weights, const float *up, const float *down, float *us, float scale) {
     const int lane = threadIdx.x;
+    x += blockIdx.x * 128;
+    ids += blockIdx.x * 8;
+    weights += blockIdx.x * 8;
+    us += blockIdx.x * 8;
     float ranked[4];
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
@@ -387,8 +391,8 @@ static __global__ void sigmoid_top8_warp(const float *x, const float *bias, int 
 }
 extern "C" int q35_graph_route(const float *x,const float *bias,int n,int k,int *ids,float *weights,
         const float *up,const float *down,float *us,float scale,int tokens,cudaStream_t stream) {
-    if (tokens == 1 && n == 128 && k == 8)
-        sigmoid_top8_warp<<<1,32,0,stream>>>(x,bias,ids,weights,up,down,us,scale);
+    if (tokens < 16 && n == 128 && k == 8)
+        sigmoid_top8_warp<<<tokens,32,0,stream>>>(x,bias,ids,weights,up,down,us,scale);
     else sigmoid_topk<<<tokens,128,n*sizeof(float),stream>>>(x,bias,n,k,ids,weights,up,down,us,scale);
     return cudaGetLastError();
 }

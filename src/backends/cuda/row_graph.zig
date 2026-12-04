@@ -24,7 +24,7 @@ extern fn cudaMemcpyAsync(P, ?*const anyopaque, usize, c_int, P) c_int;
 extern fn cudaMemsetAsync(P, c_int, usize, P) c_int;
 extern fn cudaGetErrorString(c_int) [*:0]const u8;
 const Q8Projection = extern struct { weights: [*]const u8, input: F, output: F, rows: c_int };
-extern fn q35_graph_q8_group([*]const Q8Projection, c_int, c_int, F, P) c_int;
+extern fn q35_graph_q8_group([*]const Q8Projection, c_int, c_int, F, c_int, P) c_int;
 extern fn q35_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
 extern fn q35_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
@@ -38,15 +38,17 @@ extern fn q35_launch_add_resid(F, F, c_int, P) c_int;
 extern fn q35_graph_mix(C, ?[*]const F, C, F, F, c_int, c_int, c_int, c_int, P) c_int;
 const ConvCacheRow = extern struct { input: F, history: F, weights: C, dynamic: C, cache: F };
 const ClipRow = extern struct { input: F, weights: C, width: c_int, threshold: f32 };
-extern fn q35_graph_prepare_attention([*]const ClipRow, [*]const ConvCacheRow, F, c_int, c_int, c_int, f32, c_int, f32, P) c_int;
-extern fn q35_graph_conv(F, F, C, C, c_int, c_int, c_int, c_int, P) c_int;
+extern fn q35_graph_prepare_attention([*]const ClipRow, [*]const ConvCacheRow, F, c_int, c_int, c_int, f32, c_int, f32, c_int, ?F, ?F, usize, P) c_int;
+extern fn q35_graph_select_row(F, F, F, c_int, P) c_int;
+extern fn q35_graph_verify_rows(F, F, c_int, c_int, F, F, F, P) c_int;
+extern fn q35_graph_conv(F, F, C, C, c_int, c_int, c_int, c_int, ?F, usize, P) c_int;
 extern fn q35_graph_clip(F, C, c_int, c_int, f32, f32, c_int, F, c_int, P) c_int;
-extern fn q35_graph_rms_pair(F, F, F, c_int, f32, P) c_int;
-extern fn q35_graph_dual_project_update([*]const u8, [*]const u8, F, F, F, F, c_int, P) c_int;
+extern fn q35_graph_rms_pair(F, F, F, c_int, f32, c_int, P) c_int;
+extern fn q35_graph_dual_project_update([*]const u8, [*]const u8, F, F, F, F, c_int, c_int, P) c_int;
 extern fn q35_graph_update(F, F, F, F, c_int, P) c_int;
 extern fn q35_graph_route(F, C, c_int, c_int, F, F, C, C, F, f32, c_int, P) c_int;
 extern fn q35_graph_situ(F, F, c_int, c_int, F, f32, f32, P) c_int;
-extern fn q35_graph_conv4_add(F, C, F, F, C, C, c_int, c_int, P) c_int;
+extern fn q35_graph_conv4_add(F, C, F, F, C, C, c_int, c_int, c_int, ?F, usize, P) c_int;
 extern fn q35_graph_weighted(F, F, C, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_softcap(F, c_int, f32, P) c_int;
 extern fn q35_graph_store(F, F, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
@@ -80,6 +82,7 @@ pub const Graph = struct {
     peak: usize = 0,
     handle: u64 = 0,
     ctl: Vec = undefined,
+    history_trace: ?struct { history: Vec, rows: Vec } = null,
     sample_work: P = null,
     pub fn init(a: std.mem.Allocator) !Graph {
         var g = Graph{ .a = a };
@@ -203,18 +206,30 @@ pub const Graph = struct {
         const out = g.tmp(rows * tokens);
         const mark = g.cursor;
         const q = g.tmp(x.len + 64);
-        if (g.recording and tokens > 1) try check(q35_graph_matvec_rows(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(@backingInt(m.kind)), q.ptr, ci(tokens), g.stream)) else if (g.recording) try check(q35_graph_matvec(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(@backingInt(m.kind)), q.ptr, g.stream));
+        if (g.recording) {
+            const kind = @backingInt(m.kind);
+            if (tokens == 1) {
+                try check(q35_graph_matvec(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, g.stream));
+            } else if (m.kind == .q8_0 and tokens <= 8 and m.cols >= 256) {
+                const group = [_]Q8Projection{.{ .weights = m.device.?, .input = x.ptr, .output = out.ptr, .rows = ci(rows) }};
+                try check(q35_graph_q8_group(&group, 1, ci(m.cols), q.ptr, ci(tokens), g.stream));
+            } else {
+                try check(q35_graph_matvec_rows(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, ci(tokens), g.stream));
+            }
+        }
         g.cursor = mark;
         return out;
     }
-    pub fn projections(g: *Graph, matrices: [6]b.Matrix, inputs: [6]Vec) ![6]Vec {
-        var out: [6]Vec = undefined;
+    pub fn projections(g: *Graph, comptime n: usize, matrices: [n]b.Matrix, inputs: [n]Vec) ![n]Vec {
+        comptime std.debug.assert(n > 0 and n <= 6);
+        var out: [n]Vec = undefined;
         var group: [6]Q8Projection = undefined;
         var count: usize = 0;
         const cols = matrices[0].cols;
+        const tokens = inputs[0].len / cols;
         for (matrices, inputs, &out) |m, x, *dst| {
-            if (m.kind == .q8_0 and x.len == cols and m.cols == cols and cols >= 256) {
-                dst.* = g.tmp(m.rows);
+            if (m.kind == .q8_0 and tokens < 16 and x.len == tokens * cols and m.cols == cols and cols >= 256) {
+                dst.* = g.tmp(tokens * m.rows);
                 if (g.recording) group[count] = .{ .weights = m.device.?, .input = x.ptr, .output = dst.ptr, .rows = ci(m.rows) };
                 count += 1;
             } else dst.* = try g.proj(m, x, m.rows);
@@ -223,8 +238,8 @@ pub const Graph = struct {
             const mark = g.cursor;
             defer g.cursor = mark;
             const bytes = std.mem.alignForward(usize, cols / 32 * 34, 8);
-            const q = g.tmp(count * (bytes / 4));
-            if (g.recording) try check(q35_graph_q8_group(&group, ci(count), ci(cols), q.ptr, g.stream));
+            const q = g.tmp(tokens * count * (bytes / 4));
+            if (g.recording) try check(q35_graph_q8_group(&group, ci(count), ci(cols), q.ptr, ci(tokens), g.stream));
         }
         return out;
     }
@@ -291,9 +306,14 @@ pub const Graph = struct {
         if (g.recording) try check(q35_graph_mix(if (contiguous) |v| v.ptr else null, &parts, weight(q), out.ptr, scores.ptr, ci(n), ci(states.len), ci(q.len / n), ci(tokens), g.stream));
         return out;
     }
+    fn historyRows(g: *Graph, hist: Vec) ?F {
+        const t = g.history_trace orelse return null;
+        return t.rows.ptr + (@intFromPtr(hist.ptr) - @intFromPtr(t.history.ptr)) / @sizeOf(f32);
+    }
     pub fn conv(g: *Graph, x: Vec, hist: Vec, w: []const f32, dyn: ?Vec, taps: usize, heads: usize) !void {
         const dw = weight(w);
-        if (g.recording) try check(q35_graph_conv(x.ptr, hist.ptr, dw, if (dyn) |v| v.ptr else null, ci(w.len / taps), ci(taps), ci(heads), ci(x.len / (w.len / taps)), g.stream));
+        if (!g.recording) return;
+        try check(q35_graph_conv(x.ptr, hist.ptr, dw, if (dyn) |v| v.ptr else null, ci(w.len / taps), ci(taps), ci(heads), ci(x.len / (w.len / taps)), g.historyRows(hist), if (g.history_trace) |t| t.history.len else 0, g.stream));
     }
     const AttentionInputs = struct {
         query: [2]Vec,
@@ -318,7 +338,7 @@ pub const Graph = struct {
         eps: f32,
     };
     pub fn prepareAttention(g: *Graph, p: AttentionInputs) !void {
-        if (p.tokens == 1 and p.kv_kind == 0 and p.taps == 4 and p.head_width == 128 and p.relative_width <= 128) {
+        if ((p.tokens == 1 or (p.tokens <= 4 and g.history_trace != null)) and p.kv_kind == 0 and p.taps == 4 and p.head_width == 128 and p.relative_width <= 128) {
             if (g.recording) {
                 var args: [2]ConvCacheRow = undefined;
                 for (&args, 0..) |*arg, i| arg.* = .{ .input = p.kv[i].ptr, .history = p.history[i].ptr, .weights = weight(p.conv_weights[i]), .dynamic = weight(p.dynamic[i]), .cache = p.cache[i].ptr };
@@ -326,7 +346,7 @@ pub const Graph = struct {
                     .{ .input = p.query[0].ptr, .weights = weight(p.clip_weights[0]), .width = ci(p.head_width), .threshold = p.threshold },
                     .{ .input = p.query[1].ptr, .weights = weight(p.clip_weights[1]), .width = ci(p.relative_width), .threshold = p.relative_threshold },
                 };
-                try check(q35_graph_prepare_attention(&queries, &args, g.ctl.ptr, ci(p.slots), ci(p.query[0].len / p.head_width), ci(p.kv_heads), p.alpha, ci(p.floor), p.eps, g.stream));
+                try check(q35_graph_prepare_attention(&queries, &args, g.ctl.ptr, ci(p.slots), ci(p.query[0].len / p.head_width / p.tokens), ci(p.kv_heads), p.alpha, ci(p.floor), p.eps, ci(p.tokens), g.historyRows(p.history[0]), g.historyRows(p.history[1]), if (g.history_trace) |t| t.history.len else 0, g.stream));
             }
             return;
         }
@@ -341,13 +361,13 @@ pub const Graph = struct {
         const dw = weight(w);
         if (g.recording) try check(q35_graph_clip(x.ptr, dw, ci(n), ci(x.len / n / tokens), th, alpha, ci(floor), g.ctl.ptr, ci(tokens), g.stream));
     }
-    pub fn normPair(g: *Graph, out: Vec, a: Vec, other: Vec, eps: f32) !void {
+    pub fn normPair(g: *Graph, out: Vec, a: Vec, other: Vec, width: usize, eps: f32) !void {
         std.debug.assert(out.len == 2 * a.len and other.len == a.len);
-        if (g.recording) try check(q35_graph_rms_pair(out.ptr, a.ptr, other.ptr, ci(a.len), eps, g.stream));
+        if (g.recording) try check(q35_graph_rms_pair(out.ptr, a.ptr, other.ptr, ci(width), eps, ci(a.len / width), g.stream));
     }
     pub fn projectUpdate(g: *Graph, dst: Vec, src: Vec, msg: Vec, gain: b.Matrix, forget: b.Matrix, code: Vec) !void {
-        if (gain.kind == .f32 and forget.kind == .f32 and gain.cols == 64 and forget.cols == 64 and code.len == 64 and dst.len == gain.rows and dst.len == forget.rows) {
-            if (g.recording) try check(q35_graph_dual_project_update(gain.device.?, forget.device.?, code.ptr, src.ptr, msg.ptr, dst.ptr, ci(dst.len), g.stream));
+        if (gain.kind == .f32 and forget.kind == .f32 and gain.cols == 64 and forget.cols == 64 and code.len <= 4 * 64 and code.len / 64 * gain.rows == dst.len and gain.rows == forget.rows) {
+            if (g.recording) try check(q35_graph_dual_project_update(gain.device.?, forget.device.?, code.ptr, src.ptr, msg.ptr, dst.ptr, ci(gain.rows), ci(code.len / 64), g.stream));
             return;
         }
         if (dst.ptr != src.ptr) try g.copy(dst, src);
@@ -368,8 +388,8 @@ pub const Graph = struct {
         return out;
     }
     pub fn convAdd(g: *Graph, out: Vec, x: Vec, scales: ?Vec, hist: Vec, w: []const f32, residual: ?Vec, taps: usize, tokens: usize) !void {
-        if (tokens == 1 and taps == 4 and @intFromPtr(w.ptr) % 16 == 0) {
-            if (g.recording) try check(q35_graph_conv4_add(x.ptr, weight(scales), out.ptr, hist.ptr, weight(w), weight(residual), ci(out.len), if (scales) |v| ci(v.len) else 1, g.stream));
+        if ((tokens == 1 or (tokens <= 8 and g.history_trace != null)) and taps == 4 and @intFromPtr(w.ptr) % 16 == 0) {
+            if (g.recording) try check(q35_graph_conv4_add(x.ptr, weight(scales), out.ptr, hist.ptr, weight(w), weight(residual), ci(out.len / tokens), if (scales) |v| ci(v.len / tokens) else 1, ci(tokens), g.historyRows(hist), if (g.history_trace) |t| t.history.len else 0, g.stream));
             return;
         }
         if (scales) |v| try g.weighted(out, x, v, tokens) else if (out.ptr != x.ptr) try g.copy(out, x);
@@ -402,6 +422,27 @@ pub const Graph = struct {
         if (g.recording) {
             if (greedy) try g.argmax(x, g.field("token_out")) else try check(q35_launch_sample(x.ptr, ci(x.len), g.ctl.ptr, g.sample_work, g.stream));
         }
+    }
+    pub fn selectRow(g: *Graph, out: Vec, rows: Vec, index: Vec) !void {
+        if (g.recording) try check(q35_graph_select_row(out.ptr, rows.ptr, index.ptr, ci(out.len), g.stream));
+    }
+    pub fn verifyRows(g: *Graph, logits: Vec, chain: Vec, eos: u32, accepted: Vec, row: Vec, greedy: bool) !void {
+        const tokens = chain.len + 1;
+        const vocab = logits.len / tokens;
+        const samples = g.tmp(tokens);
+        const states = if (greedy) null else g.tmp(2 * tokens);
+        const rng = g.field("rng_lo").ptr[0..2];
+        if (states) |saved| {
+            for (0..tokens) |t| {
+                try g.sample(logits[t * vocab ..][0..vocab], false);
+                try g.copy(samples[t..][0..1], g.field("token_out"));
+                try g.copy(rng, g.field("rng_out_lo").ptr[0..2]);
+                try g.copy(saved[t * 2 ..][0..2], rng);
+            }
+        } else if (g.recording) try check(q35_launch_argmax_batch(logits.ptr, ci(vocab), ci(tokens), samples.ptr, g.stream));
+        if (g.recording) try check(q35_graph_verify_rows(chain.ptr, samples.ptr, ci(chain.len), @intCast(eos), accepted.ptr, row.ptr, g.field("token_out").ptr, g.stream));
+        // 下一轮从首个失配行或奖励行继续，丢弃后续行的随机数消耗。
+        if (states) |saved| try g.selectRow(rng, saved, row);
     }
     pub fn argmax(g: *Graph, x: Vec, out: Vec) !void {
         if (g.recording) try check(q35_launch_argmax_batch(x.ptr, ci(x.len), 1, out.ptr, g.stream));
@@ -950,6 +991,7 @@ fn checkGroupedIq(comptime tokens: usize) !void {
 
 test "相对注意力 TF32 分块与双精度逐行一致，覆盖滑窗、尾块、相对偏置和 sink" {
     if (!@import("build_options").cuda_linked) return;
+    try checkRelativeTile(3, 35, &.{ 0, 33, 70 });
     try checkRelativeTile(19, 7, &.{ 0, 23, 49 });
     try checkRelativeTile(19, 57, &.{ 0, 51, 117 });
     try checkRelativeTile(1, 1031, &.{ 0, 32, 743, 2097 });
@@ -1072,7 +1114,7 @@ test "四抽头批量卷积与逐行参照一致，覆盖动态系数、尾通�
         var input: [tokens * n]f32 = undefined;
         for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * (if (dyn) @as(f32, 0.09) else @as(f32, 0.15)));
         try g.put(x, std.mem.asBytes(&input));
-        try check(q35_graph_conv(x.ptr, hist.ptr, dw.ptr, if (dyn) dd.ptr else null, n, 4, heads, tokens, g.stream));
+        try check(q35_graph_conv(x.ptr, hist.ptr, dw.ptr, if (dyn) dd.ptr else null, n, 4, heads, tokens, null, 0, g.stream));
         for (0..tokens) |r| for (0..n) |c| {
             const raw = input[r * n + c];
             var sum = raw;
@@ -1380,7 +1422,7 @@ test "双输入归一化及双投影门控与标量一致，覆盖输出别名�
     const src = try g.upload(std.mem.asBytes(&a));
     const msg = try g.upload(std.mem.asBytes(&m));
     const pair = try g.alloc(n * 2);
-    try check(q35_graph_rms_pair(pair.ptr, src.ptr, msg.ptr, n, 1e-6, g.stream));
+    try check(q35_graph_rms_pair(pair.ptr, src.ptr, msg.ptr, n, 1e-6, 1, g.stream));
     var want: [2 * n]f32 = undefined;
     var got: [2 * n]f32 = undefined;
     b.host_ops.q35_host_rms_norm(&want, &a, null, n, 1e-6);
@@ -1402,7 +1444,7 @@ test "双输入归一化及双投影门控与标量一致，覆盖输出别名�
     }
     b.host_ops.q35_host_tanh_gated_update(&a, &m, &gv, &fv, n);
     for ([_]Vec{ pair[0..n], src }) |dst| {
-        try check(q35_graph_dual_project_update(@ptrCast(wg.ptr), @ptrCast(wf.ptr), dv.ptr, src.ptr, msg.ptr, dst.ptr, n, g.stream));
+        try check(q35_graph_dual_project_update(@ptrCast(wg.ptr), @ptrCast(wf.ptr), dv.ptr, src.ptr, msg.ptr, dst.ptr, n, 1, g.stream));
         try g.get(std.mem.sliceAsBytes(got[0..n]), dst);
         for (a, got[0..n]) |ref, v| try std.testing.expectApproxEqAbs(ref, v, 2e-6);
     }
@@ -1410,6 +1452,10 @@ test "双输入归一化及双投影门控与标量一致，覆盖输出别名�
 
 test "并列 Q8 投影支持共享输入、混合精度及独立尾行" {
     if (!@import("build_options").cuda_linked) return;
+    for ([_]usize{ 1, 3 }) |n| try checkProjectionGroup(n);
+}
+
+fn checkProjectionGroup(tokens: usize) !void {
     const cols = 288;
     const Case = struct {
         matrices: [6]b.Matrix,
@@ -1417,10 +1463,10 @@ test "并列 Q8 投影支持共享输入、混合精度及独立尾行" {
         result: [6]Vec,
         reference: [6]Vec,
         fn record(c: *@This(), g: *Graph) !void {
-            const outputs = try g.projections(c.matrices, c.inputs);
+            const outputs = try g.projections(6, c.matrices, c.inputs);
             for (outputs, c.result, c.reference, c.matrices, c.inputs) |out, dst, ref, m, x| {
                 try g.copy(dst, out);
-                try g.copy(ref, try g.proj(m, x, m.rows));
+                for (0..x.len / cols) |t| try g.copy(ref[t * m.rows ..][0..m.rows], try g.proj(m, x[t * cols ..][0..cols], m.rows));
             }
         }
     };
@@ -1434,11 +1480,11 @@ test "并列 Q8 投影支持共享输入、混合精度及独立尾行" {
         for (row[2..], 0..) |*v, j| v.* = @truncate(i * 17 + j * 23);
     }
     const w = try g.upload(&weights);
-    var input: [cols]f32 = undefined;
+    var input: [3 * cols]f32 = undefined;
     var sources: [3]Vec = undefined;
     for (&sources, 0..) |*src, j| {
         for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + 23 * j)) * 0.031);
-        src.* = try g.upload(std.mem.asBytes(&input));
+        src.* = try g.upload(std.mem.sliceAsBytes(input[0 .. tokens * cols]));
     }
     var c: Case = undefined;
     c.inputs = .{ sources[0], sources[1], sources[2], sources[0], sources[0], sources[2] };
@@ -1448,16 +1494,16 @@ test "并列 Q8 投影支持共享输入、混合精度及独立尾行" {
             c.matrices[j].kind = .f32;
             c.matrices[j].device = @ptrCast(sources[1].ptr);
         }
-        c.result[j] = try g.alloc(rows);
-        c.reference[j] = try g.alloc(rows);
+        c.result[j] = try g.alloc(tokens * rows);
+        c.reference[j] = try g.alloc(tokens * rows);
     }
     var slot: Slot = .{};
     for (0..2) |pass| {
         if (pass == 1) try g.clear(sources[0]);
         try g.run(&slot, &c, Case.record);
         for (c.result, c.reference) |out, ref| {
-            var actual: [17]f32 = undefined;
-            var expected: [17]f32 = undefined;
+            var actual: [3 * 17]f32 = undefined;
+            var expected: [3 * 17]f32 = undefined;
             try g.get(std.mem.sliceAsBytes(actual[0..out.len]), out);
             try g.get(std.mem.sliceAsBytes(expected[0..out.len]), ref);
             try std.testing.expectEqualSlices(f32, expected[0..out.len], actual[0..out.len]);
@@ -1514,7 +1560,7 @@ test "单步注意力分别裁剪两组查询头并将卷积后的键值写入�
             for (x, expected[j][(pos % slots) * width ..][0..width]) |v, *dst| dst.* = @floatCast(v);
         }
         for (queries) |row| try g.put(row.input[0..@intCast(row.width * q_heads)], std.mem.sliceAsBytes(query_input[0..@intCast(row.width * q_heads)]));
-        try check(q35_graph_prepare_attention(&queries, &args, g.ctl.ptr, slots, q_heads, heads, 0.75, 4, 1e-6, g.stream));
+        try check(q35_graph_prepare_attention(&queries, &args, g.ctl.ptr, slots, q_heads, heads, 0.75, 4, 1e-6, 1, null, null, 0, g.stream));
         for (queries) |row| {
             var want = query_input;
             var got: @TypeOf(want) = undefined;
@@ -1640,5 +1686,107 @@ test "按层合并的查询与逐层混合结果一致，重放读取新状态" 
         try g.get(std.mem.asBytes(&got), c.got);
         try g.get(std.mem.asBytes(&ref), c.ref);
         try std.testing.expectEqualSlices(f32, &ref, &got);
+    }
+}
+
+test "验证前缀选择首拒、中拒、全收和 EOS 的卷积历史与目标词" {
+    if (!@import("build_options").cuda_linked) return;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const inputs = [6]f32{ 10, 20, 11, 21, 12, 22 };
+    const initial = [4]f32{ 1, 2, 3, 4 };
+    const weights: [6]f32 = @splat(0);
+    const w = try g.upload(std.mem.asBytes(&weights));
+    const history = try g.upload(std.mem.asBytes(&initial));
+    const x = try g.upload(std.mem.asBytes(&inputs));
+    const records = try g.alloc(18);
+    const offset = records[1..];
+    try check(q35_graph_conv(x.ptr, history.ptr, w.ptr, null, 2, 3, 1, 3, offset.ptr, 6, g.stream));
+    const samples = try g.upload(std.mem.asBytes(&[3]u32{ 7, 8, 9 }));
+    const chain = try g.alloc(2);
+    const result = try g.alloc(3);
+    const histories = [3][4]f32{ .{ 2, 10, 4, 20 }, .{ 10, 11, 20, 21 }, .{ 11, 12, 21, 22 } };
+    const cases = [_]struct { draft: [2]u32, eos: c_int, kept: u32, row: u32 }{
+        .{ .draft = .{ 1, 2 }, .eos = 0, .kept = 0, .row = 0 },
+        .{ .draft = .{ 7, 1 }, .eos = 0, .kept = 1, .row = 1 },
+        .{ .draft = .{ 7, 8 }, .eos = 0, .kept = 2, .row = 2 },
+        .{ .draft = .{ 7, 8 }, .eos = 8, .kept = 2, .row = 1 },
+    };
+    for (cases) |c| {
+        try g.put(chain, std.mem.asBytes(&c.draft));
+        try check(q35_graph_verify_rows(chain.ptr, samples.ptr, 2, c.eos, result.ptr, result.ptr + 1, result.ptr + 2, g.stream));
+        var got: [3]u32 = undefined;
+        try g.get(std.mem.asBytes(&got), result);
+        try std.testing.expectEqualSlices(u32, &.{ c.kept, c.row, 7 + c.row }, &got);
+        const committed = try g.alloc(6);
+        try check(q35_graph_select_row(committed.ptr, records.ptr, result.ptr + 1, 6, g.stream));
+        var state: [4]f32 = undefined;
+        try g.get(std.mem.asBytes(&state), committed[1..5]);
+        try std.testing.expectEqualSlices(f32, &histories[c.row], &state);
+    }
+}
+
+test "短批门控和专家残差卷积逐行匹配标量并保存每行历史" {
+    if (!@import("build_options").cuda_linked) return;
+    const tokens = 3;
+    const width = 37;
+    const count = 2;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var gain: [width * 64]f32 = undefined;
+    var forget: [width * 64]f32 = undefined;
+    var code: [tokens * 64]f32 = undefined;
+    var msg: [tokens * width]f32 = undefined;
+    var src: [tokens * width]f32 = undefined;
+    for (&gain, &forget, 0..) |*a, *bval, i| {
+        a.* = @sin(@as(f32, @floatFromInt(i)) * 0.17) / 8;
+        bval.* = @cos(@as(f32, @floatFromInt(i)) * 0.13) / 8;
+    }
+    for (&code, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.05);
+    for (&msg, &src, 0..) |*m, *v, i| {
+        m.* = @as(f32, @floatFromInt(i % 7)) / 8;
+        v.* = @as(f32, @floatFromInt(i % 11)) / 16;
+    }
+    const dg = try g.upload(std.mem.asBytes(&gain));
+    const df = try g.upload(std.mem.asBytes(&forget));
+    const dc = try g.upload(std.mem.asBytes(&code));
+    const dm = try g.upload(std.mem.asBytes(&msg));
+    const out = try g.upload(std.mem.asBytes(&src));
+    try check(q35_graph_dual_project_update(@ptrCast(dg.ptr), @ptrCast(df.ptr), dc.ptr, out.ptr, dm.ptr, out.ptr, width, tokens, g.stream));
+    var got: [tokens * width]f32 = undefined;
+    try g.get(std.mem.asBytes(&got), out);
+    for (0..tokens) |t| for (0..width) |j| {
+        var a: f32 = 0;
+        var bval: f32 = 0;
+        for (code[t * 64 ..][0..64], 0..) |v, k| {
+            a += v * gain[j * 64 + k];
+            bval += v * forget[j * 64 + k];
+        }
+        const i = t * width + j;
+        try std.testing.expectApproxEqAbs((1 - std.math.tanh(bval)) * src[i] + std.math.tanh(a) * msg[i], got[i], 2e-6);
+    };
+    var x: [tokens * count * width]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 19)) / 8 - 1;
+    const weights: [width * 4]f32 = @splat(0.25);
+    const scales = [_]f32{ 0.25, -1, 0, 0.5, 1, -0.5 };
+    var hist: [width * 3]f32 = @splat(0.5);
+    const dx = try g.upload(std.mem.asBytes(&x));
+    const dw = try g.upload(std.mem.asBytes(&weights));
+    const ds = try g.upload(std.mem.asBytes(&scales));
+    const dh = try g.upload(std.mem.asBytes(&hist));
+    const stride = hist.len + 5;
+    const traces = try g.alloc(stride * tokens);
+    try check(q35_graph_conv4_add(dx.ptr, ds.ptr, out.ptr, dh.ptr, dw.ptr, dm.ptr, width, count, tokens, traces.ptr, stride, g.stream));
+    try g.get(std.mem.asBytes(&got), out);
+    for (0..tokens) |t| {
+        var row: [width]f32 = @splat(0);
+        for (0..count) |j| for (&row, x[(t * count + j) * width ..][0..width]) |*v, expert| {
+            v.* += expert * scales[t * count + j];
+        };
+        b.host_ops.q35_host_residual_short_conv(&row, &hist, &weights, null, width, 4, 1);
+        var saved: [hist.len]f32 = undefined;
+        try g.get(std.mem.asBytes(&saved), traces[t * stride ..]);
+        try std.testing.expectEqualSlices(f32, &hist, &saved);
+        for (row, 0..) |v, j| try std.testing.expectApproxEqAbs(v + msg[t * width + j], got[t * width + j], 2e-6);
     }
 }

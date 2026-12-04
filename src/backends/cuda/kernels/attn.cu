@@ -1610,7 +1610,11 @@ __global__ static void relative_attention(const unsigned char *keys, const unsig
 static __global__ void relative_decode_f16(const __half *keys, const __half *values, RelativeInputs inputs,
         const float *bias, float *partial, const int *position, int cap, int heads, int kv, int extent, int slots) {
     const int h = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int pos = *position, history = min(pos + 1, cap), offset = 32 * blockIdx.y;
+    const int row = blockIdx.z;
+    inputs.q += (size_t)row * inputs.q_stride;
+    inputs.rel += (size_t)row * inputs.rel_stride;
+    inputs.sink += (size_t)row * inputs.sink_stride;
+    const int pos = *position + row, history = min(pos + 1, cap), offset = 32 * blockIdx.y;
     const int used = min(32, history - offset);
     if (used <= 0) return;
     const int first = (pos + 1 - history + offset) % slots;
@@ -1660,12 +1664,12 @@ static __global__ void relative_decode_f16(const __half *keys, const __half *val
     }
     reinterpret_cast<float4 *>(parts[warp])[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
     __syncthreads();
-    partial += ((size_t)h * gridDim.y + blockIdx.y) * 130;
+    partial += (((size_t)row * heads + h) * gridDim.y + blockIdx.y) * 130;
     const int j = threadIdx.x;
     partial[j] = (parts[0][j] + parts[1][j]) + (parts[2][j] + parts[3][j]);
     if (!j) { partial[128] = peak; partial[129] = mass; }
 }
-template<bool Tiled>
+template<bool Tiled, int TileRows = 16>
 __global__ static void relative_attention_merge(const float *partial, RelativeInputs inputs,
                                                  float *dst, int heads, int hd, int splits,
                                                  const int *position = nullptr, int cap = 0) {
@@ -1674,7 +1678,7 @@ __global__ static void relative_attention_merge(const float *partial, RelativeIn
     const float *gate = inputs.gate + (size_t)row * inputs.q_stride + h * hd;
     if constexpr (Tiled) {
         // 每组 16 行共用首片起点；每行在自身位置截止。行跨距仍取完整的 splits。
-        const int tile = row / 16 * 16;
+        const int tile = row / TileRows * TileRows;
         const int start = max(0, *position + tile - cap + 1);
         splits = (*position + row - start) / 32 + 1;
         if (splits <= 32) {
@@ -1875,11 +1879,11 @@ extern "C" int q35_graph_relative(const unsigned char *k,const unsigned char *v,
         if (rc) return rc;
         relative_attention_merge<true><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits,pos,cap);
     } else {
-        if (tokens == 1 && kind == 0 && hd == 128 && rd == 16) {
-            relative_decode_f16<<<dim3(h,splits),128,0,s>>>((const __half *)k,(const __half *)v,inputs,bias,partial,pos,cap,h,kv,extent,slots);
+        if (kind == 0 && hd == 128 && rd == 16) {
+            relative_decode_f16<<<dim3(h,splits,tokens),128,0,s>>>((const __half *)k,(const __half *)v,inputs,bias,partial,pos,cap,h,kv,extent,slots);
             int rc = cudaGetLastError();
             if (rc) return rc;
-            relative_attention_merge<true><<<h,128,0,s>>>(partial,inputs,out,h,hd,splits,pos,cap);
+            relative_attention_merge<true,1><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits,pos,cap);
         } else {
             relative_attention<true><<<dim3(h,splits,tokens),128,32*sizeof(float),s>>>(k,v,inputs,bias,partial,0,cap,h,kv,hd,rd,extent,kind,pos,slots);
             relative_attention_merge<false><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits);
@@ -1902,12 +1906,33 @@ static __global__ void block_scores(const float *q,const float *k,const float *c
 static __global__ void block_values(const float *v,const float *cv,float *out,float *scores,const int *pos,
         int cap,int window,int rows,int h,int kv,int hd){
     int r=blockIdx.y,head=blockIdx.x,start=max(0,*pos-window+1),past=*pos-start;
-    scores+=(size_t)(r*h+head)*(cap+rows);__shared__ float denom;
-    if(!threadIdx.x){float peak=-CUDART_INF_F,total=0;for(int t=0;t<past+rows;++t)peak=fmaxf(peak,scores[t]);
-        for(int t=0;t<past+rows;++t)total+=(scores[t]=expf(scores[t]-peak));denom=total;}
+    scores += (size_t)(r * h + head) * (cap + rows);
+    __shared__ float partial[128];
+    const int lane = threadIdx.x;
+    float peak = -CUDART_INF_F;
+    for (int t = lane; t < past + rows; t += blockDim.x) peak = fmaxf(peak, scores[t]);
+    partial[lane] = peak;
+    for (int step = blockDim.x / 2; step; step >>= 1) {
+        __syncthreads();
+        if (lane < step) partial[lane] = fmaxf(partial[lane], partial[lane + step]);
+    }
+    __syncthreads();
+    peak = partial[0];
+    float mass = 0;
+    for (int t = lane; t < past + rows; t += blockDim.x) {
+        const float w = expf(scores[t] - peak);
+        scores[t] = w;
+        mass += w;
+    }
+    __syncthreads();
+    partial[lane] = mass;
+    for (int step = blockDim.x / 2; step; step >>= 1) {
+        __syncthreads();
+        if (lane < step) partial[lane] += partial[lane + step];
+    }
     __syncthreads();for(int j=threadIdx.x;j<hd;j+=blockDim.x){float acc=0;for(int t=0;t<past+rows;++t){
         const float *value=t<past?cv+(size_t)(start+t)*kv*hd:v+(size_t)(t-past)*kv*hd;
-        acc+=scores[t]*value[head/(h/kv)*hd+j];}out[(r*h+head)*hd+j]=acc/denom;}
+        acc+=scores[t]*value[head/(h/kv)*hd+j];}out[(r*h+head)*hd+j]=acc/partial[0];}
 }
 extern "C" int q35_graph_block_attn(const float *q,const float *k,const float *v,const float *ck,const float *cv,
         float *out,float *scores,const int *pos,int cap,int window,int rows,int h,int kv,int hd,cudaStream_t s){

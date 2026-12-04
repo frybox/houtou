@@ -643,7 +643,7 @@ static __global__ void tanh_update(float *x,const float *msg,const float *g,cons
 extern "C" int q35_graph_update(float *x,const float *m,const float *g,const float *f,int n,cudaStream_t s) {
     tanh_update<<<(n+255)/256,256,0,s>>>(x,m,g,f,n); return cudaGetLastError();
 }
-static __global__ void residual_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int width,int tokens) {
+static __global__ void residual_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int width,int tokens, float *trace, size_t stride) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n) return;
     hist+=i*(taps-1); w+=i*taps;
@@ -651,6 +651,8 @@ static __global__ void residual_conv(float *x,float *hist,const float *w,const f
     for(int t=0;t<tokens;++t){
     float raw=x[t*n+i], sum=raw;
     for(int j=0;j<taps;++j){float v=j+1==taps?raw:hist[j]; sum+=v*w[j]; if(dyn)sum+=v*dyn[(t*(n/width)+i/width)*taps+taps-1-j]; if(j)hist[j-1]=v;}
+    if (trace) for (int j = 0; j < taps - 1; ++j)
+        trace[(size_t)t * stride + i * (taps - 1) + j] = hist[j];
     x[t*n+i]=sum*rsqrtf(float(1+taps*(dyn?2:1)));
     }
 }
@@ -682,39 +684,50 @@ static __global__ void residual_conv4_batch(float *x, float *history, const floa
         x[(size_t)r * n + c] = sum * rsqrtf(dynamic ? 9.f : 5.f);
     }
 }
-extern "C" int q35_graph_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int heads,int tokens,cudaStream_t s){
+extern "C" int q35_graph_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int heads,int tokens,float *trace,size_t stride,cudaStream_t s){
     // 每行 16 个通道，加三行历史后须落在普通 CTA 的 48 KiB 共享内存内。
-    if (taps == 4 && tokens >= 16 && tokens <= 48 * 1024 / (16 * sizeof(float)) - 3) {
+    if (!trace && taps == 4 && tokens >= 16 && tokens <= 48 * 1024 / (16 * sizeof(float)) - 3) {
         residual_conv4_batch<<<(n+15)/16, 256, (tokens+3)*16*sizeof(float), s>>>(x,hist,w,dyn,n,n/heads,tokens);
         return cudaGetLastError();
     }
-    residual_conv<<<(n+255)/256,256,0,s>>>(x,hist,w,dyn,n,taps,n/heads,tokens);return cudaGetLastError();
+    residual_conv<<<(n+255)/256,256,0,s>>>(x,hist,w,dyn,n,taps,n/heads,tokens,trace,stride);return cudaGetLastError();
 }
 // 历史保存的是卷积前的原始值，残差只在输出端相加。
 template<bool Weighted>
 static __global__ void conv4_add(const float *x, const float *scales, float *out, float *hist,
-                                 const float *weights, const float *residual, int n, int count) {
+                                 const float *weights, const float *residual, int n, int count,
+                                 int tokens, float *trace, size_t stride) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float raw = 0;
-    if constexpr (Weighted) {
-        for (int j = 0; j < count; ++j) raw += scales[j] * x[(size_t)j * n + i];
-    } else raw = x[i];
     hist += 3 * i;
+    float a = hist[0], b = hist[1], c = hist[2];
     const float4 w = reinterpret_cast<const float4 *>(weights)[i];
-    float sum = raw + hist[0] * w.x;
-    sum += hist[1] * w.y;
-    sum += hist[2] * w.z;
-    sum += raw * w.w;
-    hist[0] = hist[1]; hist[1] = hist[2]; hist[2] = raw;
-    const float conv = __fmul_rn(sum, rsqrtf(5.f));
-    out[i] = residual ? __fadd_rn(conv, residual[i]) : conv;
+    for (int t = 0; t < tokens; ++t) {
+        float raw = 0;
+        const size_t at = (size_t)t * n + i;
+        if constexpr (Weighted) {
+            for (int j = 0; j < count; ++j) raw += scales[t * count + j] * x[((size_t)t * count + j) * n + i];
+        } else raw = x[at];
+        float sum = raw + a * w.x;
+        sum += b * w.y;
+        sum += c * w.z;
+        sum += raw * w.w;
+        a = b; b = c; c = raw;
+        if (trace) {
+            float *saved = trace + t * stride + 3 * i;
+            saved[0] = a; saved[1] = b; saved[2] = c;
+        }
+        const float conv = __fmul_rn(sum, rsqrtf(5.f));
+        out[at] = residual ? __fadd_rn(conv, residual[at]) : conv;
+    }
+    hist[0] = a; hist[1] = b; hist[2] = c;
 }
 extern "C" int q35_graph_conv4_add(const float *x, const float *scales, float *out, float *hist,
-                                  const float *weights, const float *residual, int n, int count, cudaStream_t stream) {
+                                  const float *weights, const float *residual, int n, int count,
+                                  int tokens, float *trace, size_t stride, cudaStream_t stream) {
     const int blocks = (n + 127) / 128;
-    if (scales) conv4_add<true><<<blocks,128,0,stream>>>(x,scales,out,hist,weights,residual,n,count);
-    else conv4_add<false><<<blocks,128,0,stream>>>(x,nullptr,out,hist,weights,residual,n,1);
+    if (scales) conv4_add<true><<<blocks,128,0,stream>>>(x,scales,out,hist,weights,residual,n,count,tokens,trace,stride);
+    else conv4_add<false><<<blocks,128,0,stream>>>(x,nullptr,out,hist,weights,residual,n,1,tokens,trace,stride);
     return cudaGetLastError();
 }
 static __global__ void weighted_rows(const float *x,float *out,const float *scales,int n,int k,int weight_stride){
@@ -746,3 +759,26 @@ static __global__ void advance_position(int *pos){++*pos;}
 extern "C" int q35_graph_advance(int *pos,cudaStream_t s){advance_position<<<1,1,0,s>>>(pos);return cudaGetLastError();}
 static __global__ void load_token(const int *tokens,const int *at,int *dst){*dst=tokens[*at];}
 extern "C" int q35_graph_load_id(const int *tokens,const int *at,int *dst,cudaStream_t s){load_token<<<1,1,0,s>>>(tokens,at,dst);return cudaGetLastError();}
+
+// 输入行是锚点和草稿链。首个不匹配行提供纠正词，全接受时使用链后的奖励行。
+static __global__ void verify_rows(const int *chain, const int *samples, int n, int eos,
+                                   int *kept, int *row, int *next) {
+    int r = 0;
+    while (r < n && samples[r] == chain[r] && samples[r] != eos) ++r;
+    *row = r;
+    *next = samples[r];
+    *kept = r + (r < n && samples[r] == chain[r]);
+}
+extern "C" int q35_graph_verify_rows(const int *chain, const int *samples, int n, int eos,
+                                    int *kept, int *row, int *next, cudaStream_t stream) {
+    verify_rows<<<1, 1, 0, stream>>>(chain, samples, n, eos, kept, row, next);
+    return cudaGetLastError();
+}
+static __global__ void select_row(float *out, const float *rows, const int *index, int width) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) out[i] = rows[(size_t)*index * width + i];
+}
+extern "C" int q35_graph_select_row(float *out, const float *rows, const int *index, int width, cudaStream_t stream) {
+    select_row<<<(width + 255) / 256, 256, 0, stream>>>(out, rows, index, width);
+    return cudaGetLastError();
+}

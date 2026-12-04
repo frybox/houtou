@@ -1378,22 +1378,27 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
 
 // 同一行的两组点积共享输入，直接写门控结果，保持 packed_rows 的 warp 归约顺序。
 static __global__ void dual_project_update(const float *gain, const float *forget, const float *code,
-        const float *src, const float *msg, float *dst, int rows) {
+        const float *src, const float *msg, float *dst, int rows, int tokens) {
     const int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (row >= rows) return;
     const size_t i = (size_t)row * 64 + lane;
-    const float a = code[lane], b = code[lane + 32];
-    float g = fmaf(gain[i + 32], b, gain[i] * a);
-    float f = fmaf(forget[i + 32], b, forget[i] * a);
-    for (int d = 16; d; d >>= 1) {
-        g += __shfl_down_sync(0xffffffff, g, d);
-        f += __shfl_down_sync(0xffffffff, f, d);
+    const float g0 = gain[i], g1 = gain[i + 32];
+    const float f0 = forget[i], f1 = forget[i + 32];
+    for (int t = 0; t < tokens; ++t) {
+        const float a = code[t * 64 + lane], b = code[t * 64 + lane + 32];
+        float g = fmaf(g1, b, g0 * a);
+        float f = fmaf(f1, b, f0 * a);
+        for (int d = 16; d; d >>= 1) {
+            g += __shfl_down_sync(0xffffffff, g, d);
+            f += __shfl_down_sync(0xffffffff, f, d);
+        }
+        const size_t at = (size_t)t * rows + row;
+        if (lane == 0) dst[at] = (1 - tanhf(f)) * src[at] + tanhf(g) * msg[at];
     }
-    if (lane == 0) dst[row] = (1 - tanhf(f)) * src[row] + tanhf(g) * msg[row];
 }
 extern "C" int q35_graph_dual_project_update(const float *gain, const float *forget, const float *code,
-        const float *src, const float *msg, float *dst, int rows, cudaStream_t stream) {
-    dual_project_update<<<(rows + 3) / 4, 128, 0, stream>>>(gain, forget, code, src, msg, dst, rows);
+        const float *src, const float *msg, float *dst, int rows, int tokens, cudaStream_t stream) {
+    dual_project_update<<<(rows + 3) / 4, 128, 0, stream>>>(gain, forget, code, src, msg, dst, rows, tokens);
     return cudaGetLastError();
 }
 
@@ -1593,7 +1598,7 @@ static int indexed_rows(const uint8_t *w, size_t stride, const float *x,
     int rc = quant_rows(x, q, cols, count / repeat, type, stream);
     if (rc) return rc;
     const dim3 grid((rows + 3) / 4, count);
-    if (type == Q35_TT_NVFP4 && count <= 8 && cols % 64 == 0 && ((uintptr_t)x & 15) == 0) {
+    if (type == Q35_TT_NVFP4 && count < 64 && cols % 64 == 0 && ((uintptr_t)x & 15) == 0) {
         selected_nvfp4<<<grid, 128, 0, stream>>>(w, stride, x, out, cols, rows, ids, repeat);
         return cudaGetLastError();
     }
@@ -1731,30 +1736,46 @@ static __global__ void quantize_q8_planes(const float *x, unsigned char *out, in
     quantize_q8_plane(x, out, blocks, blockIdx.x * 4 + threadIdx.x / 32);
 }
 // 四个 lane 共同读取一个 34 字节块，先合并整数点积再应用块比例。
+template<int Tokens = 1>
 static __device__ __forceinline__ void q8_dot_row(const unsigned char *weights, const unsigned char *x,
-                                   float *out, int blocks, int rows, int row) {
+                                   float *out, int blocks, int rows, int row, int stride = 0) {
     const int lane = threadIdx.x % 32;
     if (row >= rows) return;
     const int part = lane % 4;
     weights += (size_t)row * blocks * 34;
-    float acc = 0;
+    float acc[Tokens] = {};
     for (int base = 0; base < blocks; base += 8) {
         const int b = base + lane / 4;
-        int dot = 0;
-        float scale = 0;
+        unsigned lo = 0, hi = 0;
+        float dw = 0;
         if (b < blocks) {
             const unsigned char *w = weights + 34 * b;
-            scale = q35_f16_at(w, 0) * q35_f16_at(x + (size_t)blocks * 32, 2 * b);
-            const uint2 a = reinterpret_cast<const uint2 *>(x)[4 * b + part];
-            dot = q35_dp4a(q35_ld_u32(w + 2 + 8 * part), a.x, dot);
-            dot = q35_dp4a(q35_ld_u32(w + 6 + 8 * part), a.y, dot);
+            dw = q35_f16_at(w, 0);
+            lo = q35_ld_u32(w + 2 + 8 * part);
+            hi = q35_ld_u32(w + 6 + 8 * part);
         }
-        dot += __shfl_down_sync(0xffffffff, dot, 2, 4);
-        dot += __shfl_down_sync(0xffffffff, dot, 1, 4);
-        if (part == 0) acc = __fadd_rn(acc, __fmul_rn(scale, (float)dot));
+        // 同行权重供整组词元复用，各行激活仍按单词元的块顺序归约。
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            int dot = 0;
+            float scale = 0;
+            if (b < blocks) {
+                const unsigned char *a = x + (size_t)t * stride;
+                scale = dw * q35_f16_at(a + (size_t)blocks * 32, 2 * b);
+                const uint2 v = reinterpret_cast<const uint2 *>(a)[4 * b + part];
+                dot = q35_dp4a(lo, v.x, dot);
+                dot = q35_dp4a(hi, v.y, dot);
+            }
+            dot += __shfl_down_sync(0xffffffff, dot, 2, 4);
+            dot += __shfl_down_sync(0xffffffff, dot, 1, 4);
+            if (part == 0) acc[t] = __fadd_rn(acc[t], __fmul_rn(scale, (float)dot));
+        }
     }
-    for (int d = 16; d >= 4; d >>= 1) acc += __shfl_down_sync(0xffffffff, acc, d);
-    if (!lane) out[row] = acc;
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        for (int d = 16; d >= 4; d >>= 1) acc[t] += __shfl_down_sync(0xffffffff, acc[t], d);
+        if (!lane) out[(size_t)t * rows + row] = acc[t];
+    }
 }
 static __global__ void q8_row_dot(const unsigned char *weights, const unsigned char *x, float *out, int blocks, int rows) {
     q8_dot_row(weights, x, out, blocks, rows, blockIdx.x * 4 + threadIdx.x / 32);
@@ -1773,18 +1794,21 @@ struct Q8Group {
     int first[max_q8_projections], source[max_q8_projections];
     const float *input[max_q8_projections];
 };
-static __global__ void quantize_q8_group(Q8Group group, unsigned char *q, int stride, int blocks) {
-    quantize_q8_plane(group.input[blockIdx.y], q + (size_t)blockIdx.y * stride, blocks,
+static __global__ void quantize_q8_group(Q8Group group, unsigned char *q, int stride, int blocks, int tokens) {
+    quantize_q8_plane(group.input[blockIdx.y / tokens] + (size_t)(blockIdx.y % tokens) * blocks * 32, q + (size_t)blockIdx.y * stride, blocks,
                       blockIdx.x * 4 + threadIdx.x / 32);
 }
+template<int Tokens>
 static __global__ void q8_group_dot(Q8Group group, const unsigned char *q, int stride, int blocks, int count) {
     int i = count - 1;
     while (blockIdx.x < group.first[i]) --i;
     const Q8Projection &m = group.matrix[i];
     const int row = (blockIdx.x - group.first[i]) * 4 + threadIdx.x / 32;
-    q8_dot_row(m.weights, q + (size_t)stride * group.source[i], m.output, blocks, m.rows, row);
+    const int first = (group.source[i] * gridDim.y + blockIdx.y) * Tokens;
+    q8_dot_row<Tokens>(m.weights, q + (size_t)stride * first, m.output + (size_t)blockIdx.y * Tokens * m.rows,
+                       blocks, m.rows, row, stride);
 }
-extern "C" int q35_graph_q8_group(const Q8Projection *matrices, int count, int cols, unsigned char *q,
+extern "C" int q35_graph_q8_group(const Q8Projection *matrices, int count, int cols, unsigned char *q, int tokens,
                                     cudaStream_t stream) {
     if (count < 1 || count > max_q8_projections || cols < 32 || cols % 32) return cudaErrorInvalidValue;
     Q8Group group{};
@@ -1801,10 +1825,12 @@ extern "C" int q35_graph_q8_group(const Q8Projection *matrices, int count, int c
         grid += (m.rows + 3) / 4;
     }
     const int blocks = cols / 32, stride = (blocks * 34 + 7) & ~7;
-    quantize_q8_group<<<dim3((blocks + 3) / 4, inputs), 128, 0, stream>>>(group, q, stride, blocks);
+    quantize_q8_group<<<dim3((blocks + 3) / 4, inputs * tokens), 128, 0, stream>>>(group, q, stride, blocks, tokens);
     int rc = cudaGetLastError();
     if (rc) return rc;
-    q8_group_dot<<<grid, 128, 0, stream>>>(group, q, stride, blocks, count);
+    if (tokens == 2) q8_group_dot<2><<<grid, 128, 0, stream>>>(group, q, stride, blocks, count);
+    else if (tokens == 3) q8_group_dot<3><<<grid, 128, 0, stream>>>(group, q, stride, blocks, count);
+    else q8_group_dot<1><<<dim3(grid, tokens), 128, 0, stream>>>(group, q, stride, blocks, count);
     return cudaGetLastError();
 }
 extern "C" int q35_graph_matvec(const void *w, const float *x, float *out, int cols, int rows,

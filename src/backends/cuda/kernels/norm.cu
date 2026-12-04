@@ -119,15 +119,15 @@ extern "C" __global__ void k_rmsnorm(float *__restrict__ out, const float *__res
 
 // 两个块各自归一化一个来源，结果直接按一对连续行写回。
 static __global__ void rms_pair(float *out, const float *a, const float *b, int n, float eps) {
-    const float *x = blockIdx.x ? b : a;
-    out += blockIdx.x * n;
+    const float *x = (blockIdx.x ? b : a) + (size_t)blockIdx.y * n;
+    out += (blockIdx.y * 2 + blockIdx.x) * n;
     float ss = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x) ss += __fmul_rn(x[i], x[i]);
     const float scale = 1.f / sqrtf(block_reduce(ss) / (float)n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * scale;
 }
-extern "C" int q35_graph_rms_pair(float *out, const float *a, const float *b, int n, float eps, cudaStream_t stream) {
-    rms_pair<<<2, kThreads, 0, stream>>>(out, a, b, n, eps);
+extern "C" int q35_graph_rms_pair(float *out, const float *a, const float *b, int n, float eps, int rows, cudaStream_t stream) {
+    rms_pair<<<dim3(2, rows), kThreads, 0, stream>>>(out, a, b, n, eps);
     return cudaGetLastError();
 }
 
@@ -277,13 +277,17 @@ struct ClipRow {
 };
 // 各块只写自己的头，两个查询分支和两组缓存行可在同一网格内独立推进。
 static __global__ void prepare_attention(ClipRow query, ClipRow relative, ConvCacheRow key, ConvCacheRow value,
-        const int *pos, int slots, int heads, int kv_heads, float alpha, int floor, float eps) {
+        const int *pos, int slots, int heads, int kv_heads, float alpha, int floor, float eps, int tokens, float *key_trace, float *value_trace, size_t stride) {
     int head = blockIdx.x;
     if (head < 2 * heads) {
         const ClipRow &row = head < heads ? query : relative;
         if (head >= heads) head -= heads;
         const int offset = head * row.width;
-        clip_row(row.input + offset, row.weights ? row.weights + offset : nullptr, row.width, row.threshold, alpha, floor, *pos);
+        for (int t = 0; t < tokens; ++t) {
+            clip_row(row.input + (size_t)t * heads * row.width + offset, row.weights ? row.weights + offset : nullptr,
+                     row.width, row.threshold, alpha, floor, *pos + t);
+            __syncthreads();
+        }
         return;
     }
     head -= 2 * heads;
@@ -291,26 +295,34 @@ static __global__ void prepare_attention(ClipRow query, ClipRow relative, ConvCa
     if (!is_key) head -= kv_heads;
     const ConvCacheRow &row = is_key ? key : value;
     const int i = head * 128 + threadIdx.x;
-    const float raw = row.input[i];
-    float *hist = row.history + i * 3;
-    const float taps[] = {hist[0], hist[1], hist[2], raw};
-    float sum = raw;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        sum += taps[j] * row.weights[i * 4 + j];
-        if (row.dynamic) sum += taps[j] * row.dynamic[head * 4 + 3 - j];
+    float *trace = is_key ? key_trace : value_trace;
+    for (int t = 0; t < tokens; ++t) {
+        const float raw = row.input[(size_t)t * kv_heads * 128 + i];
+        float *hist = row.history + i * 3;
+        const float taps[] = {hist[0], hist[1], hist[2], raw};
+        float sum = raw;
+    #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sum += taps[j] * row.weights[i * 4 + j];
+            if (row.dynamic) sum += taps[j] * row.dynamic[(t * kv_heads + head) * 4 + 3 - j];
+        }
+        hist[0] = taps[1]; hist[1] = taps[2]; hist[2] = raw;
+        if (trace) {
+            float *dst = trace + (size_t)t * stride + i * 3;
+            dst[0] = taps[1]; dst[1] = taps[2]; dst[2] = raw;
+        }
+        const float x = sum * rsqrtf(row.dynamic ? 9.f : 5.f);
+        const float ss = block_reduce(__fmul_rn(x, x));
+        const float scale = is_key ? query.threshold / fmaxf(query.threshold, sqrtf(ss)) : 1.f / sqrtf(ss / 128.f + eps);
+        const size_t at = (size_t)((*pos + t) % slots) * kv_heads * 128 + i;
+        row.cache[at] = q35_st_scale_bits(x * scale);
+        __syncthreads();
     }
-    hist[0] = taps[1]; hist[1] = taps[2]; hist[2] = raw;
-    const float x = sum * rsqrtf(row.dynamic ? 9.f : 5.f);
-    const float ss = block_reduce(__fmul_rn(x, x));
-    const float scale = is_key ? query.threshold / fmaxf(query.threshold, sqrtf(ss)) : 1.f / sqrtf(ss / 128.f + eps);
-    const size_t at = (size_t)(*pos % slots) * kv_heads * 128 + i;
-    row.cache[at] = q35_st_scale_bits(x * scale);
 }
 extern "C" int q35_graph_prepare_attention(const ClipRow *queries, const ConvCacheRow *cache, const int *pos,
-        int slots, int heads, int kv_heads, float alpha, int floor, float eps, cudaStream_t stream) {
+        int slots, int heads, int kv_heads, float alpha, int floor, float eps, int tokens, float *key_trace, float *value_trace, size_t stride, cudaStream_t stream) {
     prepare_attention<<<2 * (heads + kv_heads), 128, 0, stream>>>(queries[0], queries[1], cache[0], cache[1],
-        pos, slots, heads, kv_heads, alpha, floor, eps);
+        pos, slots, heads, kv_heads, alpha, floor, eps, tokens, key_trace, value_trace, stride);
     return cudaGetLastError();
 }
 // 地址随核参数录进图。每次重放读取同一地址上的最新状态。
