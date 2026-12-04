@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const nfc = @import("nfc_table.zig");
-const gguf = @import("gguf.zig");
+const gguf = @import("../gguf.zig");
 
 pub const TokenizerError = error{
     MissingTokenizerData,
@@ -58,74 +58,16 @@ const special_tokens = [_]struct { tok: []const u8, id: u32 }{
     .{ .tok = "<|audio_end|>", .id = 248071 },
 };
 
-/// GPT-2 byte -> unicode codepoint table (built lazily, see byteToUnicode).
-var gpt2_table: [256]u21 = undefined;
-var gpt2_table_built = false;
-
-fn isGpt2Printable(b: usize) bool {
-    // GPT-2 bytes_to_unicode: 0x21..0x7E, 0xA1..0xAC, 0xAE..0xFF (0xAD excluded).
-    return (b >= 0x21 and b <= 0x7E) or (b >= 0xA1 and b <= 0xAC) or (b >= 0xAE and b <= 0xFF);
-}
-
-/// The non-printable bytes (everything outside the GPT-2 printable set),
-/// in ascending order; byte b maps to 256 + index_in_this_list.
-const non_printable = blk: {
-    var list: [68]u8 = undefined; // 33 (0x00-0x20) + 34 (0x7F-0xA0) + 1 (0xAD)
-    var n: usize = 0;
-    var b: usize = 0;
-    while (b < 256) : (b += 1) {
-        const printable = isGpt2Printable(b);
-        if (!printable) {
-            list[n] = @intCast(b);
-            n += 1;
-        }
-    }
-    break :blk list;
-};
-
-fn buildGpt2Table() void {
-    for (0..256) |b| {
-        const printable = isGpt2Printable(b);
-        gpt2_table[b] = if (printable) @intCast(b) else @intCast(256 + blk: {
-            for (non_printable, 0..) |np, i| {
-                if (np == b) break :blk i;
-            }
-            unreachable;
-        });
-    }
-    gpt2_table_built = true;
-}
-
-pub fn byteToUnicode(b: u8) u21 {
-    if (!gpt2_table_built) buildGpt2Table();
-    return gpt2_table[b];
-}
-
-/// Inverse of byteToUnicode; null when `cp` is not a GPT-2 mapped codepoint.
-pub fn unicodeToByte(cp: u21) ?u8 {
-    if (!gpt2_table_built) buildGpt2Table();
-    for (gpt2_table, 0..) |mapped, b| {
-        if (mapped == cp) return @intCast(b);
-    }
-    return null;
-}
+const byte_encoding = @import("byte_encoding.zig");
+pub const byteToUnicode = byte_encoding.byteToUnicode;
+pub const unicodeToByte = byte_encoding.unicodeToByte;
 
 // ---------------------------------------------------------------------------
 // NFC normalization (ported from tokenizer.c:640-671; tables in nfc_table.zig)
 // ---------------------------------------------------------------------------
 
-/// Codepoints that appear as the *second* element of some canonical composition
-/// pair, i.e. the marks that can actually compose onto a preceding character.
-/// Derived from `nfc.pairs` at comptime, then sorted for binary search.
-///
-/// This is deliberately NOT the same as the `\p{M}` predicate in
-/// `isCombiningMark`: many canonical combiners are neither in the hand-written
-/// `\p{M}` ranges nor meant to join letter runs during pre-tokenization —
-/// Hangul V/T jamo (U+1161..U+1175, U+11A8..U+11C2) and Indic vowel signs such
-/// as U+09BE/U+0BBE/U+0BC6 are the important cases. Using `isCombiningMark`
-/// here left 11 277 of the 12 113 composition pairs unreachable (Hangul 11 172,
-/// Indic 105), so decomposed Hangul/Jamo and Tamil/Bengali/Malayalam/Telugu/
-/// Oriya text tokenized differently from HF.
+/// 组合音标由 NFC 表决定。韩文尾音和部分印度文字元音可以参与合成，
+/// 预分词器则按 Unicode 类别划分词边界。
 const canonical_combiners = blk: {
     @setEvalBranchQuota(1 << 21);
     var all: [nfc.pairs.len]u21 = undefined;
@@ -189,25 +131,6 @@ fn nfcLookupPair(starter: u21, combining: u21) ?u21 {
         } else return @intCast(row[2]);
     }
     return null;
-}
-
-fn isCombiningMark(cp: u21) bool {
-    return (cp >= 0x0300 and cp <= 0x036F) or
-        (cp >= 0x0483 and cp <= 0x0489) or
-        (cp >= 0x0591 and cp <= 0x05BD) or
-        (cp >= 0x0610 and cp <= 0x061A) or
-        (cp >= 0x064B and cp <= 0x065F) or
-        cp == 0x0670 or
-        (cp >= 0x06D6 and cp <= 0x06DC) or
-        (cp >= 0x0900 and cp <= 0x0903) or
-        (cp >= 0x093A and cp <= 0x094F) or
-        (cp >= 0x0951 and cp <= 0x0957) or
-        (cp >= 0x0E31 and cp <= 0x0E3A) or
-        (cp >= 0x0E47 and cp <= 0x0E4E) or
-        (cp >= 0x1AB0 and cp <= 0x1AFF) or
-        (cp >= 0x1DC0 and cp <= 0x1DFF) or
-        (cp >= 0x20D0 and cp <= 0x20F0) or
-        (cp >= 0xFE20 and cp <= 0xFE2F);
 }
 
 /// NFC normalize: single-codepoint replacement + canonical composition of
@@ -621,7 +544,7 @@ pub const Tokenizer = struct {
     }
 
     /// 只有完全落在模板来源区域中的标记可直接变成特殊 ID；普通文本跨片段参与同一次 BPE。
-    pub fn encodeParts(self: *const Tokenizer, a: std.mem.Allocator, parts: []const @import("chat/template.zig").Part) ![]u32 {
+    pub fn encodeParts(self: *const Tokenizer, a: std.mem.Allocator, parts: []const @import("../chat/template.zig").Part) ![]u32 {
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(a);
         var ids: std.ArrayList(u32) = .empty;
@@ -884,11 +807,9 @@ test "nfc compose: Hangul jamo L+V and L+V+T compose to syllables" {
     defer a.free(normed_lv_t);
     try testing.expectEqualStrings("각", normed_lv_t);
 
-    // The jamo are canonical combiners but NOT \p{M}-classified by
-    // isCombiningMark; the two predicates must stay separate.
     try testing.expect(isCanonicalCombiner(0x1161));
     try testing.expect(isCanonicalCombiner(0x11A8));
-    try testing.expect(!isCombiningMark(0x1161));
+    try testing.expect(classifyChar(0x1161) != .mark);
 }
 
 test "nfc compose: Indic vowel signs compose" {

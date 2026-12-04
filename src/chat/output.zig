@@ -38,7 +38,7 @@ pub const Parser = struct {
         return .{ .arena = arena, .family = family, .tools = tools, .id_prefix = prefix, .state = if (family == .inkling) .between else if (thinking_open) .thinking else .text };
     }
 
-    pub fn feedToken(self: *Parser, tokenizer: *const @import("../tokenizer.zig").Tokenizer, token: u32) !void {
+    pub fn feedToken(self: *Parser, tokenizer: *const @import("../tokenizer/tokenizer.zig").Tokenizer, token: u32) !void {
         const vocab = tokenizer.getToken(token) orelse return error.UnknownToken;
         if (tokenizer.special_map.get(vocab) == token) return self.feed(vocab, true);
         const bytes = try tokenizer.decode(self.arena, &.{token});

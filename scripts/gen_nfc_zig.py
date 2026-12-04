@@ -1,17 +1,7 @@
 #!/usr/bin/env python3
-"""Convert ref/c/nfc_table.h into src/nfc_table.zig.
+"""从 ref/c/nfc_table.h 生成 src/tokenizer/nfc_table.zig，保留原表数值。
 
-The C header is the single source of truth for the NFC data (it is what the
-reference implementation in ref/c compiles against); this script is a pure
-format translation, it does not alter any values. Keeping the Zig tables
-generated rather than hand-maintained means the two implementations cannot
-silently drift apart.
-
-Usage:
-    python3 scripts/gen_nfc_zig.py            # regenerate src/nfc_table.zig
-    python3 scripts/gen_nfc_zig.py --check    # verify it is up to date (no write)
-
-Exit status is 0 on success, 1 on failure (--check reports a stale file).
+默认更新生成文件，--check 只比较内容。生成文件与参考表不一致时返回 1。
 """
 
 from __future__ import annotations
@@ -23,7 +13,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INPUT = REPO_ROOT / "ref" / "c" / "nfc_table.h"
-DEFAULT_OUTPUT = REPO_ROOT / "src" / "nfc_table.zig"
+DEFAULT_OUTPUT = REPO_ROOT / "src" / "tokenizer" / "nfc_table.zig"
 
 # `static const int nfc_pairs[][3] = { ... };`
 _ARRAY_RE = {

@@ -31,7 +31,7 @@ if __name__ == '__main__':
         if kind != previous:
             entries.append(hex((cp << 3) | kind))
             previous = kind
-    out = Path(__file__).resolve().parents[1] / 'src/pretoken_classes.zig'
+    out = Path(__file__).resolve().parents[1] / 'src/tokenizer/pretoken_classes.zig'
     lines = [f'// 由 scripts/gen_pretoken_classes.py 根据 Unicode {unicodedata.unidata_version} 生成。',
              '// 高位为区间起点，低三位对应 tokenizer.zig 的 CharClass。',
              '// zig fmt: off', 'pub const starts = [_]u32{']

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const houtou = @import("houtou");
+const chat = @import("chat_template.zig");
 const spec = @import("qwen35_spec.zig");
 
 const StreamCtx = struct {
@@ -132,7 +133,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         const context = try std.json.Stringify.valueAlloc(arena, .{ .messages = .{.{ .role = "user", .content = opts.text }}, .add_generation_prompt = true }, .{});
         var value = try std.json.parseFromSliceLeaky(std.json.Value, arena, context, .{});
         if (arch == .qwen35) try value.object.put(arena, "enable_thinking", .{ .bool = false });
-        break :prompt try tok.encodeParts(arena, try renderChat(arena, meta.getString("tokenizer.chat_template").?, value, err_out));
+        break :prompt try tok.encodeParts(arena, try chat.render(arena, meta.getString("tokenizer.chat_template").?, value, err_out));
     } else if (arch == .inkling2_loop) return error.MissingChatTemplate else try tok.encode(arena, try houtou.tokenizer.Tokenizer.renderChatTurn(arena, opts.text, false));
     if (arch != .inkling2_loop) try out.print("[prompt: {d} tokens]\n", .{prompt.len});
     switch (engine) {
@@ -243,26 +244,6 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
     try out.flush();
 }
 
-fn reportTemplateError(out: *Io.Writer, source: []const u8, diag: houtou.chat_template.Diagnostic, err: anyerror) !void {
-    const prefix = source[0..diag.offset];
-    const line = 1 + std.mem.count(u8, prefix, "\n");
-    const start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |i| i + 1 else 0;
-    try out.print("chat template {d}:{d}: {s}: {s}\n", .{ line, diag.offset - start + 1, @errorName(err), diag.message });
-    try out.flush();
-}
-
-pub fn renderChat(arena: std.mem.Allocator, source: []const u8, context: std.json.Value, err_out: *Io.Writer) ![]const houtou.chat_template.Part {
-    var diag: houtou.chat_template.Diagnostic = .{};
-    const template = houtou.chat_template.Template.compile(arena, source, &diag) catch |e| {
-        try reportTemplateError(err_out, source, diag, e);
-        return e;
-    };
-    return template.render(arena, context, &diag) catch |e| {
-        try reportTemplateError(err_out, source, diag, e);
-        return e;
-    };
-}
-
 const ChatStream = struct {
     parser: houtou.chat_output.Parser,
     tokenizer: *const houtou.tokenizer.Tokenizer,
@@ -288,7 +269,7 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.
     try context.object.put(arena, "add_generation_prompt", .{ .bool = true });
     const tools = context.object.get("tools") orelse std.json.Value.null;
     if (tools != .array and tools != .null) return error.ExpectedToolArray;
-    const parts = try renderChat(arena, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, context, err_out);
+    const parts = try chat.render(arena, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, context, err_out);
     const prompt = try tok.encodeParts(arena, parts);
     const thinking = context.object.get("enable_thinking") orelse std.json.Value.null;
     var nonce: [16]u8 = undefined;

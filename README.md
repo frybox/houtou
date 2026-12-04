@@ -123,10 +123,11 @@ CLI 对以下情况给出可读信息并以 `rc=1` 退出，不 panic、不打�
 
 | 路径 | 职责 |
 |---|---|
-| `src/main.zig`、`src/root.zig` | 主命令行入口、Zig 库的公共接口 |
+| `src/main.zig`、`src/cli/` | 命令分派、推理参数、GGUF 查看与聊天模板诊断 |
+| `src/root.zig` | Zig 库的公共接口 |
 | `src/engines/` | 各模型的前向与生成、公共生成循环、草稿模型 |
 | `src/backend.zig`、`src/backends/` | 执行接口、CPU 与 CUDA 实现及各自的 kernel |
-| `src/gguf.zig`、`src/tokenizer.zig` | GGUF 格式解析、分词与解码 |
+| `src/gguf.zig`、`src/tokenizer/` | GGUF 格式解析、分词与解码 |
 | `src/chat/`、`src/vision/` | 对话模板和输出解析、图像解码与视觉编码 |
 | `src/server/` | HTTP 服务、各 API 协议的请求解析与响应编码 |
 | `src/tests/` | Zig 模块内跨组件测试、C kernel 对拍与独立标量参照，由 `src/root.zig` 登记 |

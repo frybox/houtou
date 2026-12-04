@@ -13,7 +13,7 @@ pub const backend_cuda = @import("backends/cuda/backend.zig");
 pub const cudart = @import("backends/cuda/cudart.zig");
 pub const chat_template = @import("chat/template.zig");
 pub const chat_output = @import("chat/output.zig");
-pub const tokenizer = @import("tokenizer.zig");
+pub const tokenizer = @import("tokenizer/tokenizer.zig");
 /// Per-architecture inference engines.  Each one owns the layer stack of one
 /// model family and shares the rest (backends, GGUF, sampling) with the others.
 pub const engines = struct {
