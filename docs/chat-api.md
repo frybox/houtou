@@ -158,7 +158,7 @@ python3 tests/check_multimodal.py --model qwen
 
 ### Qwen4-35B-A3B 文本推理
 
-Qwen4-35B-A3B 的引擎架构名为 `qwen4_moe`。GGUF 声明 `qwen4_moe` 或别名 `qwen4exp` 时均加载同一引擎，超参数按文件声明的架构名前缀读取。`run`、`chat` 和 `serve` 均接收第一片路径，其余分片按同目录的标准 GGUF 名称加载。例如：
+Qwen4-35B-A3B 使用 GGUF 架构 `qwen4exp`。`run`、`chat` 和 `serve` 均接收第一片路径，其余分片按同目录的标准 GGUF 名称加载。例如：
 
 ```sh
 model=/mnt/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf

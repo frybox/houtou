@@ -7,7 +7,7 @@ const qwen35 = @import("engines/qwen35.zig");
 const inkling = @import("engines/inkling2_loop.zig");
 const common = @import("engines/common.zig");
 pub const Sampler = @import("sampler.zig").Sampler;
-pub const Architecture = enum { qwen3, qwen35, qwen4_moe, inkling2_loop };
+pub const Architecture = enum { qwen3, qwen35, qwen4exp, inkling2_loop };
 
 pub const Probe = union(enum) { known: Architecture, unknown: []const u8 };
 
@@ -22,7 +22,6 @@ pub fn probeArch(arena: std.mem.Allocator, io: std.Io, path: []const u8) !Probe 
     var g = try gguf.parse(arena, mm.memory);
     defer g.deinit();
     const name = g.getString("general.architecture") orelse return error.MissingArchitecture;
-    if (std.mem.eql(u8, name, "qwen4exp")) return .{ .known = .qwen4_moe };
     if (std.meta.stringToEnum(Architecture, name)) |arch| return .{ .known = arch };
     // 映射在返回时释放，未知架构名还要交给调用方输出诊断。
     return .{ .unknown = try arena.dupe(u8, name) };
@@ -41,7 +40,7 @@ pub const Options = struct {
 pub const Engine = union(Architecture) {
     qwen3: qwen3.Engine,
     qwen35: qwen35.Engine,
-    qwen4_moe: @import("engines/qwen4_moe.zig").Engine,
+    qwen4exp: @import("engines/qwen4exp.zig").Engine,
     inkling2_loop: inkling.Engine,
 
     // Qwen3.5 在加载时登记回调，因此始终在调用者提供的最终地址上初始化。
@@ -54,10 +53,10 @@ pub const Engine = union(Architecture) {
                 self.* = .{ .qwen35 = undefined };
                 try self.qwen35.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp);
             },
-            .qwen4_moe => {
+            .qwen4exp => {
                 if (opts.mtp) return error.UnsupportedOption;
-                self.* = .{ .qwen4_moe = undefined };
-                try self.qwen4_moe.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type);
+                self.* = .{ .qwen4exp = undefined };
+                try self.qwen4exp.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type);
             },
             .inkling2_loop => {
                 if (opts.mtp) return error.UnsupportedOption;
@@ -83,7 +82,7 @@ pub const Engine = union(Architecture) {
         return switch (self.*) {
             .qwen3 => |*e| common.generate(e.driver(), a, e.io, prompt, n, on_token, ctx),
             .qwen35 => |*e| e.generateConfigured(a, prompt, n, on_token, ctx, diagnostics),
-            inline .qwen4_moe, .inkling2_loop => |*e| e.generate(a, prompt, n, on_token, ctx),
+            inline .qwen4exp, .inkling2_loop => |*e| e.generate(a, prompt, n, on_token, ctx),
         };
     }
 
@@ -99,7 +98,7 @@ test "从 GGUF 元数据选择架构，未知名称在解除映射后仍可读" 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "qwen3", "qwen35", "qwen4_moe", "qwen4exp", "inkling2_loop", "other" }) |name| {
+    for ([_][]const u8{ "qwen3", "qwen35", "qwen4exp", "inkling2_loop", "other" }) |name| {
         var data: std.Io.Writer.Allocating = .init(a);
         defer data.deinit();
         const w = &data.writer;
@@ -119,7 +118,7 @@ test "从 GGUF 元数据选择架构，未知名称在解除映射后仍可读" 
         defer a.free(path);
         const result = try probeArch(a, io, path);
         switch (result) {
-            .known => |arch| try std.testing.expectEqualStrings(if (std.mem.eql(u8, name, "qwen4exp")) "qwen4_moe" else name, @tagName(arch)),
+            .known => |arch| try std.testing.expectEqualStrings(name, @tagName(arch)),
             .unknown => |unknown| {
                 defer a.free(unknown);
                 try std.testing.expectEqualStrings("other", name);

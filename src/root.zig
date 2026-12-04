@@ -20,7 +20,7 @@ pub const engines = struct {
     /// Architecture-neutral driver code (the generation loop and the narrow
     /// contract each engine exposes to it).
     pub const common = @import("engines/common.zig");
-    pub const qwen4_moe = @import("engines/qwen4_moe.zig");
+    pub const qwen4exp = @import("engines/qwen4exp.zig");
     pub const qwen35 = @import("engines/qwen35.zig");
     pub const inkling2_loop = @import("engines/inkling2_loop.zig");
     pub const qwen3 = @import("engines/qwen3.zig");
@@ -102,7 +102,7 @@ test {
 // f32 reference within each format's element error bound.
 test {
     _ = @import("engines/inkling2_loop.zig");
-    _ = @import("engines/qwen4_moe.zig");
+    _ = @import("engines/qwen4exp.zig");
     _ = @import("backends/relative_attention.zig");
     _ = @import("backends/cuda/row_graph.zig");
     _ = @import("backends/cpu/host_ops.zig");

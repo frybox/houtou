@@ -58,25 +58,13 @@ fn applyRecurrent(out: [*]f32, qkv: [*]f32, z: [*]const f32, ba: [*]const f32, d
     }
 }
 
-// GGUF 的超参数键使用文件声明的架构名前缀，两个名字共享同一套前向计算。
-const MetadataPrefix = enum {
-    qwen4_moe,
-    qwen4exp,
-
-    fn key(self: MetadataPrefix, comptime suffix: Bytes) Bytes {
-        return switch (self) {
-            inline else => |prefix| @tagName(prefix) ++ "." ++ suffix,
-        };
-    }
-};
-
-fn uint(g: *const gguf.File, prefix: MetadataPrefix, comptime key: Bytes) !usize {
-    const x = g.getUint(prefix.key(key)) orelse return error.MissingConfig;
+fn uint(g: *const gguf.File, comptime key: Bytes) !usize {
+    const x = g.getUint("qwen4exp." ++ key) orelse return error.MissingConfig;
     if (x == 0 or x > std.math.maxInt(i32)) return error.InvalidConfig;
     return @intCast(x);
 }
-fn arr(a: A, g: *const gguf.File, prefix: MetadataPrefix, comptime key: Bytes) ![]u64 {
-    const v = g.findKey(prefix.key(key)) orelse return error.MissingConfig;
+fn arr(a: A, g: *const gguf.File, comptime key: Bytes) ![]u64 {
+    const v = g.findKey("qwen4exp." ++ key) orelse return error.MissingConfig;
     if (v.* != .array) return error.InvalidConfig;
     const x = try a.alloc(u64, v.array.count);
     var r = gguf.arrayReader(g, v.array);
@@ -219,7 +207,7 @@ pub const Engine = struct {
         e.g = try gguf.parse(a, first.memory);
         const g = &e.g;
         const arch = g.getString("general.architecture") orelse return error.MissingArchitecture;
-        const prefix = std.meta.stringToEnum(MetadataPrefix, arch) orelse return error.UnsupportedArchitecture;
+        if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedArchitecture;
         const count = g.getUint("split.count") orelse 1;
         if (count == 0 or count > 99999 or (g.getUint("split.no") orelse 0) != 0) return error.ExpectedFirstShard;
         e.maps = try a.alloc(std.Io.File.MemoryMap, count);
@@ -242,33 +230,33 @@ pub const Engine = struct {
             }
             if (g.getUint("split.tensors.count") != total) return error.InvalidShard;
         }
-        e.d = try uint(g, prefix, "embedding_length");
-        e.hc = try uint(g, prefix, "hyper_connection.count");
-        const rank = try uint(g, prefix, "hyper_connection.low_rank");
-        e.heads = try uint(g, prefix, "attention.head_count");
-        e.kv = try uint(g, prefix, "attention.head_count_kv");
-        e.hd = try uint(g, prefix, "attention.key_length");
-        e.rd = try uint(g, prefix, "rope.dimension_count");
-        e.nk = try uint(g, prefix, "ssm.group_count");
-        e.nv = try uint(g, prefix, "ssm.time_step_rank");
-        e.dim = try uint(g, prefix, "ssm.state_size");
-        e.taps = try uint(g, prefix, "ssm.conv_kernel");
-        e.ih = try uint(g, prefix, "attention.indexer.head_count");
-        e.idim = try uint(g, prefix, "attention.indexer.key_length");
-        e.budget = try uint(g, prefix, "attention.indexer.top_k");
-        e.top = try uint(g, prefix, "expert_used_count");
-        const ne = try uint(g, prefix, "expert_count");
-        const ff = try uint(g, prefix, "expert_feed_forward_length");
-        const sf = try uint(g, prefix, "expert_shared_feed_forward_length");
-        e.eps = @floatCast(g.getFloat(prefix.key("attention.layer_norm_rms_epsilon")) orelse return error.MissingConfig);
-        e.theta = @floatCast(g.getFloat(prefix.key("rope.freq_base")) orelse return error.MissingConfig);
-        e.expert_scale = @floatCast(g.getFloat(prefix.key("expert_weights_scale")) orelse 1);
+        e.d = try uint(g, "embedding_length");
+        e.hc = try uint(g, "hyper_connection.count");
+        const rank = try uint(g, "hyper_connection.low_rank");
+        e.heads = try uint(g, "attention.head_count");
+        e.kv = try uint(g, "attention.head_count_kv");
+        e.hd = try uint(g, "attention.key_length");
+        e.rd = try uint(g, "rope.dimension_count");
+        e.nk = try uint(g, "ssm.group_count");
+        e.nv = try uint(g, "ssm.time_step_rank");
+        e.dim = try uint(g, "ssm.state_size");
+        e.taps = try uint(g, "ssm.conv_kernel");
+        e.ih = try uint(g, "attention.indexer.head_count");
+        e.idim = try uint(g, "attention.indexer.key_length");
+        e.budget = try uint(g, "attention.indexer.top_k");
+        e.top = try uint(g, "expert_used_count");
+        const ne = try uint(g, "expert_count");
+        const ff = try uint(g, "expert_feed_forward_length");
+        const sf = try uint(g, "expert_shared_feed_forward_length");
+        e.eps = @floatCast(g.getFloat("qwen4exp.attention.layer_norm_rms_epsilon") orelse return error.MissingConfig);
+        e.theta = @floatCast(g.getFloat("qwen4exp.rope.freq_base") orelse return error.MissingConfig);
+        e.expert_scale = @floatCast(g.getFloat("qwen4exp.expert_weights_scale") orelse 1);
         e.eos = @intCast(g.getUint("tokenizer.ggml.eos_token_id") orelse return error.MissingConfig);
-        e.limit = try uint(g, prefix, "context_length");
-        const all = try uint(g, prefix, "block_count");
-        const mtp = g.getUint(prefix.key("nextn_predict_layers")) orelse 0;
-        const recur = try arr(a, g, prefix, "attention.recurrent_layers");
-        const ratios = try arr(a, g, prefix, "attention.compress_ratios");
+        e.limit = try uint(g, "context_length");
+        const all = try uint(g, "block_count");
+        const mtp = g.getUint("qwen4exp.nextn_predict_layers") orelse 0;
+        const recur = try arr(a, g, "attention.recurrent_layers");
+        const ratios = try arr(a, g, "attention.compress_ratios");
         if (mtp >= all or recur.len != all or ratios.len != all or e.hc < 2 or e.top > ne or e.rd % 2 != 0 or e.rd > @min(e.idim, e.hd) or e.heads % e.kv != 0 or e.nv % e.nk != 0 or !backend.kvTypeFits(e.hd * e.kv, kt)) return error.InvalidConfig;
         const tokens = g.findKey("tokenizer.ggml.tokens") orelse return error.MissingConfig;
         if (tokens.* != .array or tokens.array.count <= e.eos) return error.InvalidConfig;
@@ -328,22 +316,22 @@ pub const Engine = struct {
                 };
             }
         }
-        if (g.findKey(prefix.key("ple.layers")) != null) {
-            const ids = try arr(a, g, prefix, "ple.layers");
+        if (g.findKey("qwen4exp.ple.layers") != null) {
+            const ids = try arr(a, g, "ple.layers");
             if (ids.len != 1 or ids[0] >= e.layers.len) return error.InvalidConfig;
             l.base = "";
             const s = try l.src("per_layer_token_embd.weight");
-            const width = try uint(g, prefix, "embedding_length_per_layer_input");
+            const width = try uint(g, "embedding_length_per_layer_input");
             if (s.t.dims.len != 2 or s.t.dims[0] != width) return error.InvalidMatrixShape;
             const table: Matrix = if (s.t.ttype == .f8_e4m3) .{ .bytes = try s.g.tensorData(s.t), .cols = width, .rows = @intCast(s.t.dims[1]), .planes = 1, .kind = .f8_e4m3 } else try Matrix.load(&e.o, s.g, s.t, width, @intCast(s.t.dims[1]), 1, false);
             if (table.kind != .f8_e4m3 and !table.canReadRow()) return error.UnsupportedEmbedding;
             const scale = if (try l.find("per_layer_token_embd.scale") != null) (try l.vec("per_layer_token_embd.scale", 1))[0] else 1;
-            const sizes = try arr(a, g, prefix, "ple.head_vocab_sizes");
-            const offsets = try arr(a, g, prefix, "ple.head_offsets");
-            const mul = try arr(a, g, prefix, "ple.layer_multipliers");
-            const per = try uint(g, prefix, "ple.heads_per_ngram");
-            const taps = try uint(g, prefix, "ple.conv_kernel");
-            if (mul.len != try uint(g, prefix, "ple.ngram_size") or mul.len < 2 or sizes.len != (mul.len - 1) * per or offsets.len != sizes.len or sizes.len * width != e.d) return error.InvalidConfig;
+            const sizes = try arr(a, g, "ple.head_vocab_sizes");
+            const offsets = try arr(a, g, "ple.head_offsets");
+            const mul = try arr(a, g, "ple.layer_multipliers");
+            const per = try uint(g, "ple.heads_per_ngram");
+            const taps = try uint(g, "ple.conv_kernel");
+            if (mul.len != try uint(g, "ple.ngram_size") or mul.len < 2 or sizes.len != (mul.len - 1) * per or offsets.len != sizes.len or sizes.len * width != e.d) return error.InvalidConfig;
             for (sizes, offsets) |sz, off| if (sz == 0 or off > table.rows or sz > table.rows - off) return error.InvalidConfig;
             var buf: [40]u8 = undefined;
             l.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{ids[0]});
@@ -355,7 +343,7 @@ pub const Engine = struct {
                 .offsets = offsets,
                 .table = table,
                 .per = per,
-                .eos = @intCast(g.getUint(prefix.key("ple.eos_token_id")) orelse return error.InvalidConfig),
+                .eos = @intCast(g.getUint("qwen4exp.ple.eos_token_id") orelse return error.InvalidConfig),
                 .taps = taps,
                 .key = try l.matrix("ple_key.weight", e.d, wide, 1),
                 .value = try l.matrix("ple_value.weight", e.d, e.d, 1),
