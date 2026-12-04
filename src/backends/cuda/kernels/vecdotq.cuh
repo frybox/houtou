@@ -372,10 +372,12 @@ Q35_DEV float q35_vec_dot_iq4_nl_q8_0_acc(const unsigned char *w,
     const float dy = q35_f16_at(a, 0);
     const signed char *a8 = (const signed char *)(a + 2);
     int sumi = 0;
-    for (int j = 0; j < 16; ++j) {
-        const int v = (int)w[2 + j];
-        sumi += (int)kvalues_iq4nl[v & 0x0F] * (int)a8[j];
-        sumi += (int)kvalues_iq4nl[v >> 4] * (int)a8[j + 16];
+    // 四个字节的低、高半字节分别对应激活的前、后半块；整数点积可无损合并。
+    #pragma unroll
+    for (int j = 0; j < 16; j += 4) {
+        const int2 values = q35_iq4nl_lut16(q35_ld_u32(w + 2 + j), kvalues_iq4nl);
+        sumi = q35_dp4a(values.x, q35_ld_u32((const unsigned char *)a8 + j), sumi);
+        sumi = q35_dp4a(values.y, q35_ld_u32((const unsigned char *)a8 + 16 + j), sumi);
     }
     return __fadd_rn(acc, __fmul_rn(__fmul_rn(dx, dy), (float)sumi));
 }
