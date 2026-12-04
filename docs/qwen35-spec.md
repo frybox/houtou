@@ -1,7 +1,7 @@
 # Qwen3.5-0.8B C 推理引擎修复 SPEC
 
 **唯一依据**：`/home/wisedu/laya/lib/python3.12/site-packages/transformers/models/qwen3_5/modeling_qwen3_5.py`
-（下文所有 `MN:行号` 均指该文件；实测数据来自 `spec_experiments/*.py` 的输出 `*.out`）。
+（下文所有 `MN:行号` 均指该文件；实测脚本与原始输出保存在 Git 历史 `3234d15:ref/docs/spec_experiments/`）。
 
 **模型**：`/mnt/Qwen3.5-0.8B/`，单文件权重 `model.safetensors-00001-of-00001.safetensors`（320 个张量）。
 张量名前缀 **`model.language_model.`**（不是 `model.`），视觉部分为 `model.visual.*`，需忽略 `mtp.*`（MN:1670, 925）。

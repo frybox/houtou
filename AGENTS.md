@@ -196,7 +196,7 @@
   本仓库的 `src/backends/cpu/x86/iq_kernels.c` 是从这里移植的，
   `src/quant_dequant.zig` 注释里的 `ggml-quants.c:2575` 等行号锚点也指向该文件。
   **ggml 的 `dequantize_row_*` 与 `*_dot_*`/`*_vec_*` 是权威定义**，移植时逐表达式对齐。
-  本地文档：`ref/llama.cpp-quant-formats.md`。
+  本地文档：`docs/llama.cpp-quant-formats.md`。
 - 符号表有两族、不可混用：`ksigns_iq2xs[128]`（位掩码，scalar 用）与
   `keven_signs_q2xs[1024]`（int8 ±1 展开，SIMD 用）。二者格式不同，
   Zig/C 任一侧选错表会产生看似合理但全错的数值。

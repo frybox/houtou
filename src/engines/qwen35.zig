@@ -4,8 +4,8 @@
 //! 落到具体后端（CPU 标量/ SIMD，或 CUDA）。权重以 GGUF 原生块格式零拷贝常驻
 //! （mmap），激活按需量化，逐块点积在 i32 上累加；norm 与 elementwise 保持 f32。
 //!
-//! 数值规范以 ref/docs/SPEC.md（权威）与 ref/docs/GDN_IMPL.md 为准；控制流
-//! 对齐 ref/c/qwen35_engine.c。GGUF 相关的差异：
+//! 数值规范以 docs/qwen35-spec.md（权威）与 docs/qwen35-gdn.md 为准；控制流
+//! 对齐历史 C 参照（3234d15:ref/c/qwen35_engine.c）。GGUF 相关的差异：
 //!   - GGUF 张量布局与 C 参照的 safetensors 不同（见简报）：
 //!     线性层是 attn_qkv [hidden, nk*kd|nk*kd|nv*kd] = [Q|K|V]，
 //!     attn_gate [hidden, nv*kd]（即 z），ssm_alpha [hidden, nv]，

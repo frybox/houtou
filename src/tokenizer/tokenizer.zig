@@ -1,4 +1,4 @@
-//! Qwen3.5 byte-level BPE tokenizer, ported from ref/c/tokenizer.c.
+//! Qwen3.5 字节级 BPE 分词器，移植来源为 3234d15:ref/c/tokenizer.c。
 //!
 //! Pipeline (matches HF tokenizer.json for `tokenizer.ggml.pre = "qwen35"`):
 //!   text -> NFC normalize -> split on special tokens -> GPT-2 style
