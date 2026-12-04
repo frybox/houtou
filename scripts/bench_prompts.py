@@ -19,11 +19,8 @@ import json
 import os
 import sys
 
-import numpy as np
 import pandas as pd
 from gguf import GGUFReader
-
-PKG = "/mnt/llm-dev/dspine/venv/lib/python3.12/site-packages"
 
 
 def chat_template(gguf_path):
