@@ -8,7 +8,7 @@ prompt `天空为什么是蓝色的？`（17 tok），生成 48 tok。每个变�
   （**注意**：`/mnt/Qwen3.8-27B-GGUF/.../llama-b10707` 是 CPU-only 构建，
   `llama-b10707-cuda` 缺 `libnccl.so.2` 且启动即 segfault，两者都不能用于 CUDA 对比。）
 
-原始数据：`bench_raw/cuda_0.8b_qwen35.tsv`、`bench_raw/cuda_0.8b_llamacpp.tsv`。
+历史原始数据（用 `git show` 查阅）：`3234d15:bench_raw/cuda_0.8b_qwen35.tsv`、`3234d15:bench_raw/cuda_0.8b_llamacpp.tsv`。
 
 ## 主表（tok/s）
 

@@ -1,7 +1,7 @@
 # 量化格式输出正确性回归
 
 全 22 个量化格式（排除 3 个 `mmproj-*` 投影模型）的功能性冒烟测试记录。
-与 [`BENCH.md`](../BENCH.md) 互补：**本文只关心"输出是不是人话"，不关心速度**。
+本文检查生成文本是否通顺。历史速度报告可用 `git show af6b67e:BENCH.md` 查阅。
 
 BENCH.md 记录的是「qwen35 vs llama-server 的速度对比」以及历次乱码事故的根因定位
 （`avx512vnni` tier 在 i-quant / Q2_K / Q3_K 家族上输出乱码，见其「输出正确性核查」

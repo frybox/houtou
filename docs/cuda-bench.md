@@ -1,6 +1,6 @@
 # Qwen3.5-0.8B CUDA 速度对比：qwen35 (`--backend cuda`) vs llama.cpp (llama-cli, GPU)
 
-日期：2026-10-31。原始数据：`bench_raw/cuda_qwen35.tsv`（69 行）、`bench_raw/cuda_llamacpp.tsv`（66 行）。
+日期：2026-10-31。历史原始数据（用 `git show` 查阅）：`3234d15:bench_raw/cuda_qwen35.tsv`（69 行）、`3234d15:bench_raw/cuda_llamacpp.tsv`（66 行）。
 
 ## `q35_dot_i8_local`：把 `"memory"` clobber 的代价只留在真正需要它的操作数上（+9%）
 
@@ -138,9 +138,9 @@ launch 延迟受限（各 ~1–2 µs）而不是算力受限，省下的那次 l
 - 单线程（`--threads 1` / `-t 1`）指 CPU 侧线程数；两侧量化 matvec 都在 GPU 上。
 - llama-cli 输出为 thinking 流（裸 prompt 触发），qwen35 为直接作答（chat 模板），
   内容不可逐字比，速率可比。
-- 原始逐次数据：`bench_raw/cuda_qwen35.tsv`（列：pass/file/kind/prompt_tok/prefill_tok_s/
+- 原始逐次数据：`3234d15:bench_raw/cuda_qwen35.tsv`（列：pass/file/kind/prompt_tok/prefill_tok_s/
   prefill_s/gen_tok/gen_tok_s/gen_s；kind=capped 为 `-n 48` 的 22 量化 run，
-  uncapped 为 Q8_0 长 run）、`bench_raw/cuda_llamacpp.tsv`（列：pass/file/prompt_tok_s/gen_tok_s）。
+  uncapped 为 Q8_0 长 run）、`3234d15:bench_raw/cuda_llamacpp.tsv`（列：pass/file/prompt_tok_s/gen_tok_s）。
 
 ---
 
