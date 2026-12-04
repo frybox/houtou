@@ -1521,7 +1521,7 @@ __global__ static void selected_nvfp4(const uint8_t *weights, size_t stride, con
     for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
     if (!lane) out[(size_t)slot * rows + row] = sum;
 }
-// 每个短行只有少数量化块，八个 lane 共同处理一个块的八组独立点积。
+// 每行的多个 lane 合算同一量化块；分片数取自块布局，以完整覆盖每个子块。
 template<int TYPE, class Indices>
 __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, const uint8_t *q,
                                        float *out, int cols, int rows, Indices ids, int repeat) {
@@ -1531,15 +1531,16 @@ __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, co
     const auto info = q35_quant_info(TYPE);
     const uint8_t *w = weights + stride * ids.id[slot] + (size_t)row * blocks * info.block_bytes;
     const uint8_t *a = q + (size_t)(slot / repeat) * blocks * info.act_bytes;
+    const int split = q35_split_units(TYPE);
     float sum = 0;
-    for (int b = lane / 8; b < blocks; b += 4) {
+    for (int b = lane / split; b < blocks; b += 32 / split) {
         const uint8_t *wb = w + b * info.block_bytes, *ab = a + b * info.act_bytes;
-        const int part = lane % 8;
+        const int part = lane % split;
         if constexpr (TYPE == Q35_TT_IQ3_XXS)
             sum += q35_vec_dot_iq3_xxs_q8_k_part<true>(wb, ab, part, part + 1);
         else if constexpr (TYPE == Q35_TT_IQ2_S)
             sum += q35_vec_dot_iq2_s_q8_k_part<true>(wb, ab, part, part + 1);
-        else sum += q35_dot_blk_part(TYPE, wb, ab, part, 8);
+        else sum += q35_dot_blk_part(TYPE, wb, ab, part, split);
     }
     for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffff, sum, d);
     if (!lane) out[slot * rows + row] = sum;
@@ -1604,6 +1605,9 @@ static int indexed_rows(const uint8_t *w, size_t stride, const float *x,
     }
     switch (type) {
 #define Q35_SELECTED_IQ(T) case T: selected_dot_iq<T><<<grid, 128, 0, stream>>>(w, stride, q, out, cols, rows, ids, repeat); break
+        Q35_SELECTED_IQ(Q35_TT_IQ3_S);
+        Q35_SELECTED_IQ(Q35_TT_IQ4_XS);
+        Q35_SELECTED_IQ(Q35_TT_Q4_K);
         Q35_SELECTED_IQ(Q35_TT_IQ3_XXS);
         Q35_SELECTED_IQ(Q35_TT_IQ2_S);
         Q35_SELECTED_IQ(Q35_TT_IQ2_XXS);

@@ -1953,20 +1953,25 @@ static __device__ int pool_row(int j, const int *ids, int pools, int keep, int r
         return j;
     return j < keep * ratio ? ids[j / ratio] * ratio + j % ratio : pools * ratio + j - keep * ratio;
 }
+template<bool Split>
 static __global__ void indexed_causal(const float *q, const float *gate, const float *k, const float *v,
                                       float *out, const int *ids, const int *pos, int h, int kv, int dim,
                                       int ratio, int budget, int kind) {
-    int t = blockIdx.y, head = blockIdx.x, n = *pos + t + 1, pools = n / ratio,
+    int t = blockIdx.z, head = blockIdx.x, n = *pos + t + 1, pools = n / ratio,
         keep = min(budget / ratio, pools), visible = keep * ratio + n % ratio;
     q += ((size_t)t * h + head) * dim;
     gate += ((size_t)t * h + head) * dim;
-    out += ((size_t)t * h + head) * dim;
+    if constexpr (Split) out += (((size_t)t * h + head) * gridDim.y + blockIdx.y) * (dim + 2);
+    else out += ((size_t)t * h + head) * dim;
     if (ids)
         ids += (size_t)t * (budget / ratio);
+    // 按可见位置等分，最后的未满池仍使用同一个逻辑行号映射。
+    const int first = visible * blockIdx.y / gridDim.y;
+    const int used = visible * (blockIdx.y + 1) / gridDim.y - first;
     extern __shared__ float prob[];
     int lane = threadIdx.x % 32, kh = head / (h / kv);
-    for (int j = threadIdx.x / 32; j < visible; j += 4) {
-        size_t off = ((size_t)pool_row(j, ids, pools, keep, ratio) * kv + kh) * dim;
+    for (int j = threadIdx.x / 32; j < used; j += 4) {
+        size_t off = ((size_t)pool_row(first + j, ids, pools, keep, ratio) * kv + kh) * dim;
         float sum = 0;
         for (int i = lane; i < dim; i += 32)
             sum += q[i] * indexed_kv(k, off + i, kind);
@@ -1978,26 +1983,41 @@ static __global__ void indexed_causal(const float *q, const float *gate, const f
     __syncthreads();
     if (threadIdx.x == 0) {
         float peak = -CUDART_INF_F, sum = 0;
-        for (int j = 0; j < visible; ++j)
+        for (int j = 0; j < used; ++j)
             peak = fmaxf(peak, prob[j]);
-        for (int j = 0; j < visible; ++j)
+        for (int j = 0; j < used; ++j)
             sum += prob[j] = expf(prob[j] - peak);
-        prob[visible] = 1.f / sum;
+        if constexpr (Split) {
+            out[dim] = peak;
+            out[dim + 1] = sum;
+        } else prob[used] = 1.f / sum;
     }
     __syncthreads();
     for (int i = threadIdx.x; i < dim; i += 128) {
         float sum = 0;
-        for (int j = 0; j < visible; ++j) {
-            size_t off = ((size_t)pool_row(j, ids, pools, keep, ratio) * kv + kh) * dim;
+        for (int j = 0; j < used; ++j) {
+            size_t off = ((size_t)pool_row(first + j, ids, pools, keep, ratio) * kv + kh) * dim;
             sum += prob[j] * indexed_kv(v, off + i, kind);
         }
-        out[i] = sum * prob[visible] / (1.f + expf(-gate[i]));
+        if constexpr (Split) out[i] = sum;
+        else out[i] = sum * prob[used] / (1.f + expf(-gate[i]));
     }
 }
 extern "C" int ht_indexed_causal(const float *q, const float *gate, const float *k, const float *v,
                                  float *out, const int *ids, const int *pos, int h, int kv, int dim,
-                                 int ratio, int budget, int kind, int rows, cudaStream_t st) {
-    indexed_causal<<<dim3(h, rows), 128, (budget + ratio + 1) * sizeof(float), st>>>(
+                                 int ratio, int budget, int kind, int rows, float *partial, int splits,
+                                 cudaStream_t st) {
+    if (splits > 1) {
+        const int slice = (budget + ratio - 1 + splits - 1) / splits;
+        indexed_causal<true><<<dim3(h, splits, rows), 128, slice * sizeof(float), st>>>(
+            q, gate, k, v, partial, ids, pos, h, kv, dim, ratio, budget, kind);
+        int rc = cudaGetLastError();
+        if (rc) return rc;
+        RelativeInputs inputs = {q, nullptr, nullptr, gate, h * dim, 0, 0};
+        relative_attention_merge<false><<<dim3(h, rows), 128, 0, st>>>(partial, inputs, out, h, dim, splits);
+        return cudaGetLastError();
+    }
+    indexed_causal<false><<<dim3(h, 1, rows), 128, (budget + ratio + 1) * sizeof(float), st>>>(
         q, gate, k, v, out, ids, pos, h, kv, dim, ratio, budget, kind);
     return cudaGetLastError();
 }

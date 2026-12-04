@@ -72,7 +72,7 @@ fn check(rc: c_int) !void {
 }
 extern fn ht_pool_keys(F, F, C, c_int, c_int, c_int, f32, f32, F, c_int, P) c_int;
 extern fn ht_select_pools(F, F, F, F, c_int, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
-extern fn ht_indexed_causal(F, F, F, F, F, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn ht_indexed_causal(F, F, F, F, F, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, ?F, c_int, P) c_int;
 extern fn ht_stream_norm(F, F, C, c_int, c_int, c_int, f32, P) c_int;
 extern fn ht_sigmoid_mean(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_gated_add(F, F, F, c_int, c_int, c_int, f32, f32, P) c_int;
@@ -483,7 +483,10 @@ pub const Graph = struct {
     }
     pub fn indexedAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, ids: Vec, h: usize, kv: usize, hd: usize, ratio: usize, budget: usize, kind: c_int) !Vec {
         const out = g.tmp(q.len);
-        if (g.recording) try check(ht_indexed_causal(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, if (ids.len != 0) ids.ptr else null, g.ctl.ptr, ci(h), ci(kv), ci(hd), ci(ratio), ci(budget), kind, ci(q.len / h / hd), g.stream));
+        const rows = q.len / h / hd;
+        const splits: usize = if (ids.len > 0) @max(2, std.math.divCeil(usize, budget + ratio - 1, 64) catch unreachable) else 1;
+        const partial = if (splits > 1) g.tmp(rows * h * splits * (hd + 2)).ptr else null;
+        if (g.recording) try check(ht_indexed_causal(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, if (ids.len != 0) ids.ptr else null, g.ctl.ptr, ci(h), ci(kv), ci(hd), ci(ratio), ci(budget), kind, ci(rows), partial, ci(splits), g.stream));
         return out;
     }
     pub fn causalAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, h: usize, kv: usize, hd: usize, kind: c_int) !Vec {
@@ -1041,7 +1044,7 @@ fn checkGroupedIq(comptime tokens: usize) !void {
     const qbuf = try g.alloc(input.len / 256 * 73);
     const out = try g.alloc(rows * count);
     const T = @import("../../gguf.zig").TensorType;
-    inline for (.{ T.iq3_xxs, T.iq2_s, T.iq2_xxs, T.iq2_xs, T.iq4_nl }, .{ 98, 82, 66, 74, 144 }) |kind, bytes| {
+    inline for (.{ T.iq3_xxs, T.iq2_s, T.iq2_xxs, T.iq2_xs, T.iq4_nl, T.iq3_s, T.iq4_xs, T.q4_k }, .{ 98, 82, 66, 74, 144, 110, 136, 144 }) |kind, bytes| {
         const work = try g.alloc(@intCast(q35_expert_tile_ints(count, experts, @backingInt(kind))));
         const stride = rows * (cols / 256) * bytes;
         const data = try std.testing.allocator.alloc(u8, experts * stride);
@@ -1049,13 +1052,14 @@ fn checkGroupedIq(comptime tokens: usize) !void {
         for (0..data.len / bytes) |i| {
             const block = data[i * bytes ..][0..bytes];
             for (block, 0..) |*v, j| v.* = @truncate((i + 13 * j) * 21);
+            if (kind == .q4_k) std.mem.writeInt(u16, block[2..4], @bitCast(@as(f16, 0.015625)), .little);
             for (0..if (kind == .iq4_nl) @as(usize, 8) else 1) |k| {
                 const scale: f16 = if (k % 2 == 0) 0.03125 else 0.015625;
                 std.mem.writeInt(u16, block[k * 18 ..][0..2], @bitCast(scale), .little);
             }
         }
         const weight = try g.upload(data);
-        if (count == 8) {
+        if (count == 8 or kind == .iq3_s or kind == .iq4_xs or kind == .q4_k) {
             try check(q35_graph_indexed(@ptrCast(weight.ptr), stride, x.ptr, qbuf.ptr, out.ptr, cols, rows, @backingInt(kind), ids.ptr, count, repeat, g.stream));
         } else {
             try check(q35_grouped_experts(@ptrCast(weight.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, repeat, experts, @backingInt(kind), qbuf.ptr, work.ptr, g.stream));
@@ -1073,6 +1077,9 @@ fn checkGroupedIq(comptime tokens: usize) !void {
                     .iq2_xxs => quant.rowDotIQ2XXS(w, a),
                     .iq2_xs => quant.rowDotIQ2XS(w, a),
                     .iq4_nl => quant.rowDotIQ4NL(w, a),
+                    .iq3_s => quant.rowDotIQ3S(w, a),
+                    .iq4_xs => quant.rowDotIQ4XS(w, a),
+                    .q4_k => quant.rowDotQ4K(w, a),
                     else => unreachable,
                 };
             }
@@ -1881,4 +1888,52 @@ test "短批门控和专家残差卷积逐行匹配标量并保存每行历史" 
         try std.testing.expectEqualSlices(f32, &hist, &saved);
         for (row, 0..) |v, j| try std.testing.expectApproxEqAbs(v + msg[t * width + j], got[t * width + j], 2e-6);
     }
+}
+
+test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满池和两段输出通道" {
+    if (!@import("build_options").cuda_linked) return;
+    const hd = 256;
+    const budget = 132;
+    const ratio = 4;
+    const rows = 2;
+    const heads = 2;
+    const start: i32 = 145;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var keys: [(start + rows) * hd]f16 = undefined;
+    var values: [keys.len]f16 = undefined;
+    for (&keys, &values, 0..) |*k, *v, i| {
+        k.* = @floatCast(@sin(@as(f32, @floatFromInt(i % 8191)) * 0.013));
+        v.* = @floatCast(@cos(@as(f32, @floatFromInt(i % 8179)) * 0.017));
+    }
+    var queries: [rows * heads * hd]f32 = undefined;
+    for (&queries, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.019);
+    var selected: [rows * (budget / ratio)]i32 = undefined;
+    for (&selected, 0..) |*id, i| id.* = @intCast((i * 5) % 36);
+    const k = try g.upload(std.mem.asBytes(&keys));
+    const v = try g.upload(std.mem.asBytes(&values));
+    const q = try g.upload(std.mem.asBytes(&queries));
+    const ids = try g.upload(std.mem.asBytes(&selected));
+    const position = try g.upload(std.mem.asBytes(&start));
+    const out = try g.alloc(queries.len);
+    const splits = 3;
+    const part = try g.alloc(rows * heads * splits * (hd + 2));
+    try check(ht_indexed_causal(q.ptr, q.ptr, k.ptr, v.ptr, out.ptr, ids.ptr, position.ptr, heads, 1, hd, ratio, budget, 0, rows, part.ptr, splits, g.stream));
+    var got: [queries.len]f32 = undefined;
+    try g.get(std.mem.asBytes(&got), out);
+    for (0..rows) |r| for (0..heads) |h| {
+        var sum: [hd]f64 = @splat(0);
+        var mass: f64 = 0;
+        const n = start + r + 1;
+        const off = (r * heads + h) * hd;
+        for (0..budget + n % ratio) |j| {
+            const row = if (j < budget) @as(usize, @intCast(selected[r * (budget / ratio) + j / ratio])) * ratio + j % ratio else n / ratio * ratio + j - budget;
+            var dot: f64 = 0;
+            for (0..hd) |i| dot += @as(f64, queries[off + i]) * @as(f64, keys[row * hd + i]);
+            const weight = @exp(dot / @sqrt(@as(f64, hd)));
+            mass += weight;
+            for (&sum, 0..) |*x, i| x.* += weight * @as(f64, values[row * hd + i]);
+        }
+        for (sum, 0..) |x, i| try std.testing.expectApproxEqAbs(x / mass / (1 + @exp(-@as(f64, queries[off + i]))), @as(f64, got[off + i]), 2e-5);
+    };
 }
