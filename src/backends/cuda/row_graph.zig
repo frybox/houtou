@@ -23,6 +23,8 @@ extern fn cudaMemcpy(P, ?*const anyopaque, usize, c_int) c_int;
 extern fn cudaMemcpyAsync(P, ?*const anyopaque, usize, c_int, P) c_int;
 extern fn cudaMemsetAsync(P, c_int, usize, P) c_int;
 extern fn cudaGetErrorString(c_int) [*:0]const u8;
+const Q8Projection = extern struct { weights: [*]const u8, input: F, output: F, rows: c_int };
+extern fn q35_graph_q8_group([*]const Q8Projection, c_int, c_int, F, P) c_int;
 extern fn q35_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
 extern fn q35_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
@@ -34,6 +36,8 @@ extern fn q35_graph_gather(c_int, [*]const u8, F, c_int, c_int, F, F, P) c_int;
 extern fn q35_launch_rmsnorm(F, F, C, c_int, c_int, f32, P) c_int;
 extern fn q35_launch_add_resid(F, F, c_int, P) c_int;
 extern fn q35_graph_mix(C, ?[*]const F, C, F, F, c_int, c_int, c_int, c_int, P) c_int;
+const ConvCacheRow = extern struct { input: F, history: F, weights: C, dynamic: C, cache: F };
+extern fn q35_graph_conv4_norm_store([*]const ConvCacheRow, F, c_int, c_int, f32, f32, P) c_int;
 extern fn q35_graph_conv(F, F, C, C, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_clip(F, C, c_int, c_int, f32, f32, c_int, F, c_int, P) c_int;
 extern fn q35_graph_rms_pair(F, F, F, c_int, f32, P) c_int;
@@ -190,6 +194,27 @@ pub const Graph = struct {
         g.cursor = mark;
         return out;
     }
+    pub fn projections(g: *Graph, matrices: [6]b.Matrix, inputs: [6]Vec) ![6]Vec {
+        var out: [6]Vec = undefined;
+        var group: [6]Q8Projection = undefined;
+        var count: usize = 0;
+        const cols = matrices[0].cols;
+        for (matrices, inputs, &out) |m, x, *dst| {
+            if (m.kind == .q8_0 and x.len == cols and m.cols == cols and cols >= 256) {
+                dst.* = g.tmp(m.rows);
+                if (g.recording) group[count] = .{ .weights = m.device.?, .input = x.ptr, .output = dst.ptr, .rows = ci(m.rows) };
+                count += 1;
+            } else dst.* = try g.proj(m, x, m.rows);
+        }
+        if (count != 0) {
+            const mark = g.cursor;
+            defer g.cursor = mark;
+            const bytes = std.mem.alignForward(usize, cols / 32 * 34, 8);
+            const q = g.tmp(count * (bytes / 4));
+            if (g.recording) try check(q35_graph_q8_group(&group, ci(count), ci(cols), q.ptr, g.stream));
+        }
+        return out;
+    }
     pub fn indexed(g: *Graph, m: b.Matrix, x: Vec, ids: Vec, repeat: usize) !Vec {
         const out = g.tmp(ids.len * m.rows);
         const mark = g.cursor;
@@ -256,6 +281,20 @@ pub const Graph = struct {
     pub fn conv(g: *Graph, x: Vec, hist: Vec, w: []const f32, dyn: ?Vec, taps: usize, heads: usize) !void {
         const dw = weight(w);
         if (g.recording) try check(q35_graph_conv(x.ptr, hist.ptr, dw, if (dyn) |v| v.ptr else null, ci(w.len / taps), ci(taps), ci(heads), ci(x.len / (w.len / taps)), g.stream));
+    }
+    pub fn convNormStore(g: *Graph, pair: [2]Vec, hist: [2]Vec, w: [2][]const f32, dyn: [2]?Vec, cache: [2]Vec, taps: usize, heads: usize, hd: usize, rb: usize, kind: c_int, slots: usize, tokens: usize, threshold: f32, eps: f32) !void {
+        if (tokens == 1 and kind == 0 and taps == 4 and hd == 128) {
+            if (g.recording) {
+                var args: [2]ConvCacheRow = undefined;
+                for (&args, 0..) |*arg, i| arg.* = .{ .input = pair[i].ptr, .history = hist[i].ptr, .weights = weight(w[i]), .dynamic = weight(dyn[i]), .cache = cache[i].ptr };
+                try check(q35_graph_conv4_norm_store(&args, g.ctl.ptr, ci(slots), ci(heads), threshold, eps, g.stream));
+            }
+            return;
+        }
+        for (pair, 0..) |x, i| try g.conv(x, hist[i], w[i], dyn[i], taps, heads);
+        try g.clip(pair[0], null, hd, threshold, 0, 1, tokens);
+        try g.norm(pair[1], pair[1], null, hd, eps);
+        for (pair, cache) |x, dst| try g.store(x, dst, rb, kind, slots, tokens);
     }
     pub fn clip(g: *Graph, x: Vec, w: ?[]const f32, n: usize, th: f32, alpha: f32, floor: usize, tokens: usize) !void {
         const dw = weight(w);
@@ -1311,5 +1350,112 @@ test "双输入归一化及双投影门控与标量一致，覆盖输出别名�
         try check(q35_graph_dual_project_update(@ptrCast(wg.ptr), @ptrCast(wf.ptr), dv.ptr, src.ptr, msg.ptr, dst.ptr, n, g.stream));
         try g.get(std.mem.sliceAsBytes(got[0..n]), dst);
         for (a, got[0..n]) |ref, v| try std.testing.expectApproxEqAbs(ref, v, 2e-6);
+    }
+}
+
+test "并列 Q8 投影支持共享输入、混合精度及独立尾行" {
+    if (!@import("build_options").cuda_linked) return;
+    const cols = 288;
+    const Case = struct {
+        matrices: [6]b.Matrix,
+        inputs: [6]Vec,
+        result: [6]Vec,
+        reference: [6]Vec,
+        fn record(c: *@This(), g: *Graph) !void {
+            const outputs = try g.projections(c.matrices, c.inputs);
+            for (outputs, c.result, c.reference, c.matrices, c.inputs) |out, dst, ref, m, x| {
+                try g.copy(dst, out);
+                try g.copy(ref, try g.proj(m, x, m.rows));
+            }
+        }
+    };
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var weights: [17 * 9 * 34]u8 = undefined;
+    for (0..17 * 9) |i| {
+        const row = weights[i * 34 ..][0..34];
+        const scale: f16 = @as(f16, @floatFromInt(i % 9 + 1)) / 127;
+        std.mem.writeInt(u16, row[0..2], @bitCast(scale), .little);
+        for (row[2..], 0..) |*v, j| v.* = @truncate(i * 17 + j * 23);
+    }
+    const w = try g.upload(&weights);
+    var input: [cols]f32 = undefined;
+    var sources: [3]Vec = undefined;
+    for (&sources, 0..) |*src, j| {
+        for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + 23 * j)) * 0.031);
+        src.* = try g.upload(std.mem.asBytes(&input));
+    }
+    var c: Case = undefined;
+    c.inputs = .{ sources[0], sources[1], sources[2], sources[0], sources[0], sources[2] };
+    for ([_]usize{ 17, 13, 3, 1, 7, 11 }, 0..) |rows, j| {
+        c.matrices[j] = .{ .bytes = &weights, .cols = cols, .rows = rows, .planes = 1, .kind = .q8_0, .device = @ptrCast(w.ptr) };
+        if (j == 3) {
+            c.matrices[j].kind = .f32;
+            c.matrices[j].device = @ptrCast(sources[1].ptr);
+        }
+        c.result[j] = try g.alloc(rows);
+        c.reference[j] = try g.alloc(rows);
+    }
+    var slot: Slot = .{};
+    for (0..2) |pass| {
+        if (pass == 1) try g.clear(sources[0]);
+        try g.run(&slot, &c, Case.record);
+        for (c.result, c.reference) |out, ref| {
+            var actual: [17]f32 = undefined;
+            var expected: [17]f32 = undefined;
+            try g.get(std.mem.sliceAsBytes(actual[0..out.len]), out);
+            try g.get(std.mem.sliceAsBytes(expected[0..out.len]), ref);
+            try std.testing.expectEqualSlices(f32, expected[0..out.len], actual[0..out.len]);
+        }
+    }
+}
+
+test "融合卷积将归一化键值写入回绕槽并逐步推进原始历史" {
+    if (!@import("build_options").cuda_linked) return;
+    const heads = 2;
+    const width = heads * 128;
+    const slots = 3;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var raw: [2][width]f32 = undefined;
+    var weights: [2][width * 4]f32 = undefined;
+    var dyn: [heads * 4]f32 = undefined;
+    for (&dyn, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) / 16 - 0.15;
+    const dynamic = try g.upload(std.mem.asBytes(&dyn));
+    var hist: [2][width * 3]f32 = .{ @splat(0), @splat(0) };
+    var expected: [2][slots * width]f16 = .{ @splat(0), @splat(0) };
+    var args: [2]ConvCacheRow = undefined;
+    var caches: [2]Vec = undefined;
+    for (&args, &weights, &caches, 0..) |*arg, *w, *cache, j| {
+        for (w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + j)) * 0.3) * 0.5;
+        const devw = try g.upload(std.mem.asBytes(w));
+        const devhist = try g.upload(std.mem.asBytes(&hist[j]));
+        cache.* = try g.upload(std.mem.asBytes(&expected[j]));
+        arg.* = .{ .input = (try g.alloc(width)).ptr, .history = devhist.ptr, .weights = devw.ptr, .dynamic = null, .cache = cache.ptr };
+    }
+    for (0..5) |step| {
+        const pos: u32 = @intCast(step + 2);
+        try g.put(g.field("pos"), std.mem.asBytes(&pos));
+        for (&raw, &args, 0..) |*x, *arg, j| {
+            for (x, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i + 11 * step + 3 * j)) * 0.12);
+            try g.put(arg.input[0..width], std.mem.asBytes(x));
+            arg.dynamic = if (step % 2 == 1) dynamic.ptr else null;
+            b.host_ops.q35_host_residual_short_conv(x, &hist[j], &weights[j], if (arg.dynamic == null) null else &dyn, width, 4, heads);
+            if (j == 0) {
+                b.host_ops.q35_host_clip_head_norm(x, null, 128, heads, 1.5, 1);
+            } else for (0..heads) |h| {
+                b.host_ops.q35_host_rms_norm(x[h * 128 ..].ptr, x[h * 128 ..].ptr, null, 128, 1e-6);
+            }
+            for (x, expected[j][(pos % slots) * width ..][0..width]) |v, *dst| dst.* = @floatCast(v);
+        }
+        try check(q35_graph_conv4_norm_store(&args, g.ctl.ptr, slots, heads, 1.5, 1e-6, g.stream));
+        for (caches, 0..) |cache, j| {
+            var actual: [slots * width]f16 = undefined;
+            var actual_hist: [width * 3]f32 = undefined;
+            try g.get(std.mem.asBytes(&actual), cache);
+            try g.get(std.mem.asBytes(&actual_hist), args[j].history[0 .. width * 3]);
+            try std.testing.expectEqualSlices(f32, &hist[j], &actual_hist);
+            for (expected[j], actual) |want, got| try std.testing.expectApproxEqAbs(@as(f32, want), @as(f32, got), 0.001);
+        }
     }
 }

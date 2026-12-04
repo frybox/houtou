@@ -85,7 +85,7 @@ __device__ __forceinline__ float block_reduce(float v) {
     if (lane == 0) warp_sums[wid] = v;
     __syncthreads();
     // Only warp 0 finishes the job; the others read the broadcast result.
-    v = (threadIdx.x < kThreads / 32) ? warp_sums[threadIdx.x] : 0.0f;
+    v = (threadIdx.x < blockDim.x / 32) ? warp_sums[threadIdx.x] : 0.0f;
     if (wid == 0) {
         v += __shfl_down_sync(0xffffffffu, v, 16);
         v += __shfl_down_sync(0xffffffffu, v, 8);
@@ -255,6 +255,40 @@ static __global__ void clip_head(float *x,const float *w,int n,float threshold,f
 }
 extern "C" int q35_graph_clip(float *x,const float *w,int n,int h,float threshold,float alpha,int floor,const int *pos,int tokens,cudaStream_t s){
     clip_head<<<dim3(h,tokens),kThreads,0,s>>>(x,w,n,threshold,alpha,floor,pos);return cudaGetLastError();
+}
+struct ConvCacheRow {
+    const float *input;
+    float *history;
+    const float *weights, *dynamic;
+    unsigned short *cache;
+};
+// 一块负责一个 128 维头。历史保存卷积前的输入；对应的 K/V 归一化
+// 在寄存器中完成，最后写入当前环形槽。归约顺序与 block_reduce 相同。
+static __global__ void conv4_norm_store(ConvCacheRow key, ConvCacheRow value,
+        const int *pos, int slots, float threshold, float eps) {
+    const bool is_key = blockIdx.y == 0;
+    const ConvCacheRow &row = is_key ? key : value;
+    const int lane = threadIdx.x, i = blockIdx.x * 128 + lane;
+    const float raw = row.input[i];
+    float *hist = row.history + i * 3;
+    const float taps[] = {hist[0], hist[1], hist[2], raw};
+    float sum = raw;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sum += taps[j] * row.weights[i * 4 + j];
+        if (row.dynamic) sum += taps[j] * row.dynamic[blockIdx.x * 4 + 3 - j];
+    }
+    hist[0] = taps[1]; hist[1] = taps[2]; hist[2] = raw;
+    const float x = sum * rsqrtf(row.dynamic ? 9.f : 5.f);
+    const float ss = block_reduce(__fmul_rn(x, x));
+    const float scale = is_key ? threshold / fmaxf(threshold, sqrtf(ss)) : 1.f / sqrtf(ss / 128.f + eps);
+    const size_t at = (size_t)(*pos % slots) * gridDim.x * 128 + i;
+    row.cache[at] = q35_st_scale_bits(x * scale);
+}
+extern "C" int q35_graph_conv4_norm_store(const ConvCacheRow *pair, const int *pos,
+        int slots, int heads, float threshold, float eps, cudaStream_t stream) {
+    conv4_norm_store<<<dim3(heads, 2), 128, 0, stream>>>(pair[0], pair[1], pos, slots, threshold, eps);
+    return cudaGetLastError();
 }
 // 地址随核参数录进图。每次重放读取同一地址上的最新状态。
 struct MixRows {

@@ -669,6 +669,11 @@ const GraphSession = struct {
             const mixed = if (l.aq) |q| try s.mixStates(g, blocks.items, cur, q, tokens) else cur;
             var ins: [3]Vec = undefined;
             for (&ins, 0..) |*x, j| {
+                // 滑窗三个分支共用同一输入和归一化权重；带控制消息时各分支分别更新。
+                if (j > 0 and l.swa and msg == null) {
+                    x.* = ins[0];
+                    continue;
+                }
                 x.* = g.tmp(width);
                 const src = if (l.swa or l.aq == null) mixed else mixed[j * width ..][0..width];
                 if (msg) |m| {
@@ -676,28 +681,23 @@ const GraphSession = struct {
                 }
                 try g.norm(x.*, if (msg != null) x.* else src, l.norm[j], d, e.eps);
             }
-            const q = try g.proj(l.q, ins[0], l.q.rows);
-            const k = try g.proj(l.k, ins[1], l.k.rows);
-            const val = try g.proj(l.v, ins[2], l.v.rows);
-            const r = try g.proj(l.r, ins[0], l.r.rows);
-            const sink = try g.proj(l.sink, ins[0], l.sink.rows);
-            const gate = try g.proj(l.gate, ins[0], l.gate.rows);
-            for ([_]Vec{ k, val }, 0..) |x, j| {
-                const dyn = if (l.dynamic) |w| try g.proj(w[j], ins[j + 1], w[j].rows) else null;
-                try g.conv(x, st.hist[j], l.conv[j], dyn, e.taps, l.kv);
-            }
+            const q, const k, const val, const r, const sink, const gate = try g.projections(
+                .{ l.q, l.k, l.v, l.r, l.sink, l.gate },
+                .{ ins[0], ins[1], ins[2], ins[0], ins[0], ins[0] },
+            );
+            var dyn: [2]?Vec = .{ null, null };
+            if (l.dynamic) |w| for (w, 0..) |m, j| {
+                dyn[j] = try g.proj(m, ins[j + 1], m.rows);
+            };
             try g.clip(q, l.clipq, e.hd, e.qclip, if (l.swa) 0 else e.alpha, e.floor, tokens);
-            try g.clip(k, null, e.hd, e.qclip, 0, 1, tokens);
             try g.clip(r, l.clipr, e.rd, e.rclip, if (l.swa) 0 else e.alpha, e.floor, tokens);
-            try g.norm(val, val, null, e.hd, e.eps);
             const kind: c_int = switch (e.kv_type) {
                 .f32 => -1,
                 .f16 => 0,
                 .q8_0 => 1,
                 .q4_0 => 2,
             };
-            try g.store(k, st.k, st.rb, kind, st.slots, tokens);
-            try g.store(val, st.v, st.rb, kind, st.slots, tokens);
+            try g.convNormStore(.{ k, val }, st.hist[0..2].*, l.conv[0..2].*, dyn, .{ st.k, st.v }, e.taps, l.kv, e.hd, st.rb, kind, st.slots, tokens, e.qclip, e.eps);
             const att = try g.relative(st.k, st.v, q, r, sink, gate, l.rel_bias, st.cap, l.heads, l.kv, e.hd, e.rd, kind, st.slots, tokens);
             const res = try g.proj(l.out, att, d);
             try g.conv(res, st.hist[2], l.conv[2], null, e.taps, 1);

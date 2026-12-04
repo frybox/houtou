@@ -1709,8 +1709,8 @@ extern "C" int q35_graph_matvec_rows(const uint8_t *w, const float *x, float *ou
 }
 // 图内这份激活只供紧接着的点积使用。量化字节和半精度比例分开存放，
 // 让每个 lane 能按八字节对齐一次读取自己的两个 dp4a 操作数。
-static __global__ void quantize_q8_planes(const float *x, unsigned char *out, int blocks) {
-    const int b = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+static __device__ __forceinline__ void quantize_q8_plane(const float *x, unsigned char *out, int blocks, int b) {
+    const int lane = threadIdx.x % 32;
     if (b >= blocks) return;
     const float v = x[(size_t)b * 32 + lane];
     float peak = fabsf(v);
@@ -1720,10 +1720,13 @@ static __global__ void quantize_q8_planes(const float *x, unsigned char *out, in
     out[(size_t)b * 32 + lane] = (unsigned char)max(-128, min(127, (int)(z + (z >= 0 ? 0.5f : -0.5f))));
     if (!lane) q35_store_scale(out + (size_t)blocks * 32 + 2 * b, scale);
 }
+static __global__ void quantize_q8_planes(const float *x, unsigned char *out, int blocks) {
+    quantize_q8_plane(x, out, blocks, blockIdx.x * 4 + threadIdx.x / 32);
+}
 // 四个 lane 共同读取一个 34 字节块，先合并整数点积再应用块比例。
-static __global__ void q8_row_dot(const unsigned char *weights, const unsigned char *x,
-                                   float *out, int blocks, int rows) {
-    const int lane = threadIdx.x % 32, row = blockIdx.x * 4 + threadIdx.x / 32;
+static __device__ __forceinline__ void q8_dot_row(const unsigned char *weights, const unsigned char *x,
+                                   float *out, int blocks, int rows, int row) {
+    const int lane = threadIdx.x % 32;
     if (row >= rows) return;
     const int part = lane % 4;
     weights += (size_t)row * blocks * 34;
@@ -1745,6 +1748,57 @@ static __global__ void q8_row_dot(const unsigned char *weights, const unsigned c
     }
     for (int d = 16; d >= 4; d >>= 1) acc += __shfl_down_sync(0xffffffff, acc, d);
     if (!lane) out[row] = acc;
+}
+static __global__ void q8_row_dot(const unsigned char *weights, const unsigned char *x, float *out, int blocks, int rows) {
+    q8_dot_row(weights, x, out, blocks, rows, blockIdx.x * 4 + threadIdx.x / 32);
+}
+// 这些矩阵的列数相同，行数和输入可以不同。按实际行数拼接网格，
+// 输入地址相同的矩阵只量化一次，地址和分段边界随图节点录制。
+constexpr int max_q8_projections = 6;
+struct Q8Projection {
+    const unsigned char *weights;
+    const float *input;
+    float *output;
+    int rows;
+};
+struct Q8Group {
+    Q8Projection matrix[max_q8_projections];
+    int first[max_q8_projections], source[max_q8_projections];
+    const float *input[max_q8_projections];
+};
+static __global__ void quantize_q8_group(Q8Group group, unsigned char *q, int stride, int blocks) {
+    quantize_q8_plane(group.input[blockIdx.y], q + (size_t)blockIdx.y * stride, blocks,
+                      blockIdx.x * 4 + threadIdx.x / 32);
+}
+static __global__ void q8_group_dot(Q8Group group, const unsigned char *q, int stride, int blocks, int count) {
+    int i = count - 1;
+    while (blockIdx.x < group.first[i]) --i;
+    const Q8Projection &m = group.matrix[i];
+    const int row = (blockIdx.x - group.first[i]) * 4 + threadIdx.x / 32;
+    q8_dot_row(m.weights, q + (size_t)stride * group.source[i], m.output, blocks, m.rows, row);
+}
+extern "C" int q35_graph_q8_group(const Q8Projection *matrices, int count, int cols, unsigned char *q,
+                                    cudaStream_t stream) {
+    if (count < 1 || count > max_q8_projections || cols < 32 || cols % 32) return cudaErrorInvalidValue;
+    Q8Group group{};
+    int inputs = 0, grid = 0;
+    for (int i = 0; i < count; ++i) {
+        const Q8Projection &m = matrices[i];
+        if (m.rows <= 0) return cudaErrorInvalidValue;
+        int src = 0;
+        while (src < inputs && group.input[src] != m.input) ++src;
+        if (src == inputs) group.input[inputs++] = m.input;
+        group.source[i] = src;
+        group.matrix[i] = m;
+        group.first[i] = grid;
+        grid += (m.rows + 3) / 4;
+    }
+    const int blocks = cols / 32, stride = (blocks * 34 + 7) & ~7;
+    quantize_q8_group<<<dim3((blocks + 3) / 4, inputs), 128, 0, stream>>>(group, q, stride, blocks);
+    int rc = cudaGetLastError();
+    if (rc) return rc;
+    q8_group_dot<<<grid, 128, 0, stream>>>(group, q, stride, blocks, count);
+    return cudaGetLastError();
 }
 extern "C" int q35_graph_matvec(const void *w, const float *x, float *out, int cols, int rows,
         int type, void *q, cudaStream_t stream) {
