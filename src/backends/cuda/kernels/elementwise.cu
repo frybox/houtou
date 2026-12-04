@@ -576,7 +576,7 @@ extern "C" int q35_launch_argmax(const float *d_x, int n, int *d_out, void *stre
 // round trip; a 1-thread kernel costs ~3 us and composes with the graph's own
 // stream.  (This is the same argument `k_rope64_setenv` records in rope.cu.)
 // ---------------------------------------------------------------------------
-// `QWEN35_TAPDBG`：把一个 float 记进设备侧的探针表。
+// `WUKONG_TAPDBG`：把一个 float 记进设备侧的探针表。
 //
 // 为什么必须走 kernel：主机侧阻塞 D2H 会打断 `g_stream` 与默认流的同步顺序，
 // 读到的可能是陈旧值 —— 用它排查时得到过自相矛盾的结论（同一个 tap 行在两

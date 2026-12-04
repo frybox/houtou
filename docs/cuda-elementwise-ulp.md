@@ -32,18 +32,18 @@ close, so a fully device-side elementwise path cannot be *guaranteed* to
 reproduce CPU token ids. **Therefore bit-exact reproduction of CPU token ids is
 NOT the acceptance criterion** (see `cuda-backend-brief.md` §2bis):
 
-- kernel level: still strict — `QWEN35_MVCHECK` row-by-row, plus a Zig scalar
+- kernel level: still strict — `WUKONG_MVCHECK` row-by-row, plus a Zig scalar
   oracle per kernel (AGENTS.md §4).
 - end-to-end: token id *distribution* agrees with CPU plus top-5 logits within
   tolerance and no perplexity regression. An occasional flipped token where two
   logits are close is expected and acceptable.
 
-Do not chase md5 equality of `QWEN35_DUMP_IDS` here. Also note: the divergences
+Do not chase md5 equality of `WUKONG_DUMP_IDS` here. Also note: the divergences
 this probe was written to explain (Q4_0 / IQ4_XS / UD-Q4_K_XL forking at token
 25) cannot come from elementwise ulp at all while every elementwise slot still
 points at the CPU function (`backend_cuda.zig:1318-1340`); they come from
 `mmvq` accumulation order / activation quantization. Localise those with
-`QWEN35_MVCHECK`, not with this table.
+`WUKONG_MVCHECK`, not with this table.
 
 `sqrt` being 0-ulp is what makes rmsnorm/l2norm sinkable at all — their
 transcendental cost is one `sqrt`, which matches exactly; only the reduction

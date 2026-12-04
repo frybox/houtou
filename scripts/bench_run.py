@@ -25,10 +25,10 @@ POS = re.compile(r"^Spec-pos:(.*)$", re.M)
 def run_one(prompt_path, gguf, draft, n, gpu):
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    env["QWEN35_SPEC_GEN"] = "1"
-    env["QWEN35_SPEC_DRAFT"] = "0"
-    env["QWEN35_SPEC_POSSTAT"] = "1"
-    env["QWEN35_DRAFT"] = draft
+    env["WUKONG_SPEC_GEN"] = "1"
+    env["WUKONG_SPEC_DRAFT"] = "0"
+    env["WUKONG_SPEC_POSSTAT"] = "1"
+    env["WUKONG_DRAFT"] = draft
     text = open(prompt_path).read()
     p = subprocess.run(
         [BIN, "run", gguf, text, "-n", str(n), "--backend", "cuda"],

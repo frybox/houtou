@@ -19,11 +19,11 @@ KV_TYPES = ("f32", "f16", "q4_0", "q8_0")
 
 def run(engine, model, prompt, tokens, kv, mtp, directory):
     env = os.environ.copy()
-    env.pop("QWEN35_SPEC_MTP", None)
+    env.pop("WUKONG_SPEC_MTP", None)
     log = directory / "llama.log"
     if engine == "houtou":
         if mtp:
-            env["QWEN35_SPEC_MTP"] = "1"
+            env["WUKONG_SPEC_MTP"] = "1"
         cmd = [ENGINES[engine], "run", model, prompt, "--backend", "cuda", "--kv-type", kv,
                "-n", str(tokens), "--threads", "1", "-t", "0"]
     else:

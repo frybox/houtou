@@ -173,7 +173,7 @@ int q35_launch_deinterleave_qg_strided(float *d_q, float *d_gate, const float *d
                                        int heads, int hd, int tokens, void *stream);
 int q35_launch_zero_buf(float *d_buf, int n, void *stream);
 
-// Debug only (`QWEN35_TAPDBG`): write one float into a device-side probe table.
+// Debug only (`WUKONG_TAPDBG`): write one float into a device-side probe table.
 // Used instead of a host read-back so the probe cannot disturb stream ordering
 // (a blocking D2H between two launches reorders what the graph sees).
 int q35_launch_probe_record(float *d_table, int slot, const float *d_src, void *stream);
@@ -262,7 +262,7 @@ int q35_launch_argmax_conf_buffered(const float *d_x, int n, int *d_out, int wor
 // `pos` (see rope.cu's header).  On by default on the Zig side anyway: the
 // drift costs cross-path token identity, which was judged worth +10.6% prefill
 // / +4.4% generate, and is documented with the measured divergence in
-// rope.cu's header and backend_cuda.zig `ropeOnDevice`.  $QWEN35_CUDA_ROPE=host
+// rope.cu's header and backend_cuda.zig `ropeOnDevice`.  $WUKONG_CUDA_ROPE=host
 // reverts to the bit-exact CPU body.
 int q35_launch_rope64(float *d_x, int heads, int hd, int pos, float base,
                       void *stream);

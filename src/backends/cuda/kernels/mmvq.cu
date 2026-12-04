@@ -69,7 +69,7 @@
 // most conservative measured crossover, so an unmeasured type never pays the
 // tile's fixed cost on a batch too small to amortise it.
 //
-// `$QWEN35_COOP_MAX_TOKENS` overrides every type for A/B; `$QWEN35_COOP_MAX_TOKENS_<TT>`
+// `$WUKONG_COOP_MAX_TOKENS` overrides every type for A/B; `$WUKONG_COOP_MAX_TOKENS_<TT>`
 // (TT = the `Q35_TT_*` numeric tag) overrides one.  1 reproduces the old
 // single-token-only dispatch.
 #define Q35_COOP_MAX_DEFAULT 4
@@ -80,22 +80,22 @@ static int q35_coop_max_tokens(int ttype) {
         { Q35_TT_IQ3_XXS, 5 },
         { Q35_TT_IQ4_XS,  6 },
     };
-    // `$QWEN35_COOPDBG`: print the decision the FIRST time each type is seen, so
+    // `$WUKONG_COOPDBG`: print the decision the FIRST time each type is seen, so
     // "which kernel ran for this type" is a fact rather than an inference.
-    const bool dbg = getenv("QWEN35_COOPDBG") != nullptr;
-    const char *v = getenv("QWEN35_COOP_MAX_TOKENS");
+    const bool dbg = getenv("WUKONG_COOPDBG") != nullptr;
+    const char *v = getenv("WUKONG_COOP_MAX_TOKENS");
     if (v != nullptr) {
         const int n = atoi(v);
         if (n >= 1) {
-            if (dbg) fprintf(stderr, "[coop] ttype=%d max_tokens=%d ($QWEN35_COOP_MAX_TOKENS)\n", ttype, n);
+            if (dbg) fprintf(stderr, "[coop] ttype=%d max_tokens=%d ($WUKONG_COOP_MAX_TOKENS)\n", ttype, n);
             return n;
         }
     }
-    // Per-type override: `QWEN35_COOP_MAX_TOKENS_<tag>`.  Built by hand rather
+    // Per-type override: `WUKONG_COOP_MAX_TOKENS_<tag>`.  Built by hand rather
     // than with snprintf so this file keeps its existing include set.
     char key[64];
     {
-        const char *pfx = "QWEN35_COOP_MAX_TOKENS_";
+        const char *pfx = "WUKONG_COOP_MAX_TOKENS_";
         size_t n = 0;
         while (pfx[n] != '\0' && n < sizeof key - 1) { key[n] = pfx[n]; ++n; }
         char digits[12];
@@ -296,7 +296,7 @@ __global__ void q35_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
 // then the SPLIT-wide results are folded across the warp exactly like the coop
 // kernel does -- except that the cross-warp part still goes through
 // `part_dyn[block]` + a lane-0 strict `b = 0..nblk-1` fold, so the value stays
-// in the same reduction class as the coop kernel (checked by QWEN35_MVCHECK).
+// in the same reduction class as the coop kernel (checked by WUKONG_MVCHECK).
 //
 // Deliberately NO `rpb`: multi-row-per-warp was measured worse on this model
 // (17.8 -> 12.6 tok/s at rpb=4), and it multiplies the shared-memory footprint
@@ -543,7 +543,7 @@ __global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
     // 5120-wide activation) launched a single 20-thread block: 1 SM active, 20
     // of 128 lanes doing work, each walking 256 floats twice.  Measured on the
     // 27B at 5120 wide: 19.2 us per launch, i.e. 1.2 GB/s for 23 KiB of
-    // traffic, and decode issues this 306 times per token (QWEN35_QSTAT
+    // traffic, and decode issues this 306 times per token (WUKONG_QSTAT
     // hit=192 miss=306) -- 5.9 ms of the 26.6 ms token, the single largest
     // remaining cost after the matvecs themselves.
     //
@@ -666,7 +666,7 @@ __global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// `$QWEN35_CUDA_MMQ=0|1`: which kernel serves a prefill (tokens > 1) matvec.
+// `$WUKONG_CUDA_MMQ=0|1`: which kernel serves a prefill (tokens > 1) matvec.
 //
 //   1 (default)  the tile kernel in mmq.cu -- K-dimension reuse (a weight block
 //                is dotted into every token of the chunk) plus coalesced loads
@@ -693,7 +693,7 @@ static bool q35_mmq_enabled() {
         // thread-per-row on 27B IQ3_XXS).  `=0` stays the A/B reference: it
         // forces the thread-per-row kernel for every type.
         cached = 1;
-        const char *raw = getenv("QWEN35_CUDA_MMQ");
+        const char *raw = getenv("WUKONG_CUDA_MMQ");
         if (raw != NULL) {
             const char *v = raw;
             while (*v == ' ' || *v == '\t') ++v;
@@ -705,12 +705,12 @@ static bool q35_mmq_enabled() {
                 cached = 1;
             } else {
                 // Not 0/1: keep the default and say so, exactly like
-                // $QWEN35_CUDA_ROPE does for a bad value in backend_cuda.zig.
-                fprintf(stderr, "cuda kernels: QWEN35_CUDA_MMQ='%s' is neither '0' nor '1'; using 1\n", v);
+                // $WUKONG_CUDA_ROPE does for a bad value in backend_cuda.zig.
+                fprintf(stderr, "cuda kernels: WUKONG_CUDA_MMQ='%s' is neither '0' nor '1'; using 1\n", v);
             }
         }
-        if (cached == 0) fprintf(stderr, "cuda kernels: prefill matvec = thread-per-row ($QWEN35_CUDA_MMQ=1 for the tile kernel)\n");
-        else fprintf(stderr, "cuda kernels: prefill matvec = mmq tile ($QWEN35_CUDA_MMQ)\n");
+        if (cached == 0) fprintf(stderr, "cuda kernels: prefill matvec = thread-per-row ($WUKONG_CUDA_MMQ=1 for the tile kernel)\n");
+        else fprintf(stderr, "cuda kernels: prefill matvec = mmq tile ($WUKONG_CUDA_MMQ)\n");
     }
     return cached == 1;
 }
@@ -745,8 +745,8 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w, const void *d_xq,
 //     occupancy API accounts for register / shared / thread limits the way
 //     the hardware actually does.
 //
-// $QWEN35_CUDA_COOP_WARPS=<1..8> overrides the shape (A/B only, like
-// $QWEN35_CUDA_MMQ).  An empty or out-of-range value is ignored with a note.
+// $WUKONG_CUDA_COOP_WARPS=<1..8> overrides the shape (A/B only, like
+// $WUKONG_CUDA_MMQ).  An empty or out-of-range value is ignored with a note.
 // A failed probe (no usable device) keeps the sm_89-measured 4, which is the
 // value every prior build used, so an unprobed device never regresses.
 // ---------------------------------------------------------------------------
@@ -785,20 +785,20 @@ static int q35_coop_occ_best_warps(int nblk) {
     return best_warps;
 }
 
-/// `$QWEN35_CUDA_MEMONLY`: load-only decode matvec (see the memonly branch in
+/// `$WUKONG_CUDA_MEMONLY`: load-only decode matvec (see the memonly branch in
 /// q35_k_mul_mat_vec_q_coop_t).  Diagnostic only -- it produces garbage output,
 /// so it exists to answer "how much of the decode matvec time is the IQ dot
 /// product" and must never be used for a real run.
 static int q35_memonly() {
     static int cached = -1;
     if (cached >= 0) return cached;
-    const char *raw = getenv("QWEN35_CUDA_MEMONLY");
+    const char *raw = getenv("WUKONG_CUDA_MEMONLY");
     cached = (raw != NULL && *raw && strcmp(raw, "0") != 0) ? 1 : 0;
     if (cached) fprintf(stderr, "cuda kernels: decode matvec = LOAD ONLY (no IQ math); output is garbage\n");
     return cached;
 }
 
-/// `$QWEN35_CUDA_RPB`: rows per warp in the decode matvec (see q35_k_mul_mat_vec_q_coop_t).
+/// `$WUKONG_CUDA_RPB`: rows per warp in the decode matvec (see q35_k_mul_mat_vec_q_coop_t).
 /// 1 = the original one-row-per-warp mapping.
 ///
 /// MEASURED, AND IT DOES NOT WORK: on 27B IQ3_XXS (RTX 4090 D, 4 warps, decode
@@ -816,14 +816,14 @@ static int q35_rpb() {
     static int cached = -1;
     if (cached >= 0) return cached;
     int v = 1;
-    const char *raw = getenv("QWEN35_CUDA_RPB");
+    const char *raw = getenv("WUKONG_CUDA_RPB");
     if (raw != NULL && *raw) {
         int t = atoi(raw);
         if (t >= 1 && t <= 32) v = t;
-        else fprintf(stderr, "cuda kernels: QWEN35_CUDA_RPB='%s' is not in 1..32; using 1\n", raw);
+        else fprintf(stderr, "cuda kernels: WUKONG_CUDA_RPB='%s' is not in 1..32; using 1\n", raw);
     }
     cached = v;
-    fprintf(stderr, "cuda kernels: decode matvec rows-per-warp = %d ($QWEN35_CUDA_RPB overrides)\n", cached);
+    fprintf(stderr, "cuda kernels: decode matvec rows-per-warp = %d ($WUKONG_CUDA_RPB overrides)\n", cached);
     return cached;
 }
 
@@ -831,14 +831,14 @@ static int q35_coop_warps(int nblk) {
     static int cached = -1;
     if (cached >= 0) return cached;
     int warps = 0;
-    const char *raw = getenv("QWEN35_CUDA_COOP_WARPS");
+    const char *raw = getenv("WUKONG_CUDA_COOP_WARPS");
     if (raw != NULL && *raw) {
         int v = atoi(raw);
         if (v >= 1 && v <= 8) {
             warps = v;
         } else {
             fprintf(stderr,
-                    "cuda kernels: QWEN35_CUDA_COOP_WARPS='%s' is not in 1..8; ignoring\n",
+                    "cuda kernels: WUKONG_CUDA_COOP_WARPS='%s' is not in 1..8; ignoring\n",
                     raw);
         }
     }
@@ -875,19 +875,19 @@ static int q35_coop_warps(int nblk) {
     cached = warps;
     fprintf(stderr,
             "cuda kernels: decode matvec block = %d warps/block (%d threads); "
-            "device cc=%d \"%s\" %d SMs ($QWEN35_CUDA_COOP_WARPS overrides)\n",
+            "device cc=%d \"%s\" %d SMs ($WUKONG_CUDA_COOP_WARPS overrides)\n",
             cached, cached * Q35_WARP, q35_gpu_cc(), q35_gpu_name(), q35_gpu_sm_count());
     return cached;
 }
 
 // How many lanes cooperate on one 256-element weight block in the decode
 // kernel.  0 (or 1) means "use the whole-block coop kernel".
-// `$QWEN35_CUDA_SPLIT` overrides; accepted values 0/1/2/4/8/16/32.  A value the
+// `$WUKONG_CUDA_SPLIT` overrides; accepted values 0/1/2/4/8/16/32.  A value the
 // type cannot support (`q35_split_units(ttype) % split != 0`) is clamped down to
 // the largest supported divisor at the call site, so the env var can never make
 // the kernel read a slice that does not exist.
 
-/// 诊断开关 `$QWEN35_CUDA_NOSPLIT=<Q35_TT_* 数值>`：让该类型的 decode matvec
+/// 诊断开关 `$WUKONG_CUDA_NOSPLIT=<Q35_TT_* 数值>`：让该类型的 decode matvec
 /// 不走 K-split 形态（退回 1-block-per-warp 的 coop 形态）。
 ///
 /// 用途只有一个：量出"某类型在 decode 流量里的份额及其 split 带来的收益"。
@@ -895,7 +895,7 @@ static int q35_coop_warps(int nblk) {
 static int q35_split_disabled_for(int ttype) {
     static int cached = -2;   // -2 = 未初始化, -1 = 关闭
     if (cached == -2) {
-        const char *raw = getenv("QWEN35_CUDA_NOSPLIT");
+        const char *raw = getenv("WUKONG_CUDA_NOSPLIT");
         cached = (raw != NULL && *raw) ? atoi(raw) : -1;
     }
     return cached >= 0 && cached == ttype;
@@ -905,16 +905,16 @@ static int q35_split_for(int ttype) {
     static int cached_global = -1;
     if (cached_global < 0) {
         int v = 8;   // measured-best on sm_89 for IQ3_XXS (see the kernel header)
-        const char *raw = getenv("QWEN35_CUDA_SPLIT");
+        const char *raw = getenv("WUKONG_CUDA_SPLIT");
         if (raw != NULL && *raw) {
             int t = atoi(raw);
             if (t == 0 || t == 1 || t == 2 || t == 4 || t == 8 || t == 16 || t == 32) v = t;
-            else fprintf(stderr, "cuda kernels: QWEN35_CUDA_SPLIT='%s' is not one of 0/1/2/4/8/16/32; using 8\n", raw);
+            else fprintf(stderr, "cuda kernels: WUKONG_CUDA_SPLIT='%s' is not one of 0/1/2/4/8/16/32; using 8\n", raw);
         }
         cached_global = v;
-        fprintf(stderr, "cuda kernels: decode K-split lanes/block = %d ($QWEN35_CUDA_SPLIT overrides)\n", cached_global);
+        fprintf(stderr, "cuda kernels: decode K-split lanes/block = %d ($WUKONG_CUDA_SPLIT overrides)\n", cached_global);
     }
-    // 诊断：`$QWEN35_CUDA_SPLIT_TT="<ttype>:<split>,<ttype>:<split>"` 按类型覆盖。
+    // 诊断：`$WUKONG_CUDA_SPLIT_TT="<ttype>:<split>,<ttype>:<split>"` 按类型覆盖。
     // 只用于找每型最优；host-only。
     static int parsed = -1;
     static int over_t[32];
@@ -922,7 +922,7 @@ static int q35_split_for(int ttype) {
     static int over_n = 0;
     if (parsed < 0) {
         parsed = 0;
-        const char *raw = getenv("QWEN35_CUDA_SPLIT_TT");
+        const char *raw = getenv("WUKONG_CUDA_SPLIT_TT");
         if (raw != NULL && *raw && over_n < 32) {
             const char *p = raw;
             while (*p && over_n < 32) {
@@ -949,14 +949,14 @@ static int q35_split() {
     static int cached = -1;
     if (cached >= 0) return cached;
     int v = 8;   // measured-best on sm_89 for IQ3_XXS (see the kernel header)
-    const char *raw = getenv("QWEN35_CUDA_SPLIT");
+    const char *raw = getenv("WUKONG_CUDA_SPLIT");
     if (raw != NULL && *raw) {
         int t = atoi(raw);
         if (t == 0 || t == 1 || t == 2 || t == 4 || t == 8 || t == 16 || t == 32) v = t;
-        else fprintf(stderr, "cuda kernels: QWEN35_CUDA_SPLIT='%s' is not one of 0/1/2/4/8/16/32; using 8\n", raw);
+        else fprintf(stderr, "cuda kernels: WUKONG_CUDA_SPLIT='%s' is not one of 0/1/2/4/8/16/32; using 8\n", raw);
     }
     cached = v;
-    fprintf(stderr, "cuda kernels: decode K-split lanes/block = %d ($QWEN35_CUDA_SPLIT overrides)\n", cached);
+    fprintf(stderr, "cuda kernels: decode K-split lanes/block = %d ($WUKONG_CUDA_SPLIT overrides)\n", cached);
     return cached;
 }
 
@@ -1014,9 +1014,9 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
     // on this kernel at k=525).
     if (tokens <= q35_coop_max_tokens(ttype)) {
         // 保留显式内核调优开关；新布局仅在实测的 Ada 架构上默认启用。
-        static const bool use_small = !getenv("QWEN35_CUDA_NOSPLIT") && !getenv("QWEN35_CUDA_SPLIT_TT") &&
-            !getenv("QWEN35_CUDA_SPLIT") && !getenv("QWEN35_CUDA_COOP_WARPS") &&
-            !getenv("QWEN35_CUDA_RPB") && !getenv("QWEN35_CUDA_MEMONLY") && !getenv("QWEN35_SPLITDBG");
+        static const bool use_small = !getenv("WUKONG_CUDA_NOSPLIT") && !getenv("WUKONG_CUDA_SPLIT_TT") &&
+            !getenv("WUKONG_CUDA_SPLIT") && !getenv("WUKONG_CUDA_COOP_WARPS") &&
+            !getenv("WUKONG_CUDA_RPB") && !getenv("WUKONG_CUDA_MEMONLY") && !getenv("WUKONG_SPLITDBG");
         if (tokens <= 4 && use_small && q35_gpu_cc() == 809) {
             const int rc = q35_launch_small_matvec(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
             if (rc != -1) return rc;
@@ -1133,7 +1133,7 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                     case 4:  Q35_SPLIT_W(4, S); break; \
                     default: Q35_SPLIT_W(8, S); break; \
                     }
-                if (getenv("QWEN35_SPLITDBG")) {
+                if (getenv("WUKONG_SPLITDBG")) {
                     fprintf(stderr, "[split] ttype=%d rows=%d cols=%d nblk=%d split=%d warps=%d shmem=%zu\n",
                             ttype, rows, cols, nblk, split, warps_s, shmem_s);
                 }

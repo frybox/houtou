@@ -35,7 +35,7 @@
 //! 字节数和设备剩余空闲内存（`cudaMemGetInfo`）一起报出来，然后从
 //! `loadLinear` 转成 `error.OutOfMemory`，于是加载中止，而不是继续走一条
 //! CPU/GPU 混合路径（既慢，归因又静默地不同）。装不下的模型需要
-//! `--backend cpu` 或更小的量化；`$QWEN35_CUDA_MAX_DEV_MIB` 给上传设上限，
+//! `--backend cpu` 或更小的量化；`$WUKONG_CUDA_MAX_DEV_MIB` 给上传设上限，
 //! 让失败尽早发生、并可归因到预算而不是某次瞬时分配。
 
 const std = @import("std");
@@ -239,9 +239,9 @@ const Kernels = struct {
 /// 放不进 L2 的 KV cache 的 `n` 全部行，实测 **33 GB/s**；切分后达到
 /// **325 GB/s**。
 ///
-/// `$QWEN35_CUDA_ATTN_SPLIT` 可以覆盖它（置 0 关闭，用于 A/B）。
+/// `$WUKONG_CUDA_ATTN_SPLIT` 可以覆盖它（置 0 关闭，用于 A/B）。
 fn attnSplitFromEnv() usize {
-    const v = cudart.getenv("QWEN35_CUDA_ATTN_SPLIT") orelse return 16;
+    const v = cudart.getenv("WUKONG_CUDA_ATTN_SPLIT") orelse return 16;
     const n = std.fmt.parseInt(usize, std.mem.trim(u8, v, " \t"), 10) catch return 16;
     return @min(n, 16);
 }
@@ -286,12 +286,12 @@ fn stubNoCudaKernels() c_int {
 /// 计时用的"当前槽"。**op 里没有任何"该不该发射"的判断** —— 引擎在
 /// `.replay` 时整段跳过构建，op 根本不会被调用，所以后端不需要 gate。
 ///
-/// 这个变量只服务于 `$QWEN35_PROF` 的槽级计时。
+/// 这个变量只服务于 `$WUKONG_PROF` 的槽级计时。
 /// 当前正在执行的那一层图。它由 **每个 op 的定时包装**（`vMatvec`、
 /// `dAddResid` …）在调用 body 之前压入、之后弹回，而不是由"当前 span"全局
 /// 决定 —— 后者在嵌套 span（草稿块在 verify 里面）下会拿错槽。
 ///
-/// 它只服务于 `$QWEN35_PROF` 的槽级计时：录制/重放由引擎显式决定
+/// 它只服务于 `$WUKONG_PROF` 的槽级计时：录制/重放由引擎显式决定
 /// （`StepCtx.phase`），后端不猜，op 里也没有任何"该不该发射"的判断。
 var xg_cur_slot: u8 = 0;
 /// 压入 `slot`，返回先前那个（供 `defer` 恢复）。
@@ -301,7 +301,7 @@ inline fn xg_push_slot(slot: u8) u8 {
     return prev;
 }
 
-/// `$QWEN35_GATEDBG`：`matvecBatchK` 被调用多少次、实际发射多少次。
+/// `$WUKONG_GATEDBG`：`matvecBatchK` 被调用多少次、实际发射多少次。
 var g_bk_stat: struct { calls: u64 = 0, launches: u64 = 0 } = .{};
 
 /// 编译期解析的 launcher 表。`cuda_linked` 是 comptime 已知的，所以每个字段都
@@ -752,7 +752,7 @@ fn durNs(t0: Io.Clock.Timestamp, io: Io) u64 {
     return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
 }
 
-// ---- 逐 slot 的性能剖析（仅 $QWEN35_PROF） --------------------------------
+// ---- 逐 slot 的性能剖析（仅 $WUKONG_PROF） --------------------------------
 
 /// `backend.Exec` 的各个 slot，每个一项；另外还有两个权重/scratch slot —— 它们
 /// 不算在每 token 的预算里，但值得一看（那是加载期与分配的开销）。
@@ -831,15 +831,15 @@ fn copyBinOf(elems: usize) usize {
 /// 一个枚举值（`const_buf`）之后加一即可。
 const slot_count = @intFromEnum(Slot.const_buf) + 1;
 
-/// `$QWEN35_PROF_GPU` 用于逐 slot 设备计时的 event 对数量。一个 decode token 会
+/// `$WUKONG_PROF_GPU` 用于逐 slot 设备计时的 event 对数量。一个 decode token 会
 /// 发出约 600 次计时 slot 调用（0.8B 实测 599 次），所以 1024 对足够覆盖一个
 /// token 并有余量；溢出的 token 会计入 `stat_gpu_overflow`，而不是被静默丢弃。
 ///
 /// 27B 需要的多得多：一个 decode token 发出约 2273 次计时 slot 调用（由
 /// PROF-SLOT 实测：111k 次调用 / 49 token）。1024 对时池子溢出了 93566，导致
-/// 27B 上的 PROF-GPU 明细不可用，设备侧的归因只能从 `QWEN35_ABLATE` 反推而无法
+/// 27B 上的 PROF-GPU 明细不可用，设备侧的归因只能从 `WUKONG_ABLATE` 反推而无法
 /// 实测。4096 对可以带余量覆盖一个 27B token。这是一条只用于调试的路径（环境
-/// 变量 `$QWEN35_PROF_GPU`）；event 由 `gpuEvEnsure` 惰性创建、析构时销毁，所以
+/// 变量 `$WUKONG_PROF_GPU`）；event 由 `gpuEvEnsure` 惰性创建、析构时销毁，所以
 /// 提高这个数在不做 profiling 时没有运行期代价。
 ///
 /// 再次提高：27B decode token 发出约 2273 次**计时**调用，但每次调用会占一个对，
@@ -1065,7 +1065,7 @@ pub const CudaBackend = struct {
 
     alloc: std.mem.Allocator,
     /// Metadata/geometry authority (see the file comment).  Never used for
-    /// arithmetic -- the one exception is the opt-in `$QWEN35_MVCHECK`
+    /// arithmetic -- the one exception is the opt-in `$WUKONG_MVCHECK`
     /// cross-check in `mvCheck`, which is diagnostics and cannot affect output.
     cpu: cpu_mod.CpuBackend,
     /// The GGUF being served.  Needed only by `vLoadLinear` to recover the
@@ -1098,7 +1098,7 @@ pub const CudaBackend = struct {
     /// `cudaMemcpy` this file issues after the weights are resident.  P2c's
     /// whole point is that this collapses: before it, every elementwise slot
     /// bounced its operands through staging, so each operator cost 2 transfers.
-    /// Reported by `$QWEN35_STAT` so the claim is measurable rather than stated.
+    /// Reported by `$WUKONG_STAT` so the claim is measurable rather than stated.
     stat_h2d_bytes: usize = 0,
     stat_d2h_bytes: usize = 0,
     /// How many times a numeric slot fell back to a host round trip because the
@@ -1112,17 +1112,17 @@ pub const CudaBackend = struct {
     /// `dRope64` round trips (one H2D + one D2H per rotated head, per token).
     /// The deliberate remainder described at that function: it buys bit-exact
     /// rotation, and the report quantifies it instead of hiding it.  Always 0
-    /// under `$QWEN35_CUDA_ROPE=device`.
+    /// under `$WUKONG_CUDA_ROPE=device`.
     stat_rope_trips: usize = 0,
     /// `dRope64` heads rotated by the device kernel.  Its complement to the
     /// total rotation count is `stat_rope_trips`, so the `CUDA-M` line says
     /// which of the two paths actually ran rather than which one was asked for.
     stat_rope_devices: usize = 0,
-    /// `$QWEN35_STAT_TALKY` grouping state: last uploaded element count and how
+    /// `$WUKONG_STAT_TALKY` grouping state: last uploaded element count and how
     /// many consecutive uploads had that size.
     debug_h2d_len: usize = 0,
     debug_h2d_same: usize = 0,
-    /// `$QWEN35_SYNC=1`: barrier after every matvec, to test whether a result
+    /// `$WUKONG_SYNC=1`: barrier after every matvec, to test whether a result
     /// depends on an unsynchronized producer.  Diagnostic only -- correctness
     /// does not need it (default stream ordering + synchronous memcpy).
     sync_debug: bool = false,
@@ -1139,19 +1139,19 @@ pub const CudaBackend = struct {
     /// value we count (tq2_0 = 35).
     stat_by_type: [64]usize = @splat(0),
     /// Nanoseconds spent per backing type, summed over the same calls that
-    /// `stat_by_type` counts.  Diagnostics only ($QWEN35_PROF): answers "which
+    /// `stat_by_type` counts.  Diagnostics only ($WUKONG_PROF): answers "which
     /// quant type owns the matvec time", which the count alone cannot.
     stat_ns_by_type: [64]u64 = @splat(0),
-    /// Which types the `$QWEN35_MVCHECK` cross-check has already covered (see
+    /// Which types the `$WUKONG_MVCHECK` cross-check has already covered (see
     /// `mvCheck`).  Per type, not per process: a model has one type per tensor
     /// family, so a single sample would leave e.g. iq4_xs unchecked.
     mvcheck_seen: [64]bool = @splat(false),
     /// Clock for the slot timings.  Supplied by `setThreads`, which the engine
     /// calls before the first matvec (same contract as `backend_cpu.prof_io`);
-    /// only read when `$QWEN35_PROF` output is wanted.
+    /// only read when `$WUKONG_PROF` output is wanted.
     io: Io = undefined,
 
-    // ---- GPU-side timing ($QWEN35_PROF only) --------------------------------
+    // ---- GPU-side timing ($WUKONG_PROF only) --------------------------------
     //
     // `durNs()` above is host wall clock wrapped around an *asynchronous*
     // launch, so `t_mv_ms` / `t_bk_ms` measure submission, not execution.  The
@@ -1162,9 +1162,9 @@ pub const CudaBackend = struct {
     // *synchronize* needed to read an elapsed time drains the queue.  Measuring
     // every batchk call therefore serializes the whole prefill; the fields below
     // are only maintained when `ev_on` is set, and `ev_on` is only set when
-    // `$QWEN35_PROF` was in the environment.  With PROF off, `gpuTimingOn()`
+    // `$WUKONG_PROF` was in the environment.  With PROF off, `gpuTimingOn()`
     // returns false before any event is created or touched.
-    /// Same condition as every other `$QWEN35_PROF` check in this file.
+    /// Same condition as every other `$WUKONG_PROF` check in this file.
     ev_on: bool = false,
     /// Created once (`ensureEvents`) and reused, never per token: an
     /// `cudaEventCreateWithFlags` in the hot path would cost more than the
@@ -1212,7 +1212,7 @@ pub const CudaBackend = struct {
     /// Intervals rejected by the `MAX_BK_NS` sanity clamp.  Non-zero means the
     /// per-call timing is not trustworthy for this run.
     stat_n_ev_suspect: usize = 0,
-    /// `$QWEN35_PROF`: per-type device ns / call count from the batchK events.
+    /// `$WUKONG_PROF`: per-type device ns / call count from the batchK events.
     /// `stat_ns_batchk_gpu` is the same intervals summed over all types; these
     /// say WHERE they went, which is what picks the next optimisation target.
     stat_ns_bk_by_type: [64]u64 = @splat(0),
@@ -1227,7 +1227,7 @@ pub const CudaBackend = struct {
     /// Around one `argmax` launch + its sync D2H copy.  `ev_arg_a` is recorded
     /// on the device *before* the argmax kernel, `ev_arg_b` *after* it, so
     /// `ev_arg_b - ev_arg_a` is the tail of the queue as the device saw it.
-    /// Measured only under `$QWEN35_PROF`; see `dArgmax_body`.
+    /// Measured only under `$WUKONG_PROF`; see `dArgmax_body`.
     ev_arg_a: ?*anyopaque = null,
     ev_arg_b: ?*anyopaque = null,
     /// Marks the device position at the END of the previous token (recorded right
@@ -1240,9 +1240,9 @@ pub const CudaBackend = struct {
     tok_end_valid: bool = false,
     stat_ns_token_dev: u64 = 0,
     stat_n_token_dev: u64 = 0,
-    /// Device time of the argmax kernel's own launch window, summed (`$QWEN35_PROF`).
+    /// Device time of the argmax kernel's own launch window, summed (`$WUKONG_PROF`).
     stat_ns_argmax_gpu: u64 = 0,
-    /// Host wall clock spent inside `dArgmax_body`, summed (`$QWEN35_PROF`).  The
+    /// Host wall clock spent inside `dArgmax_body`, summed (`$WUKONG_PROF`).  The
     /// difference against `stat_ns_argmax_gpu` is the host's share of the drain:
     /// driver submission + the blocking copy, rather than device execution.
     stat_ns_argmax_host: u64 = 0,
@@ -1290,7 +1290,7 @@ pub const CudaBackend = struct {
     /// own kernels before returning.
     stat_ns_ev_sync: u64 = 0,
 
-    // ---- per-slot host wall clock ($QWEN35_PROF only) ----------------------
+    // ---- per-slot host wall clock ($WUKONG_PROF only) ----------------------
     //
     // `t_mv_ms` / `t_bk_ms` / `t_dq_ms` only cover the three slots that had a
     // counter.  Everything else the engine calls through `backend.Exec`
@@ -1300,7 +1300,7 @@ pub const CudaBackend = struct {
     // window unaccounted for.
     //
     // Every forwarder below now wraps its body in `slotEnter`/`slotExit`, which
-    // are `QWEN35_PROF`-gated (a bool test when off, so the plain path is
+    // are `WUKONG_PROF`-gated (a bool test when off, so the plain path is
     // unchanged).  These are HOST wall-clock intervals around the forwarder
     // call, which is exactly what the prefill window is measured in -- so the
     // slots and `stat_ns_prefill_wall` are directly comparable.
@@ -1319,20 +1319,20 @@ pub const CudaBackend = struct {
     /// re-entrant by design: the forwarders do not call each other except via
     /// explicit `CpuBackend.vtable.*` calls, which bypass the timers.
     slot_depth: u32 = 0,
-    /// Wall clock spent inside timed slots, all slots summed (`QWEN35_PROF`
+    /// Wall clock spent inside timed slots, all slots summed (`WUKONG_PROF`
     /// only).  `pre_wall_ms - slot_total_ms` is what the engine itself spent
     /// outside any `Exec` call.
     stat_ns_slot_total: u64 = 0,
 
-    // ---- per-slot DEVICE time ($QWEN35_PROF_GPU) ---------------------------
+    // ---- per-slot DEVICE time ($WUKONG_PROF_GPU) ---------------------------
     //
-    // WHY THIS EXISTS: the `QWEN35_PROF` slot table is HOST wall clock, and for
+    // WHY THIS EXISTS: the `WUKONG_PROF` slot table is HOST wall clock, and for
     // the 28 non-draining slots that is submission time only -- their queued GPU
     // work surfaces in whichever later slot drains the stream.  So the table can
     // say "matvec = 9 ms/token" without saying whether that is 187 kernel
     // submissions (the launch-bound regime, fixable with a graph) or 187 kernels
     // that really ran 9 ms on the device (the bandwidth-bound regime, fixable
-    // only with a faster kernel).  A/B on `QWEN35_CUDA_GRAPH` settled the
+    // only with a faster kernel).  A/B on `WUKONG_CUDA_GRAPH` settled the
     // question numerically (graph=1 survives CUDA_LAUNCH_BLOCKING at 122 tok/s
     // while graph=0 drops to 78), so the device number is what is left to
     // measure.
@@ -1374,7 +1374,7 @@ pub const CudaBackend = struct {
     /// Pairs that did not fit in the pool for this token (counted, not dropped).
     stat_gpu_overflow: usize = 0,
     /// TEMP(ablation): bitmap of `Slot`s whose launch is SKIPPED.  Driven by
-    /// `QWEN35_ABLATE=<comma-separated slot names>`.  Model output is garbage
+    /// `WUKONG_ABLATE=<comma-separated slot names>`.  Model output is garbage
     /// when this is on; the ONLY thing read is the tok/s drop, which is how a
     /// slot's real device contribution is attributed when nsys is unavailable.
     ablate_bits: u32 = 0,
@@ -1384,12 +1384,12 @@ pub const CudaBackend = struct {
     /// reconciliation against `stat_ns_token_dev` (the token-end event pair).
     stat_gpu_ns_token_sum: u64 = 0,
     stat_gpu_n_token: usize = 0,
-    /// Set when `$QWEN35_PROF_GPU` is in the environment.
+    /// Set when `$WUKONG_PROF_GPU` is in the environment.
     gpu_ev_on: bool = false,
     /// Pair index opened by the current `slotEnter`, consumed by its `slotExit`.
     gpu_ev_open: ?usize = null,
 
-    /// `copyRange` broken down by *length* and *route* (`QWEN35_PROF` only).
+    /// `copyRange` broken down by *length* and *route* (`WUKONG_PROF` only).
     ///
     /// The slot total says `copy_range` is expensive but not *which* call site
     /// pays: the engine issues it from nine places at four very different
@@ -1448,7 +1448,7 @@ pub const CudaBackend = struct {
     /// 上一次 `draftStep` 的 `(argmax, p)`，由 `draftPick` 从设备读回。
     draft_tok: u32 = 0,
     draft_p: f32 = 1.0,
-    /// 调试用（`QWEN35_TAPDBG`）：设备侧探针表 + 下一个槽号。
+    /// 调试用（`WUKONG_TAPDBG`）：设备侧探针表 + 下一个槽号。
     ///
     /// 用 kernel 写入而不是主机 D2H：阻塞拷贝会打断 `g_stream` 与默认流的
     /// 同步顺序，读到的可能是陈旧值（用它排查时得到过自相矛盾的结论）。
@@ -1467,11 +1467,11 @@ pub const CudaBackend = struct {
     // 由 `q35_sample_scratch_ints()` 定尺寸，`ensureSampleBufs` 在**任何**
     // capture 打开之前分配（capture 内 `cudaMalloc` 非法）。
     d_sample_scratch: ?*anyopaque = null,
-    /// Host row for the `$QWEN35_CUDA_SAMPLE_CPU` A/B, grown on demand.
+    /// Host row for the `$WUKONG_CUDA_SAMPLE_CPU` A/B, grown on demand.
     h_sample_ab: ?[]f32 = null,
     /// Host scratch for the same A/B: the CPU sampler sorts through it.
     h_sample_ab_scratch: ?[]f32 = null,
-    /// `$QWEN35_CUDA_SAMPLE_CPU`: route `sample` to the CPU reference on the
+    /// `$WUKONG_CUDA_SAMPLE_CPU`: route `sample` to the CPU reference on the
     /// device's own logits, so the two samplers can be compared without the
     /// matvec divergence in the way.  Debug only; default off.
     sample_cpu_ab: bool = false,
@@ -1484,7 +1484,7 @@ pub const CudaBackend = struct {
     /// (it is allocated with the engine's arena), so the backend must not copy
     /// or free it -- only write `state` through it, exactly as `dSample` would.
 
-    // ---- decode CUDA graph ($QWEN35_CUDA_GRAPH) -----------------------------
+    // ---- decode CUDA graph ($WUKONG_CUDA_GRAPH) -----------------------------
     //
     // WHY THIS EXISTS: a decode token is ~700 kernel launches of which almost
     // none is dominated by its own execution time -- the 0.8B runs at ~8.2 ms
@@ -1589,11 +1589,11 @@ pub const CudaBackend = struct {
     /// What `d_xq` currently holds (see `actQValid`).  `n == 0` means empty.
     q_hit: usize = 0,
     q_miss: usize = 0,
-    /// QWEN35_GRTIME: pure graph-replay device time (no host wait inside).
+    /// WUKONG_GRTIME: pure graph-replay device time (no host wait inside).
     gr_ev: [2]?*anyopaque = .{ null, null },
     gr_ms: f64 = 0,
     gr_n: usize = 0,
-    /// QWEN35_MVTIME: per-matvec device time accumulator (events, not wall).
+    /// WUKONG_MVTIME: per-matvec device time accumulator (events, not wall).
     mv_ev: [2]?*anyopaque = .{ null, null },
     mv_ns: u64 = 0,
     mv_on: bool = false,
@@ -1621,7 +1621,7 @@ pub const CudaBackend = struct {
     d_att_prob: ?*anyopaque = null,
     d_att_prob_bytes: usize = 0,
     /// Rows-per-head reduction factor for the split attention path
-    /// (`$QWEN35_CUDA_ATTN_SPLIT`, 0 = off -> coalesced kernel).
+    /// (`$WUKONG_CUDA_ATTN_SPLIT`, 0 = off -> coalesced kernel).
     attn_split: usize = 0,
     /// 已重放的 token 数 / 被放弃的 capture 数，打印一次用于确认重放**真的**
     /// 发生过（而不是每步悄悄退回直发）。
@@ -1677,7 +1677,7 @@ pub const CudaBackend = struct {
             return self;
         };
         self.cu = cand;
-        self.sync_debug = cudart.getenv("QWEN35_SYNC") != null;
+        self.sync_debug = cudart.getenv("WUKONG_SYNC") != null;
         self.ablateInit();
 
         // The launchers themselves need no setup: they are link-time symbols, so
@@ -1703,7 +1703,7 @@ pub const CudaBackend = struct {
     /// boundary -- or any BF16/f32 run, whose `matvec` branch never calls
     /// `reportStats` at all -- therefore ended with a single header line and no
     /// tables.  This is called once, by `Engine.profBackendReport`, right after
-    /// `generate` returns (the CLI gates it on `$QWEN35_PROF`).
+    /// `generate` returns (the CLI gates it on `$WUKONG_PROF`).
     ///
     /// Unconditional by design: the *caller* owns the debug switch, so the
     /// semantics here are "print the whole thing now" and nothing else.  Purely
@@ -1920,22 +1920,22 @@ pub const CudaBackend = struct {
         return freeb >> 20;
     }
 
-    /// `$QWEN35_CUDA_MAX_DEV_MIB`: optional upload cap, so a model that will not fit
+    /// `$WUKONG_CUDA_MAX_DEV_MIB`: optional upload cap, so a model that will not fit
     /// fails during load with a budget message instead of a driver error deep into
     /// the layer stack.  Unset or unparsable = no cap.
     fn budgetExceeded(self: *CudaBackend) bool {
-        const v = cudart.getenv("QWEN35_CUDA_MAX_DEV_MIB") orelse return false;
+        const v = cudart.getenv("WUKONG_CUDA_MAX_DEV_MIB") orelse return false;
         const mib = std.fmt.parseInt(usize, mem.trim(u8, v, " "), 10) catch return false;
         return self.stat_uploaded_bytes >= (mib << 20);
     }
 
-    /// `$QWEN35_CUDA_ROPE=host|device`: which implementation `dRope64` uses.
+    /// `$WUKONG_CUDA_ROPE=host|device`: which implementation `dRope64` uses.
     /// Default `device` (zero-copy `q35_launch_rope64`); `host` is the escape
     /// hatch back to the CPU body, which is bit-exact against the reference but
     /// pays one D2H+H2D pair per head per layer per token.
     ///
     /// Measured on Qwen3.8-27B IQ3_XXS / 4090, 354-token prompt, 3 runs each
-    /// (`scripts/bench.sh` style A/B, `$QWEN35_CUDA_ROPE` the only variable):
+    /// (`scripts/bench.sh` style A/B, `$WUKONG_CUDA_ROPE` the only variable):
     /// prefill 10.20-10.54 -> 11.35-11.41 tok/s (+10.6%), generate 7.15-7.35 ->
     /// 7.48-7.50 tok/s (+4.4%).  The gain is smaller on generate because the
     /// per-head staging is amortised differently there, and it is NOT a scaling
@@ -1960,25 +1960,25 @@ pub const CudaBackend = struct {
         };
         if (S.cached) |v| return v;
         var on = true;
-        if (cudart.getenv("QWEN35_CUDA_ROPE")) |raw| {
+        if (cudart.getenv("WUKONG_CUDA_ROPE")) |raw| {
             const v = mem.trim(u8, raw, " \t\r\n");
             if (mem.eql(u8, v, "host")) {
                 on = false;
             } else if (!mem.eql(u8, v, "device")) {
                 std.debug.print(
-                    "cuda backend: QWEN35_CUDA_ROPE='{s}' is neither 'host' nor 'device'; using device\n",
+                    "cuda backend: WUKONG_CUDA_ROPE='{s}' is neither 'host' nor 'device'; using device\n",
                     .{v},
                 );
             }
             std.debug.print("cuda backend: rope64 = {s} ({s})\n", .{
-                @tagName(if (on) RopePath.device else RopePath.host), "QWEN35_CUDA_ROPE",
+                @tagName(if (on) RopePath.device else RopePath.host), "WUKONG_CUDA_ROPE",
             });
         }
         S.cached = on;
         return on;
     }
 
-    /// `QWEN35_GDN_WY=0` forces the per-token GDN kernel (the reference the WY
+    /// `WUKONG_GDN_WY=0` forces the per-token GDN kernel (the reference the WY
     /// form was validated against); anything else, including unset, uses WY.
     /// Cached because it is read per GDN layer, ~50 times per prefill.
     fn gdnWyEnabled() bool {
@@ -1987,7 +1987,7 @@ pub const CudaBackend = struct {
         };
         if (S.cached) |v| return v;
         var on = true;
-        if (cudart.getenv("QWEN35_GDN_WY")) |raw| {
+        if (cudart.getenv("WUKONG_GDN_WY")) |raw| {
             const v = mem.trim(u8, raw, " \t\r\n");
             if (v.len == 1 and v[0] == '0') on = false;
         }
@@ -2022,7 +2022,7 @@ pub const CudaBackend = struct {
     //     Node identification below is by argument value, not by position,
     //     because `cudaGraphGetNodes`'s order is unspecified.
 
-    /// Whether `$QWEN35_CUDA_GRAPH` allows the feature.  Unset means ON: the
+    /// Whether `$WUKONG_CUDA_GRAPH` allows the feature.  Unset means ON: the
     /// measurement this was written from shows a monotone win and the fallback
     /// is automatic, so requiring an opt-in would just hide it.  `=0` (or any
     /// of false/no/off) turns it fully off -- that is the A/B switch and the
@@ -2038,7 +2038,7 @@ pub const CudaBackend = struct {
         return &self.g_slots[slot];
     }
 
-    /// XG（显式计算图）的开关，**默认开启**。`$QWEN35_XD=0` 退回旧机制
+    /// XG（显式计算图）的开关，**默认开启**。`$WUKONG_XD=0` 退回旧机制
     /// （`Graph` 的 `rec`/`live` + `GraphExecKernelNodeSetParams`），
     /// 那是 A/B 与排障用的对照路径，S6 会删掉。
     ///
@@ -2049,12 +2049,12 @@ pub const CudaBackend = struct {
     fn xdWanted() bool {
         if (g_xd_cached) |v| return v;
         var on = true;
-        if (cudart.getenv("QWEN35_XD")) |raw| {
+        if (cudart.getenv("WUKONG_XD")) |raw| {
             const v = mem.trim(u8, raw, " \t\r\n");
             if (v.len != 0) {
                 on = !(mem.eql(u8, v, "0") or mem.eql(u8, v, "false") or
                     mem.eql(u8, v, "no") or mem.eql(u8, v, "off"));
-                std.debug.print("cuda backend: explicit compute graph = {s} ($QWEN35_XD)\n", .{
+                std.debug.print("cuda backend: explicit compute graph = {s} ($WUKONG_XD)\n", .{
                     if (on) "on" else "off",
                 });
             }
@@ -2066,12 +2066,12 @@ pub const CudaBackend = struct {
     fn graphWanted() bool {
         if (g_graph_cached) |v| return v;
         var on = true;
-        if (cudart.getenv("QWEN35_CUDA_GRAPH")) |raw| {
+        if (cudart.getenv("WUKONG_CUDA_GRAPH")) |raw| {
             const v = mem.trim(u8, raw, " \t\r\n");
             if (v.len != 0) {
                 on = !(mem.eql(u8, v, "0") or mem.eql(u8, v, "false") or
                     mem.eql(u8, v, "no") or mem.eql(u8, v, "off"));
-                std.debug.print("cuda backend: decode CUDA graph = {s} ($QWEN35_CUDA_GRAPH)\n", .{
+                std.debug.print("cuda backend: decode CUDA graph = {s} ($WUKONG_CUDA_GRAPH)\n", .{
                     if (on) "on" else "off",
                 });
             }
@@ -2144,13 +2144,13 @@ pub const CudaBackend = struct {
         // 允许一个槽进 `.rec`。真正需要区分"哪张图"的判断在 `capturing(g)`。
         for (self.g_slots) |s| {
             if (s.phase == .rec) {
-                if (cudart.getenv("QWEN35_XD_STREAMDBG") != null) {
+                if (cudart.getenv("WUKONG_XD_STREAMDBG") != null) {
                     std.debug.print("[stream] rec -> g_stream (slot.phase=rec)\n", .{});
                 }
                 return self.g_stream;
             }
         }
-        if (cudart.getenv("QWEN35_XD_STREAMDBG") != null) {
+        if (cudart.getenv("WUKONG_XD_STREAMDBG") != null) {
             std.debug.print("[stream] -> DEFAULT (no slot in rec)\n", .{});
         }
         return null;
@@ -2299,13 +2299,13 @@ pub const CudaBackend = struct {
         const ev = self.g_ev_out orelse return;
         const erc = cu.lib.EventRecord(ev, null);
         if (erc != cudart.cudaSuccess) {
-            if (cudart.getenv("QWEN35_XD_REPLAYDBG") != null) {
+            if (cudart.getenv("WUKONG_XD_REPLAYDBG") != null) {
                 std.debug.print("[xg] EventRecord(null) FAILED: {s}\n", .{std.mem.span(cu.lib.errStr(erc))});
             }
             return;
         }
         const wrc = cu.lib.StreamWaitEvent(st, ev, 0);
-        if (wrc != cudart.cudaSuccess and cudart.getenv("QWEN35_XD_REPLAYDBG") != null) {
+        if (wrc != cudart.cudaSuccess and cudart.getenv("WUKONG_XD_REPLAYDBG") != null) {
             std.debug.print("[xg] StreamWaitEvent(g_stream, ev) FAILED: {s}\n", .{std.mem.span(cu.lib.errStr(wrc))});
         }
     }
@@ -2326,7 +2326,7 @@ pub const CudaBackend = struct {
     //
     // 任何一步失败都转 `off`（不是 `.failed` 的永久放弃：`warm` 期的失败
     // 只说明"这次还不该录"，下一 token 再试一次就够；真的反复失败会表现为
-    // 每 token 重试一次 capture，用 `QWEN35_CUDA_GRAPH=0` 关掉即可）。
+    // 每 token 重试一次 capture，用 `WUKONG_CUDA_GRAPH=0` 关掉即可）。
 
     /// 开始/推进这一步。返回带 `ptr` 的图（`live`/`rec`）或直通图。
     ///
@@ -2369,7 +2369,7 @@ pub const CudaBackend = struct {
     }
 
     /// 关 capture：实例化、launch 一次（capture 不执行 kernel）、转 `live`。
-    /// `$QWEN35_XD_NODES`: 打印录进图的 kernel 节点分布（按 `func` 地址聚合）。
+    /// `$WUKONG_XD_NODES`: 打印录进图的 kernel 节点分布（按 `func` 地址聚合）。
     ///
     /// 用途是把"图里到底有什么"变成可读的事实。重放输出异常时，第一个要
     /// 问的问题是"图里是不是混进了不该有的节点"或"某个节点少了"，而这在
@@ -2404,9 +2404,9 @@ pub const CudaBackend = struct {
         std.debug.print("[xg] graph has {d} nodes ({d} non-kernel kernels, {d} distinct funcs)\n", .{
             got, non_kernel, counts.count(),
         });
-        // `$QWEN35_XD_NODES=2`：按 func 地址列出每个函数有多少节点。总数对不上
+        // `$WUKONG_XD_NODES=2`：按 func 地址列出每个函数有多少节点。总数对不上
         // 期望时，这一步直接指出"少了哪一类 op"，比逐个 ablation 快得多。
-        if (cudart.getenv("QWEN35_XD_NODES")) |v| {
+        if (cudart.getenv("WUKONG_XD_NODES")) |v| {
             if (v.len > 0 and std.mem.indexOfScalar(u8, v, '2') != null) {
                 var it = counts.iterator();
                 while (it.next()) |ent| {
@@ -2418,10 +2418,10 @@ pub const CudaBackend = struct {
 
     fn xdFinishCapture(self: *CudaBackend, s: *Graph) void {
         const cu = &(self.cu orelse return);
-        if (cudart.getenv("QWEN35_XD_REPLAYDBG") != null) {
+        if (cudart.getenv("WUKONG_XD_REPLAYDBG") != null) {
             std.debug.print("[xg] finish capture, phase={s}\n", .{@tagName(s.phase)});
         }
-        if (cudart.getenv("QWEN35_GATEDBG") != null) {
+        if (cudart.getenv("WUKONG_GATEDBG") != null) {
             std.debug.print("[gate] batchK_calls={d}\n", .{g_bk_stat.calls});
         }
         var graph: ?*anyopaque = null;
@@ -2442,7 +2442,7 @@ pub const CudaBackend = struct {
             s.phase = .off;
             return;
         }
-        if (cudart.getenv("QWEN35_XD_NODES") != null) {
+        if (cudart.getenv("WUKONG_XD_NODES") != null) {
             dumpGraphNodes(cu, graph.?);
         }
         // 源图可以立刻销毁：本实现不保留任何节点句柄（无 op 表、无 apply），
@@ -2456,7 +2456,7 @@ pub const CudaBackend = struct {
         // 早先这里自己 launch 过一次，而调用方又 launch 一次 —— 每步执行两遍。
         // 实测症状：XD=1 的 token 流从第 2 个起重复同一个 id，MTP 只出 1 token。
         // 这是"`endRecord` 只做 instantiate"这条约定必须守住的原因。
-        if (cudart.getenv("QWEN35_XD_FULLSYNC") != null) _ = cu.lib.DeviceSynchronize();
+        if (cudart.getenv("WUKONG_XD_FULLSYNC") != null) _ = cu.lib.DeviceSynchronize();
     }
 
     /// 重放：先按序 `apply` 每个节点（刷新实参），再 launch，最后把默认流
@@ -2474,7 +2474,7 @@ pub const CudaBackend = struct {
         // 逐 token 变化的标量由设备控制块在 kernel 内读取（S3a/S3b），其余
         // 实参在 capture 时就已固化成常量区域。
         const st = self.g_stream orelse return false;
-        if (cudart.getenv("QWEN35_XD_REPLAYDBG") != null) {
+        if (cudart.getenv("WUKONG_XD_REPLAYDBG") != null) {
             std.debug.print("[xg] replay pos={d} kv={d} attn={d} rows={d}\n", .{
                 self.ctl_host.pos, self.ctl_host.kv_slot, self.ctl_host.attn_slot, self.ctl_host.rows,
             });
@@ -2742,7 +2742,7 @@ pub const CudaBackend = struct {
 
         if (self.budgetExceeded()) {
             std.debug.print(
-                "cuda backend: $QWEN35_CUDA_MAX_DEV_MIB budget exceeded by '{s}' ({d} MiB; {d} MiB uploaded already)\n",
+                "cuda backend: $WUKONG_CUDA_MAX_DEV_MIB budget exceeded by '{s}' ({d} MiB; {d} MiB uploaded already)\n",
                 .{ name, bytes >> 20, self.stat_uploaded_bytes >> 20 },
             );
             return error.OutOfMemory;
@@ -3161,7 +3161,7 @@ pub const CudaBackend = struct {
                     return;
                 }
 
-                if (cudart.getenv("QWEN35_MVLIST") != null) {
+                if (cudart.getenv("WUKONG_MVLIST") != null) {
                     std.debug.print("[mvl] {s} rows={d} cols={d}\n", .{ @tagName(q.ttype), rows, cols });
                 }
                 const xq_bytes = actBytes(q.ttype, cols);
@@ -3189,7 +3189,7 @@ pub const CudaBackend = struct {
                 // 是同一个 Q8_K 激活，所以在它们之间切换**不能**让它失效。
                 const fam = cpu_mod.actFamily(q.ttype);
                 const _hit = self.actQValid(d_x, fam, cols);
-                if (cudart.getenv("QWEN35_QSTAT") != null) {
+                if (cudart.getenv("WUKONG_QSTAT") != null) {
                     self.q_hit += @intFromBool(_hit);
                     self.q_miss += @intFromBool(!_hit);
                 }
@@ -3249,10 +3249,10 @@ pub const CudaBackend = struct {
                 self.stat_by_type[@backingInt(q.ttype)] += 1;
                 self.stat_ns_by_type[@backingInt(q.ttype)] += durNs(t0, self.io);
                 self.stat_n_matvec += 1;
-                if (cudart.getenv("QWEN35_PROF") != null and self.stat_n_matvec % 500 == 0) {
+                if (cudart.getenv("WUKONG_PROF") != null and self.stat_n_matvec % 500 == 0) {
                     self.reportStats("matvec");
                 }
-                if (cudart.getenv("QWEN35_PROF") != null and self.stat_n_matvec == 1) {
+                if (cudart.getenv("WUKONG_PROF") != null and self.stat_n_matvec == 1) {
                     // `reportProfile` 在 CLI 路径上没有调用点，而引擎是 arena
                     // 分配的（所以 `deinit` 从不执行）。于是在第一次 GPU matvec 上
                     // 报一次设备信息：这是"kernel 真的跑了、没有回退到主机"的
@@ -3262,7 +3262,7 @@ pub const CudaBackend = struct {
                 self.mvCheck(outBuf, q, xBuf);
             },
         }
-        // `$QWEN35_SYNC`：每次 matvec 之后严格串行化。纯粹是用来回答一致性问题的
+        // `$WUKONG_SYNC`：每次 matvec 之后严格串行化。纯粹是用来回答一致性问题的
         // 诊断开关 —— 如果某个结果依赖了一个没同步的生产者，插入这道屏障会让
         // 那个 bug 确定性地出现或消失。正确性上并不需要：本文件的每次发射和每次
         // 拷贝都在同一条流上，
@@ -3271,28 +3271,28 @@ pub const CudaBackend = struct {
         if (self.sync_debug) _ = self.cu.?.lib.DeviceSynchronize();
     }
 
-    /// `$QWEN35_MVCHECK`: **debug-only cross-check, not a computation path**.
+    /// `$WUKONG_MVCHECK`: **debug-only cross-check, not a computation path**.
     ///
     /// This is the only place in the file that calls the CPU matvec.  It is
     /// limited to the first matvec of a run, behind an env var, purely to compare
     /// device and host results (the class of bug in AGENTS.md §5.2: a kernel that
     /// is silently wrong for one quant type).  `outBuf` already holds the device
     /// result and is never overwritten; pulling it down for the comparison is
-    /// the diagnostic's own cost (only with `QWEN35_MVCHECK` set).
+    /// the diagnostic's own cost (only with `WUKONG_MVCHECK` set).
     fn mvCheck(self: *CudaBackend, outBuf: backend.Buf, q: gguf.QuantRow, xBuf: backend.Buf) void {
         self.mvCheckVariant(outBuf, q, xBuf, false, 1);
     }
 
-    /// `$QWEN35_MVCHECK` for the batch-K path: same comparison, CPU reference is
+    /// `$WUKONG_MVCHECK` for the batch-K path: same comparison, CPU reference is
     /// `matvecBatchK` with the same K, so a per-token mismatch inside the chunk is
     /// visible instead of hidden behind token 0.
     fn mvCheckVariant(self: *CudaBackend, outBuf: backend.Buf, q: gguf.QuantRow, xBuf: backend.Buf, batchk: bool, k: usize) void {
-        if (cudart.getenv("QWEN35_MVCHECK") == null) return;
-        // `$QWEN35_MVCHECK_ONLY=iq1_s` restricts the check to one type: the
+        if (cudart.getenv("WUKONG_MVCHECK") == null) return;
+        // `$WUKONG_MVCHECK_ONLY=iq1_s` restricts the check to one type: the
         // batch-K reference needs the CPU scratch shaped for `matvecBatchK`, and
         // not every type survives that in every launch order, so a targeted run
         // is the useful one when hunting a single kernel.
-        if (cudart.getenv("QWEN35_MVCHECK_ONLY")) |only| {
+        if (cudart.getenv("WUKONG_MVCHECK_ONLY")) |only| {
             if (!std.mem.eql(u8, only, @tagName(q.ttype))) return;
         }
         if (self.mvcheck_seen[@backingInt(q.ttype)]) return;
@@ -3404,7 +3404,7 @@ pub const CudaBackend = struct {
                 const rows = e.rows;
                 const cols = e.cols;
                 std.debug.assert(xKBuf.len >= k * cols and outBuf.len >= k * rows);
-                // `$QWEN35_PROF`: same device-side clock as the quant path.  This
+                // `$WUKONG_PROF`: same device-side clock as the quant path.  This
                 // branch serves `.f32` weights only; f16/bf16 take the w16 branch
                 // below, so a model whose linear weights are 2-byte (BF16/F16) or
                 // packed never reaches it.
@@ -3461,7 +3461,7 @@ pub const CudaBackend = struct {
                 const per_tok = actBytes(q.ttype, cols);
                 const nb_tok = cols / actBlockElems(q.ttype);
                 std.debug.assert(xKBuf.len >= k * cols and outBuf.len >= k * rows);
-                // `$QWEN35_PROF`: start the device-side clock for this call.
+                // `$WUKONG_PROF`: start the device-side clock for this call.
                 // Must run before the H2D below, so a synchronous upload is
                 // counted as host slack rather than as GPU work; the recorded
                 // point is ordered after any earlier queued kernel anyway.
@@ -3629,14 +3629,14 @@ pub const CudaBackend = struct {
                 // The matmul itself: with the merged quantize above this makes
                 // the per-call launch count 2, independent of k.
                 self.stat_n_launch_bk += 1;
-                // `$QWEN35_PROF`: GPU-side time of what this call just issued
+                // `$WUKONG_PROF`: GPU-side time of what this call just issued
                 // (quantize TK + mul_mat_vec).  The drain is inside `evElapsedNs`.
                 if (self.gpuTimingOn()) self.batchKTimingEnd();
                 // Interim dump: the CLI path never runs `deinit` (the engine is
                 // arena-allocated), so without a periodic report the only profile
                 // line is the one printed on the first matvec.  Every 200th chunk
                 // keeps generation-phase numbers visible without spamming.
-                if (cudart.getenv("QWEN35_PROF") != null and self.stat_n_batchk % 200 == 0) {
+                if (cudart.getenv("WUKONG_PROF") != null and self.stat_n_batchk % 200 == 0) {
                     self.reportStats("batchk");
                 }
                 // Token 0 of the chunk is enough: all K rows run through the same
@@ -4035,7 +4035,7 @@ pub const CudaBackend = struct {
     // error through the `Exec` signature, and panicking the process would be a
     // worse outcome than a slow correct answer.
 
-    /// Whether `$QWEN35_L2QK_CHECK` has already run (it is a first-call-only
+    /// Whether `$WUKONG_L2QK_CHECK` has already run (it is a first-call-only
     /// probe, so it stays off the hot path).
     var l2qk_checked: bool = false;
     /// A CPU backend for the probe only; the check runs once, at init-ish time,
@@ -4056,7 +4056,7 @@ pub const CudaBackend = struct {
         if (nk != 0 and kd != 0 and k_offset >= nb and x.len >= k_offset + nb) {
             if (self.cu != null) {
                 if (dBufPtr(x)) |px| {
-                    // `$QWEN35_L2QK_CHECK=1`: on the FIRST call only, run the
+                    // `$WUKONG_L2QK_CHECK=1`: on the FIRST call only, run the
                     // three-call CPU composition on a copy of the same input and
                     // compare element-wise against the fused kernel's output.
                     // This is the kernel-level cross-check the fused path needs
@@ -4064,7 +4064,7 @@ pub const CudaBackend = struct {
                     // First-call-only keeps it off the hot path -- the check
                     // itself needs a blocking D2H and a host round trip.
                     if (!l2qk_checked) {
-                        if (cudart.getenv("QWEN35_L2QK_CHECK")) |v| {
+                        if (cudart.getenv("WUKONG_L2QK_CHECK")) |v| {
                             if (std.mem.eql(u8, v, "1")) {
                                 l2qk_checked = true;
                                 if (self.cu) |*cu| l2qkCheck(&cu.lib, px, nk, kd, k_offset, qscale);
@@ -4080,7 +4080,7 @@ pub const CudaBackend = struct {
         cpu_mod.CpuBackend.vtable.l2normQkScale(.{}, @ptrCast(&self.cpu), x, nk, kd, k_offset, qscale);
     }
 
-    /// `$QWEN35_L2QK_CHECK` support: copy the device input, run the fused
+    /// `$WUKONG_L2QK_CHECK` support: copy the device input, run the fused
     /// kernel into one copy and the CPU three-call composition into the other,
     /// and report the worst per-element error.  The two are claimed to be
     /// bit-identical (each row's sum of squares is one block over that row, the
@@ -4099,7 +4099,7 @@ pub const CudaBackend = struct {
         const cpu_buf = backend.Buf{ .ptr = @ptrCast(dev.ptr), .len = total };
         cpu_mod.CpuBackend.vtable.l2normQkScale(.{}, @ptrCast(&l2qk_cpu), cpu_buf, nk, kd, k_offset, qscale);
         // Device side: run the kernel on `px` itself, then read it back.
-        // `$QWEN35_L2QK_CHECK` 是同步的逐元素对拍，永远不参与图，所以传直通图。
+        // `$WUKONG_L2QK_CHECK` 是同步的逐元素对拍，永远不参与图，所以传直通图。
         _ = Launch.l2norm_qk_scale(px, @intCast(nk), @intCast(kd), @intCast(k_offset), gdn_l2_eps, qscale, null);
         _ = lib.DeviceSynchronize();
         _ = lib.Memcpy(host.ptr, px, bytes, cudart.MemcpyDeviceToHost);
@@ -4276,10 +4276,10 @@ pub const CudaBackend = struct {
                     cudart.MemcpyHostToDevice,
                 );
                 self.stat_h2d_bytes += src.len * @sizeOf(f32);
-                // `$QWEN35_STAT_TALKY`: breakdown of who still hands this backend
+                // `$WUKONG_STAT_TALKY`: breakdown of who still hands this backend
                 // host memory.  Grouped by element count, which identifies the
                 // caller (hidden=1024 vs head_dim=256).
-                if (cudart.getenv("QWEN35_STAT_TALKY") != null) {
+                if (cudart.getenv("WUKONG_STAT_TALKY") != null) {
                     if (self.debug_h2d_len == src.len) {
                         self.debug_h2d_same += 1;
                     } else {
@@ -4681,7 +4681,7 @@ pub const CudaBackend = struct {
     ///
     /// 与 `dDraftStep` 的区别只有"没有图"——`beginRecord` 在直通路径上本来就会
     /// 退回 `.direct`，所以这里直接把 `phase = .direct` 的句柄交给回调，不碰
-    /// capture。草稿图（`$QWEN35_XD_DRAFT=1`）还不正确时这是默认路径。
+    /// capture。草稿图（`$WUKONG_XD_DRAFT=1`）还不正确时这是默认路径。
     fn dDraftStepDirect(ctx: *anyopaque, slot: u8, ctl: backend.GraphCtl) void {
         const self = self_(ctx);
         dPublishCtl(ctx, slot, ctl);
@@ -4773,7 +4773,7 @@ pub const CudaBackend = struct {
                 // the final index -- 4 bytes -- comes back per token.
                 const cu = &self.cu.?;
                 ensureBuf(&cu.lib, &self.d_idx, &self.d_idx_bytes, @sizeOf(c_int)) catch return 0;
-                // $QWEN35_PROF: split the per-token drain into "device was busy"
+                // $WUKONG_PROF: split the per-token drain into "device was busy"
                 // and "host was waiting".  `ev_arg_a` is recorded before the
                 // argmax launch and `ev_arg_b` right after it; both are queue
                 // positions, so `b - a` is what the device spent finishing that
@@ -4957,7 +4957,7 @@ pub const CudaBackend = struct {
             // corrupt the graph.  Refuse loudly: this switch is for A/B on the
             // direct path only, and `graphAbandon` is the documented way to say
             // "this capture cannot continue".
-            self.graphAbandon(g, "QWEN35_CUDA_SAMPLE_CPU inside a capture");
+            self.graphAbandon(g, "WUKONG_CUDA_SAMPLE_CPU inside a capture");
         }
         if (self.sample_cpu_ab) {
             // CPU 采样器直接对行下标，所以它需要一份**主机**副本：这里 `logits`
@@ -5039,7 +5039,7 @@ pub const CudaBackend = struct {
         const stream = self.launchStream(); // 录制期间就是 capture 流
         // 录制期不再从这里发布：`cudaMemcpyAsync` 落在 capture 区间内会被录成
         // 一个 **memcpy 节点**，重放时把录制那一步的参数写回设备块（实测：
-        // `QWEN35_XD_NODES` 报出 1 个 non-kernel 节点，正是它）。参数已由
+        // `WUKONG_XD_NODES` 报出 1 个 non-kernel 节点，正是它）。参数已由
         // `dGraphBegin` 在图外、图 launch 之前发布好，这里只负责把 kernel 录进去。
         // 参数由**引擎**在 `decode` / `verify` / `draft` 里经 `publishCtl`
         // 显式发布（位置字段与采样字段同一次 H2D）。这里默认不再写：
@@ -5431,7 +5431,7 @@ pub const CudaBackend = struct {
                                     // slot 告诉 kernel，捕获下来的节点就一直有效。
                                     // 这就是那唯一的一次重定向。
                                     //
-                                    // 设了 `$QWEN35_CUDA_ATTN_SPLIT` 时改走按行切分的
+                                    // 设了 `$WUKONG_CUDA_ATTN_SPLIT` 时改走按行切分的
                                     // 变体：它把**两条**行遍历都摊到每 head 那么多
                                     // block 上 —— 因为每 head 单 block 在 114 SM 上只有
                                     // 24 个 block（21%），此时每个 lane 串行走完 `n`
@@ -5465,7 +5465,7 @@ pub const CudaBackend = struct {
         cpu_mod.CpuBackend.vtable.attnDecode(.{}, @ptrCast(&self.cpu), q, gate, kcache, vcache, att, gout, slot, heads, gqa, hd, kv_dim, scale);
     }
 
-    // rope64：两条路径，由 `$QWEN35_CUDA_ROPE` 在运行期选择。
+    // rope64：两条路径，由 `$WUKONG_CUDA_ROPE` 在运行期选择。
     //
     //   host   (DEFAULT, unchanged from before) -- D2H, `elementwise.zig`
     //          `applyRope64` on the CPU, H2D.  The one remaining D2H+H2D pair on
@@ -5497,7 +5497,7 @@ pub const CudaBackend = struct {
     // a test, and `pos` in that sweep went far past anything `Engine.max_seq`
     // (= 4096) can reach.  The switch exists so the claim can be measured on
     // the real token stream instead of argued about: run the same prompt with
-    // `QWEN35_CUDA_ROPE=host` and `=device` and diff the token ids.
+    // `WUKONG_CUDA_ROPE=host` and `=device` and diff the token ids.
     //
     // If this ever goes zero-copy by default, the fix is to accept the drift
     // deliberately (with the measured number), NOT to rewrite the reference.
@@ -5725,7 +5725,7 @@ pub const CudaBackend = struct {
         return @intCast(Launch.tables_bytes());
     }
 
-    // ---- GPU-side timing helpers ($QWEN35_PROF only) -----------------------
+    // ---- GPU-side timing helpers ($WUKONG_PROF only) -----------------------
     //
     // Every entry point is a no-op unless `ev_on` is set, and `ev_on` is only
     // set from `dProfReset`, which the engine calls once before prefill.  So the
@@ -5750,7 +5750,7 @@ pub const CudaBackend = struct {
                 for (made) |m| {
                     if (m) |p| _ = lib.EventDestroy(p);
                 }
-                std.debug.print("cuda backend: $QWEN35_PROF event timing disabled ({s} create failed)\n", .{nm});
+                std.debug.print("cuda backend: $WUKONG_PROF event timing disabled ({s} create failed)\n", .{nm});
                 return false;
             }
             slot.* = h;
@@ -5772,7 +5772,7 @@ pub const CudaBackend = struct {
                     if (q) |pp| _ = lib.EventDestroy(pp);
                 }
                 self.ev_pool = @splat(null);
-                std.debug.print("cuda backend: $QWEN35_PROF event timing disabled (ev_pool create failed)\n", .{});
+                std.debug.print("cuda backend: $WUKONG_PROF event timing disabled (ev_pool create failed)\n", .{});
                 return false;
             }
             slot.* = h;
@@ -5824,7 +5824,7 @@ pub const CudaBackend = struct {
     /// double-count if a forwarder ever calls another forwarder; today the
     /// forwarders call `CpuBackend.vtable.*` directly, which bypasses these.
     inline fn slotEnter(self: *CudaBackend) ?Io.Clock.Timestamp {
-        // `$QWEN35_PROF_GPU` opens one device-timing pair for the outermost slot.
+        // `$WUKONG_PROF_GPU` opens one device-timing pair for the outermost slot.
         // The slot id is NOT known here -- every forwarder calls `slotEnter()`
         // with no argument and hands the slot to `slotExit` -- so `gpuEvEnter`
         // takes only the pair index and `slotExit` attributes it.  A field, not a
@@ -5883,7 +5883,7 @@ pub const CudaBackend = struct {
         if (self.slot_depth == 0) self.stat_ns_slot_total += ns;
     }
 
-    /// Create the event pool for `$QWEN35_PROF_GPU` once.  Events are created
+    /// Create the event pool for `$WUKONG_PROF_GPU` once.  Events are created
     /// with timing ENABLED (flags 0): `EventElapsedTime` needs it, and
     /// `EventDisableTiming` pairs return `cudaErrorInvalidResourceHandle`.
     fn gpuEvEnsure(self: *CudaBackend) bool {
@@ -5908,7 +5908,7 @@ pub const CudaBackend = struct {
                 if (self.ev_pair_a[i]) |p| { _ = lib.EventDestroy(p); self.ev_pair_a[i] = null; }
                 if (self.ev_pair_b[i]) |p| { _ = lib.EventDestroy(p); self.ev_pair_b[i] = null; }
             }
-            std.debug.print("cuda backend: $QWEN35_PROF_GPU event pool disabled (created {d} of {d} events)\n",
+            std.debug.print("cuda backend: $WUKONG_PROF_GPU event pool disabled (created {d} of {d} events)\n",
                 .{ made, gpu_ev_capacity * 2 });
             return false;
         }
@@ -5958,16 +5958,16 @@ pub const CudaBackend = struct {
         return (self.ablate_bits >> @intFromEnum(s)) & 1 != 0;
     }
 
-    /// Parse `QWEN35_ABLATE="slot,slot,..."` into `ablate_bits` (names are the
+    /// Parse `WUKONG_ABLATE="slot,slot,..."` into `ablate_bits` (names are the
     /// `PROF-SLOT` names).  Unknown names are counted and reported once.
     fn ablateInit(self: *CudaBackend) void {
         // Value, not mere presence: `FOO=0` must mean OFF, like every other
-        // switch in the table (`QWEN35_CUDA_GRAPH=0` is documented as "disable").
-        self.sample_cpu_ab = if (cudart.getenv("QWEN35_CUDA_SAMPLE_CPU")) |v|
+        // switch in the table (`WUKONG_CUDA_GRAPH=0` is documented as "disable").
+        self.sample_cpu_ab = if (cudart.getenv("WUKONG_CUDA_SAMPLE_CPU")) |v|
             v.len > 0 and !std.mem.eql(u8, v, "0")
         else
             false;
-        const raw = cudart.getenv("QWEN35_ABLATE") orelse return;
+        const raw = cudart.getenv("WUKONG_ABLATE") orelse return;
         var it = std.mem.splitScalar(u8, std.mem.trim(u8, raw, " \t\r\n"), ',');
         var n_ablated: usize = 0;
         while (it.next()) |tok| {
@@ -5977,7 +5977,7 @@ pub const CudaBackend = struct {
             self.ablate_bits |= @as(u32, 1) << @intCast(@intFromEnum(s));
             n_ablated += 1;
         }
-        if (n_ablated != 0) std.debug.print("cuda backend: $QWEN35_ABLATE skips {d} slot(s) (model output is garbage; tok/s delta is the measurement)\n", .{n_ablated});
+        if (n_ablated != 0) std.debug.print("cuda backend: $WUKONG_ABLATE skips {d} slot(s) (model output is garbage; tok/s delta is the measurement)\n", .{n_ablated});
     }
 
     inline fn gpuEvEnter(self: *CudaBackend) ?usize {
@@ -6260,7 +6260,7 @@ pub const CudaBackend = struct {
         };
     }
 
-    /// `$QWEN35_PROF`: one `CUDA-M [...]` line with what actually ran on the device,
+    /// `$WUKONG_PROF`: one `CUDA-M [...]` line with what actually ran on the device,
     /// plus a per-type breakdown, so "did this model mix backends?" is answerable
     /// from the log.  Uploaded MiB is the resident weight footprint; bufs_MiB is the
     /// reusable activation/output scratch.
@@ -6319,14 +6319,14 @@ pub const CudaBackend = struct {
                 // Non-zero here means a numeric slot was handed host memory.  On
                 // the per-token path all three must be 0 except `rope`, which is
                 // the documented remainder.  `rope` / `rope_dev` partition the
-                // same rotations between the two `$QWEN35_CUDA_ROPE` paths, so
+                // same rotations between the two `$WUKONG_CUDA_ROPE` paths, so
                 // the line itself proves which one ran (device: rope=0,
                 // rope_dev>0; host: the reverse).
                 self.stat_host_act_uploads,
                 self.stat_host_out_downloads,
                 self.stat_rope_trips,
                 self.stat_rope_devices,
-                // GPU-side numbers from CUDA events ($QWEN35_PROF only; 0
+                // GPU-side numbers from CUDA events ($WUKONG_PROF only; 0
                 // without it, because no event is ever recorded then).
                 //   bk_gpu_ms     device time summed over timed batchk calls --
                 //                 the actual GPU execution of the matmuls +
@@ -6642,7 +6642,7 @@ pub const CudaBackend = struct {
     }
 
     /// 显式计算图（XG）的钩子。S2 返回直通图；捕获/重放在 S3 接线。CUDA 后端
-    /// 仍保留 S1 的 registry，好让 A/B 开关（`QWEN35_CUDA_GRAPH`）与诊断输出
+    /// 仍保留 S1 的 registry，好让 A/B 开关（`WUKONG_CUDA_GRAPH`）与诊断输出
     /// 依然能描述"接下来会发生什么"。
     // ==== XG 原语：录制与重放是两个显式动作 ==============================
     //
@@ -6722,7 +6722,7 @@ pub const CudaBackend = struct {
         _ = self.xdReplay(s);
     }
 
-    /// `$QWEN35_XD_NOREPLAY=1`（调试）：每次 `beginRecord` 都强制重录。
+    /// `$WUKONG_XD_NOREPLAY=1`（调试）：每次 `beginRecord` 都强制重录。
     ///
     /// 用来把"图的内容错"与"重放这个动作错"分开：如果重录也得到同样的错值，
     /// 问题就在录制期的节点实参被固化；如果重录正确而重放错，问题在 ctl 刷新
@@ -6732,7 +6732,7 @@ pub const CudaBackend = struct {
             var cached: ?bool = null;
         };
         if (S.cached) |v| return v;
-        const v = cudart.getenv("QWEN35_XD_NOREPLAY") != null;
+        const v = cudart.getenv("WUKONG_XD_NOREPLAY") != null;
         S.cached = v;
         return v;
     }
@@ -6850,12 +6850,12 @@ pub const CudaBackend = struct {
         self.ev_pool_wr = 0;
         self.stat_n_launch_bk = 0;
         self.stat_ns_ev_sync = 0;
-        // Per-slot timers (QWEN35_PROF only; the counters stay zero when off).
+        // Per-slot timers (WUKONG_PROF only; the counters stay zero when off).
         self.stat_ns_slot = @splat(0);
         self.stat_n_slot = @splat(0);
         self.stat_ns_slot_total = 0;
         self.slot_depth = 0;
-        // Per-slot DEVICE time ($QWEN35_PROF_GPU).  The pool is created lazily
+        // Per-slot DEVICE time ($WUKONG_PROF_GPU).  The pool is created lazily
         // on the first timed slot, not here, so a run without the variable never
         // touches an event.
         self.stat_gpu_ns_slot = @splat(0);
@@ -6866,11 +6866,11 @@ pub const CudaBackend = struct {
         self.stat_gpu_n_token = 0;
         self.gpu_ev_used = 0;
         self.gpu_ev_open = null;
-        self.gpu_ev_on = cudart.getenv("QWEN35_PROF_GPU") != null and self.cu != null;
+        self.gpu_ev_on = cudart.getenv("WUKONG_PROF_GPU") != null and self.cu != null;
         if (self.gpu_ev_on) {
-            std.debug.print("cuda backend: $QWEN35_PROF_GPU per-slot device timing on ({d} event pairs)\n", .{gpu_ev_capacity});
+            std.debug.print("cuda backend: $WUKONG_PROF_GPU per-slot device timing on ({d} event pairs)\n", .{gpu_ev_capacity});
         }
-        if (cudart.getenv("QWEN35_PROF") != null) {
+        if (cudart.getenv("WUKONG_PROF") != null) {
             self.ev_on = self.cu != null;
             if (self.ev_on) self.openPrefillWindow();
         } else {
@@ -6893,7 +6893,7 @@ pub const CudaBackend = struct {
         const self = self_(ctx);
         self.profReport();
     }
-// ==== slot timing wrappers ($QWEN35_PROF only) ==============================
+// ==== slot timing wrappers ($WUKONG_PROF only) ==============================
 //
 // One thin forwarder per `backend.Exec` slot.  Each one opens a clock, calls
 // the unmodified `*_body` implementation, and closes the clock on the way out
@@ -6904,11 +6904,11 @@ pub const CudaBackend = struct {
 // `return`/`catch return` exits each; adding a `slotExit` at every one of them
 // is where a profiling patch starts lying.  A wrapper cannot miss an exit.
 //
-// With `$QWEN35_PROF` unset, `slotEnter` returns null after one predictable
+// With `$WUKONG_PROF` unset, `slotEnter` returns null after one predictable
 // branch and `slotExit` returns immediately, so the plain path costs a call
 // and a not-taken branch -- no clock read, no counter write.
 
-    /// The `loadLinear` slot, timed (`$QWEN35_PROF`).
+    /// The `loadLinear` slot, timed (`$WUKONG_PROF`).
     fn vLoadLinear(ctx: *anyopaque, name: []const u8) backend.LoadError!backend.LinearW {
         const self = self_(ctx);
         const t0 = self.slotEnter();
@@ -6916,7 +6916,7 @@ pub const CudaBackend = struct {
         return vLoadLinear_body(ctx, name);
     }
 
-    /// The `dequantRow` slot, timed (`$QWEN35_PROF`).
+    /// The `dequantRow` slot, timed (`$WUKONG_PROF`).
     /// `VTable.copyRowsCtl`：行数取设备控制块的 `rows`。
     fn vCopyRowsCtl(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf, row_elems: usize) void {
         const self = self_(ctx);
@@ -7012,7 +7012,7 @@ pub const CudaBackend = struct {
         self.clearDevBuf(dstBuf);
     }
 
-    /// The `matvec` slot, timed (`$QWEN35_PROF`).
+    /// The `matvec` slot, timed (`$WUKONG_PROF`).
     fn vMatvec(g: backend.StepCtx, ctx: *anyopaque, outBuf: backend.Buf, w: backend.LinearW, xBuf: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7035,7 +7035,7 @@ pub const CudaBackend = struct {
         vMatvecPair_body(g, ctx, outBuf, a, b, xBuf);
     }
 
-    /// The `matvecBatchK` slot, timed (`$QWEN35_PROF`).
+    /// The `matvecBatchK` slot, timed (`$WUKONG_PROF`).
     fn vMatvecBatchK(g: backend.StepCtx, ctx: *anyopaque, outBuf: backend.Buf, w: backend.LinearW, xKBuf: backend.Buf, k: usize) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7046,7 +7046,7 @@ pub const CudaBackend = struct {
         vMatvecBatchK_body(g, ctx, outBuf, w, xKBuf, k);
     }
 
-    /// The `allocScratch` slot, timed (`$QWEN35_PROF`).
+    /// The `allocScratch` slot, timed (`$WUKONG_PROF`).
     fn dAllocScratch(ctx: *anyopaque, max_cols: usize) anyerror!void {
         const self = self_(ctx);
         const t0 = self.slotEnter();
@@ -7054,7 +7054,7 @@ pub const CudaBackend = struct {
         return dAllocScratch_body(ctx, max_cols);
     }
 
-    /// The `allocScratchK` slot, timed (`$QWEN35_PROF`).
+    /// The `allocScratchK` slot, timed (`$WUKONG_PROF`).
     fn dAllocScratchK(ctx: *anyopaque, max_cols: usize, k: usize) anyerror!void {
         const self = self_(ctx);
         const t0 = self.slotEnter();
@@ -7062,7 +7062,7 @@ pub const CudaBackend = struct {
         return dAllocScratchK_body(ctx, max_cols, k);
     }
 
-    /// The `allocBuf` slot, timed (`$QWEN35_PROF`).
+    /// The `allocBuf` slot, timed (`$WUKONG_PROF`).
     fn dAllocBuf(ctx: *anyopaque, len: usize) anyerror!backend.Buf {
         const self = self_(ctx);
         const t0 = self.slotEnter();
@@ -7077,7 +7077,7 @@ pub const CudaBackend = struct {
         dL2normQkScale_body(g, ctx, x, nk, kd, k_offset, qscale);
     }
 
-    /// The `scaleVec` slot, timed (`$QWEN35_PROF`).
+    /// The `scaleVec` slot, timed (`$WUKONG_PROF`).
     fn dScaleVec(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, s: f32) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7088,7 +7088,7 @@ pub const CudaBackend = struct {
         dScaleVec_body(g, ctx, x, s);
     }
 
-    /// The `addResid` slot, timed (`$QWEN35_PROF`).
+    /// The `addResid` slot, timed (`$WUKONG_PROF`).
     fn dAddResid(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7099,7 +7099,7 @@ pub const CudaBackend = struct {
         dAddResid_body(g, ctx, dst, src);
     }
 
-    /// The `copyRange` slot, timed (`$QWEN35_PROF`).
+    /// The `copyRange` slot, timed (`$WUKONG_PROF`).
     fn dCopyRange(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7144,7 +7144,7 @@ pub const CudaBackend = struct {
         dCopyRangeSlot_body(g, ctx, dst, src, slot);
     }
 
-    /// The `deinterleaveQG` slot, timed (`$QWEN35_PROF`).
+    /// The `deinterleaveQG` slot, timed (`$WUKONG_PROF`).
     ///
     /// Every argument is a device region in the P2c engine (`qK`/`z`/`qkv` are
     /// all backend allocations), so this is the one launch that replaces
@@ -7203,7 +7203,7 @@ pub const CudaBackend = struct {
         cpu_mod.CpuBackend.vtable.deinterleaveQGStrided(.{}, @ptrCast(&self.cpu), dst_q, dst_gate, src, heads, hd, tokens);
     }
 
-    /// The `zeroBuf` slot, timed (`$QWEN35_PROF`).
+    /// The `zeroBuf` slot, timed (`$WUKONG_PROF`).
     fn dZeroBuf(g: backend.StepCtx, ctx: *anyopaque, buf: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7214,7 +7214,7 @@ pub const CudaBackend = struct {
         dZeroBuf_body(g, ctx, buf);
     }
 
-    /// The `copyFromHost` slot, timed (`$QWEN35_PROF`).
+    /// The `copyFromHost` slot, timed (`$WUKONG_PROF`).
     fn dCopyFromHost(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: []const f32) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7225,7 +7225,7 @@ pub const CudaBackend = struct {
         dCopyFromHost_body(g, ctx, dst, src);
     }
 
-    /// The `copyToHost` slot, timed (`$QWEN35_PROF`).
+    /// The `copyToHost` slot, timed (`$WUKONG_PROF`).
     fn dCopyToHost(g: backend.StepCtx, ctx: *anyopaque, dst: []f32, src: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7235,7 +7235,7 @@ pub const CudaBackend = struct {
         dCopyToHost_body(g, ctx, dst, src);
     }
 
-    /// The `rmsnorm` slot, timed (`$QWEN35_PROF`).
+    /// The `rmsnorm` slot, timed (`$WUKONG_PROF`).
     fn dRmsnorm(g: backend.StepCtx, ctx: *anyopaque, out: backend.Buf, x: backend.Buf, w: backend.Buf, eps: f32) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7259,7 +7259,7 @@ pub const CudaBackend = struct {
         dRmsnormRows_body(g, ctx, out, x, w, rows_in, eps);
     }
 
-    /// `l2norm(slot)`, timed (`$QWEN35_PROF`).
+    /// `l2norm(slot)`, timed (`$WUKONG_PROF`).
     fn dL2norm(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7280,7 +7280,7 @@ pub const CudaBackend = struct {
         dL2normRows_body(g, ctx, x, n);
     }
 
-    /// The `siluInPlace` slot, timed (`$QWEN35_PROF`).
+    /// The `siluInPlace` slot, timed (`$WUKONG_PROF`).
     fn dSiluInPlace(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7291,7 +7291,7 @@ pub const CudaBackend = struct {
         dSiluInPlace_body(g, ctx, x);
     }
 
-    /// The `mulSilu` slot, timed (`$QWEN35_PROF`).
+    /// The `mulSilu` slot, timed (`$WUKONG_PROF`).
     fn dMulSilu(g: backend.StepCtx, ctx: *anyopaque, out: backend.Buf, gate: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7302,7 +7302,7 @@ pub const CudaBackend = struct {
         dMulSilu_body(g, ctx, out, gate);
     }
 
-    /// The `mulSigmoid` slot, timed (`$QWEN35_PROF`).
+    /// The `mulSigmoid` slot, timed (`$WUKONG_PROF`).
     fn dMulSigmoid(g: backend.StepCtx, ctx: *anyopaque, out: backend.Buf, gate: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7313,7 +7313,7 @@ pub const CudaBackend = struct {
         dMulSigmoid_body(g, ctx, out, gate);
     }
 
-    /// The `swiglu` slot, timed (`$QWEN35_PROF`).
+    /// The `swiglu` slot, timed (`$WUKONG_PROF`).
     fn dSwiglu(g: backend.StepCtx, ctx: *anyopaque, gate: backend.Buf, up: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7324,7 +7324,7 @@ pub const CudaBackend = struct {
         dSwiglu_body(g, ctx, gate, up);
     }
 
-    /// The `softmax` slot, timed (`$QWEN35_PROF`).
+    /// The `softmax` slot, timed (`$WUKONG_PROF`).
     fn dSoftmax(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7335,7 +7335,7 @@ pub const CudaBackend = struct {
         dSoftmax_body(g, ctx, x);
     }
 
-    /// The `argmax` slot, timed (`$QWEN35_PROF`).
+    /// The `argmax` slot, timed (`$WUKONG_PROF`).
     fn dArgmax(g: backend.StepCtx, ctx: *anyopaque, logits: backend.Buf) u32 {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7346,7 +7346,7 @@ pub const CudaBackend = struct {
         return dArgmax_body(g, ctx, logits);
     }
 
-    /// The `sample` slot, timed (`$QWEN35_PROF`).
+    /// The `sample` slot, timed (`$WUKONG_PROF`).
     fn dSample(g: backend.StepCtx, ctx: *anyopaque, logits: backend.Buf, scratch: backend.Buf, sp: *sampler.Sampler) u32 {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7357,7 +7357,7 @@ pub const CudaBackend = struct {
         return dSample_body(g, ctx, logits, scratch, sp);
     }
 
-    /// The `gdnStep` slot, timed (`$QWEN35_PROF`).
+    /// The `gdnStep` slot, timed (`$WUKONG_PROF`).
     fn dGdnStep(g: backend.StepCtx, ctx: *anyopaque, state: backend.Buf, k: backend.Buf, v: backend.Buf,
                 q: backend.Buf, km: backend.Buf, delta: backend.Buf, out: backend.Buf,
                 gamma: f32, beta: f32, vd: usize) void {
@@ -7428,7 +7428,7 @@ pub const CudaBackend = struct {
                                                 // WY / UT-transform form: same
                                                 // result, blocks of C tokens
                                                 // instead of one at a time.
-                                                // `QWEN35_GDN_WY=0` keeps the
+                                                // `WUKONG_GDN_WY=0` keeps the
                                                 // per-token kernel for A/B (that
                                                 // kernel stays as the reference
                                                 // these numbers were checked
@@ -7588,7 +7588,7 @@ pub const CudaBackend = struct {
         dGdnStepRowsChunk_body(g, ctx, state, k, v, q, km, delta, out, gamma, beta, heads, nk, kd, vd, rows, k_stride, v_stride, q_stride);
     }
 
-    /// The `gdnGamma` slot, timed (`$QWEN35_PROF`).
+    /// The `gdnGamma` slot, timed (`$WUKONG_PROF`).
     fn dGdnGamma(g: backend.StepCtx, ctx: *anyopaque, a_raw: backend.Buf, b_raw: backend.Buf, ssm_a: backend.Buf,
                  dt_bias: backend.Buf, gamma: backend.Buf, nv: usize) void {
         const self = self_(ctx);
@@ -7614,7 +7614,7 @@ pub const CudaBackend = struct {
             nv, nk, kd, conv_k, eps);
     }
 
-    /// The `attnDecode` slot, timed (`$QWEN35_PROF`).
+    /// The `attnDecode` slot, timed (`$WUKONG_PROF`).
     fn dAttnDecode(g: backend.StepCtx, ctx: *anyopaque, q: backend.Buf, gate: backend.Buf, kcache: backend.Buf,
                    vcache: backend.Buf, att: backend.Buf, gout: backend.Buf, slot: usize,
                    heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) void {
@@ -7626,7 +7626,7 @@ pub const CudaBackend = struct {
     }
 
     /// `attnChunk` -- the chunk-wide prefill attention, timed separately
-    /// (`$QWEN35_PROF` shows `attn_chunk` beside `attn_decode`).
+    /// (`$WUKONG_PROF` shows `attn_chunk` beside `attn_decode`).
     ///
     /// Falls back to the per-row `dAttnDecode_body` whenever the device path is
     /// unavailable or the caller's buffers do not match the chunk contract, so
@@ -7774,7 +7774,7 @@ pub const CudaBackend = struct {
         }
     }
 
-    /// `rope64(slot)`, timed (`$QWEN35_PROF`).
+    /// `rope64(slot)`, timed (`$WUKONG_PROF`).
     fn dRope64(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, pos: u32, base: f32) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -7785,7 +7785,7 @@ pub const CudaBackend = struct {
         dRope64_body(g, ctx, x, pos, base);
     }
 
-    /// The prefill row-batched `rope64` slot, timed (`$QWEN35_PROF`).
+    /// The prefill row-batched `rope64` slot, timed (`$WUKONG_PROF`).
     /// `ropeRows` (variable rotary width).  NOT implemented on the device yet.
     ///
     /// It cannot delegate to the CPU twin: `vRopeRows` takes a host slice, and
@@ -7871,7 +7871,7 @@ pub const CudaBackend = struct {
         dRope64Rows_body(g, ctx, x, pos, base, rows_in, heads_in, hd_in);
     }
 
-    /// The `convStep` slot, timed (`$QWEN35_PROF`).
+    /// The `convStep` slot, timed (`$WUKONG_PROF`).
     fn dConvStep(g: backend.StepCtx, ctx: *anyopaque, conv: backend.Buf, y: backend.Buf, wconv: backend.Buf, k: usize) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);

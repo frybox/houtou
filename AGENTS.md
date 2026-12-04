@@ -174,10 +174,10 @@
     其参照输出本身不可复现。
 
   **正确的做法**：
-  - kernel 级对拍（`make test` 三路对拍 + `QWEN35_MVCHECK`）保证算子正确；
+  - kernel 级对拍（`make test` 三路对拍 + `WUKONG_MVCHECK`）保证算子正确；
   - 算法级改动另写**等价性论证**（为什么数学上等价）并记录在提交说明里；
-  - 端到端只用 `QWEN35_DUMP_IDS` 看输出是否通顺 / 长度是否合理，作为烟雾信号；
-  - `QWEN35_DUMP_IDS` 仍是**调试**手段（定位分叉起点），不是判据。
+  - 端到端只用 `WUKONG_DUMP_IDS` 看输出是否通顺 / 长度是否合理，作为烟雾信号；
+  - `WUKONG_DUMP_IDS` 仍是**调试**手段（定位分叉起点），不是判据。
   零容忍的场景只剩一种：**改动前后都不应出现乱码 / 空输出 / 提前 EOS**。
   完整口径见 `docs/cuda-backend-brief.md` §2bis。
 - 现有测试入口：`src/root.zig` 的 import 列表 + `refAllDecls`；`make test` 跑两个 test artifact
@@ -203,26 +203,26 @@
 
 | 变量 | 作用 |
 |------|------|
-| `QWEN35_SIMD_TIER` | 强制 ISA tier，取值 `baseline`/`avx2`/`avx512`/`avx512vnni`/`avx512vbmi`（其它值静默忽略），定位某档 kernel 出错 |
-| `QWEN35_FORCE_SCALAR` | **值为逗号分隔的 probe 名**（`avx2 avx512f avx512bw avx512vl avx512dq vnni vbmi fma f16c ssse3`），关掉这些特性探测，让对应 dispatcher 走标量 oracle 路径。用于 A/B "垃圾来自 SIMD kernel 还是引擎" |
-| `QWEN35_FORCE_F32` | ~~全部量化权重走 Zig dequant + f32 matvec~~ **已于 `0cdfb23` 删除**，设了也无效 |
-| `QWEN35_F32_TYPES` | ~~只把列出的类型转 f32~~ **已于 `0cdfb23` 删除** |
-| `QWEN35_FORCE_ROWDOT` | ~~强制 Zig 量化域 rowDot~~ **已于 `0cdfb23` 删除** |
-| `QWEN35_KERNEL_CHECK` | ~~kernel 结果与 Zig 参照逐块比对~~ **已于 `0cdfb23` 删除** |
-| `QWEN35_DUMP_OUT` / `QWEN35_DUMP_IDS` | 导出中间输出 / token id。**调试用**（定位分叉起点），不是验收判据，见 §4 |
-| `QWEN35_NO_BATCH` | 关闭 K-token 批量 prefill chunk |
-| `QWEN35_GDN_WY` | **仅 CUDA 后端**。`=0` 退回逐 token 的 `q35_gdn_step_rows_chunk_kernel`（即 WY 版的对照/回归参照），其它值或不设走 WY 分块版。见 §5 末尾的 GDN 说明 |
-| `QWEN35_PROF` / `QWEN35_PROF_POST` / `QWEN35_STAT` | 性能剖析（`PROF-M` 行由 `backend_cpu` 输出） |
-| `QWEN35_MVCHECK` | **仅 CUDA 后端、仅调试用，不是计算路径**。每个量化 matvec 之后，用内嵌的 CPU 后端对同一行再算一遍并逐行比对，打印 `MVCHECK[<type>] rows= cols= mismatched= batchk= k=`。用于确认"GPU kernel 结果与 CPU 参照一致"（CUDA 逐格式验收的自动化手段）。开销极大，只在 A/B 时开 |
-| `QWEN35_MVCHECK_ONLY` | 限定只对某一种量化类型做 MVCHECK（值 = `q.ttype` 的 tagName，如 `iq1_s`）。batch-K 参照需要 CPU scratch 按 K 塑形，不是每种类型在每个 launch 顺序下都能活，所以追单一 kernel 时用这个定向跑 |
-| `QWEN35_CUDA_SAMPLE_CPU` | **仅 CUDA 后端、仅调试**。把 `sample` 交给 CPU 参照，喂的是**同一份 GPU logits**（D2H 后）。这是唯一能隔离采样器差异的 A/B。capture 内会 `graphAbandon` 降级，故配合 `QWEN35_CUDA_GRAPH=0` 使用 |
-| `QWEN35_CUDA_COOP_WARPS` | **仅 CUDA 后端**。decode（tokens==1）warp-per-row matvec 的 block 形状（1..8 个 warp/block），A/B 用。不设时由硬件探测决定：sm_89 → 4（本机实测最佳），其他 cc → 占用率公式（cudaOccupancyMaxActiveBlocksPerMultiprocessor 选驻留 warp 最多的形状），见 `mmvq.cu` 的 `q35_coop_warps()`。探测来源是 `caps.cu`（`q35_gpu_cc()`/`q35_gpu_sm_count()`/`q35_gpu_name()`，一次探测、缓存读，x86 侧 `cpu_caps.c` 的 CUDA 镜像） |
-| `QWEN35_CUDA_SPLIT` | **仅 CUDA 后端**。decode K-split 的每 block lane 数，默认 8。合法值 0/1/2/4/8/16/32；launcher 会把它 clamp 成 `q35_split_units(ttype)` 的最大因子，并对每种类型再按 `q35_split_min_per` 收窄。`split<2` 退回 coop kernel |
-| `QWEN35_SPLITDBG` | **仅 CUDA 后端**。每次走 split 路径的 launcher 往 stderr 打一行 `[split] ttype= rows= cols= nblk= split= warps= shmem=`。确认某类型**真的**走了 split、以及 per 是多少，只需看这一行——不要凭 tok/s 反推 |
-| `QWEN35_MVLIST` | **仅 CUDA 后端**。打印每个 matvec 调用的 `[mvl] <type> rows= cols=`。用来算「一 token 里每种类型多少流量」，是决定优化优先级的唯一可靠依据（按 launch 次数或按代码直觉都会排错序） |
-| `QWEN35_CUDA_RPB` | **仅 CUDA 后端**。decode coop 内核的 rows-per-warp（1..32，默认 1）。实测 1 最优，2/4/8/16 单调变差（47.5 → 46.8 → 45.9 → 43.5 → 38.9 tok/s）。加行/block 会减少 block 数，并行度损失大于局部性收益。 |
-| `QWEN35_CUDA_MEMONLY` | **仅 CUDA 后端**。只搬权重不做点积，测「纯访存下限」。27B IQ3_XXS 实测 27.0 tok/s → 说明瓶颈是访问模式而非设备带宽（4090D 理论 ~1000 GB/s，实测各类型 130–660） |
-| `QWEN35_COOP_MAX_TOKENS` / `_<TT>` / `QWEN35_COOPDBG` | **仅 CUDA 后端**。prefill matvec 在「warp-per-row」与「mma tile」之间的切换点，**按量化类型**给（值 = 仍走 warp-per-row 的最大 tokens = 实测拐点 − 1）。默认见 `q35_coop_max_tokens()` 的表：IQ3_XXS=5、IQ4_XS=6，其余 4。`_<TT>` 是单类型覆盖（TT = `Q35_TT_*` 数值 tag）。`QWEN35_COOPDBG=1` 对每个类型打一行 `[coop] ttype= max_tokens= (table/default)`，确认路由**真的**生效只看这一行 |
+| `WUKONG_SIMD_TIER` | 强制 ISA tier，取值 `baseline`/`avx2`/`avx512`/`avx512vnni`/`avx512vbmi`（其它值静默忽略），定位某档 kernel 出错 |
+| `WUKONG_FORCE_SCALAR` | **值为逗号分隔的 probe 名**（`avx2 avx512f avx512bw avx512vl avx512dq vnni vbmi fma f16c ssse3`），关掉这些特性探测，让对应 dispatcher 走标量 oracle 路径。用于 A/B "垃圾来自 SIMD kernel 还是引擎" |
+| `WUKONG_FORCE_F32` | ~~全部量化权重走 Zig dequant + f32 matvec~~ **已于 `0cdfb23` 删除**，设了也无效 |
+| `WUKONG_F32_TYPES` | ~~只把列出的类型转 f32~~ **已于 `0cdfb23` 删除** |
+| `WUKONG_FORCE_ROWDOT` | ~~强制 Zig 量化域 rowDot~~ **已于 `0cdfb23` 删除** |
+| `WUKONG_KERNEL_CHECK` | ~~kernel 结果与 Zig 参照逐块比对~~ **已于 `0cdfb23` 删除** |
+| `WUKONG_DUMP_OUT` / `WUKONG_DUMP_IDS` | 导出中间输出 / token id。**调试用**（定位分叉起点），不是验收判据，见 §4 |
+| `WUKONG_NO_BATCH` | 关闭 K-token 批量 prefill chunk |
+| `WUKONG_GDN_WY` | **仅 CUDA 后端**。`=0` 退回逐 token 的 `q35_gdn_step_rows_chunk_kernel`（即 WY 版的对照/回归参照），其它值或不设走 WY 分块版。见 §5 末尾的 GDN 说明 |
+| `WUKONG_PROF` / `WUKONG_PROF_POST` / `WUKONG_STAT` | 性能剖析（`PROF-M` 行由 `backend_cpu` 输出） |
+| `WUKONG_MVCHECK` | **仅 CUDA 后端、仅调试用，不是计算路径**。每个量化 matvec 之后，用内嵌的 CPU 后端对同一行再算一遍并逐行比对，打印 `MVCHECK[<type>] rows= cols= mismatched= batchk= k=`。用于确认"GPU kernel 结果与 CPU 参照一致"（CUDA 逐格式验收的自动化手段）。开销极大，只在 A/B 时开 |
+| `WUKONG_MVCHECK_ONLY` | 限定只对某一种量化类型做 MVCHECK（值 = `q.ttype` 的 tagName，如 `iq1_s`）。batch-K 参照需要 CPU scratch 按 K 塑形，不是每种类型在每个 launch 顺序下都能活，所以追单一 kernel 时用这个定向跑 |
+| `WUKONG_CUDA_SAMPLE_CPU` | **仅 CUDA 后端、仅调试**。把 `sample` 交给 CPU 参照，喂的是**同一份 GPU logits**（D2H 后）。这是唯一能隔离采样器差异的 A/B。capture 内会 `graphAbandon` 降级，故配合 `WUKONG_CUDA_GRAPH=0` 使用 |
+| `WUKONG_CUDA_COOP_WARPS` | **仅 CUDA 后端**。decode（tokens==1）warp-per-row matvec 的 block 形状（1..8 个 warp/block），A/B 用。不设时由硬件探测决定：sm_89 → 4（本机实测最佳），其他 cc → 占用率公式（cudaOccupancyMaxActiveBlocksPerMultiprocessor 选驻留 warp 最多的形状），见 `mmvq.cu` 的 `q35_coop_warps()`。探测来源是 `caps.cu`（`q35_gpu_cc()`/`q35_gpu_sm_count()`/`q35_gpu_name()`，一次探测、缓存读，x86 侧 `cpu_caps.c` 的 CUDA 镜像） |
+| `WUKONG_CUDA_SPLIT` | **仅 CUDA 后端**。decode K-split 的每 block lane 数，默认 8。合法值 0/1/2/4/8/16/32；launcher 会把它 clamp 成 `q35_split_units(ttype)` 的最大因子，并对每种类型再按 `q35_split_min_per` 收窄。`split<2` 退回 coop kernel |
+| `WUKONG_SPLITDBG` | **仅 CUDA 后端**。每次走 split 路径的 launcher 往 stderr 打一行 `[split] ttype= rows= cols= nblk= split= warps= shmem=`。确认某类型**真的**走了 split、以及 per 是多少，只需看这一行——不要凭 tok/s 反推 |
+| `WUKONG_MVLIST` | **仅 CUDA 后端**。打印每个 matvec 调用的 `[mvl] <type> rows= cols=`。用来算「一 token 里每种类型多少流量」，是决定优化优先级的唯一可靠依据（按 launch 次数或按代码直觉都会排错序） |
+| `WUKONG_CUDA_RPB` | **仅 CUDA 后端**。decode coop 内核的 rows-per-warp（1..32，默认 1）。实测 1 最优，2/4/8/16 单调变差（47.5 → 46.8 → 45.9 → 43.5 → 38.9 tok/s）。加行/block 会减少 block 数，并行度损失大于局部性收益。 |
+| `WUKONG_CUDA_MEMONLY` | **仅 CUDA 后端**。只搬权重不做点积，测「纯访存下限」。27B IQ3_XXS 实测 27.0 tok/s → 说明瓶颈是访问模式而非设备带宽（4090D 理论 ~1000 GB/s，实测各类型 130–660） |
+| `WUKONG_COOP_MAX_TOKENS` / `_<TT>` / `WUKONG_COOPDBG` | **仅 CUDA 后端**。prefill matvec 在「warp-per-row」与「mma tile」之间的切换点，**按量化类型**给（值 = 仍走 warp-per-row 的最大 tokens = 实测拐点 − 1）。默认见 `q35_coop_max_tokens()` 的表：IQ3_XXS=5、IQ4_XS=6，其余 4。`_<TT>` 是单类型覆盖（TT = `Q35_TT_*` 数值 tag）。`WUKONG_COOPDBG=1` 对每个类型打一行 `[coop] ttype= max_tokens= (table/default)`，确认路由**真的**生效只看这一行 |
 
 调试方法论：
 0. **CUDA 侧的坑（2026-11 全部踩过，逐条都有代价）**：
@@ -244,16 +244,16 @@
      - `sample.cu` 的节点表是**扁平无条件**的：host 读不到设备内存里的参数，所以
        greedy/k/p 的分支全在 kernel 内（`k_plan` 写 flags，其余 kernel 早退）。
        由此 graph 里固定 18 个采样节点，代价是禁用阶段的微秒级空跑。
-     - `QWEN35_CUDA_SAMPLE_CPU=1` 是唯一能端到端比两个采样器的开关：它把**同一份 GPU
+     - `WUKONG_CUDA_SAMPLE_CPU=1` 是唯一能端到端比两个采样器的开关：它把**同一份 GPU
        logits** D2H 后交给 CPU 参照（其它比法都会先撞上 CPU/CUDA matvec 的 f32 分叉，
        拿到的是两组不同 logits）。它**不能在 capture 内**跑（阻塞 D2H 非法），
-       开了会 `graphAbandon` 并降级——所以只用图形关闭时（`QWEN35_CUDA_GRAPH=0`）做 A/B。
+       开了会 `graphAbandon` 并降级——所以只用图形关闭时（`WUKONG_CUDA_GRAPH=0`）做 A/B。
        实测：graph=0 下 device sampler 与 CPU 参照在 greedy / temperature / top_k /
        top_p 各组合上 token 流完全相同；greedy 下与改动前的 argmax 路径也相同。
        注意这是**两个采样器喂同一份 logits**的特例，不能用同样的办法去要求
        两个不同 kernel 的 logits 一致（见 §4：token 流不是验收标准）。
      - graph on/off 的 token 流**本来就会分叉**（既存，已用改动前的构建复现）：
-       不要把它当成采样器的回归信号，用 `QWEN35_DUMP_IDS` 看分叉起点。
+       不要把它当成采样器的回归信号，用 `WUKONG_DUMP_IDS` 看分叉起点。
      **被拒绝的 slice 返回 0 = 假加速**。切分必须能算它拿到的每一种 range；
      `q35_split_min_per` 的 clamp 只是第一道防线。
    - **切分数必须从 `_acc` 的循环步长推导，不能猜**。IQ4_XS 是 4 不是 8
@@ -268,7 +268,7 @@
      4 路 split 把 qh 流量变成 4 倍：实测 25.29 → 24.09 tok/s。
      所以 `q35_split_units(Q35_TT_Q5_K)` 返回 **0**，`_part` body 留着等共享内存 staging。
    - **CUDA graph capture 期间 kernel 不执行**。开着 graph 去 dump 中间缓冲只会读到
-     陈旧零值，看着像「输出全是 0.0」。调试一律先 `QWEN35_CUDA_GRAPH=0`。
+     陈旧零值，看着像「输出全是 0.0」。调试一律先 `WUKONG_CUDA_GRAPH=0`。
    - **发散 warp 上的全掩码 `__syncwarp()` 是硬挂死**，不是崩溃：
      表现为进程不退出（exit 124）。`nblk % kBlocksPerStep != 0` 时要把轮数向上取整，
      并让所有 lane 每轮都对哑值做 `__shfl_down_sync` 以保持收敛。
@@ -298,7 +298,7 @@
      所以这个 7 倍无法兑现成任何收益。
    - **固定 `-n` 才能比 tok/s**。不同 `-n` 会走到不同长度的分叉，token 数不同时
      耗时不可直接比（曾把 536-token 的 25.29 和 578-token 的 24.09 拿来比）。
-1. **先定位是"哪一层"错**，不要猜。重构后只剩 `QWEN35_SIMD_TIER` 与 `QWEN35_FORCE_SCALAR`
+1. **先定位是"哪一层"错**，不要猜。重构后只剩 `WUKONG_SIMD_TIER` 与 `WUKONG_FORCE_SCALAR`
    两条 A/B 路径（4 个更强的开关已删）。如果 tier/scalar 全档一致地错，
    说明**不是 ISA 问题**，而是几何/布局/索引问题——去查 `QuantRow` 的
    `blocks_per_row` / `rowBlockElems` / `cols()` 三者是否自洽（见 §1.1 的坑）。
@@ -312,7 +312,7 @@
    对 `q4_0`/`iq4_nl` 这类"块 32、row-block 256"的类型会算错行跨与激活窗口。
    已知未修；A/B 时不要拿它当 Q4_0 的 oracle。
 4. **decode 的真实账本（2026-11，ncu `gpu__time_duration.sum` 按 kernel 汇总 20 token）**——
-   **不要再用 `QWEN35_PROF` 给 decode 归因**：它的 `l2norm` 一项报 33%（11520 次调用）、
+   **不要再用 `WUKONG_PROF` 给 decode 归因**：它的 `l2norm` 一项报 33%（11520 次调用）、
    `attn_decode` 报 0.1%，两个数字都是假的。`l2norm` ablation 后**输出仍通顺、速度不变**
    （47.17 vs 47.4），证明那 33% 是 launch-only 槽位被 `mv_batchk`(sync=1) 吞掉的记账假象。
    ncu 的真数字（518 ms / 20384 次 launch）：
@@ -366,7 +366,7 @@
      `block_q8_1` 的 32 元素粒度 `ds=half2(d,sum)`（必要时用 `d2s6` 布局拿到 16 粒度），
      代价是每个格式一份魔改的 `vec_dot_*_q8_1_impl`；我们直接沿用 q8_K 的
      16 元素 `bsums`，省掉那整套重写。
-     实测（`$QWEN35_Q8K_SKIP_BSUMS` 实验吊钩，已回退）：只让**不读 bsums** 的
+     实测（`$WUKONG_Q8K_SKIP_BSUMS` 实验吊钩，已回退）：只让**不读 bsums** 的
      格式（IQ1_M/IQ2_*/IQ3_*/IQ4_XS，27B IQ3_XXS 里占 353/404 次 matvec）跳过
      32 次 shuffle + 16 次 int16 写，量化 kernel 自身 **6.51 → 1.59 ms（−75.5%）**、
      占整 token 从 2.29% 降到 0.56%，但**端到端只有 +0.29%**
@@ -428,7 +428,7 @@
      C=8/16/32 × rows=525 全部 1e-7；② kernel vs 逐 token kernel 在 device 上：
      out 3.3e-7 / state 1.6e-7 / delta 6.9e-8 / km 1.8e-6。
    - **不与逐 token 版逐位一致**（重结合），所以 CPU oracle（`engine.zig` 的 `gdnFused`）
-     保持逐 token 形式；旧 kernel 留在文件里作参照与 fallback，`QWEN35_GDN_WY=0` 可切回。
+     保持逐 token 形式；旧 kernel 留在文件里作参照与 fallback，`WUKONG_GDN_WY=0` 可切回。
    - 收益：prefill 1245 → 1430 tok/s（+14.8%），decode 不变（rows=1 退化回同样工作量）。
      完成后**非 GEMM 算子只剩 21 ms / 364 ms（5.6%）**，剩下的全是 mma gemm。
 
@@ -530,18 +530,18 @@
        由此推出的上限：ffn down 若从 93.6% 提到 100%，省 6.4%；
        ffn down 在 prefill 的 mmq 297.7 ms 里占 35 次 × 561 µs ≈ 19.6 ms（6.6%），
        所以**全部收益 ≤ 297.7 ms 的 0.4%**，端到端不到 +1%。
-       实测旁证：`QWEN35_CUDA_MMQ_J=64`（njsplit=16，占用更高但重读更多）→ 1397，
+       实测旁证：`WUKONG_CUDA_MMQ_J=64`（njsplit=16，占用更高但重读更多）→ 1397，
        比 J=128 的 1533 **更差**；J=256 → 1517 也略差。
        **拐点已经在 J=128，再加并行只是拿重读换占用**，这正是 stream-K 要买的那个量。
      - 复测口径（`--launch-count 20000` 纯 prefill，525 token）：
        prefill 的 `mmq_mma_iq` 合计 **297.7 ms / 353 次 launch**，
        其中 IQ3_XXS 95.4、IQ3_S 79.6、IQ4_XS 41.6、IQ2_S 33.8、IQ2_XXS 21.2、
        IQ2_XS 13.1、IQ1_S 8.2、IQ1_M 4.8（ms）。
-       形状侧（`QWEN35_MVLIST`，525 token）：`iq3_s 5120x17408` ×20、
+       形状侧（`WUKONG_MVLIST`，525 token）：`iq3_s 5120x17408` ×20、
        `iq3_xxs 5120x17408` ×15 是那 35 次 ffn down。
      - **prefill 的组成（PROF，525-token）**：`mv_batchk` 73%、`gdn_step` 8.7%、
        `gdn_prelude` 7.3%、`add_resid` 4.3%、`rope64_rows` 2.6%。GEMM 之外已无大头。
-     - **`QWEN35_ABLATE` 的坑（本轮踩到）**：关掉 `rmsnorm` 测得 1658 tok/s（+7%），
+     - **`WUKONG_ABLATE` 的坑（本轮踩到）**：关掉 `rmsnorm` 测得 1658 tok/s（+7%），
        看着像大发现，但**输出变成 `!!!!!!!!`**——污染后的 NaN/异常值让后续计算走了捷径。
        **ablation 前必须先看输出是否仍然通顺**，否则量到的是"算得更少"而不是"算得更快"。
        同样关掉 `add_resid,swiglu` 的 +6.8% 也不可信。只关 `rope64_rows`/`copy_range`
@@ -571,7 +571,7 @@
   本轮给 `Q2_K`（新增 `_part`，split=2，microbench 369→**486 GB/s**，+32%）、
   `IQ1_M`（新增 `_part`，split=8，256→**457 GB/s**，+79%）都实现并 MVCHECK 通过
   （`mismatched=0`），**端到端分别 -6 % 与 -1.6 %，两个都已回退**。
-- **根因是全局 `QWEN35_CUDA_SPLIT` 的实测最优值就是 8**：在基线二进制上扫一遍，
+- **根因是全局 `WUKONG_CUDA_SPLIT` 的实测最优值就是 8**：在基线二进制上扫一遍，
   `SPLIT=2 → 39.04`、`SPLIT=4 → 49.26`、`SPLIT=8 → 52.75`、`SPLIT=16 → 52.79`（tok/s）。
   **split 越小，每个 lane 承担的 256 元素块越多，块内关键路径越长**；这两个类型
   在单位数上只能给到 2 和 8，而它们占的流量又只有 1.5 % / 0.5 %，
@@ -592,7 +592,7 @@
   stub 成全 0 或全 1 会让点积恒为 0，而权重填 `0x5a`/`0x01` 会让 fp16 scale 变成
   denormal，同样恒 0 —— 表现是 sanity check 直接 FAIL 掉整个 bench。
   正确填法是**每块前 2 字节写 `0x00,0x3c`（fp16 1.0）**，其余字节随便变化。
-- **CALLS 表必须逐行抄 `QWEN35_MVLIST` 的真实输出**。曾手写一条 `5120x5120 q8_0`
+- **CALLS 表必须逐行抄 `WUKONG_MVLIST` 的真实输出**。曾手写一条 `5120x5120 q8_0`
   （模型里不存在），把该类型的字节数放大了 100 倍。
 
 ### 5.y 推测解码（MTP）的实测结论：不要重走这些弯路
@@ -617,7 +617,7 @@
     47.6% 崩到 11.9%（`dequantRow` 在主机侧按 `next_token` 选行，指针在捕获时固化）。
     **这条路仍然关闭。**
   - **免重放回滚**（缓存每层 prelude 的**原始投影**，回滚时只重算 `accepted` 行）。
-    **已实现并生效**（`specRollbackFast`，`$QWEN35_SPEC_FASTROLLBACK=0` 退回参照路径）。
+    **已实现并生效**（`specRollbackFast`，`$WUKONG_SPEC_FASTROLLBACK=0` 退回参照路径）。
     见 §5.z。
 - **每轮的固定开销从 `rows` 次完整 65 层 forward 降到每层一次 prelude + 一次状态内核。**
   这才是吞吐提升的来源；`mv_batchk` 本身没变。
@@ -634,7 +634,7 @@
   现在默认 **draft=1, p_min=0.9**。**改回滚成本后必须重扫这两个参数**，
   否则会继续用旧最优点。
 
-**判别正确的唯一可靠手段**：`QWEN35_SPEC_MTP=1 QWEN35_DUMP_IDS=1 ... -n 16` 的
+**判别正确的唯一可靠手段**：`WUKONG_SPEC_MTP=1 WUKONG_DUMP_IDS=1 ... -n 16` 的
 `IDS:` 行 md5 必须等于 `857b78f30003c6f3417265269845c4d7`（27B IQ3_XXS，
 prompt "天空为什么是蓝色的？"）。这是**调试判据，不是验收标准**（§4）。
 推测解码的接受路径按定义必须与 greedy 逐位一致，所以这个 md5 是合法的等价性探针。
@@ -710,7 +710,7 @@ prompt "天空为什么是蓝色的？"）。这是**调试判据，不是验收
 | chunk prelude == `r` 次单 token（含 conv 历史） | `b9d1cd4` | `conv_k-1` 即失败 |
 | prelude 输出 → 状态内核（`rows<k`）的组合 | `53a64d0` | 参照里 k 段偏移改回 `kq*kd` 即失败 |
 
-**验证结果**（`$QWEN35_SPEC_RBDBG=1`，一轮内 A/B 重建 vs 重放）：
+**验证结果**（`$WUKONG_SPEC_RBDBG=1`，一轮内 A/B 重建 vs 重放）：
 第 2 轮起 `ndiff` = 13–70 / 786432（worst 4e-6），即纯粹的浮点重结合噪声。
 **第一轮**的 `ndiff` 是 92%，但那是因为探针在首轮缓存尚未写入时比较了一个
 未重建的状态——不是产品缺陷（16/32 token 的 md5 与参照完全相同）。
@@ -748,7 +748,7 @@ prompt "天空为什么是蓝色的？"）。这是**调试判据，不是验收
 | houtou | **53.6** | 585 GB/s | 58% |
 | 4090D 理论 | — | ~1008 GB/s | — |
 
-**差距不在周边算子**（`$QWEN35_ABLATE` 逐项关，128 token）：
+**差距不在周边算子**（`$WUKONG_ABLATE` 逐项关，128 token）：
 
 | 关掉 | tok/s | 增量 |
 |---|---|---|
@@ -759,8 +759,8 @@ prompt "天空为什么是蓝色的？"）。这是**调试判据，不是验收
 
 **把非 matvec 全关掉上限也只有约 57**。差距确实在 matvec。
 
-**split 参数空间已打满**。逐类型开关（`$QWEN35_CUDA_NOSPLIT` /
-`$QWEN35_CUDA_SPLIT_TT`）实测：
+**split 参数空间已打满**。逐类型开关（`$WUKONG_CUDA_NOSPLIT` /
+`$WUKONG_CUDA_SPLIT_TT`）实测：
 
 - split 的收益是真实的：关掉后 IQ3_XXS 53.7→45.5、IQ3_S 53.7→45.3、IQ4_XS 53.7→47.9
 - 按类型扫 split 值：**8 最优**，2/4 都更差
@@ -817,7 +817,7 @@ stalled_long_scoreboard                   3.97       <-- 压倒性主导
 在 split kernel 里加 `prefetch.global.L1`（提前 1/2/4 轮，整块 98 B 覆盖 4
 条 cache line），模板参数传入（设备端不能读环境变量）：
 
-| `$QWEN35_CUDA_PF` | tok/s | 时间 | long_scoreboard |
+| `$WUKONG_CUDA_PF` | tok/s | 时间 | long_scoreboard |
 |---|---|---|---|
 | 0（默认） | **53.71** | 56.35 µs | 3.93 |
 | 1 | 52.80 | — | — |
@@ -843,7 +843,7 @@ memory，`unroll 2` 收益被归约冲掉 —— 要正做需要重排归约结�
 
 **调试方法学（这轮踩到的）**：
 - `ncu` 抓 decode 极易混入 prefill。`--launch-skip N` 不可靠，
-  因为 prefill 长度随 prompt 变。可靠做法是 **`$QWEN35_NO_BATCH=1`**
+  因为 prefill 长度随 prompt 变。可靠做法是 **`$WUKONG_NO_BATCH=1`**
   强制单 token 路径，那次得到干净构成：`split 79.6% / coop 20.4%`。
 - 之前用 `--launch-skip 400` 得到"decode 74% 是 `mmq_mma_iq`"是**假的**，
   那是 prefill 的 tile kernel。
@@ -916,9 +916,9 @@ sampledToken();          // 图后的一次 4 B D2H
 
 | 路径 | 状态 |
 |---|---|
-| CUDA `QWEN35_XD=0`（无图） | 正确；plain IDS `857b78f3…`，MTP 59.6% |
-| CUDA `QWEN35_XD=1` decode 图 | **仍不正确**（`101850 0 271 101850…`） |
-| `.verify` 图 | 默认关闭（`QWEN35_XD_VERIFY=1` 才开，开了接受率掉到个位数） |
+| CUDA `WUKONG_XD=0`（无图） | 正确；plain IDS `857b78f3…`，MTP 59.6% |
+| CUDA `WUKONG_XD=1` decode 图 | **仍不正确**（`101850 0 271 101850…`） |
+| `.verify` 图 | 默认关闭（`WUKONG_XD_VERIFY=1` 才开，开了接受率掉到个位数） |
 | CPU 后端 | 正确（`hasGraph` 恒 false，四原语空操作） |
 
 `XD=1` 的错误是**既存缺陷**，不是本轮重构引入：在重构前的提交 `1b42447` 上
@@ -969,10 +969,10 @@ Strata 的 `docs/BATCHING.md` 记录串行窗口是 **2.0 行/轮**、批量 `--
    `b = l, l+32, ...`，累加顺序变成跨步，verify 接受率 66.7% → 36.4%。
    原因：`tok_per_block=1` 时每个 block 只处理一行，第二个 token 的权重读取本来
    就命中 L2，kernel 层面再省也省不到东西；而计算量本身确实是 2 倍。
-3. **不是回滚路径。** `QWEN35_SPEC_FASTROLLBACK=0`（整段重放）是 25 tok/s，更慢。
+3. **不是回滚路径。** `WUKONG_SPEC_FASTROLLBACK=0`（整段重放）是 25 tok/s，更慢。
 4. **不是草稿头 KV 累积。** 把草稿头 KV 截断到 `block_pos` 前后结果完全相同
    （41 轮 / 22 接受 / 1.54 行），说明它从未超出。
-5. **不是自检的链式输入。** `QWEN35_SPEC_NEXTN` 的链式部分曾被怀疑错用
+5. **不是自检的链式输入。** `WUKONG_SPEC_NEXTN` 的链式部分曾被怀疑错用
    ground truth 当输入（`seq[rd+1+step]` 而不是上一步的草稿输出）。改成用草稿
    自身输出递推后**数字一模一样**（71% / 24% / 43% / 33%，mean 0.98）——因为循环
    在第一个错步就 `break`，所以只有"前缀全对"的样本会被统计，两者在统计意义上
@@ -993,7 +993,7 @@ Strata 的 `docs/BATCHING.md` 记录串行窗口是 **2.0 行/轮**、批量 `--
 不是实现缺陷。这与 §5 里"k<5 时 mmvq 比 tile 快"是同一件事的两面：**"更快"
 不等于"相对 k=1 有摊薄"**。
 
-**草稿头本身是好的**：`QWEN35_SPEC_NEXTN=1 QWEN35_SPEC_MTP=1`（两个都要给，
+**草稿头本身是好的**：`WUKONG_SPEC_NEXTN=1 WUKONG_SPEC_MTP=1`（两个都要给，
 否则 `setDraftBuild` 没登记、草稿恒为 0）在 CPU 上报首步命中 **79.6%**（39/49）。
 所以瓶颈不在 drafted 的质量，在 verify 的单价。
 
@@ -1052,7 +1052,7 @@ GEMM 摊薄路。
 
 **验证手段**：`/tmp/splitshim` 的独立探针（直接调 `q35_launch_mul_mat_vec`，
 自带真实 IQ 表与合法 q8_K/q8_0 激活），8 种 split 类型 × k=1/2 逐位一致；
-主程序用 `QWEN35_SPEC_MTP` 端到端 + `make test` 139/139。**探针里复现死锁是
+主程序用 `WUKONG_SPEC_MTP` 端到端 + `make test` 139/139。**探针里复现死锁是
 关键**——引擎复现要 60 s 超时，探针 1 s 出结果，而且能单独指定形状与类型。
 
 ### 5.ee 「把 verify 塞进 mma tile 摊薄」这条路的实测否证（2026-11）
@@ -1097,7 +1097,7 @@ dram__bytes_read = 34.26 MB         -> 权重一个字节都没多读
 `TT=8` 无效：tile 更小反而要让同样的 token 覆盖更多轮，barrier 增多。
 
 **另外两条捷径也否掉了**：
-- **降 warp 数**（`QWEN35_CUDA_MMQ_WARPS`）：5120 行时 nw=4 是 185.6 µs
+- **降 warp 数**（`WUKONG_CUDA_MMQ_WARPS`）：5120 行时 nw=4 是 185.6 µs
   （比 nw=8 的 218 好 15%），但 10240 行时 nw=8 才最优（65.1 vs 66.8）。
   而且**端到端零差别**（MTP draft=1 43.45 vs 43.32，draft=3 31.44 vs 31.48）——
   因为 27B 上 k≤5 的类型全走 split，只有 k=6 才进 tile，而 MTP 的 verify 块
@@ -1141,7 +1141,7 @@ ncu 直接给出性质：`sm__throughput 69.2%` / `dram 18.1%`，指令数 3100 
 | 17408 | 149.44 | **97.13** | 1.54× | 1.09× |
 
 **逐位一致**：探针把两版的首两元素全部对拍过（k=1 与 k=4 各 4 个 token），
-完全相同；端到端 MTP 的 `QWEN35_DUMP_IDS` md5 仍是 `857b78f30003c6f3417265269845c4d7`。
+完全相同；端到端 MTP 的 `WUKONG_DUMP_IDS` md5 仍是 `857b78f30003c6f3417265269845c4d7`。
 
 端到端（27B IQ3_XXS，64 token，q8_0 KV）：draft=1 **43.45 → 45.25**、
 draft=3 **31.44 → 33.86**、无 MTP 54.1 → 54.27（不回归）。`make test` 139/139。
@@ -1176,11 +1176,11 @@ IQ3_S 照同样的模板做完并逐位对拍通过后，性能是 **100.07 µs�
 | 差异 | 实测 |
 |---|---|
 | `mul_mat_q_fusion`（MLP 的 gate+up 合成一次发射，写回时算 swiglu） | 按字节只占 MTP 流量的 1.7%，收益上限 1% |
-| 按 ncols 调 warp 数（`calc_nwarps`：k≤4 → 4 warps，我们默认 2） | `QWEN35_CUDA_COOP_WARPS=2/4` → 40.75 / 40.88 tok/s |
+| 按 ncols 调 warp 数（`calc_nwarps`：k≤4 → 4 warps，我们默认 2） | `WUKONG_CUDA_COOP_WARPS=2/4` → 40.75 / 40.88 tok/s |
 
 kernel 选择本身也已经对齐：`mmvq.cu` 的 `q35_coop_max_tokens(ttype)` 就是按类型
 的 crossover（IQ3_XXS=5），k=2 时我们和 llama.cpp 一样走 warp-per-row，不走 mma
-tile。`QWEN35_COOPDBG=1` 可以直接看到这个判定。
+tile。`WUKONG_COOPDBG=1` 可以直接看到这个判定。
 
 排除以上之后，同口径（都用 q8_0 KV）仍是 42.6 vs 78.4 = **1.84×**，差距来源未
 定位。**不要再从 kernel 层面找**：循环重排、tile 接入、warp 扫描、关闭 mma
@@ -1192,7 +1192,7 @@ tile。`QWEN35_COOPDBG=1` 可以直接看到这个判定。
   只看"轮数 × 每轮耗时"这类端到端量**。
 - `MtpRunner.draft` 里做主机 D2H 探针会改变 `g_stream` 与默认流的顺序，读到的
   可能是陈旧值 —— 用它排查得到过自相矛盾的结论。要看 GPU 中间值请用
-  `Exec.probeRecord`（`QWEN35_TAPDBG`，1-thread kernel 写设备表，最后统一读回）。
+  `Exec.probeRecord`（`WUKONG_TAPDBG`，1-thread kernel 写设备表，最后统一读回）。
 
 ## 6. 手动运行与性能对比（模型与 target）
 > 固定 prompt 的"token 流探针"已完全退出验收（见 §4 规则）：既不是判据，也不是

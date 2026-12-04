@@ -19,7 +19,7 @@
 //!
 //! Library search order (first hit wins), mirroring what the CUDA toolkit
 //! itself does so a plain `nvcc` install works without LD_LIBRARY_PATH:
-//!   1. $QWEN35_CUDART (explicit path; also the hook used to test the
+//!   1. $WUKONG_CUDART (explicit path; also the hook used to test the
 //!      "no libcudart" error path by pointing it at a nonexistent file)
 //!   2. "libcudart.so" / "libcudart.so.13" / ... through the dynamic loader
 //!   3. $CUDA_HOME/lib64/libcudart.so*, /usr/local/cuda*/lib64/libcudart.so*,
@@ -255,13 +255,13 @@ pub const Lib = struct {
     StreamSynchronize: *const fn (?*anyopaque) callconv(.c) c_int,
 
     // --- events --------------------------------------------------------------
-    /// `$QWEN35_PROF`-only GPU-side timing.  An event timestamps a point in a
+    /// `$WUKONG_PROF`-only GPU-side timing.  An event timestamps a point in a
     /// stream, so `ElapsedTime(begin, end)` measures what the device actually
     /// executed between two records -- the number `durNs()` cannot give, because
     /// that one is host wall clock wrapped around an *asynchronous* launch.
     ///
     /// Bound unconditionally (a missing symbol is a load error, and every CUDA
-    /// runtime since 2.0 has these); nothing calls them unless `$QWEN35_PROF`
+    /// runtime since 2.0 has these); nothing calls them unless `$WUKONG_PROF`
     /// is set, so the default path creates no event and synchronizes nothing.
     EventCreate: *const fn (*?*anyopaque, u32) callconv(.c) c_int,
     EventDestroy: *const fn (?*anyopaque) callconv(.c) c_int,
@@ -285,7 +285,7 @@ pub const Lib = struct {
     // --- CUDA graphs ---------------------------------------------------------
     //
     // Used only by the decode-time graph path in backend_cuda.zig, and only
-    // when `$QWEN35_CUDA_GRAPH` is not 0.  All of them are CUDA-10-era symbols
+    // when `$WUKONG_CUDA_GRAPH` is not 0.  All of them are CUDA-10-era symbols
     // except `GraphExecKernelNodeSetParams` (10.0) and `GraphInstantiate`
     // (`flags` replaced the three legacy out-params in 12.0), so a runtime
     // older than that simply fails the load with a named symbol instead of
@@ -456,7 +456,7 @@ pub fn open(out: *Open, want_bytes: usize) OpenError!void {
 
     // Graph entry points.  Bound unconditionally (same argument as the event
     // ones: a missing symbol is a *named* load error, and every runtime this
-    // project supports has them).  `$QWEN35_CUDA_GRAPH=0` is what turns the
+    // project supports has them).  `$WUKONG_CUDA_GRAPH=0` is what turns the
     // feature off, not a fallback binding.
     L.StreamBeginCapture = bind(&out.lib, *const fn (?*anyopaque, c_int) callconv(.c) c_int, "cudaStreamBeginCapture", mbuf, &miss_len) orelse return error.MissingSymbol;
     L.StreamEndCapture = bind(&out.lib, *const fn (?*anyopaque, *?*anyopaque) callconv(.c) c_int, "cudaStreamEndCapture", mbuf, &miss_len) orelse return error.MissingSymbol;
@@ -511,7 +511,7 @@ fn loadLibrary() OpenError!*anyopaque {
     // 1. Explicit override.  Authoritative: when set, no other candidate is
     //    tried, so pointing it at a nonexistent file is a deterministic way to
     //    exercise the "no libcudart" error path (documented in the message).
-    if (getenv("QWEN35_CUDART")) |p| {
+    if (getenv("WUKONG_CUDART")) |p| {
         return tryOpen(p) orelse error.LibraryNotFound;
     }
 

@@ -50,8 +50,8 @@
 // `_coop`, which must gather partial sums from 32 lanes and fold them
 // b-ascending to preserve the order; here a lane's terms are already in b order
 // and no cross-lane arithmetic happens at all.
-// Verified two ways: `$QWEN35_MVCHECK` (device vs CPU reference, per row over
-// real model weights) and the `$QWEN35_CUDA_MMQ` token-id A/B.
+// Verified two ways: `$WUKONG_MVCHECK` (device vs CPU reference, per row over
+// real model weights) and the `$WUKONG_CUDA_MMQ` token-id A/B.
 //
 // ---------------------------------------------------------------------------
 // SHARED MEMORY / OCCUPANCY / MEASURED RESULT
@@ -2275,17 +2275,17 @@ static cudaError_t mmq_dp4a_iq_launch(const unsigned char *d_w, const unsigned c
     return le;
 }
 
-// QWEN35_CUDA_MMQ_DP4A=<tag,...> routes those types to the dp4a kernel above.
+// WUKONG_CUDA_MMQ_DP4A=<tag,...> routes those types to the dp4a kernel above.
 // Same parsing convention as q35_mma_iq_enabled: unset/"0" means off.
 static bool q35_dp4a_enabled(int ttype) {
     // Re-read on every call: the A/B harness (/tmp/mbm/cmpsmall.cu) flips
-    // $QWEN35_CUDA_MMQ_DP4A between two launches in one process to compare the
+    // $WUKONG_CUDA_MMQ_DP4A between two launches in one process to compare the
     // two kernels on identical data, and a cached value made both launches run
     // the same kernel (which reads as "the two agree perfectly").
     static int mode = -1;   // -1 unknown, 1 on, 2 off
     static char list[256];
     {
-        const char *e = getenv("QWEN35_CUDA_MMQ_DP4A");
+        const char *e = getenv("WUKONG_CUDA_MMQ_DP4A");
         if (e == nullptr || (e[0] == '0' && e[1] == '\0')) {
             mode = 2;
         } else {
@@ -2334,16 +2334,16 @@ static bool q35_dp4a_enabled(int ttype) {
 // from the --MMQ=0 reference, so it was dropped: this project's decode/prefill
 // equivalence standard is the token stream, not a tolerance.)
 //
-// $QWEN35_CUDA_MMQ_WARPS forces the warp count (1..8; 8 restores the old shape).
+// $WUKONG_CUDA_MMQ_WARPS forces the warp count (1..8; 8 restores the old shape).
 static int q35_iq_warps(int rows) {
     static int forced = -1;
     if (forced < 0) {
         forced = 0;
-        const char *raw = getenv("QWEN35_CUDA_MMQ_WARPS");
+        const char *raw = getenv("WUKONG_CUDA_MMQ_WARPS");
         if (raw != nullptr && *raw) {
             int v = atoi(raw);
             if (v >= 1 && v <= 8) forced = v;
-            else fprintf(stderr, "cuda kernels: QWEN35_CUDA_MMQ_WARPS='%s' is not in 1..8; ignoring\n", raw);
+            else fprintf(stderr, "cuda kernels: WUKONG_CUDA_MMQ_WARPS='%s' is not in 1..8; ignoring\n", raw);
         }
     }
     if (forced > 0) return forced;
@@ -2402,7 +2402,7 @@ static cudaError_t mmq_mma_iq_launch(const unsigned char *d_w, const unsigned ch
     // (K side of the same coin: raising the chunk 128 -> 1024 in engine.zig is
     // worth +18% and the two combine, 170.3 -> 233.7.)
     static int j_env = -2;
-    if (j_env == -2) { const char* e = getenv("QWEN35_CUDA_MMQ_J"); j_env = e ? atoi(e) : 128; }
+    if (j_env == -2) { const char* e = getenv("WUKONG_CUDA_MMQ_J"); j_env = e ? atoi(e) : 128; }
     // Tile unit is Q35_MMQ_TILE_TOKENS tokens, not 8: the kernel sizes its
     // acc[] and its t_lo/t_hi from the same constant, so a launcher that
     // computed tiles at 8/tile would hand out twice the tpt the kernel
@@ -2463,7 +2463,7 @@ static cudaError_t mmq_mma_iq_launch(const unsigned char *d_w, const unsigned ch
     return cudaGetLastError();
 }
 
-// QWEN35_CUDA_MMQ_KMM: "0" disables the K-family tensor-core path entirely;
+// WUKONG_CUDA_MMQ_KMM: "0" disables the K-family tensor-core path entirely;
 // otherwise it is a comma list of `q.ttype` tag names to enable selectively
 // (empty/unset = all five).  Read once per launch shape; a getenv on the
 // prefill path is noise next to the kernel itself.
@@ -2471,7 +2471,7 @@ static bool q35_mma_k_enabled(int ttype) {
     static int mode = -1;   // -1 unknown, 0 all, 1 list
     static char list[256];
     if (mode < 0) {
-        const char *e = getenv("QWEN35_CUDA_MMQ_KMM");
+        const char *e = getenv("WUKONG_CUDA_MMQ_KMM");
         if (e == nullptr) {
             mode = 0;
         } else if (e[0] == '0' && e[1] == '\0') {
@@ -2505,15 +2505,15 @@ static bool q35_mma_k_enabled(int ttype) {
     return false;
 }
 
-// QWEN35_CUDA_MMQ_IQM: "0" disables the IQ-family tensor-core path entirely;
+// WUKONG_CUDA_MMQ_IQM: "0" disables the IQ-family tensor-core path entirely;
 // otherwise it is a comma list of `q.ttype` tag names to enable selectively
-// (empty/unset = all implemented).  Same shape as QWEN35_CUDA_MMQ_KMM so the
+// (empty/unset = all implemented).  Same shape as WUKONG_CUDA_MMQ_KMM so the
 // two families A/B the same way.
 static bool q35_mma_iq_enabled(int ttype) {
     static int mode = -1;   // -1 unknown, 0 all, 1 list, 2 off
     static char list[256];
     if (mode < 0) {
-        const char *e = getenv("QWEN35_CUDA_MMQ_IQM");
+        const char *e = getenv("WUKONG_CUDA_MMQ_IQM");
         if (e == nullptr) {
             mode = 0;
         } else if (e[0] == '0' && e[1] == '\0') {
@@ -2597,7 +2597,7 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v
         }
         return (int)mmq_mma_launch(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
     }
-    // K family (256 elements, per-16 scales).  Gated by QWEN35_CUDA_MMQ_KMM
+    // K family (256 elements, per-16 scales).  Gated by WUKONG_CUDA_MMQ_KMM
     // (a comma list of ttype tags, or "0" to disable, default on) so each type
     // can be A/B'd against the dp4a tile kernel in isolation.
     if (info.block_elems == 256 && q35_mma_k_enabled(ttype) &&
@@ -2608,10 +2608,10 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v
 
     // IQ family (256 elements, tensor-core path).  The mma D fragment IS the
     // 32-element integer reduction (see the block comment above
-    // q35_k_mmq_mma_iq3xxs).  Gated by QWEN35_CUDA_MMQ_IQM ("0" to disable, or
+    // q35_k_mmq_mma_iq3xxs).  Gated by WUKONG_CUDA_MMQ_IQM ("0" to disable, or
     // a comma list of ttype tags, default on) so each type can be A/B'd
     // against the caller's thread-per-row kernel.
-    // QWEN35_CUDA_MMQ_DP4A selects the llama.cpp-shaped dp4a kernel instead of
+    // WUKONG_CUDA_MMQ_DP4A selects the llama.cpp-shaped dp4a kernel instead of
     // the mma one, per type, so the two can be measured on identical shapes.
     // Unset/"0" = mma (the long-standing path); a comma list of ttype tags
     // selects dp4a for exactly those types.  Currently only IQ3_XXS has a

@@ -145,10 +145,10 @@ pub const Engine = struct {
     /// Per-layer state snapshot for spec rollback.  Qwen3 has no recurrent
     /// state, so a snapshot is only the KV lengths.
     spec_snap: []u32 = &.{},
-    /// `$QWEN35_SPEC_TRACE`: print each round's first proposal next to the
+    /// `$WUKONG_SPEC_TRACE`: print each round's first proposal next to the
     /// target's own pick.  Purely diagnostic; set by `main.zig`.
     spec_trace_dbg: bool = false,
-    /// `$QWEN35_SPEC_POSSTAT`: how far down each block the verifier got.
+    /// `$WUKONG_SPEC_POSSTAT`: how far down each block the verifier got.
     spec_pos_reached: [64]usize = @splat(0),
     /// Wall time of the last prefill, reported by `generateSpec`.
     prefill_ms: f64 = 0,
@@ -687,7 +687,7 @@ pub const Engine = struct {
     /// chunk-wide through the row-batched slots.  Each of those is defined as
     /// the per-token sequence it replaces, so the result is bit-identical to
     /// `k` calls of `forwardLogits` -- the same contract the Qwen3.5 engine
-    /// holds, and what its `QWEN35_SPEC_TAPS` self-check verifies.
+    /// holds, and what its `WUKONG_SPEC_TAPS` self-check verifies.
     ///
     /// Falls back to the per-token loop when no chunk scratch was allocated
     /// (`n_batch == 0`, which is what `--backend cpu` used to imply before the
@@ -700,12 +700,12 @@ pub const Engine = struct {
         //
         // 与 `qwen35.forwardChunk` 不同：那个引擎把两种形状做成并列（调用方
         // 按行数分流，函数内部不转发），因为它的 prefill 循环本来就知道每块的
-        // 行数。这里保留退化路径是因为还有 `$QWEN35_NO_BATCH` 与 `n_batch == 0`
+        // 行数。这里保留退化路径是因为还有 `$WUKONG_NO_BATCH` 与 `n_batch == 0`
         // 两族"没有块 scratch"的情形需要在函数内部处理。
         if (k == 0) return self.logits;
-        // `$QWEN35_NO_BATCH`: force the per-token loop, for A/B against the
+        // `$WUKONG_NO_BATCH`: force the per-token loop, for A/B against the
         // batched path (same switch the Qwen3.5 engine honours).
-        const forced_serial = process_env.get("QWEN35_NO_BATCH") != null;
+        const forced_serial = process_env.get("WUKONG_NO_BATCH") != null;
         if (k == 1 or forced_serial or self.n_batch == 0 or k > self.n_batch) {
             var out: Buf = self.logits;
             for (tokens, 0..) |t, i| {

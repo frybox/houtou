@@ -1,0 +1,290 @@
+const std = @import("std");
+const Io = std.Io;
+const houtou = @import("houtou");
+const spec = @import("qwen35_spec.zig");
+
+const StreamCtx = struct {
+    out: *Io.Writer,
+    tok: *const houtou.tokenizer.Tokenizer,
+    arena: std.mem.Allocator,
+
+    fn onToken(ctx: ?*anyopaque, token: u32) void {
+        const self: *StreamCtx = @ptrCast(@alignCast(ctx orelse return));
+        if (houtou.pool.stat_on) {
+            const s = houtou.pool.snapshot();
+            houtou.pool.reset();
+            std.debug.print("STATS tok={d} k256={d} k32={d} ksc={d} kq8={d} kf32={d} total={d}\n", .{
+                token, s.k256, s.k32, s.ksc, s.kq8, s.kf32, s.k256 + s.k32 + s.ksc + s.kq8 + s.kf32,
+            });
+        }
+        const piece = self.tok.decode(self.arena, &.{token}) catch null;
+        if (piece) |s| {
+            if (s.len > 0) {
+                self.out.print("{s}", .{s}) catch {};
+            } else {
+                self.out.print("[{d}]", .{token}) catch {};
+            }
+        } else {
+            // 无法解码时仍显示词元编号。
+            self.out.print("[{d}]", .{token}) catch {};
+        }
+        self.out.flush() catch {};
+    }
+};
+pub const Options = struct {
+    mode: enum { run, chat, serve },
+    path: []const u8,
+    text: []const u8,
+    n_predict: usize = houtou.engines.common.default_context_limit,
+    load: houtou.engine.Options = .{},
+    projector: ?[]const u8 = null,
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 8080,
+    model: []const u8,
+};
+
+pub fn configure(map: *const std.process.Environ.Map) void {
+    houtou.process_env.map = map;
+    if (map.get("WUKONG_SIMD_TIER")) |t| houtou.engines.qwen35.Engine.setSimdTier(t);
+    if (map.get("WUKONG_NO_BATCH") != null) houtou.engines.qwen35.no_batch = true;
+    if (map.get("WUKONG_PROF") != null) {
+        houtou.engines.qwen35.prof = true;
+        houtou.backend_cpu.prof = true;
+    }
+    if (map.get("WUKONG_PROF_POST") != null) houtou.pool.prof_post_only = true;
+    if (map.get("WUKONG_STAT") != null) houtou.pool.stat_on = true;
+    houtou.engines.qwen35.cudart_debug_rollback =
+        map.get("WUKONG_SPEC_RBDBG") != null;
+    if (map.get("WUKONG_SPEC_FASTROLLBACK")) |v| {
+        houtou.engines.qwen35.spec_fast_rollback =
+            !std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "0");
+    }
+    houtou.engines.qwen35.spec_dummy_alloc =
+        map.get("WUKONG_SPEC_DUMMYALLOC") != null;
+}
+
+pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err_out: *Io.Writer) !void {
+    const arch = switch (houtou.engine.probeArch(arena, io, opts.path) catch |err| {
+        try err_out.print("error: failed to probe '{s}': {s}\n", .{ opts.path, @errorName(err) });
+        return err;
+    }) {
+        .known => |arch| arch,
+        .unknown => |name| {
+            defer arena.free(name);
+            try err_out.print("error: '{s}' declares unsupported general.architecture = \"{s}\"\n", .{ opts.path, name });
+            return error.UnsupportedArchitecture;
+        },
+    };
+    if (arch == .qwen3 and opts.mode != .run) {
+        try err_out.writeAll("chat: structured generation currently supports qwen35 and inkling2_loop\n");
+        return error.UnsupportedArchitecture;
+    }
+    var load = opts.load;
+    load.mtp = houtou.process_env.get("WUKONG_SPEC_MTP") != null;
+    if (arch == .inkling2_loop and (opts.projector != null or load.mtp)) {
+        try err_out.writeAll("inkling2_loop: 视觉投影器和 Qwen MTP 不适用于此入口，DSpark 使用 --dspark FILE\n");
+        return error.UnsupportedOption;
+    }
+    var engine: houtou.engine.Engine = undefined;
+    engine.load(arch, arena, io, opts.path, load) catch |err| {
+        try err_out.print("error: failed to load '{s}': {s}\n", .{ opts.path, @errorName(err) });
+        return err;
+    };
+    defer engine.deinit();
+    const meta = engine.metadata();
+    var tok = try houtou.tokenizer.Tokenizer.initFromGguf(arena, meta);
+    defer tok.deinit();
+    if (opts.mode != .run) switch (engine) {
+        .qwen3 => unreachable,
+        inline else => |*e| {
+            if (opts.mode == .chat) return runStructuredChat(arena, io, e, &tok, opts.text, opts.n_predict, out, err_out) catch |err| {
+                try err_out.print("chat: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            const vision = @import("../server/vision.zig");
+            const encoder = if (@TypeOf(e.*) == houtou.engines.qwen35.Engine and opts.projector != null)
+                try vision.Encoder.open(arena, io, opts.projector.?, opts.load.threads, e.cfg.hidden)
+            else
+                null;
+            defer if (encoder) |v| v.close();
+            return @import("../server/http.zig").serve(arena, io, e, &tok, opts.model, opts.host, opts.port, encoder) catch |err| {
+                try err_out.print("serve: {s}\n", .{@errorName(err)});
+                return err;
+            };
+        },
+    };
+    const prompt = if (arch != .qwen3 and meta.getString("tokenizer.chat_template") != null) prompt: {
+        const context = try std.json.Stringify.valueAlloc(arena, .{ .messages = .{.{ .role = "user", .content = opts.text }}, .add_generation_prompt = true }, .{});
+        var value = try std.json.parseFromSliceLeaky(std.json.Value, arena, context, .{});
+        if (arch == .qwen35) try value.object.put(arena, "enable_thinking", .{ .bool = false });
+        break :prompt try tok.encodeParts(arena, try renderChat(arena, meta.getString("tokenizer.chat_template").?, value, err_out));
+    } else if (arch == .inkling2_loop) return error.MissingChatTemplate else try tok.encode(arena, try houtou.tokenizer.Tokenizer.renderChatTurn(arena, opts.text, false));
+    if (arch != .inkling2_loop) try out.print("[prompt: {d} tokens]\n", .{prompt.len});
+    switch (engine) {
+        .qwen3 => |*e| {
+            try out.print(
+                "[qwen3: layers={d} hidden={d} heads={d}/{d} hd={d} rotary={d} ff={d}]\n",
+                .{ e.cfg.n_layers, e.cfg.hidden, e.cfg.n_heads, e.cfg.n_kv_heads, e.cfg.head_dim, e.cfg.rotary_dim, e.cfg.n_ff },
+            );
+            try out.flush();
+        },
+        .qwen35 => |*e| {
+            try spec.check(e, arena, prompt, out, err_out);
+            try out.writeAll("Output: ");
+        },
+        .inkling2_loop => {},
+    }
+    try out.flush();
+    var stream = StreamCtx{ .out = out, .tok = &tok, .arena = arena };
+    const res = try engine.generate(arena, prompt, opts.n_predict, StreamCtx.onToken, &stream, out);
+    if (arch == .inkling2_loop) {
+        try out.print("\nPrefill: {d} tokens in {d:.3} s\nGenerate: {d} tokens in {d:.3} s\n", .{ prompt.len, res.prefill_ms / 1000, res.tokens.len, res.decode_ms / 1000 });
+        if (res.spec_rounds > 0) try out.print("Spec: rounds={d} proposed={d} accepted={d}\n", .{ res.spec_rounds, res.spec_proposed, res.spec_accepted });
+        return;
+    }
+    if (arch == .qwen3) {
+        if (houtou.process_env.get("WUKONG_DUMP_IDS") != null) {
+            try out.print("IDS:", .{});
+            for (res.tokens) |id| try out.print(" {d}", .{id});
+            try out.print("\n", .{});
+        }
+
+        try out.print("\n\n-------------------\n", .{});
+        try out.print("Prefill: {d} tokens in {d:.3} s\n", .{ prompt.len, res.prefill_ms / 1000.0 });
+        try out.print("Generate: {d} tokens in {d:.3} s  ({d:.2} tok/s)\n", .{
+            res.tokens.len,
+            res.decode_ms / 1000.0,
+            if (res.decode_ms > 0) @as(f64, @floatFromInt(res.tokens.len)) / (res.decode_ms / 1000.0) else 0.0,
+        });
+        try out.print("{s}\n", .{if (res.hit_eos)
+            "Stop reason: EOS"
+        else if (res.hit_context_limit)
+            "Stop reason: context limit reached"
+        else
+            "Stop reason: max tokens reached"});
+        if (res.spec_rounds > 0) {
+            try out.print(
+                "Spec: rounds={d} proposed={d} accepted={d} ({d:.3} per round) -> acceptance length {d:.3}\n",
+                .{
+                    res.spec_rounds,
+                    res.spec_proposed,
+                    res.spec_accepted,
+                    @as(f64, @floatFromInt(res.spec_accepted)) / @as(f64, @floatFromInt(res.spec_rounds)),
+                    // 接受长度包含目标每轮额外生成的一个词元。
+                    1.0 + @as(f64, @floatFromInt(res.spec_accepted)) / @as(f64, @floatFromInt(res.spec_rounds)),
+                },
+            );
+        }
+        return;
+    }
+    try out.print("\n\n-------------------\n", .{});
+    try out.print("Prefill: {d} tokens in {d:.3} s  ({d:.2} tok/s)\n", .{
+        prompt.len,
+        res.prefill_ms / 1000.0,
+        if (res.prefill_ms > 0) @as(f64, @floatFromInt(prompt.len)) / (res.prefill_ms / 1000.0) else 0.0,
+    });
+    try out.print("Generate: {d} tokens in {d:.3} s  ({d:.2} tok/s)\n", .{
+        res.tokens.len,
+        res.decode_ms / 1000.0,
+        if (res.decode_ms > 0) @as(f64, @floatFromInt(res.tokens.len)) / (res.decode_ms / 1000.0) else 0.0,
+    });
+    if (res.spec_rounds > 0) {
+        try out.print(
+            "Spec: rounds={d} proposed={d} accepted={d}  accept-rate={d:.1}%  mean-accepted={d:.2}  [{d:.2} tokens/round]\n",
+            .{
+                res.spec_rounds,
+                res.spec_proposed,
+                res.spec_accepted,
+                if (res.spec_proposed > 0) 100.0 * @as(f64, @floatFromInt(res.spec_accepted)) / @as(f64, @floatFromInt(res.spec_proposed)) else 0.0,
+                if (res.spec_rounds > 0) @as(f64, @floatFromInt(res.spec_accepted)) / @as(f64, @floatFromInt(res.spec_rounds)) else 0.0,
+                if (res.spec_rounds > 0) @as(f64, @floatFromInt(res.spec_accepted + res.spec_rounds)) / @as(f64, @floatFromInt(res.spec_rounds)) else 0.0,
+            },
+        );
+        if (houtou.process_env.get("WUKONG_SPEC_POSSTAT") != null) {
+            try out.print("Spec-pos:", .{});
+            for (res.spec_pos_reached, 0..) |n, k| {
+                if (n == 0) continue;
+                try out.print(" acc{d}={d}", .{ k, n });
+            }
+            try out.print("\n", .{});
+        }
+    }
+    try out.print("{s}\n", .{if (res.hit_eos)
+        "Stop reason: EOS"
+    else if (res.hit_context_limit)
+        "Stop reason: context limit reached"
+    else
+        "Stop reason: max tokens reached"});
+    if (houtou.process_env.get("WUKONG_DUMP_IDS") != null) {
+        try out.print("IDS:", .{});
+        for (res.tokens) |id| try out.print(" {d}", .{id});
+        try out.print("\n", .{});
+    }
+    if (houtou.engines.qwen35.prof) {
+        engine.qwen35.profBackendReport();
+        houtou.engines.qwen35.profReport();
+        houtou.backend_cpu.profReportMatvec();
+    }
+    try out.flush();
+}
+
+fn reportTemplateError(out: *Io.Writer, source: []const u8, diag: houtou.chat_template.Diagnostic, err: anyerror) !void {
+    const prefix = source[0..diag.offset];
+    const line = 1 + std.mem.count(u8, prefix, "\n");
+    const start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |i| i + 1 else 0;
+    try out.print("chat template {d}:{d}: {s}: {s}\n", .{ line, diag.offset - start + 1, @errorName(err), diag.message });
+    try out.flush();
+}
+
+pub fn renderChat(arena: std.mem.Allocator, source: []const u8, context: std.json.Value, err_out: *Io.Writer) ![]const houtou.chat_template.Part {
+    var diag: houtou.chat_template.Diagnostic = .{};
+    const template = houtou.chat_template.Template.compile(arena, source, &diag) catch |e| {
+        try reportTemplateError(err_out, source, diag, e);
+        return e;
+    };
+    return template.render(arena, context, &diag) catch |e| {
+        try reportTemplateError(err_out, source, diag, e);
+        return e;
+    };
+}
+
+const ChatStream = struct {
+    parser: houtou.chat_output.Parser,
+    tokenizer: *const houtou.tokenizer.Tokenizer,
+    failure: ?anyerror = null,
+
+    fn consume(ctx: ?*anyopaque, token: u32) void {
+        const self: *ChatStream = @ptrCast(@alignCast(ctx.?));
+        if (self.failure != null) return;
+        self.push(token) catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn push(self: *ChatStream, token: u32) !void {
+        try self.parser.feedToken(self.tokenizer, token);
+    }
+};
+
+fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.tokenizer.Tokenizer, path: []const u8, n_predict: usize, out: *Io.Writer, err_out: *Io.Writer) !void {
+    const data = try Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+    var context = try std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{});
+    if (context != .object) return error.ExpectedChatContext;
+    try context.object.put(arena, "add_generation_prompt", .{ .bool = true });
+    const tools = context.object.get("tools") orelse std.json.Value.null;
+    if (tools != .array and tools != .null) return error.ExpectedToolArray;
+    const parts = try renderChat(arena, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, context, err_out);
+    const prompt = try tok.encodeParts(arena, parts);
+    const thinking = context.object.get("enable_thinking") orelse std.json.Value.null;
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    const prefix = try std.fmt.allocPrint(arena, "call_{x}", .{&nonce});
+    var stream = ChatStream{ .parser = houtou.chat_output.Parser.init(arena, if (@TypeOf(e.*) == houtou.engines.qwen35.Engine) .qwen35 else .inkling, tools, prefix, thinking == .bool and thinking.bool), .tokenizer = tok };
+    const result = try e.generate(arena, prompt, n_predict, ChatStream.consume, &stream);
+    if (stream.failure) |err| return err;
+    const message = try stream.parser.finish(!result.hit_eos);
+    const reason: []const u8 = if (!result.hit_eos) "length" else if (message.tool_calls.len != 0) "tool_calls" else "stop";
+    try std.json.Stringify.value(.{ .message = message, .finish_reason = reason }, .{}, out);
+    try out.writeByte('\n');
+    try out.flush();
+}

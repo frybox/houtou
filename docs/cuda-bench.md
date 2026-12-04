@@ -41,7 +41,7 @@ prefill 119 → **126 tok/s**。比 clobber 之前（34.4）还快 —— 因为
 推理是这两者总是相邻（`forwardFull`/`forwardGdn` 的结尾 + `forwardMlp` 的开头），
 中间的 kernel 边界让 add 的尾部排空落在 norm 的关键路径上（`mb_dep` 测过 7–55%）。
 实现了 `q35_launch_add_resid_rmsnorm` 并跨层融合（用 `x1_ready` 标志跳过下一层自己的 norm），
-graph 节点 2436 → 2309，**位精确**（0.8B 与 27B 的 `QWEN35_DUMP_IDS` md5 前后完全相同：
+graph 节点 2436 → 2309，**位精确**（0.8B 与 27B 的 `WUKONG_DUMP_IDS` md5 前后完全相同：
 CPU `1a2745e9…` / 27B CPU `55ca96e8…` / CUDA `3109fa4c…`），但**实测 34.4 → 33.3 tok/s**。
 原因：`k_add_resid` 是 `gridFor(n)` = 4 个 block，`k_rmsnorm` 是 1 个 block/row，融合后
 变成 **1 个 block** 干两件事 —— 反而丢了 add 原有的跨 SM 展开；这两个 kernel 本来就是
@@ -152,7 +152,7 @@ launch 延迟受限（各 ~1–2 µs）而不是算力受限，省下的那次 l
 
 ## 方法：先归因，再优化
 
-`QWEN35_MVLIST=1` 打出一个完整 decode token 的 489 次 matvec launch，按
+`WUKONG_MVLIST=1` 打出一个完整 decode token 的 489 次 matvec launch，按
 `rows * cols/256 * block_bytes` 汇总权重流量（**每 token 10.10 GB**，加 lm_head 的
 0.72 GB = 10.82 GB）；再用单进程 microbench（`/tmp/mb/mb_ok.cu`，先验算再计时）测每种
 类型的实际带宽。`MB / GB_s` 就是该类型在一 token 里的耗时占比：
@@ -173,7 +173,7 @@ launch 延迟受限（各 ~1–2 µs）而不是算力受限，省下的那次 l
 | q5_k | 25.2 | 0.2 | 317 | 0.08 | 0.4 |
 
 纯权重读取的理论下限是 **45.9 tok/s**（1090 cuMemcpy 的带宽上限远高于此，
-所以瓶颈是**访问模式**而非设备带宽：`QWEN35_CUDA_MEMONLY=1` 只到 27.0 tok/s）。
+所以瓶颈是**访问模式**而非设备带宽：`WUKONG_CUDA_MEMONLY=1` 只到 27.0 tok/s）。
 
 ## 已完成的四个 split（P3）
 
@@ -212,10 +212,10 @@ P=$(sed -n 396p Makefile | sed 's/.*qwen35 run [^ ]* "//; s/" --backend cuda.*//
 ./zig-out/bin/qwen35 run /mnt/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-IQ3_XXS.gguf "$P" \
   --backend cuda -n 400
 # 诊断开关
-QWEN35_SPLITDBG=1      # 每次 split launch 打印 ttype/rows/cols/nblk/split/warps/shmem
-QWEN35_MVLIST=1        # 打印每个 matvec 形状
-QWEN35_CUDA_GRAPH=0    # 关 CUDA graph，否则 dump 读到的是 capture 期的陈旧零值
-QWEN35_MVCHECK=1       # 逐类型与 CPU 后端比对（开销极大）
+WUKONG_SPLITDBG=1      # 每次 split launch 打印 ttype/rows/cols/nblk/split/warps/shmem
+WUKONG_MVLIST=1        # 打印每个 matvec 形状
+WUKONG_CUDA_GRAPH=0    # 关 CUDA graph，否则 dump 读到的是 capture 期的陈旧零值
+WUKONG_MVCHECK=1       # 逐类型与 CPU 后端比对（开销极大）
 ```
 
 ## decode 35.4 ms 的成分拆解（2026-11，27B IQ3_XXS）
@@ -240,7 +240,7 @@ QWEN35_MVCHECK=1       # 逐类型与 CPU 后端比对（开销极大）
 
 ### 真实差距：quantize 在关键路径上
 
-用 `QWEN35_MVLIST` dump 出真实 token 的 **500 个 matvec 序列**，把 51 个权重缓冲区
+用 `WUKONG_MVLIST` dump 出真实 token 的 **500 个 matvec 序列**，把 51 个权重缓冲区
 散在 **10.8 GB arena**（= 真实模型足迹，避开 L2）里重放（`/tmp/mb/mb_spread`）：
 
 | 配置 | ms/token | GB/s |
@@ -263,7 +263,7 @@ QWEN35_MVCHECK=1       # 逐类型与 CPU 后端比对（开销极大）
 
 ### decode attention 的访存（已修，`f36a45d`）
 
-`attn_decode` 曾是 decode 里除 matvec 之外最大的一项：**`QWEN35_ABLATE=attn_decode`
+`attn_decode` 曾是 decode 里除 matvec 之外最大的一项：**`WUKONG_ABLATE=attn_decode`
 能省 14.3 ms/token**（33.8 → 19.4 ms），且**与上下文长度无关**（n=60/300/900 都是 14.3）。
 当时误判成 CUDA graph 的 `GraphExecKernelNodeSetParams`，花了一轮把 `slot` 改成设备标量
 （`q35_attn_decode_kernel_dyn` + `q35_launch_set_int1`）——**24 次/token 的 SetParams 全部消失，
@@ -299,9 +299,9 @@ tok/s 一点没动**。所以那个归因是错的。
   2. PV kernel 的 `d_prob` 少了同样的 per-head 步长，`split2` 与 `split_dyn` 差 0.35。
   3. 文件里还留着旧 launcher 的副本，仍在跑"不切分的 pass 1"。
 
-**结果：`QWEN35_ABLATE=attn_decode` 现在只省 1.2 ms**（31.36 → 32.55 tok/s），
+**结果：`WUKONG_ABLATE=attn_decode` 现在只省 1.2 ms**（31.36 → 32.55 tok/s），
 即那 14.3 ms 已经基本消灭，decode 重新是 **95%+ matvec**（ablate matvec → 196.9 tok/s）。
-decode **29.3 → 31.5 tok/s**（`-n 400`，`make test` 20/20，`QWEN35_MVCHECK` mismatched=0）。
+decode **29.3 → 31.5 tok/s**（`-n 400`，`make test` 20/20，`WUKONG_MVCHECK` mismatched=0）。
 
 ### 激活量化缓存（已修）
 
@@ -316,9 +316,9 @@ decode **29.3 → 31.5 tok/s**（`-n 400`，`make test` 20/20，`QWEN35_MVCHECK`
   `scale_vec`/`zero_buf` 只碰 qkv/z/ab/KV cache。改成**写者白名单**后 hit 176→192
   （**29.23 → 29.39 tok/s**）。
 
-两次改动都验证 **`QWEN35_DUMP_IDS` 80 token 逐位相同**。
+两次改动都验证 **`WUKONG_DUMP_IDS` 80 token 逐位相同**。
 
-**剩余的 310 次 miss 是真实工作量，不是缓存缺陷**：用 `QWEN35_QDBG` 逐条打印
+**剩余的 310 次 miss 是真实工作量，不是缓存缺陷**：用 `WUKONG_QDBG` 逐条打印
 `[qmiss] … last=<slot>` 可以确认，每次 miss 前面都紧跟一个**真的写了那个缓冲区**的
 slot（169 次 `add_resid`、84 次 `swiglu`、63 次 `l2norm`、21 次 `rmsnorm`），
 即每层一次。**缓存已经到设计上限，继续抠 key 没有收益。**
@@ -384,7 +384,7 @@ for (0..kv_heads) |h| self.exec.rmsnorm(k.span(h*hd, hd), ...);
 CUDA 侧 `dRmsnormRows_body` **没有** graph 门槛（`dRope64Rows_body` 才有），
 而 CPU oracle `vRmsnormRows` 本身就是那个逐行循环。
 
-- 位精确性：CPU 路径 `QWEN35_DUMP_IDS` 40 token 的 md5 前后**完全相同**
+- 位精确性：CPU 路径 `WUKONG_DUMP_IDS` 40 token 的 md5 前后**完全相同**
   （`1a2745e9…`），CUDA 路径同样相同（`3109fa4c…`）。这条改动**连一位都没动**。
 - 27B IQ3_XXS `-n 400`：33.74 → **34.40 tok/s**（34.46/34.33）。
 
@@ -428,7 +428,7 @@ host-stub 身份，graph 按节点地址匹配不到它，所以 `dRope64Rows_bo
 
 ### 双流并发：独立 matvec 可以重叠（实测 +4~7.5%，尚未采用）
 
-`QWEN35_MVLIST` 的 trace 里每层都有成对的**同形状** matvec——FFN 的 gate/up
+`WUKONG_MVLIST` 的 trace 里每层都有成对的**同形状** matvec——FFN 的 gate/up
 （`iq2_xxs 17408x5120` 连出两次、`iq2_s 17408x5120` 连出两次）以及 Q/K/V，
 它们互相独立，但当前全部排在**同一个 stream** 上串行执行。
 
@@ -541,7 +541,7 @@ IQ2_XXS 只有 349。改写后（`q35_iq_signs8` + `__vsub4` + `dp4a`，与 IQ3_
 | 跨 buffer 轮转导致 TLB 抖动 | `mb_rot.cu`，1/8/64/400 个独立 32.5 MB buffer | 577 vs 672 GB/s，只有 10% |
 | 形状切换打断流水 | `mb_seq.cu`，按真实形状序列轮转 17 个 | 524 GB/s，正常 |
 | 小 kernel 插在中间 | 每次 matvec 后加一个 rmsnorm | 524 → 509 GB/s，3% |
-| elementwise 槽位耗时 | `QWEN35_ABLATE` 逐个关 | 每个都 ≤0.6 tok/s，全部被 graph 隐藏 |
+| elementwise 槽位耗时 | `WUKONG_ABLATE` 逐个关 | 每个都 ≤0.6 tok/s，全部被 graph 隐藏 |
 | 时钟/功耗受限 | 运行中 `nvidia-smi` | 2670 MHz / 333 W / util 98% |
 | CUDA graph 开销 | graph=0 vs 1 | 31.11 vs 31.57 |
 | GDN alpha/beta 合并 | `matvec2` 全实现 | −0.5 tok/s，已回滚 |

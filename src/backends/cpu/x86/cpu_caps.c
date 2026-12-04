@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* DEBUG ONLY: QWEN35_FORCE_SCALAR=<comma-separated probe names> forces those
+/* DEBUG ONLY: WUKONG_FORCE_SCALAR=<comma-separated probe names> forces those
  * probes to 0, so a kernel dispatcher takes its scalar (oracle) path.  Used to
  * A/B "is the garbage coming from the SIMD kernel or from the engine?".
  * Names: avx2 avx512f avx512bw avx512vl avx512dq vnni vbmi fma f16c ssse3
@@ -32,7 +32,7 @@ static int force_mask_f16c        = 0;
 static int force_mask_ssse3       = 0;
 
 static void cpu_caps_apply_env(void) {
-    const char* e = getenv("QWEN35_FORCE_SCALAR");
+    const char* e = getenv("WUKONG_FORCE_SCALAR");
     if (!e || !*e) return;
     if (strstr(e, "avx2"))     force_mask_avx2    = 1;
     if (strstr(e, "avx512f"))  force_mask_avx512f = 1;
@@ -114,7 +114,7 @@ __attribute__((constructor)) static void cpu_caps_init(void) {
     fma_cached   = ymm_ok && ((one[2] >> 12) & 1);
     f16c_cached  = ymm_ok && ((one[2] >> 29) & 1);
 
-    /* Apply QWEN35_FORCE_SCALAR LAST, after every bit has been probed.
+    /* Apply WUKONG_FORCE_SCALAR LAST, after every bit has been probed.
      * This ran here-but-never-actually-happened before: cpu_caps_apply_env()
      * only *parsed* the env var into the force_mask_* globals and nothing ever
      * read them back, so the documented debug switch was a silent no-op and

@@ -11,7 +11,7 @@ pub const Tier = enum { baseline, avx2, avx512, avx512vnni, avx512vbmi };
 pub var tier: Tier = .baseline;
 
 /// TEMP(debug): force a specific tier, bypassing CPUID detection.
-/// Set from main.zig via QWEN35_SIMD_TIER (baseline|avx2|avx512).
+/// Set from main.zig via WUKONG_SIMD_TIER (baseline|avx2|avx512).
 pub var force_tier: ?Tier = null;
 
 // ---------------------------------------------------------------------------

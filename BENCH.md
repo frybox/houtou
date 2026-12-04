@@ -121,7 +121,7 @@
 
 ## 输出正确性核查（默认 tier，2026-10-23 16:20，本轮新增）
 
-**方法**：22 个 GGUF（排除 3 个 mmproj）各跑一次（单线程、`-n 48 -t 0 -s 1`、同一 prompt），检查输出是否含中文关键词（天空/蓝/散射）。对可疑文件用 `QWEN35_SIMD_TIER` 强制 `avx512` 与 `avx512vnni` 做对照。原始逐条记录：`/tmp/sanity22b.json`、`tiercmp.tsv`（本仓库外，路径见 BENCH 附注）。
+**方法**：22 个 GGUF（排除 3 个 mmproj）各跑一次（单线程、`-n 48 -t 0 -s 1`、同一 prompt），检查输出是否含中文关键词（天空/蓝/散射）。对可疑文件用 `WUKONG_SIMD_TIER` 强制 `avx512` 与 `avx512vnni` 做对照。原始逐条记录：`/tmp/sanity22b.json`、`tiercmp.tsv`（本仓库外，路径见 BENCH 附注）。
 
 **结论：12 个量化在默认 tier 下输出乱码**，全部是 i-quants / Q2_K / Q3_K / UD-Q4_K_XL 家族；tier 对照一致显示 `avx512` 正常中文、`avx512vnni` 乱码（CPUID 检测选中 vnni，见 `src/simd_dispatch.zig:284`）。
 
@@ -147,7 +147,7 @@
 
 ## v3 单线程复测（当前状态，2026-10-23 12:24）
 
-**方法**：同一机器、同一 prompt「天空为什么是蓝色的？」、`-n 48 -t 0 -s 1 --threads 1`；22 个 GGUF（排除 mmproj）× 2 个 tier × 各 3 次，**串行**执行，每格取 3 次中位数。两个 tier：①**默认**（不设 `QWEN35_SIMD_TIER`，CPUID 自动选中 `avx512vnni`）；②**`QWEN35_SIMD_TIER=avx512`**（强制纯 AVX-512，作为「输出正确」口径）。
+**方法**：同一机器、同一 prompt「天空为什么是蓝色的？」、`-n 48 -t 0 -s 1 --threads 1`；22 个 GGUF（排除 mmproj）× 2 个 tier × 各 3 次，**串行**执行，每格取 3 次中位数。两个 tier：①**默认**（不设 `WUKONG_SIMD_TIER`，CPUID 自动选中 `avx512vnni`）；②**`WUKONG_SIMD_TIER=avx512`**（强制纯 AVX-512，作为「输出正确」口径）。
 **llama 基线直接取自本文件「结果表」的 `llama decode tok/s` 列**（每行括号内标注原表行号），**未重测 llama-server**；因此比值变化不含 llama 侧噪声。
 原始逐次数据：`bench_raw/v3_sweep.tsv`（表头 + **132 行** = 22 × 2 × 3，列：tier/file/run/decode_tok_s/prefill_tok_s/output_head40/normal/gen_tokens）。
 **输出判定**（head40）：必须含 天空/蓝/散射/大气 等关键词，且不含西里尔(U+0400–04FF)、泰文(U+0E00–0E7F)、阿拉伯(U+0600–06FF)、变音符(Latin-1 扩展)、U+FFFD 替换字符，且 CJK ≥ 5 字符。默认 tier 下 **9 项乱码**（IQ4_XS、UD-Q3_K_XL、Q3_K_M、Q3_K_S、UD-IQ3_XXS、UD-Q2_K_XL、UD-IQ2_M、UD-IQ2_XXS、UD-Q4_K_XL），与上一节「输出正确性核查」的 9 项完全一致（该节原表漏列 UD-Q4_K_XL 的 head40 为 `is (ุ่ม, in{-{RN1111}۫}...`，本次 3 次均判乱码）。**avx512 tier 下 22 项全部输出正常**。

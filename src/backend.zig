@@ -693,7 +693,7 @@ pub const Exec = struct {
         /// per-layer `nv` scalars (`beta`/`gamma`) that `gdnGamma` produces on
         /// the backend, which `gdnStepRows` now takes as `Buf`s and reads on
         /// the device.  It survives for diagnostics and for callers that
-        /// genuinely need a host copy of a small region (tests, `QWEN35_DUMP_*`
+        /// genuinely need a host copy of a small region (tests, `WUKONG_DUMP_*`
         /// style tooling, debug paths).  Never use it to bring activations
         /// back -- that is what P2c removed, and a device->host copy also
         /// serialises the stream.
@@ -787,7 +787,7 @@ pub const Exec = struct {
         draftStep: *const fn (ctx: *anyopaque, slot: u8, ctl: GraphCtl) void,
         /// 同 `draftStep`，但**不进图**：发布标量 → 直通构建一遍 → 就地读回。
         ///
-        /// 这是 `$QWEN35_XD_DRAFT` 关着时走的路，也是草稿图还不正确时的默认。
+        /// 这是 `$WUKONG_XD_DRAFT` 关着时走的路，也是草稿图还不正确时的默认。
         /// 与 `draftStep` 分开而不是让后端自己判断"要不要录"：录/放是显式动作，
         /// 引擎决定用哪条（见 `AGENTS.md` §5.bb）。
         draftStepDirect: *const fn (ctx: *anyopaque, slot: u8, ctl: GraphCtl) void,
@@ -799,7 +799,7 @@ pub const Exec = struct {
         /// 只有"图怎么录、怎么放、怎么读回"的知识。回调里的 `g` 是本次录制的
         /// 句柄（`phase == .record`，图关闭时为 `.direct`）。
         setDraftBuild: *const fn (ctx: *anyopaque, build: ?*const fn (opctx: *anyopaque, g: StepCtx) void, opctx: *anyopaque) void,
-        /// 调试用（`QWEN35_TAPDBG`）：在设备侧记 `src` 的首元素，不打断流序。
+        /// 调试用（`WUKONG_TAPDBG`）：在设备侧记 `src` 的首元素，不打断流序。
         probeRecord: *const fn (ctx: *anyopaque, src: Buf) void,
         probeDump: *const fn (ctx: *anyopaque, out: []f32) usize,
 
@@ -826,7 +826,7 @@ pub const Exec = struct {
         reportProfile: *const fn (ctx: *anyopaque) void,
         /// One-shot *complete* profile dump, called by `Engine.profBackendReport`
         /// at a caller-chosen point (the CLI calls it right after `generate`
-        /// returns, gated on `$QWEN35_PROF`).
+        /// returns, gated on `$WUKONG_PROF`).
         ///
         /// Separate from `reportProfile` because that one is the host pool's
         /// table and is also what a device backend's `deinit` would print; the

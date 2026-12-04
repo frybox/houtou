@@ -106,7 +106,7 @@ const cuda_sources = [_][]const u8{
     "mmvq_small.cu",
     // prefill (tokens > 1) mat-mul with K-dimension reuse + coalesced loads:
     // q35_launch_mul_mat_vec_tile, dispatched from mmvq.cu behind
-    // $QWEN35_CUDA_MMQ; see that file's header for the tile and why the
+    // $WUKONG_CUDA_MMQ; see that file's header for the tile and why the
     // reduction order is still b = 0..nblk-1 left to right.
     "mmq.cu",
     // pure elementwise activation launchers (q35_launch_scale_vec,
@@ -128,7 +128,7 @@ const cuda_sources = [_][]const u8{
     "gdn.cu",
     // q35_launch_rope64 -- rotary embedding.  NOT bit-exact (the device powf
     // is not glibc's, and the phase error grows with `pos`), so dRope64 keeps
-    // it behind $QWEN35_CUDA_ROPE; see rope.cu's header for why.
+    // it behind $WUKONG_CUDA_ROPE; see rope.cu's header for why.
     "rope.cu",
     // Device-side sampling (q35_launch_sample): temperature -> top-k -> top-p ->
     // draw, all reading their per-token parameters from one device control

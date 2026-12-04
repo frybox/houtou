@@ -11,7 +11,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>   // getenv(): QWEN35_IQ_FORCE_SCALAR debug hook
+#include <stdlib.h>   // getenv(): WUKONG_IQ_FORCE_SCALAR debug hook
 
 #if defined(__AVX__) || defined(__AVX2__)
 #include <immintrin.h>
@@ -647,11 +647,11 @@ float iq3_xxs_q8_k(int n, const void* vx, const void* vy) {
     const block_iq3_xxs* x = (const block_iq3_xxs*)vx;
     const block_q8_K* y = (const block_q8_K*)vy;
 
-    // QWEN35_IQ_FORCE_SCALAR (any value, getenv()!=NULL): force the scalar
+    // WUKONG_IQ_FORCE_SCALAR (any value, getenv()!=NULL): force the scalar
     // oracle. Purpose: validate the scalar path on AVX2 hosts and A/B the two
     // paths. Named distinctly from the other debug switches so it never
     // collides with them.
-    if (getenv("QWEN35_IQ_FORCE_SCALAR") != NULL) {
+    if (getenv("WUKONG_IQ_FORCE_SCALAR") != NULL) {
         return iq3_xxs_q8_k_scalar_impl(n, x, y);
     }
 
@@ -871,11 +871,11 @@ float iq2_xs_q8_k(int n, const void* vx, const void* vy) {
     const block_iq2_xs* x = (const block_iq2_xs*)vx;
     const block_q8_K* y = (const block_q8_K*)vy;
 
-    // QWEN35_IQ_FORCE_SCALAR (any value, getenv()!=NULL): force the scalar
+    // WUKONG_IQ_FORCE_SCALAR (any value, getenv()!=NULL): force the scalar
     // oracle for IQ2_XS/IQ3_S. Purpose: validate the scalar path on AVX2
     // hosts and A/B the two paths (see test/numcheck). Named distinctly from
     // the other debug switches so it never collides with them.
-    if (getenv("QWEN35_IQ_FORCE_SCALAR") != NULL) {
+    if (getenv("WUKONG_IQ_FORCE_SCALAR") != NULL) {
         return iq2_xs_q8_k_scalar_impl(n, x, y);
     }
 
@@ -1005,8 +1005,8 @@ float iq4_xs_q8_k(int n, const void* vx, const void* vy) {
     const block_iq4_xs* x = (const block_iq4_xs*)vx;
     const block_q8_K* y = (const block_q8_K*)vy;
 
-    // QWEN35_IQ_FORCE_SCALAR: same hook as iq3_xxs_q8_k (see there).
-    if (getenv("QWEN35_IQ_FORCE_SCALAR") != NULL) {
+    // WUKONG_IQ_FORCE_SCALAR: same hook as iq3_xxs_q8_k (see there).
+    if (getenv("WUKONG_IQ_FORCE_SCALAR") != NULL) {
         return iq4_xs_q8_k_scalar_impl(n, x, y);
     }
 
@@ -1776,8 +1776,8 @@ float iq3_s_q8_k(int n, const void* vx, const void* vy) {
     const block_iq3_s* x = (const block_iq3_s*)vx;
     const block_q8_K* y = (const block_q8_K*)vy;
 
-    // QWEN35_IQ_FORCE_SCALAR: same hook as iq2_xs_q8_k (see there).
-    if (getenv("QWEN35_IQ_FORCE_SCALAR") != NULL) {
+    // WUKONG_IQ_FORCE_SCALAR: same hook as iq2_xs_q8_k (see there).
+    if (getenv("WUKONG_IQ_FORCE_SCALAR") != NULL) {
         return iq3_s_q8_k_scalar_impl(n, x, y);
     }
 

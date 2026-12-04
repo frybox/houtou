@@ -12,7 +12,7 @@ make test27b
 make test27b TEST27B_ARGS='--engines houtou cuda --kv f16 q8_0 --tokens 128'
 ```
 
-`scripts/bench_27b.py` 用 `testdata/tea-essay.txt` 同一段提示词，单请求、单 CPU 线程、贪心生成、上下文 4096，每次启动一个进程并等待退出。默认最多生成 1200 个 token，遇到 EOS 提前结束。普通猴头清除 `QWEN35_SPEC_MTP`，MTP 才设置为 1。llama.cpp 显式指定 `--spec-type none` 或 `--spec-type draft-mtp`。时间取各引擎自己的 prefill 和生成计时，吞吐均为 token/s，模型加载另计。两端各用自己的对话模板和默认 MTP 策略；实际参与计时的输入、输出数列在表内。
+`scripts/bench_27b.py` 用 `testdata/tea-essay.txt` 同一段提示词，单请求、单 CPU 线程、贪心生成、上下文 4096，每次启动一个进程并等待退出。默认最多生成 1200 个 token，遇到 EOS 提前结束。普通猴头清除 `WUKONG_SPEC_MTP`，MTP 才设置为 1。llama.cpp 显式指定 `--spec-type none` 或 `--spec-type draft-mtp`。时间取各引擎自己的 prefill 和生成计时，吞吐均为 token/s，模型加载另计。两端各用自己的对话模板和默认 MTP 策略；实际参与计时的输入、输出数列在表内。
 
 ## 生成上限 1200 的完整测试
 
@@ -120,7 +120,7 @@ Q8_0、同一中文问答、128 个输出、每项三次取中位数。每项都
 
 这 15 次生成的 128 个 token ID 全部一致。
 
-短行内核关闭的对照使用原有调优开关 QWEN35_CUDA_MEMONLY=0，常规量化点积照常计算。显式设置这个开关会绕过新版短行分发。深度对照为 QWEN35_SPEC_MTP_DRAFT=1，验证图对照为 QWEN35_XD_VERIFY=0。
+短行内核关闭的对照使用原有调优开关 WUKONG_CUDA_MEMONLY=0，常规量化点积照常计算。显式设置这个开关会绕过新版短行分发。深度对照为 WUKONG_SPEC_MTP_DRAFT=1，验证图对照为 WUKONG_XD_VERIFY=0。
 
 最终版固定 1 枚草稿时，每轮约 19.1 ms，命中 58/70。旧版同样固定 1 枚时每轮约 35.6 ms，命中 48/80。这个对照说明，即使把草稿深度固定下来，每轮验证和草稿历史的改善已经足以让 MTP 超过普通解码。
 

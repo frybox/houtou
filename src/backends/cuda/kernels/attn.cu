@@ -829,7 +829,7 @@ __global__ void q35_attn_decode_kernel(
 // Measured on the 27B IQ3_XXS: with the graph enabled, ablating `attn_decode`
 // took the token from 33.8 to 19.4 ms -- 14.3 ms, 43% of decode -- while the
 // same kernel measured ALONE is 0.058 ms at n=300 (x24 layers = 1.4 ms).
-// With `QWEN35_CUDA_GRAPH=0` the same ablation saves only 2.2 ms.  So the cost
+// With `WUKONG_CUDA_GRAPH=0` the same ablation saves only 2.2 ms.  So the cost
 // was never the kernel: it was ~24 `GraphExecKernelNodeSetParams` calls per
 // token, each of which forces the graph exec to re-apply its node list.
 //

@@ -291,7 +291,7 @@ extern "C" int q35_launch_init_tables(void *stream) {
 
 /* Bytes the codebooks occupy on the device; 0 when the upload did not happen.
  * Pure host read of file-scope state (no CUDA call), for the backend's
- * QWEN35_PROF line. */
+ * WUKONG_PROF line. */
 extern "C" unsigned long long q35_iq_tables_bytes(void) {
     return static_cast<unsigned long long>(g_init_bytes);
 }

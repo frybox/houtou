@@ -6,7 +6,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Io = std.Io;
 const Request = std.http.Server.Request;
-const Engine = houtou.engine.Engine;
+const Engine = houtou.engines.qwen35.Engine;
 const Tokenizer = houtou.tokenizer.Tokenizer;
 const eq = std.mem.eql;
 

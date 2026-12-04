@@ -44,7 +44,7 @@
 // offer either.  The trade was taken for throughput: +10.6% prefill / +4.4%
 // generate on the numbers in `src/backend_cuda.zig` `ropeOnDevice`.
 //
-// `$QWEN35_CUDA_ROPE=host` reverts to the CPU body (bit-exact) for exactly this
+// `$WUKONG_CUDA_ROPE=host` reverts to the CPU body (bit-exact) for exactly this
 // A/B; see the note there.
 #include "common.cuh"
 #include "api.h"

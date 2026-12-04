@@ -57,7 +57,7 @@ pub const q8_0_block_bytes = gguf.blockBytes(.q8_0);
 // Matvec-level profiling
 //
 // Kept next to the matvec code it instruments.  `prof` is flipped by main()
-// from QWEN35_PROF; the engine still owns the coarse per-phase timers.
+// from WUKONG_PROF; the engine still owns the coarse per-phase timers.
 // ---------------------------------------------------------------------------
 
 pub var prof = false;
@@ -1724,7 +1724,7 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
 // SIMD tier selection
 // ---------------------------------------------------------------------------
 
-/// Force a SIMD tier (QWEN35_SIMD_TIER).  Unknown names are ignored so a typo
+/// Force a SIMD tier (WUKONG_SIMD_TIER).  Unknown names are ignored so a typo
 /// leaves the auto-detected tier in place instead of failing the run.
 pub fn setSimdTier(tier_name: []const u8) void {
     const t: simd.Tier = if (std.mem.eql(u8, tier_name, "baseline"))
@@ -1996,8 +1996,8 @@ test "gdnPrefillCore equals the per-token primitive sequence" {
 test "matvecBatchK equals k single matvec calls" {
     // There was no test here at all, which is how the batched prefill broke
     // silently: `forwardChunk` disagrees with `forwardLogits` by 17.5 in the
-    // max logit on the 0.8B model (see `QWEN35_SPEC_TAPS`), and on a 17-token
-    // prompt that flips the FIRST sampled token.  `QWEN35_NO_BATCH` produces
+    // max logit on the 0.8B model (see `WUKONG_SPEC_TAPS`), and on a 17-token
+    // prompt that flips the FIRST sampled token.  `WUKONG_NO_BATCH` produces
     // the correct stream, which points at this operator or its scratch.
     //
     // Contract: `matvecBatchK(out, w, xK, k)` must produce, for every token t,

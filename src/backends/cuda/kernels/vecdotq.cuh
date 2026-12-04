@@ -931,7 +931,7 @@ Q35_DEV float q35_vec_dot_iq3_xxs_q8_k_acc(const unsigned char *w,
 // same integer `bsum`.  The float scale `d` is applied per partial, so the sum
 // of partials is `d * bsum` up to *float* associativity; that is the same class
 // of reassociation the existing warp reduction already does, and it is checked
-// by `QWEN35_MVCHECK` (relative tolerance 2e-2).
+// by `WUKONG_MVCHECK` (relative tolerance 2e-2).
 // 图内专家激活来自对齐的 Q8_K 缓冲；每块 292 字节，qs 从第 4 字节开始。
 // 其他调用方仍可传入只有两字节对齐的块。
 template<bool Aligned>

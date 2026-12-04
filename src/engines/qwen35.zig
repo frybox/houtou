@@ -23,14 +23,14 @@
 const std = @import("std");
 const process_env = @import("../process_env.zig");
 
-/// `$QWEN35_SPEC_FASTROLLBACK=0`：A/B 切回整段重放。快速路径已是默认，
+/// `$WUKONG_SPEC_FASTROLLBACK=0`：A/B 切回整段重放。快速路径已是默认，
 /// 因为已验证它与重放逐位一致。
 pub var spec_fast_rollback = true;
 
-/// `$QWEN35_SPEC_RBDBG`：打印快速回滚路径的决策与状态比对。
+/// `$WUKONG_SPEC_RBDBG`：打印快速回滚路径的决策与状态比对。
 pub var cudart_debug_rollback = false;
 
-/// `$QWEN35_SPEC_DUMMYALLOC`：**诊断用**。在推测解码的准备阶段多分配一块用完
+/// `$WUKONG_SPEC_DUMMYALLOC`：**诊断用**。在推测解码的准备阶段多分配一块用完
 /// 即弃的设备区域，用来检验 MTP 路径的输出是否依赖于设备分配器的布局（理应不
 /// 依赖）。
 pub var spec_dummy_alloc = false;
@@ -532,10 +532,10 @@ pub fn applyRope64(x: []f32, pos: u32, base: f32) void {
 
 pub var prof_io: Io = undefined;
 
-/// 关闭 K-token 的 prefill 分块（QWEN35_NO_BATCH）；此后每个 token 都走单
+/// 关闭 K-token 的 prefill 分块（WUKONG_NO_BATCH）；此后每个 token 都走单
 /// token 路径。
 pub var no_batch = false;
-/// 打开逐阶段计时报表（QWEN35_PROF）。
+/// 打开逐阶段计时报表（WUKONG_PROF）。
 pub var prof = false;
 
 pub fn profReport() void {
@@ -681,7 +681,7 @@ pub const Engine = struct {
     verify_graphs: bool = false,
     /// 对齐目标与草稿的历史：位置 p 的输入使用目标在 p-1 的隐藏状态。
     mtp_history: ?struct { hidden: Buf, tap: usize } = null,
-    /// `$QWEN35_SPEC_RBDBG` 用的常驻比对缓冲（两份 GDN `state` 的 HOST 副本）。
+    /// `$WUKONG_SPEC_RBDBG` 用的常驻比对缓冲（两份 GDN `state` 的 HOST 副本）。
     /// 只在打开诊断时由 `allocSpecSnapshot` 分配一次。`copyOut` 的目标是
     /// HOST 内存，所以这两个是普通切片，不是 `Buf`（设备地址）。
     /// 每轮现场 `alloc` 3 MB 既没必要，也会让分配点混进热路径。
@@ -743,10 +743,11 @@ pub const Engine = struct {
     ring_ctx: usize = 0,
     ring_next: usize = 0,
     ring_filled: usize = 0,
-    /// `$QWEN35_SPEC_TRACE`: print each round's first proposal next to the
+    /// `$WUKONG_SPEC_TRACE`: print each round's first proposal next to the
     /// target's own pick.  Set by `main.zig`; purely diagnostic.
+    mtp_enabled: bool = false,
     spec_trace_dbg: bool = false,
-    /// `$QWEN35_SPEC_POSSTAT`: buckets each round by how many draft ids the
+    /// `$WUKONG_SPEC_POSSTAT`: buckets each round by how many draft ids the
     /// verifier accepted (`0..max_draft`).
     spec_posstat: bool = false,
     spec_pos_reached: [64]usize = @splat(0),
@@ -1046,7 +1047,7 @@ pub const Engine = struct {
     }
 
     /// Debug switch: force a SIMD tier (baseline|avx2|avx512) before load.
-    /// Force a SIMD tier (QWEN35_SIMD_TIER).  Static because it is applied
+    /// Force a SIMD tier (WUKONG_SIMD_TIER).  Static because it is applied
     /// before the backend exists (the tier only changes which C kernels the
     /// dispatch tables point at), so it forwards to the CPU backend's setter.
     pub fn setSimdTier(name: []const u8) void {
@@ -1164,6 +1165,7 @@ pub const Engine = struct {
 
         const e = out;
         e.* = Engine{
+            .mtp_enabled = spec,
             .alloc = alloc,
             .cfg = cfg,
             .backend_kind = backend_kind,
@@ -1840,11 +1842,11 @@ pub const Engine = struct {
     /// 录图时量化嵌入按行读取控制块中的 token。较长的提示块由直通路径逐行展开。
     fn embedChunk(self: *Engine, tokens: []const u32) void {
         const hidden: usize = self.cfg.hidden;
-        // `$QWEN35_EMB_ROWS=1`（A/B）：走多行设备端路径。只对 `tokens.len <=
+        // `$WUKONG_EMB_ROWS=1`（A/B）：走多行设备端路径。只对 `tokens.len <=
         // ctl_tokens` 成立（控制块的行号数组只有那么长）；prefill 的 k 可达
         // 1024，那里只能逐行。
         const use_rows = tokens.len <= backend.ctl_tokens and
-            (self.gctx.phase == .record or (process_env.get("QWEN35_EMB_ROWS") != null));
+            (self.gctx.phase == .record or (process_env.get("WUKONG_EMB_ROWS") != null));
         if (use_rows) {
             switch (self.token_embd) {
                 .quant => |qrow| {
@@ -2095,12 +2097,12 @@ pub const Engine = struct {
         //
         // 与 `decode` 同一个形态，唯一的区别是槽按行数选（`graphSlotVerify`）：
         // 一张图只对一种 k 成立，于是第一次见到某个 k 就录一张，之后每轮只
-        // launch。`$QWEN35_VERIFY_NOSPAN=1` 仍是调试开关，让这条路径完全不碰图。
+        // launch。`$WUKONG_VERIFY_NOSPAN=1` 仍是调试开关，让这条路径完全不碰图。
         const slot = graphSlotVerify(k);
         self.verify_width = k;
         const ctl = GraphCtlBuilder.rows(&c, tokens, pos0, &self.sampler);
-        const nospan = process_env.get("QWEN35_VERIFY_NOSPAN") != null;
-        const verify_graphs = !nospan and graphFlag("QWEN35_XD_VERIFY", self.verify_graphs and k <= 4);
+        const nospan = process_env.get("WUKONG_VERIFY_NOSPAN") != null;
+        const verify_graphs = !nospan and graphFlag("WUKONG_XD_VERIFY", self.verify_graphs and k <= 4);
         const recorded = verify_graphs and self.exec.hasGraph(slot);
         defer {
             // 回到直通句柄并带上本块末行的 ctl：调用方（`generateSpec` 的
@@ -2711,7 +2713,7 @@ pub const Engine = struct {
     /// 概率是整行 logits 的函数。放在图里就把"扫 vocab 求 argmax 与 exp 和"
     /// 折进同一次重放；主机侧只剩 12 字节 D2H。
     ///
-    /// `$QWEN35_XD=0`（图关闭）或 CPU 后端时 `hasGraph` 为假，本函数逐次重录、
+    /// `$WUKONG_XD=0`（图关闭）或 CPU 后端时 `hasGraph` 为假，本函数逐次重录、
     /// 每次 `beginRecord` 都退回直通，行为与改动前一致。
     ///
     /// 返回写入 `out[0..n)` 的草稿 token 数（`n = @min(out.len, max_draft)`）。
@@ -2720,7 +2722,7 @@ pub const Engine = struct {
     /// `hidden_buf` 是链的**输入**，进来时必须已经是 `output_norm` 之后的
     /// 锚点行 —— 也就是 `specTapNormedRowInto` / `specTapNormedPlane` 的产物。
     /// 这里**不做**那次 norm：调用方各有各的来源（`MtpRunner` 从 tap 平面
-    /// 第 0 行取，`QWEN35_SPEC_NEXTN` 自检从 `specTapNormedPlane` 取），
+    /// 第 0 行取，`WUKONG_SPEC_NEXTN` 自检从 `specTapNormedPlane` 取），
     /// 归一化只能做一次。
     ///
     /// 踩过的坑：一度改成"这里自己做 norm、调用方传原始行"，结果草稿头的
@@ -2741,7 +2743,7 @@ pub const Engine = struct {
         p_min: f32,
     ) !usize {
         const nn = self.nextn orelse return error.NoNextn;
-        const draft_graphs = graphFlag("QWEN35_XD_DRAFT", false);
+        const draft_graphs = graphFlag("WUKONG_XD_DRAFT", false);
         // 链的载体是 `draft_src`，单独一块可写行：`hidden_buf` 是调用方的
         // 锚点行，链内每一步会把它覆盖成"下一步的输入"，两者不能共用。
         if (self.draft_work.len != self.cfg.hidden) {
@@ -3070,7 +3072,7 @@ pub const Engine = struct {
     fn allocSpecSnapshot(self: *Engine, alloc: std.mem.Allocator, spec: bool) !void {
         if (!spec or self.nextn == null or self.gdn.len == 0) return;
         if (spec_dummy_alloc) {
-            // `$QWEN35_SPEC_DUMMYALLOC`：在推测解码的设置阶段预留一块一次性设备区域。
+            // `$WUKONG_SPEC_DUMMYALLOC`：在推测解码的设置阶段预留一块一次性设备区域。
             // 用来检查 MTP 路径的输出**不**依赖设备分配器的布局：开着它 token 流
             // 仍逐位一致（实测 3/3），所以两个构建间行为变化是真的逻辑差异，
             // 不是地址运气。
@@ -3094,7 +3096,7 @@ pub const Engine = struct {
         }
         self.spec_snap = snaps;
 
-        // `$QWEN35_SPEC_RBDBG` 的比对缓冲：一份第一层 GDN 的 `state`，HOST 侧
+        // `$WUKONG_SPEC_RBDBG` 的比对缓冲：一份第一层 GDN 的 `state`，HOST 侧
         // （`copyOut` 的目标），一次分配、每轮复用。
         if (cudart_debug_rollback and self.gdn.len > 0 and self.gdn[0].state.len > 0) {
             const len = self.gdn[0].state.len;
@@ -3157,7 +3159,7 @@ pub const Engine = struct {
             return;
         }
         if (cudart_debug_rollback) {
-            // `$QWEN35_SPEC_RBDBG`：用两个可逐字节比较的方式重建一次状态。
+            // `$WUKONG_SPEC_RBDBG`：用两个可逐字节比较的方式重建一次状态。
             // 先恢复到快照、跑 `specRollbackFast`（prelude + 状态内核），再恢复
             // 快照、用参照重放算同一件事；两者不一致就指名是重建的问题，
             // 因为重放自己会恢复每一个承载状态的缓冲。最终以重放的结果继续。
@@ -3363,7 +3365,7 @@ pub const Engine = struct {
         self.tap_layers = &.{};
         self.tap_hidden = backend.Buf.empty;
         if (layers.len == 0) return;
-        // `nbatch` is 0 when batching is disabled (`QWEN35_NO_BATCH`), and a
+        // `nbatch` is 0 when batching is disabled (`WUKONG_NO_BATCH`), and a
         // zero-sized tap buffer would silently disable the taps.  Refuse rather
         // than allocate nothing: the caller asked for observation.
         if (self.nbatch == 0) return error.BatchingDisabled;
@@ -3395,7 +3397,7 @@ pub const Engine = struct {
     /// CPU BACKEND ONLY: it hands back a host-readable `Buf` and
     /// `copyHiddenRowIn` memcpys into it, which is invalid on a device buffer
     /// (`Buf.slice()` there is a device pointer; a host `@memcpy` segfaults --
-    /// observed as a core dump with `QWEN35_SPEC_TAPS=1 --backend cuda`).
+    /// observed as a core dump with `WUKONG_SPEC_TAPS=1 --backend cuda`).
     pub fn allocHiddenRow(self: *Engine) !backend.Buf {
         // Backend-agnostic: on CUDA this is a device region and the caller must
         // only hand it to backend slots (`copyRange`/`rmsnorm`/`draft`),
@@ -3432,7 +3434,7 @@ pub const Engine = struct {
 
     /// Debug/verification helper: run `output_norm` + lm_head over an arbitrary
     /// hidden row that the caller supplies, leaving the result in `self.logits`.
-    /// Used by the `QWEN35_SPEC_TAPS` self-check to prove a tapped last-layer
+    /// Used by the `WUKONG_SPEC_TAPS` self-check to prove a tapped last-layer
     /// hidden reproduces `forwardLogits`' logits -- i.e. that the tap really is
     /// the final layer's output and not some other layer's.
     pub fn logitsFromHidden(self: *Engine, h: backend.Buf) void {
@@ -3572,14 +3574,14 @@ pub const Engine = struct {
         return self.ring_filled;
     }
 
-    /// `QWEN35_TAPDBG`：把 tap 平面第 0 行的首元素记进设备侧探针表并读回。
+    /// `WUKONG_TAPDBG`：把 tap 平面第 0 行的首元素记进设备侧探针表并读回。
     ///
     /// 用 kernel 记录而不是主机 `copyToHost`：阻塞 D2H 会打断 `g_stream` 与
     /// 默认流之间的顺序，读到的可能是陈旧值 —— 用它排查时得到过自相矛盾的
     /// 结论（同一个 tap 行在两个构建里数值不同，而该行由完全相同的 prefill
     /// 写到相同的输入上）。`probeRecord` 只是一次 1-thread 发射。
     fn dbgProbeTap(self: *Engine, label: []const u8) void {
-        if (@import("../backends/cuda/cudart.zig").getenv("QWEN35_TAPDBG") == null) return;
+        if (@import("../backends/cuda/cudart.zig").getenv("WUKONG_TAPDBG") == null) return;
         if (self.tap_hidden.len == 0) return;
         var buf: [4]f32 = @splat(0);
         self.exec.probeRecord(self.specTapPlane(0, 1));
@@ -3664,6 +3666,72 @@ pub const Engine = struct {
         progress_ctx: ?*anyopaque,
     ) !GenResult {
         return self.generateUntil(alloc, prompt, n_predict, progress, progress_ctx, null);
+    }
+
+    pub fn generateConfigured(e: *Engine, arena: std.mem.Allocator, prompt: []const u32, n_predict: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, out: ?*std.Io.Writer) !GenResult {
+        if (!e.mtp_enabled) return e.generate(arena, prompt, n_predict, on_token, ctx);
+        if (e.nextn == null) {
+            if (out) |writer| try writer.print("\n[spec-mtp: this model has no nextn/MTP block; falling back to plain decode]\n", .{});
+            return e.generate(arena, prompt, n_predict, on_token, ctx);
+        }
+        const cfg = &e.cfg;
+        const last_layer: u32 = @intCast(cfg.n_layers - 1);
+        e.specTapEnable(&[_]u32{last_layer}) catch {
+            if (out) |writer| try writer.print("\n[spec-mtp: tap enable failed; falling back to plain decode]\n", .{});
+            return e.generate(arena, prompt, n_predict, on_token, ctx);
+        };
+        // 27B IQ3_XXS 的验证宽度在 2–4 行之间，连续高接受率时扩展到三枚草稿。
+        const gguf_mostly_iq3_xxs = 23;
+        const tune_27b = e.backendKind() == .cuda and cfg.hidden == 5120 and cfg.n_layers == 64 and
+            e.g.getUint("general.file_type") == gguf_mostly_iq3_xxs;
+        e.verify_graphs = tune_27b and e.token_embd == .quant;
+        var adaptive = tune_27b;
+        var max_draft: usize = if (tune_27b) 3 else 1;
+        if (process_env.get("WUKONG_SPEC_MTP_DRAFT")) |raw| {
+            if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |v| {
+                if (v >= 1) {
+                    max_draft = @min(v, 31);
+                    adaptive = false;
+                }
+            } else |_| {}
+        }
+        const hbuf = e.allocHiddenRow() catch {
+            if (out) |writer| try writer.print("\n[spec-mtp: hidden buffer unavailable; falling back to plain decode]\n", .{});
+            return e.generate(arena, prompt, n_predict, on_token, ctx);
+        };
+        e.spec_trace_dbg = process_env.get("WUKONG_SPEC_TRACE") != null;
+        e.spec_posstat = process_env.get("WUKONG_SPEC_POSSTAT") != null;
+        // 第二枚草稿置信度过低时只验证第一枚。
+        var p_min: f32 = if (tune_27b) 0.55 else 0.9;
+        var adaptive_confidence = adaptive;
+        if (process_env.get("WUKONG_SPEC_PMIN")) |raw| {
+            if (std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t\r\n"))) |v| {
+                p_min = v;
+                adaptive_confidence = false;
+            } else |_| {}
+        }
+        e.mtp_history = .{ .hidden = hbuf, .tap = 0 };
+        var runner = MtpRunner{
+            .e = e,
+            .h = hbuf,
+            .max_draft = max_draft,
+            .p_min = p_min,
+            .adaptive = adaptive,
+            .adaptive_confidence = adaptive_confidence,
+        };
+        if (out) |writer| try writer.print("\n[spec-mtp: draft={d} tokens/round p_min={d:.2}{s}]\n", .{ max_draft, p_min, if (adaptive) " adaptive" else "" });
+        if (out) |writer| try writer.flush();
+        return e.generateSpec(
+            arena,
+            prompt,
+            n_predict,
+            MtpRunner.draft,
+            &runner,
+            max_draft,
+            1, // 草稿头只读取末层隐藏行。
+            on_token,
+            ctx,
+        );
     }
 
     /// HTTP 写入失败后，回调可终止当前请求，下一轮生成正常复位。
@@ -3997,7 +4065,7 @@ pub const Engine = struct {
                         std.debug.print("ROUND(pos={d}) accept={d}/{d} pending={d}\n", .{ pos, committed, n_draft, pending });
                     }
                     accepted_total += committed;
-                    // `QWEN35_SPEC_POSSTAT`: how far down the chain each round
+                    // `WUKONG_SPEC_POSSTAT`: how far down the chain each round
                     // gets.  A chain whose first element is right and whose
                     // second never is has a different shape from one that is
                     // uniformly weak, and `accepted/rounds` cannot tell them
@@ -4750,7 +4818,7 @@ pub const MtpRunner = struct {
     prev_proposed: usize = 0,
     acceptance: f32 = 0.75,
     /// 当草稿头的最高概率低于此阈值时停止延长草稿链。
-    /// 可用 QWEN35_SPEC_PMIN 调整，设为 0 时关闭提前停止。
+    /// 可用 WUKONG_SPEC_PMIN 调整，设为 0 时关闭提前停止。
     /// 首枚提议即使置信度低也予以保留，
     /// 让目标模型验证这枚候选。
     p_min: f32,

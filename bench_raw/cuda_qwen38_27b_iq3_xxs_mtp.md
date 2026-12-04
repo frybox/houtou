@@ -13,7 +13,7 @@
 
 ## 复测
 
-在服务器上执行。将下面的提示替换为同一段文字，将 KV 分别设为 f16、q8_0。猴头的普通解码使用同一条命令并移除 QWEN35_SPEC_MTP=1，llama.cpp 的普通解码移除 --spec-type draft-mtp。
+在服务器上执行。将下面的提示替换为同一段文字，将 KV 分别设为 f16、q8_0。猴头的普通解码使用同一条命令并移除 WUKONG_SPEC_MTP=1，llama.cpp 的普通解码移除 --spec-type draft-mtp。
 
 ```sh
 cd /mnt/llm-dev/houtou
@@ -21,7 +21,7 @@ export LD_LIBRARY_PATH="$HOME/cuda13/lib64:/mnt/llm-dev/dspine/venv/lib/python3.
 model=/mnt/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-IQ3_XXS.gguf
 prompt='天空为什么是蓝色的？'
 kv=f16
-QWEN35_SPEC_MTP=1 ./zig-out/bin/houtou run "$model" "$prompt" --backend cuda --kv-type "$kv" --threads 1 -n 128 -t 0 -s 42
+WUKONG_SPEC_MTP=1 ./zig-out/bin/houtou run "$model" "$prompt" --backend cuda --kv-type "$kv" --threads 1 -n 128 -t 0 -s 42
 /mnt/llm-dev/llama.cpp/build-cuda/bin/llama-cli -m "$model" -p "$prompt" -n 128 -c 2048 -t 1 --reasoning off --temp 0 --single-turn -ctk "$kv" -ctv "$kv" --spec-type draft-mtp
 ```
 

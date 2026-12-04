@@ -120,7 +120,7 @@ pub fn generate(
 
     const t_prefill = Io.Clock.Timestamp.now(io, .awake);
     _ = drv.prefill(prompt);
-    // `$QWEN35_PREFILL_SYNC`: a device backend submits the chunk's kernels
+    // `$WUKONG_PREFILL_SYNC`: a device backend submits the chunk's kernels
     // asynchronously, so the wall clock above stops as soon as the LAST launch
     // is queued -- on CUDA that reported "892 tokens in 0.007 s".  `sample` is
     // the first call that must read a result back (it downloads the token id),
@@ -129,7 +129,7 @@ pub fn generate(
     // submission, and the sampled token is kept so the loop below does not
     // re-draw it.
     var pre_sampled: ?u32 = null;
-    if (process_env.get("QWEN35_PREFILL_SYNC") != null) {
+    if (process_env.get("WUKONG_PREFILL_SYNC") != null) {
         pre_sampled = drv.sample();
     }
     const prefill_ms = @as(f64, @floatFromInt(

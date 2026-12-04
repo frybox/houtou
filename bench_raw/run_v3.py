@@ -81,7 +81,7 @@ def done_keys():
     return keys
 
 def main():
-    tiers = [("default", {}), ("avx512", {"QWEN35_SIMD_TIER": "avx512"})]
+    tiers = [("default", {}), ("avx512", {"WUKONG_SIMD_TIER": "avx512"})]
     keys = done_keys()
     new = not os.path.exists(OUT)
     f = open(OUT, "a")

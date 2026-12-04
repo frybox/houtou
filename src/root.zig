@@ -24,10 +24,7 @@ pub const engines = struct {
     pub const inkling2_loop = @import("engines/inkling2_loop.zig");
     pub const qwen3 = @import("engines/qwen3.zig");
 };
-/// Historical alias: before the `engines/` split there was exactly one engine,
-/// and `main.zig` and the tests still reach it as `qwen35.engine`.  Kept so the
-/// move did not have to touch every call site at once.
-pub const engine = engines.qwen35;
+pub const engine = @import("engine.zig");
 pub const quant_dequant = @import("quant_dequant.zig");
 pub const pool = @import("backends/cpu/pool.zig");
 pub const spec_rollback = @import("spec_rollback.zig");

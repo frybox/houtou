@@ -58,7 +58,7 @@ pub fn reset() void {
 
 // ---------------------------------------------------------------------------
 // Prof hooks: three-segment timing of one parallel() call.  Active only when
-// `prof` and `prof_phase` are both set by the engine (QWEN35_PROF); when off,
+// `prof` and `prof_phase` are both set by the engine (WUKONG_PROF); when off,
 // parallel() executes exactly the same code as before.  Only the main thread
 // touches these counters, so no synchronisation is needed.
 pub var prof: bool = false;

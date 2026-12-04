@@ -9,7 +9,7 @@
 //! 反例（修复前的代码）：回滚把 `state` 直接指到快照块 `rows`，下次 verify 时
 //! 「活状态」和「快照区起点」是同一块内存 —— CPU 回退的
 //! `@memcpy(snap[..], state[..])` 于是撞上 `@memcpy arguments alias` 并在 debug
-//! 构建里 panic（实测 27B IQ3_XXS + `QWEN35_SPEC_MTP=1`）；release 构建则静默地
+//! 构建里 panic（实测 27B IQ3_XXS + `WUKONG_SPEC_MTP=1`）；release 构建则静默地
 //! 把一块当两块用。
 //!
 //! 这条断言能抓住「把 state 指进快照区」的任何版本，不管它是怎么写的。

@@ -12,7 +12,7 @@ BENCH.md 记录的是「qwen35 vs llama-server 的速度对比」以及历次乱
 - **机器**：Intel Xeon Gold 6430，32 核；全部 **单线程**（`--threads 1`），串行执行。
 - **模型目录**：`/mnt/Qwen3.5-0.8B-GGUF/`，22 个量化 GGUF。
 - **prompt**：`天空为什么是蓝色的？`；`max_tokens = 48`；默认采样参数。
-- **tier**：默认（不设 `QWEN35_SIMD_TIER`，由 CPUID 自动选择）。
+- **tier**：默认（不设 `WUKONG_SIMD_TIER`，由 CPUID 自动选择）。
 - **判定标准**：输出含 ≥10 个汉字视为「无乱码」（`OK`）；否则人工复核。
   注意这只排除乱码，不保证**内容正确**——见下文「已知的模型质量损失」。
 
@@ -77,12 +77,12 @@ make run0.8b
 如需对比 tier 行为（排查 SIMD 路径问题）：
 
 ```bash
-QWEN35_SIMD_TIER=avx2    ./zig-out/bin/qwen35 run <model.gguf> "天空为什么是蓝色的？" -n 48 --threads 1
-QWEN35_SIMD_TIER=avx512  ./zig-out/bin/qwen35 run <model.gguf> "天空为什么是蓝色的？" -n 48 --threads 1
+WUKONG_SIMD_TIER=avx2    ./zig-out/bin/qwen35 run <model.gguf> "天空为什么是蓝色的？" -n 48 --threads 1
+WUKONG_SIMD_TIER=avx512  ./zig-out/bin/qwen35 run <model.gguf> "天空为什么是蓝色的？" -n 48 --threads 1
 ```
 
-其他调试开关见 `src/main.zig`：`QWEN35_FORCE_F32`、`QWEN35_FORCE_ROWDOT`、
-`QWEN35_KERNEL_CHECK`。
+其他调试开关见 `src/main.zig`：`WUKONG_FORCE_F32`、`WUKONG_FORCE_ROWDOT`、
+`WUKONG_KERNEL_CHECK`。
 
 ## 附注：为什么 `zig build test` 不足以覆盖
 

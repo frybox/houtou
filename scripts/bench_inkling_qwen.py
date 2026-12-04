@@ -45,7 +45,7 @@ def main():
     models = [args.inkling, args.qwen]
     samples = {model: [] for model in models}
     env = os.environ.copy()
-    env.pop('QWEN35_SPEC_MTP', None)
+    env.pop('WUKONG_SPEC_MTP', None)
     print(f'{args.backend}, f16 KV, greedy, threads={args.threads}, n={args.tokens}, '
           f'prompt={args.prompt_file.name}, repeats={args.repeats}', flush=True)
     print('轮次  模型                              输入/输出 token   prefill 秒   decode 秒', flush=True)

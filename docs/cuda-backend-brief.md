@@ -86,9 +86,9 @@ device 就得在它前后各加一次 H2D/D2H，比在 CPU 上直接算更慢。
 GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs/cuda-elementwise-ulp.md` 实测
 `exp`/`cos` 有 1–2 ulp 差），所以：
 
-- ~~`QWEN35_DUMP_IDS` md5 与 CPU 逐 token 相同~~
+- ~~`WUKONG_DUMP_IDS` md5 与 CPU 逐 token 相同~~
 - **改为**：同 prompt 的 token id 分布一致（允许个别位置因 logits 接近而翻转）、top-5 logits 在
-  容差内、困惑度不退化；**kernel 级**仍要求严格对拍（`QWEN35_MVCHECK` 逐行 + Zig 标量参照）。
+  容差内、困惑度不退化；**kernel 级**仍要求严格对拍（`WUKONG_MVCHECK` 逐行 + Zig 标量参照）。
 - **反模式**：「`rmsnorm` 的平方和必须逐元素串行累加才 bit-identical」—— 照做等于 GPU 上只能单线程
   串行归约，把性能动机整个抵消。宁可在容差内接受树形归约，也不要在设备上复刻 host 的串行顺序。
 
@@ -111,7 +111,7 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 阶段划分（每阶段都有端到端可跑 + 对拍）：
 
 - **P0：只做 Q8_0**，`matvec` + `dequantRow` + `matvecBatchK`，端到端跑通 `Qwen3.5-0.8B-Q8_0.gguf`。
-  判据：`-n 24 --threads 1` 输出与 CPU 版**逐字相同**，`QWEN35_DUMP_IDS` md5 一致。
+  判据：`-n 24 --threads 1` 输出与 CPU 版**逐字相同**，`WUKONG_DUMP_IDS` md5 一致。
 - **P1：0.8B 全集**（Q8_0 / BF16 / F16 / Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / Q3_K_S,M / Q4_K_S,M / Q5_K_S,M / Q6_K / Q2_K_XL / IQ2_XXS / IQ2_M / IQ3_XXS / IQ4_XS / Q8_K_XL）。
   **砍掉**（用户 2026-10 决定）：MXFP4 / NVFP4 / Q1_0 / Q2_0 —— CPU 侧都很少用；且 MXFP4/NVFP4 的硬件
   块缩放指令在 sm_120，4090（sm_89）需软件模拟，不值得。
@@ -135,10 +135,10 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 - **P2b：逐个下沉 elementwise kernel**（`elementwise.cu`），一个函数一个 commit，各配 Zig 标量参照对拍。
   此时激活仍在 host，故每个 kernel 前后各一次 memcpy —— **功能正确、性能持平**，先不优化。
 - **P2c：全部槽位设备化后，才把 `allocBuf` 切到设备内存**，一次性消掉所有 H2D/D2H
-  （`backend_cuda.zig:495`/`:504`/`:720`）。判据：`QWEN35_PROF` 的 `up_MiB` 从 ~25 MiB/token 降到 0。
+  （`backend_cuda.zig:495`/`:504`/`:720`）。判据：`WUKONG_PROF` 的 `up_MiB` 从 ~25 MiB/token 降到 0。
 - **P2d：K/V cache 与 GDN 状态常驻**（§2 末的 `Exec.attention`/`kvWrite`；`gdnStep` 的 state 同理）。
 - **P3b：`embedRow` 查表与 `argmax`/`sample` 上 device**。至此 host↔device 只传 token id，
-  用 `QWEN35_DUMP_IDS` 与 CPU 版比 token 分布（容差口径见 §2bis）。
+  用 `WUKONG_DUMP_IDS` 与 CPU 版比 token 分布（容差口径见 §2bis）。
 
 ---
 
@@ -169,8 +169,8 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 ## 5. 正确性对拍
 
 1. **逐块对拍**（无 GPU 也可跑）：`src/backends/cuda/kernels/vecdotq.cuh` 用 `-DCPU_ORACLE` 把 `__dp4a` 等 intrinsic 换成标量实现，与 `src/backends/cpu/x86/iq_kernels.c` + Zig `quant.rowDotXxx` 三方对同一块字节求点积。
-2. **端到端 token id**：`QWEN35_DUMP_IDS`（`main.zig:38-50, 204-212`）**改动量 0**，CPU/CUDA 各跑一次比 md5。
-3. **logits 对比**：新增 `QWEN35_DUMP_LOGITS`，在 `forwardLogits` 返回处（`engine.zig:1178` 附近 `self.logits`）打印 top-5 `(id, value)`，约 30 行。判据：top-5 id 一致，`|Δlogit| < 1e-2`（量化激活差异允许的量级，需实测标定）。
+2. **端到端 token id**：`WUKONG_DUMP_IDS`（`main.zig:38-50, 204-212`）**改动量 0**，CPU/CUDA 各跑一次比 md5。
+3. **logits 对比**：新增 `WUKONG_DUMP_LOGITS`，在 `forwardLogits` 返回处（`engine.zig:1178` 附近 `self.logits`）打印 top-5 `(id, value)`，约 30 行。判据：top-5 id 一致，`|Δlogit| < 1e-2`（量化激活差异允许的量级，需实测标定）。
 4. **自检子命令**：`qwen35-cuda --selftest <gguf>`，对每种类型随机抽 32 行做 GPU dot vs CPU dot 全量比对。
 
 ---
