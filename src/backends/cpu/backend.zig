@@ -2102,7 +2102,21 @@ pub fn readWeightRow(m: backend.Matrix, dst: []f32, id: usize) void {
         .f16, .bf16 => for (dst, std.mem.bytesAsSlice(u16, data)) |*v, b| {
             v.* = if (m.kind == .f16) @as(f16, @bitCast(b)) else @bitCast(@as(u32, b) << 16);
         },
-        else => dequantRowInto(dst, .{ .data = data, .ttype = m.kind, .rows = 1, .blocks_per_row = m.cols / gguf.rowBlockElems(m.kind) }, 0),
+        else => {
+            const elems = gguf.rowBlockElems(m.kind);
+            const whole = dst.len / elems;
+            if (whole != 0) dequantRowInto(dst[0 .. whole * elems], .{ .data = data, .ttype = m.kind, .rows = 1, .blocks_per_row = whole }, 0);
+            if (dst.len % elems != 0) {
+                // 128 列行只占半个 256 元素计算块。只拷本行的物理块，避免读到下一行。
+                const rb_bytes = elems / gguf.blockElems(m.kind) * gguf.blockBytes(m.kind);
+                var padded: [256]u8 = @splat(0);
+                var values: [256]f32 = undefined;
+                const tail = data[whole * rb_bytes ..];
+                @memcpy(padded[0..tail.len], tail);
+                dequantRowFnFor(m.kind).?(padded[0..rb_bytes], &values);
+                @memcpy(dst[whole * elems ..], values[0 .. dst.len % elems]);
+            }
+        },
     }
 }
 pub fn matvecPlane(o: *MatvecContext, m: backend.Matrix, dst: []f32, x: []const f32, offset: usize) void {
@@ -2154,4 +2168,16 @@ pub fn weightedSumRows(x: backend.Buf, y: backend.Buf, scales: []const f32, top:
     const width = x.len / scales.len;
     @memset(y.slice(), 0);
     for (scales, 0..) |scale, i| @import("host_ops.zig").q35_host_axpy(y.ptr + i / top * width, x.ptr + i * width, @intCast(width), scale);
+}
+
+test "128 列 IQ4_NL 行读取最后一个物理块" {
+    var bytes: [2 * 4 * 18]u8 = @splat(0);
+    for (0..8) |i| {
+        bytes[18 * i + 1] = 0x3c;
+        @memset(bytes[18 * i + 2 ..][0..16], @as(u8, @intCast(i)) * 0x11);
+    }
+    const m = backend.Matrix{ .kind = .iq4_nl, .cols = 128, .rows = 2, .planes = 1, .bytes = &bytes };
+    var out: [128]f32 = undefined;
+    m.row(&out, 1);
+    for (out, 0..) |v, i| try std.testing.expectEqual(@as(f32, @floatFromInt(@import("../../iq_tables.zig").kvalues_iq4nl[4 + i / 32])), v);
 }

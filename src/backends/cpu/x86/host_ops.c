@@ -1,6 +1,7 @@
 #include "kernels_f32.h"
 #include <math.h>
 #include <stdint.h>
+#include <stdint.h>
 #include <string.h>
 
 void q35_host_rms_norm(float *dst, const float *src, const float *weight, int n, float eps) {
@@ -198,5 +199,79 @@ void q35_host_gated_state(float *state, float *joint, const float *bias, int n) 
         float g = 1 / (1 + expf(-(joint[i] + bias[i]))), c = tanhf(joint[n + i] + bias[n + i]);
         state[i] = c + g * (state[i] - c);
         joint[2 * n + i] = tanhf(joint[2 * n + i] + bias[2 * n + i]);
+    }
+}
+
+static float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+void q35_host_silu_div(float *x, int n, float divisor) {
+    for (int i = 0; i < n; ++i) {
+        float v = x[i] / divisor;
+        x[i] = v * sigmoid(v);
+    }
+}
+void q35_host_sigmoid_weighted_mean(float *y, const float *x, const float *gate, int n, int streams) {
+    memset(y, 0, n * sizeof(float));
+    for (int s = 0; s < streams; ++s)
+        for (int i = 0; i < n; ++i) y[i] += x[s*n+i] * sigmoid(gate[s*n+i]) / streams;
+}
+void q35_host_decode_e4m3fn(float *y, const uint8_t *x, int n, float scale) {
+    for (int i = 0; i < n; ++i) {
+        int v = x[i] & 127, e = v >> 3, m = v & 7;
+        float a = v == 127 ? NAN : ldexpf(e ? 8+m : m, e ? e-10 : -9);
+        y[i] = (x[i] & 128 ? -a : a) * scale;
+    }
+}
+// 历史按时间作环形缓存，最后一个抽头读取当前位置。
+static float conv(float *history, const float *w, float cur, int pos, int taps, int dil, int ch, int width) {
+    int span = (taps-1)*dil;
+    float acc = cur * w[taps-1];
+    for (int j = 0; j < taps-1; ++j)
+        acc += w[j] * history[((pos+j*dil)%span)*(size_t)width+ch];
+    if (span) history[(pos%span)*(size_t)width+ch] = cur;
+    return acc * sigmoid(acc);
+}
+void q35_host_conv_silu(float *out, const float *x, float *history, const float *w,
+                        int n, int width, int offset, int pos, int taps, int dilation) {
+    for (int i = 0; i < n; ++i)
+        out[i] = conv(history, w + (size_t)i * taps, x[i], pos, taps, dilation, offset + i, width);
+}
+void q35_host_scale_copy(float *dst, const float *src, int n, float scale) {
+    for (int i = 0; i < n; ++i) dst[i] = src[i] * scale;
+}
+void q35_host_delta_step(float *y, float *s, const float *q, const float *k, const float *v,
+                         int dim, float gamma, float beta) {
+    for (int j = 0; j < dim; ++j) {
+        float *col = s + (size_t)j * dim;
+        const float delta = beta * (v[j] - gamma * f32_dot_f32(dim, col, k));
+        for (int i = 0; i < dim; ++i) col[i] = gamma * col[i] + delta * k[i];
+        y[j] = f32_dot_f32(dim, col, q) / sqrtf(dim);
+    }
+}
+void q35_host_mul_sigmoid(float *y, const float *gate, int n) {
+    for (int i = 0; i < n; ++i) y[i] *= sigmoid(gate[i]);
+}
+
+void q35_host_topk_softmax(float *scores, int n, int *ids, float *weights, int k) {
+    float sum = 0, peak = 0;
+    for (int j = 0; j < k; ++j) {
+        int best = 0;
+        for (int i = 1; i < n; ++i)
+            if (scores[i] > scores[best]) best = i;
+        ids[j] = best;
+        if (j == 0) peak = scores[best];
+        weights[j] = expf(scores[best] - peak);
+        sum += weights[j];
+        scores[best] = -INFINITY;
+    }
+    for (int j = 0; j < k; ++j) weights[j] /= sum;
+}
+
+void q35_host_relu_dot_scores(float *scores, const float *q, const float *pooled, int pools, int heads, int dim) {
+    for (int p = 0; p < pools; ++p) {
+        float sum = 0;
+        for (int h = 0; h < heads; ++h)
+            sum += fmaxf(0, f32_dot_f32(dim, q + h * dim, pooled + p * dim));
+        scores[p] = sum / sqrtf(dim);
     }
 }

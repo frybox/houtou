@@ -12,6 +12,16 @@ pub extern fn q35_host_situ([*]const f32, [*]f32, c_int, f32, f32, f32) void;
 pub extern fn q35_host_axpy([*]f32, [*]const f32, c_int, f32) void;
 pub extern fn q35_host_softcap([*]f32, c_int, f32) void;
 
+pub extern fn q35_host_silu_div([*]f32, c_int, f32) void;
+pub extern fn q35_host_sigmoid_weighted_mean([*]f32, [*]const f32, [*]const f32, c_int, c_int) void;
+pub extern fn q35_host_decode_e4m3fn([*]f32, [*]const u8, c_int, f32) void;
+pub extern fn q35_host_mul_sigmoid([*]f32, [*]const f32, c_int) void;
+pub extern fn q35_host_topk_softmax([*]f32, c_int, [*]c_int, [*]f32, c_int) void;
+pub extern fn q35_host_relu_dot_scores([*]f32, [*]const f32, [*]const f32, c_int, c_int, c_int) void;
+pub extern fn q35_host_conv_silu([*]f32, [*]const f32, [*]f32, [*]const f32, c_int, c_int, c_int, c_int, c_int, c_int) void;
+pub extern fn q35_host_scale_copy([*]f32, [*]const f32, c_int, f32) void;
+pub extern fn q35_host_delta_step([*]f32, [*]f32, [*]const f32, [*]const f32, [*]const f32, c_int, f32, f32) void;
+
 const kv = @import("x86/c_kernels.zig");
 pub fn storeKV(kind: backend.KvType, bytes: []u8, row: []const f32) void {
     switch (kind) {
