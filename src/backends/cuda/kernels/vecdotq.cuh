@@ -932,6 +932,14 @@ Q35_DEV float q35_vec_dot_iq3_xxs_q8_k_acc(const unsigned char *w,
 // of partials is `d * bsum` up to *float* associativity; that is the same class
 // of reassociation the existing warp reduction already does, and it is checked
 // by `QWEN35_MVCHECK` (relative tolerance 2e-2).
+// 图内专家激活来自对齐的 Q8_K 缓冲；每块 292 字节，qs 从第 4 字节开始。
+// 其他调用方仍可传入只有两字节对齐的块。
+template<bool Aligned>
+Q35_DEV unsigned q35_q8_word(const signed char *p) {
+    if constexpr (Aligned) return *reinterpret_cast<const unsigned *>(p);
+    return q35_ld_u32(reinterpret_cast<const unsigned char *>(p));
+}
+template<bool Aligned = false>
 Q35_DEV float q35_vec_dot_iq3_xxs_q8_k_part(const unsigned char *w,
                                             const unsigned char *y, int lo, int hi) {
     const float d = __fmul_rn(q35_f16_at(w, 0), q35_q8k_d(y));
@@ -952,9 +960,9 @@ Q35_DEV float q35_vec_dot_iq3_xxs_q8_k_part(const unsigned char *w,
             const int s0 = __vcmpne4(sgn & 0x08040201u, 0u);
             const int s1 = __vcmpne4(sgn & 0x80402010u, 0u);
             sumi = q35_dp4a(__vsub4(g1 ^ s0, s0),
-                           q35_ld_u32((const unsigned char *)q8b), sumi);
+                           q35_q8_word<Aligned>(q8b), sumi);
             sumi = q35_dp4a(__vsub4(g2 ^ s1, s1),
-                           q35_ld_u32((const unsigned char *)q8b + 4), sumi);
+                           q35_q8_word<Aligned>(q8b + 4), sumi);
             q8b += 8;
         }
         bsum += sumi * ls;
@@ -970,6 +978,7 @@ Q35_DEV float q35_vec_dot_iq3_xxs_q8_k_part(const unsigned char *w,
 // [0, 8) with lo < hi.  The 0.125 output factor of the full-block body is kept,
 // and `d` is applied once per partial -- the same shape as the IQ3_XXS `_part`
 // body above, so the split reduction folds a sum of already-scaled partials.
+template<bool Aligned = false>
 Q35_DEV float q35_vec_dot_iq2_s_q8_k_part(const unsigned char *w,
                                           const unsigned char *y, int lo, int hi) {
     const float d = __fmul_rn(q35_f16_at(w, 0), q35_q8k_d(y));
@@ -1012,14 +1021,14 @@ Q35_DEV float q35_vec_dot_iq2_s_q8_k_part(const unsigned char *w,
             const int g2 = (int)(unsigned int)(g >> 32);
             if (l < 2) {
                 sumi1 = q35_dp4a(__vsub4(g1 ^ s0, s0),
-                                q35_ld_u32((const unsigned char *)q8), sumi1);
+                                q35_q8_word<Aligned>(q8), sumi1);
                 sumi1 = q35_dp4a(__vsub4(g2 ^ s1, s1),
-                                q35_ld_u32((const unsigned char *)q8 + 4), sumi1);
+                                q35_q8_word<Aligned>(q8 + 4), sumi1);
             } else {
                 sumi2 = q35_dp4a(__vsub4(g1 ^ s0, s0),
-                                q35_ld_u32((const unsigned char *)q8), sumi2);
+                                q35_q8_word<Aligned>(q8), sumi2);
                 sumi2 = q35_dp4a(__vsub4(g2 ^ s1, s1),
-                                q35_ld_u32((const unsigned char *)q8 + 4), sumi2);
+                                q35_q8_word<Aligned>(q8 + 4), sumi2);
             }
             q8 += 8;
         }

@@ -1527,8 +1527,15 @@ __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, co
     const uint8_t *w = weights + stride * ids.id[slot] + (size_t)row * blocks * info.block_bytes;
     const uint8_t *a = q + (size_t)(slot / repeat) * blocks * info.act_bytes;
     float sum = 0;
-    for (int b = lane / 8; b < blocks; b += 4)
-        sum += q35_dot_blk_part(TYPE, w + b * info.block_bytes, a + b * info.act_bytes, lane % 8, 8);
+    for (int b = lane / 8; b < blocks; b += 4) {
+        const uint8_t *wb = w + b * info.block_bytes, *ab = a + b * info.act_bytes;
+        const int part = lane % 8;
+        if constexpr (TYPE == Q35_TT_IQ3_XXS)
+            sum += q35_vec_dot_iq3_xxs_q8_k_part<true>(wb, ab, part, part + 1);
+        else if constexpr (TYPE == Q35_TT_IQ2_S)
+            sum += q35_vec_dot_iq2_s_q8_k_part<true>(wb, ab, part, part + 1);
+        else sum += q35_dot_blk_part(TYPE, wb, ab, part, 8);
+    }
     for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffff, sum, d);
     if (!lane) out[slot * rows + row] = sum;
 }

@@ -601,6 +601,7 @@ const GraphSession = struct {
     accepted: Vec,
     results: Vec,
     draft: ?dspark.DeviceSession,
+    bank_queries: ?Vec = null,
     phase: Phase = .prefill,
     n: usize = 0,
     batch: usize = 1,
@@ -645,6 +646,7 @@ const GraphSession = struct {
         var blocks: std.ArrayList(Vec) = .empty;
         var bank: []const Vec = &.{};
         var bank_out: Vec = undefined;
+        var messages: ?Vec = null;
         var prelude: Vec = undefined;
         var prefix_len: usize = 0;
         for (s.state, 0..) |st, i| {
@@ -657,6 +659,10 @@ const GraphSession = struct {
                 } else {
                     bank = try s.a.dupe(Vec, blocks.items[prefix_len + 1 ..]);
                     bank_out = cur;
+                    // 本轮循环内各层查询同一组上轮状态。按层排列四个查询，重放时只混合一次。
+                    if (tokens == 1) if (s.bank_queries) |queries| {
+                        messages = try s.mixStates(g, bank, bank_out, queries, tokens);
+                    };
                     blocks.shrinkRetainingCapacity(prefix_len);
                     cur = prelude;
                 }
@@ -665,7 +671,10 @@ const GraphSession = struct {
             const next = g.tmp(width);
             const saved = if (v.layer % e.block == 0) g.tmp(width) else null;
             const mark = g.cursor;
-            const msg = if (v.pass > 0) try s.mixStates(g, bank, bank_out, l.loop.?.query, tokens) else null;
+            const msg = if (v.pass == 0) null else if (messages) |all|
+                all[(v.layer - e.start) * 4 * width ..][0 .. 4 * width]
+            else
+                try s.mixStates(g, bank, bank_out, l.loop.?.query, tokens);
             const mixed = if (l.aq) |q| try s.mixStates(g, blocks.items, cur, q, tokens) else cur;
             var ins: [3]Vec = undefined;
             for (&ins, 0..) |*x, j| {
@@ -700,11 +709,11 @@ const GraphSession = struct {
             try g.convNormStore(.{ k, val }, st.hist[0..2].*, l.conv[0..2].*, dyn, .{ st.k, st.v }, e.taps, l.kv, e.hd, st.rb, kind, st.slots, tokens, e.qclip, e.eps);
             const att = try g.relative(st.k, st.v, q, r, sink, gate, l.rel_bias, st.cap, l.heads, l.kv, e.hd, e.rd, kind, st.slots, tokens);
             const res = try g.proj(l.out, att, d);
-            try g.conv(res, st.hist[2], l.conv[2], null, e.taps, 1);
+            try g.convAdd(res, res, null, st.hist[2], l.conv[2], if (saved == null) cur else null, e.taps, tokens);
             if (saved) |x| {
                 try g.norm(x, cur, null, d, 1e-6);
                 try blocks.append(s.a, x);
-            } else try g.add(res, cur);
+            }
             const ff = try s.mixStates(g, blocks.items, res, l.fq, tokens);
             if (msg) |m| try control(g, l.loop.?.ctrl[3], ff, ff, m[3 * width ..][0..width], d);
             try g.norm(ff, ff, l.fnorm, d, e.eps);
@@ -715,9 +724,7 @@ const GraphSession = struct {
             const pair = try g.indexed(l.up, ff, ids, l.top);
             const act = try g.situ(pair, us, e.beta, e.lb);
             const vals = try g.indexed(l.down, act, ids, 1);
-            try g.weighted(next, vals, ds, tokens);
-            try g.conv(next, st.hist[3], l.conv[3], null, e.taps, 1);
-            try g.add(next, res);
+            try g.convAdd(next, vals, ds, st.hist[3], l.conv[3], res, e.taps, tokens);
             g.cursor = mark;
             cur = next;
         }
@@ -775,6 +782,15 @@ const GraphSession = struct {
         }
         const max = if (e.draft) |m| @min(e.draft_max, m.block - 1) else 0;
         var s = GraphSession{ .e = e, .a = tmp, .state = states, .prompt = try g.upload(std.mem.sliceAsBytes(prompt)), .chain = try g.alloc(@max(1, max)), .accepted = try g.alloc(1), .results = try g.alloc(@max(1, max)), .draft = if (e.draft) |*m| try dspark.DeviceSession.init(tmp, &g, m, capacity) else null };
+        const span = e.end - e.start;
+        if (e.passes > 1 and span <= 65535 / 4) {
+            const parts = try tmp.alloc([]const f32, span);
+            for (parts, e.layers[e.start..e.end]) |*part, layer| part.* = layer.loop.?.query;
+            s.bank_queries = g.concatWeights(parts) catch |err| switch (err) {
+                error.CudaOutOfMemory => null,
+                else => return err,
+            };
+        }
         var ctl = backend.GraphCtl{ .vocab = @intCast(e.vocab), .temperature_bits = @bitCast(e.sampler.temperature), .top_k = @intCast(@min(e.vocab, e.sampler.top_k)), .top_p_bits = @bitCast(e.sampler.top_p), .rng_lo = @bitCast(@as(u32, @truncate(e.sampler.state))), .rng_hi = @bitCast(@as(u32, @truncate(e.sampler.state >> 32))) };
         try g.put(g.ctl, std.mem.asBytes(&ctl));
         var pre: rg.Slot = .{};

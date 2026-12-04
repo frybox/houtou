@@ -45,6 +45,7 @@ extern fn q35_graph_dual_project_update([*]const u8, [*]const u8, F, F, F, F, c_
 extern fn q35_graph_update(F, F, F, F, c_int, P) c_int;
 extern fn q35_graph_route(F, C, c_int, c_int, F, F, C, C, F, f32, c_int, P) c_int;
 extern fn q35_graph_situ(F, F, c_int, c_int, F, f32, f32, P) c_int;
+extern fn q35_graph_conv4_add(F, C, F, F, C, C, c_int, c_int, P) c_int;
 extern fn q35_graph_weighted(F, F, C, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_softcap(F, c_int, f32, P) c_int;
 extern fn q35_graph_store(F, F, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
@@ -110,6 +111,17 @@ pub const Graph = struct {
         const v = try g.alloc((bytes.len + 3) / 4);
         try check(cudaMemcpy(@ptrCast(v.ptr), bytes.ptr, bytes.len, 1));
         return v;
+    }
+    pub fn concatWeights(g: *Graph, parts: []const []const f32) !Vec {
+        var size: usize = 0;
+        for (parts) |part| size += part.len;
+        const dst = try g.alloc(size);
+        var offset: usize = 0;
+        for (parts) |part| {
+            try check(cudaMemcpyAsync(@ptrCast(dst[offset..].ptr), @ptrCast(part.ptr), part.len * 4, 3, g.stream));
+            offset += part.len;
+        }
+        return dst;
     }
     pub fn put(g: *Graph, dst: Vec, bytes: []const u8) !void {
         try check(cudaMemcpyAsync(@ptrCast(dst.ptr), bytes.ptr, bytes.len, 1, g.stream));
@@ -325,6 +337,15 @@ pub const Graph = struct {
         const out = g.tmp(pair.len / 2);
         if (g.recording) try check(q35_graph_situ(pair.ptr, out.ptr, ci(out.len / w.len), ci(w.len), w.ptr, beta, limit, g.stream));
         return out;
+    }
+    pub fn convAdd(g: *Graph, out: Vec, x: Vec, scales: ?Vec, hist: Vec, w: []const f32, residual: ?Vec, taps: usize, tokens: usize) !void {
+        if (tokens == 1 and taps == 4 and @intFromPtr(w.ptr) % 16 == 0) {
+            if (g.recording) try check(q35_graph_conv4_add(x.ptr, weight(scales), out.ptr, hist.ptr, weight(w), weight(residual), ci(out.len), if (scales) |v| ci(v.len) else 1, g.stream));
+            return;
+        }
+        if (scales) |v| try g.weighted(out, x, v, tokens) else if (out.ptr != x.ptr) try g.copy(out, x);
+        try g.conv(out, hist, w, null, taps, 1);
+        if (residual) |v| try g.add(out, v);
     }
     pub fn weighted(g: *Graph, out: Vec, x: Vec, w: Vec, tokens: usize) !void {
         if (g.recording) try check(q35_graph_weighted(x.ptr, out.ptr, w.ptr, ci(out.len / tokens), ci(w.len / tokens), ci(tokens), ci(w.len / tokens), g.stream));
@@ -825,6 +846,7 @@ fn checkGroupedNvfp4(comptime count: usize) !void {
 
 test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个专家" {
     if (!@import("build_options").cuda_linked) return;
+    try checkGroupedIq(2);
     try checkGroupedIq(19);
     try checkGroupedIq(33);
 }
@@ -871,7 +893,11 @@ fn checkGroupedIq(comptime tokens: usize) !void {
             }
         }
         const weight = try g.upload(data);
-        try check(q35_grouped_experts(@ptrCast(weight.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, repeat, experts, @backingInt(kind), qbuf.ptr, work.ptr, g.stream));
+        if (count == 8) {
+            try check(q35_graph_indexed(@ptrCast(weight.ptr), stride, x.ptr, qbuf.ptr, out.ptr, cols, rows, @backingInt(kind), ids.ptr, count, repeat, g.stream));
+        } else {
+            try check(q35_grouped_experts(@ptrCast(weight.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, repeat, experts, @backingInt(kind), qbuf.ptr, work.ptr, g.stream));
+        }
         var got: [count * rows]f32 = undefined;
         try g.get(std.mem.asBytes(&got), out);
         for (slots, 0..) |expert, slot| for (0..rows) |row| {
@@ -1457,5 +1483,103 @@ test "融合卷积将归一化键值写入回绕槽并逐步推进原始历史" 
             try std.testing.expectEqualSlices(f32, &hist[j], &actual_hist);
             for (expected[j], actual) |want, got| try std.testing.expectApproxEqAbs(@as(f32, want), @as(f32, got), 0.001);
         }
+    }
+}
+
+test "加权卷积与残差共用一个节点，重放时历史只保存原始输入" {
+    if (!@import("build_options").cuda_linked) return;
+    const n = 133;
+    const k = 8;
+    const Case = struct {
+        input: Vec,
+        output: Vec,
+        history: Vec,
+        weights: Vec,
+        residual: Vec,
+        scales: Vec,
+        weighted: bool,
+        add_residual: bool,
+        fn record(c: *@This(), g: *Graph) !void {
+            try g.convAdd(c.output, if (c.weighted) c.input else c.output, if (c.weighted) c.scales else null, c.history, c.weights, if (c.add_residual) c.residual else null, 4, 1);
+        }
+    };
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var w: [n * 4]f32 = undefined;
+    var res: [n]f32 = undefined;
+    const scales = [_]f32{ 0, 0.5, -0.25, 0.125, 1, 0.25, -1, 0.125 };
+    for (&w, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 11)) / 16 - 0.25;
+    for (&res, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5)) / 8;
+    var c = Case{ .input = try g.alloc(k * n), .output = try g.alloc(n), .history = try g.alloc(3 * n), .weights = try g.upload(std.mem.asBytes(&w)), .residual = try g.upload(std.mem.asBytes(&res)), .scales = try g.upload(std.mem.asBytes(&scales)), .weighted = false, .add_residual = false };
+    for ([_]bool{ false, true }) |weighted| for ([_]bool{ false, true }) |add_residual| {
+        c.weighted = weighted;
+        c.add_residual = add_residual;
+        var hist: [3 * n]f32 = @splat(0);
+        try g.clear(c.history);
+        var slot: Slot = .{};
+        for (0..5) |step| {
+            var x: [n * k]f32 = undefined;
+            var want: [n]f32 = @splat(0);
+            for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i + step * 3) % 17)) / 8 - 1;
+            if (weighted) {
+                try g.put(c.input, std.mem.asBytes(&x));
+                for (0..k) |j| for (&want, 0..) |*v, i| {
+                    v.* += x[j * n + i] * scales[j];
+                };
+            } else {
+                @memcpy(&want, x[0..n]);
+                try g.put(c.output, std.mem.asBytes(&want));
+            }
+            b.host_ops.q35_host_residual_short_conv(&want, &hist, &w, null, n, 4, 1);
+            try g.run(&slot, &c, Case.record);
+            var got: [n]f32 = undefined;
+            var got_hist: [3 * n]f32 = undefined;
+            try g.get(std.mem.asBytes(&got), c.output);
+            try g.get(std.mem.asBytes(&got_hist), c.history);
+            try std.testing.expectEqualSlices(f32, &hist, &got_hist);
+            for (want, res, got) |v, r, actual| try std.testing.expectApproxEqAbs(v + (if (add_residual) r else 0), actual, 2e-6);
+        }
+    };
+}
+
+test "按层合并的查询与逐层混合结果一致，重放读取新状态" {
+    if (!@import("build_options").cuda_linked) return;
+    const n = 33;
+    const Case = struct {
+        states: [3]Vec,
+        queries: [3]Vec,
+        all: Vec,
+        got: Vec,
+        ref: Vec,
+        fn record(c: *@This(), g: *Graph) !void {
+            try g.copy(c.got, try g.mix(&c.states, c.all, n, 1));
+            for (c.queries, 0..) |q, i| try g.copy(c.ref[i * q.len ..][0..q.len], try g.mix(&c.states, q, n, 1));
+        }
+    };
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var c: Case = undefined;
+    var parts: [3][]const f32 = undefined;
+    for (&c.states, &c.queries, &parts, 0..) |*v, *q, *part, j| {
+        var values: [n]f32 = undefined;
+        var queries: [4 * n]f32 = undefined;
+        for (&values, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i + 7 * j)) * 0.31);
+        for (&queries, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i + 13 * j)) * 0.17);
+        v.* = try g.upload(std.mem.asBytes(&values));
+        q.* = try g.upload(std.mem.asBytes(&queries));
+        part.* = q.*;
+    }
+    c.all = try g.concatWeights(&parts);
+    c.got = try g.alloc(12 * n);
+    c.ref = try g.alloc(12 * n);
+    var slot: Slot = .{};
+    for (0..2) |pass| {
+        if (pass == 1) try g.clear(c.states[1]);
+        try g.run(&slot, &c, Case.record);
+        var got: [12 * n]f32 = undefined;
+        var ref: [12 * n]f32 = undefined;
+        try g.get(std.mem.asBytes(&got), c.got);
+        try g.get(std.mem.asBytes(&ref), c.ref);
+        try std.testing.expectEqualSlices(f32, &ref, &got);
     }
 }

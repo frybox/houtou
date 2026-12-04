@@ -690,6 +690,33 @@ extern "C" int q35_graph_conv(float *x,float *hist,const float *w,const float *d
     }
     residual_conv<<<(n+255)/256,256,0,s>>>(x,hist,w,dyn,n,taps,n/heads,tokens);return cudaGetLastError();
 }
+// 历史保存的是卷积前的原始值，残差只在输出端相加。
+template<bool Weighted>
+static __global__ void conv4_add(const float *x, const float *scales, float *out, float *hist,
+                                 const float *weights, const float *residual, int n, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float raw = 0;
+    if constexpr (Weighted) {
+        for (int j = 0; j < count; ++j) raw += scales[j] * x[(size_t)j * n + i];
+    } else raw = x[i];
+    hist += 3 * i;
+    const float4 w = reinterpret_cast<const float4 *>(weights)[i];
+    float sum = raw + hist[0] * w.x;
+    sum += hist[1] * w.y;
+    sum += hist[2] * w.z;
+    sum += raw * w.w;
+    hist[0] = hist[1]; hist[1] = hist[2]; hist[2] = raw;
+    const float conv = __fmul_rn(sum, rsqrtf(5.f));
+    out[i] = residual ? __fadd_rn(conv, residual[i]) : conv;
+}
+extern "C" int q35_graph_conv4_add(const float *x, const float *scales, float *out, float *hist,
+                                  const float *weights, const float *residual, int n, int count, cudaStream_t stream) {
+    const int blocks = (n + 127) / 128;
+    if (scales) conv4_add<true><<<blocks,128,0,stream>>>(x,scales,out,hist,weights,residual,n,count);
+    else conv4_add<false><<<blocks,128,0,stream>>>(x,nullptr,out,hist,weights,residual,n,1);
+    return cudaGetLastError();
+}
 static __global__ void weighted_rows(const float *x,float *out,const float *scales,int n,int k,int weight_stride){
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     x+=blockIdx.y*k*n; out+=blockIdx.y*n; scales+=blockIdx.y*weight_stride;
