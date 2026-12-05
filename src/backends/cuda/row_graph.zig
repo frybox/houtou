@@ -11,7 +11,7 @@ extern fn q35_graph_verify_end(u64, F, F, c_int, F, F, c_int, P) c_int;
 extern fn q35_gpu_cc() c_int;
 extern fn q35_dense_create(*P, P, F, usize) c_int;
 extern fn q35_dense_destroy(P) void;
-extern fn q35_dense_project(P, [*]const u8, F, F, c_int, c_int, c_int, c_int, c_int, F, F, P) c_int;
+extern fn q35_dense_project(P, [*]const u8, F, F, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
 extern fn cudaStreamCreateWithFlags(*P, c_uint) c_int;
 extern fn cudaStreamDestroy(P) c_int;
 extern fn cudaStreamSynchronize(P) c_int;
@@ -108,6 +108,7 @@ pub const Graph = struct {
     history_trace: ?struct { history: Vec, rows: Vec } = null,
     sample_work: P = null,
     dense: P = null,
+    batch_tokens: usize = std.math.maxInt(usize),
     pub fn init(a: std.mem.Allocator) !Graph {
         var g = Graph{ .a = a };
         errdefer g.deinit();
@@ -181,7 +182,9 @@ pub const Graph = struct {
         g.base = g.scratch.?.ptr;
         g.cursor = 0;
     }
-    pub fn runDirect(g: *Graph, ctx: anytype, comptime build: anytype) !void {
+    pub fn runDirect(g: *Graph, tokens: usize, ctx: anytype, comptime build: anytype) !void {
+        g.batch_tokens = tokens;
+        defer g.batch_tokens = std.math.maxInt(usize);
         try g.prepare(ctx, build);
         g.recording = true;
         defer g.recording = false;
@@ -241,8 +244,14 @@ pub const Graph = struct {
         const out = g.tmp(rows * tokens);
         const mark = g.cursor;
         // 首次初始化 cuBLAS 的成本由长批次摊销，同一会话的短尾批次可复用句柄。
-        const dense_batch = tokens >= 1024 or (g.dense != null and tokens >= 128);
-        if (dense_batch and rows >= 256 and (m.kind == .q8_0 or m.kind == .q6_k) and q35_gpu_cc() >= 800) {
+        // 多流输入会将同一词元展开为多行，冷启动门槛按实际词元数判断。
+        const dense_batch = @min(tokens, g.batch_tokens) >= 1024 or (g.dense != null and tokens >= 128);
+        const dense_shape = switch (m.kind) {
+            .q8_0, .q6_k, .q4_k => rows >= 256,
+            .bf16 => rows >= 128 and m.cols % 2 == 0,
+            else => false,
+        };
+        if (dense_batch and dense_shape and q35_gpu_cc() >= 800) {
             if (g.dense == null) {
                 const workspace = try g.alloc(1024 * 1024);
                 const rc = q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4);
@@ -252,11 +261,11 @@ pub const Graph = struct {
                 }
             }
             // 每次最多展开 16 MiB 权重，临时区可供下一次投影复用。
-            const tile: usize = @min(rows, @max(1, (8 * 1024 * 1024) / m.cols));
+            const tile: usize = if (m.kind == .bf16) rows else @min(rows, @max(1, (8 * 1024 * 1024) / m.cols));
             const input = g.tmp(x.len / 2);
-            const weights = g.tmp(tile * m.cols / 2);
+            const weights = if (m.kind == .bf16) null else g.tmp(tile * m.cols / 2).ptr;
             if (g.recording) {
-                const rc = q35_dense_project(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens), @intFromBool(m.kind == .q6_k), ci(tile), input.ptr, weights.ptr, g.stream);
+                const rc = q35_dense_project(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens), @intCast(@backingInt(m.kind)), ci(tile), input.ptr, weights, g.stream);
                 if (rc != 0) {
                     std.log.err("稠密投影失败，状态码 {d}", .{rc});
                     return error.CublasGemmFailed;
@@ -1201,18 +1210,20 @@ fn checkLargeKRows(comptime kind: @import("../../gguf.zig").TensorType) !void {
     };
 }
 
-test "BF16 稠密投影录图与重放逐元素对拍，覆盖两种量化、多行块和非零尾行" {
+test "BF16 稠密投影录图与重放逐元素对拍，覆盖原生 BF16、三种量化、多行块和非零尾行" {
     if (!@import("build_options").cuda_linked or q35_gpu_cc() < 800) return;
     try checkDenseGemm(.q8_0);
     try checkDenseGemm(.q6_k);
+    try checkDenseGemm(.q4_k);
+    try checkDenseGemm(.bf16);
 }
 
 fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
     const rows = 259;
     const tokens = 1025;
     const cols = 512;
-    const elems = if (kind == .q8_0) 32 else 256;
-    const bytes = if (kind == .q8_0) 34 else 210;
+    const elems = comptime @import("../../gguf.zig").blockElems(kind);
+    const bytes = comptime @import("../../gguf.zig").blockBytes(kind);
     const stride = cols / elems * bytes;
     var weight_bytes: [rows * stride]u8 = undefined;
     var weights: [rows * cols]f32 = undefined;
@@ -1229,9 +1240,25 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
         const scale_at = if (kind == .q6_k) 208 else 0;
         const d: f16 = @floatCast(@as(f32, @floatFromInt(1 + bidx % 5)) * 0.013);
         std.mem.writeInt(u16, block[scale_at..][0..2], @bitCast(d), .little);
+        if (kind == .bf16) {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(bidx % 101)) - 50)) * 0.023;
+            const bits: u32 = @bitCast(Ref.bf(v));
+            std.mem.writeInt(u16, block[0..2], @truncate(bits >> 16), .little);
+            weights[bidx] = Ref.bf(v);
+            continue;
+        }
+        if (kind == .q4_k) {
+            const minimum: f16 = @floatCast(0.017 * @as(f32, @floatFromInt(1 + bidx % 7)));
+            std.mem.writeInt(u16, block[2..4], @bitCast(minimum), .little);
+        }
         const deq = @import("../../quant_dequant.zig");
         const dst = weights[bidx * elems ..][0..elems];
-        if (kind == .q8_0) deq.dequantQ8_0(block, dst) else deq.dequantQ6K(block, dst);
+        switch (kind) {
+            .q8_0 => deq.dequantQ8_0(block, dst),
+            .q6_k => deq.dequantQ6K(block, dst),
+            .q4_k => deq.dequantQ4K(block, dst),
+            else => unreachable,
+        }
         for (dst) |*v| v.* = Ref.bf(v.*);
     }
     const Case = struct {
@@ -1239,23 +1266,32 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
         x: Vec,
         y: Vec,
         split: Vec,
-        fn record(c: *@This(), g: *Graph) !void {
+        fn project(c: *@This(), g: *Graph) !void {
             try g.copy(c.y, try g.proj(c.m, c.x, rows));
+        }
+        fn record(c: *@This(), g: *Graph) !void {
+            try c.project(g);
             // 较小权重块强制同一张图多次使用临时区，覆盖末块的输出跨距。
             const a = g.tmp(tokens * cols / 2);
             const w = g.tmp(112 * cols / 2);
-            if (g.recording and q35_dense_project(g.dense, c.m.device.?, c.x.ptr, c.split.ptr, cols, rows, tokens, @intFromBool(kind == .q6_k), 112, a.ptr, w.ptr, g.stream) != 0) return error.CublasGemmFailed;
+            if (g.recording and q35_dense_project(g.dense, c.m.device.?, c.x.ptr, c.split.ptr, cols, rows, tokens, @intCast(@backingInt(kind)), 112, a.ptr, w.ptr, g.stream) != 0) return error.CublasGemmFailed;
         }
     };
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
     const w = try g.upload(&weight_bytes);
     var c = Case{ .m = .{ .bytes = &weight_bytes, .device = @ptrCast(w.ptr), .rows = rows, .cols = cols, .planes = 1, .kind = kind }, .x = try g.alloc(input.len), .y = try g.alloc(tokens * rows), .split = try g.alloc(tokens * rows) };
+    if (kind == .q4_k) {
+        try g.clear(c.x);
+        // 205 个词元各展开为 5 行，短批次仍应走原量化路径。
+        try g.runDirect(tokens / 5, &c, Case.project);
+        try std.testing.expect(g.dense == null);
+    }
     var slot: Slot = .{};
     for (0..3) |pass| {
         for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt((i + 71 * pass) % 439)) * 0.053);
         try g.put(c.x, std.mem.asBytes(&input));
-        if (pass == 2) try g.runDirect(&c, Case.record) else try g.run(&slot, &c, Case.record);
+        if (pass == 2) try g.runDirect(tokens, &c, Case.record) else try g.run(&slot, &c, Case.record);
         for (&input) |*v| v.* = Ref.bf(v.*);
         var actual: [tokens * rows]f32 = undefined;
         var split: [tokens * rows]f32 = undefined;
