@@ -691,7 +691,7 @@ const CudaGraph = struct {
         ple_hist: V,
         ple_before: V,
         hidden: V,
-        previous: V,
+        shifted_hidden: V,
         outputs: V,
         cap: usize,
         host_logits: []f32,
@@ -730,6 +730,10 @@ const CudaGraph = struct {
                 ph = try zero(g, (p.taps - 1) * p.mul.len * e.d * e.hc);
                 if (nextn != null) backup = try g.alloc(ph.len);
             }
+            // 前驱行紧接本批主干输出。草稿的右移输入可直接取同一缓冲区的前 n 行。
+            const wide = e.d * e.hc;
+            const history: V = if (nextn != null) try g.alloc((capacity + 1) * wide) else &.{};
+            if (nextn != null) try g.clear(history[0..wide]);
             const vocab = if (e.sampler.temperature > 0) e.head.rows else 0;
             return .{
                 .e = e,
@@ -744,8 +748,8 @@ const CudaGraph = struct {
                 .ple_rows = try g.alloc(capacity * e.d),
                 .ple_hist = ph,
                 .ple_before = backup,
-                .hidden = try g.alloc(capacity * e.d * e.hc),
-                .previous = try zero(g, e.d * e.hc),
+                .hidden = if (nextn != null) history[wide..] else &.{},
+                .shifted_hidden = if (nextn != null) history[0 .. capacity * wide] else &.{},
                 .outputs = try g.alloc(@max(2, 2 * vocab)),
                 .host_logits = try a.alloc(f32, vocab),
                 .sample_work = try a.alloc(f32, vocab),
@@ -893,21 +897,17 @@ const CudaGraph = struct {
             var res: V = undefined;
             if (drafting) {
                 const m = s.nextn.?;
-                const h = g.tmp(n * wide);
-                try g.copy(h[0..wide], s.previous);
-                if (n > 1) try g.copy(h[wide..], s.hidden[0 .. (n - 1) * wide]);
-                const hn = try s.norm(g, h, m.hnorm, d);
+                const hn = try s.norm(g, s.shifted_hidden[0 .. n * wide], m.hnorm, d);
                 const en = g.tmp(emb.len);
                 try g.norm(en, emb, m.enorm, d, e.eps);
                 const cat = g.tmp(2 * n * wide);
-                for (0..e.hc) |j| try g.copyRows(cat[2 * j * d ..], 2 * wide, en, d, d, n);
-                try g.copyRows(cat[d..], 2 * d, hn, d, d, n * e.hc);
+                try g.broadcastRows(cat, en, hn, d, e.hc);
                 res = try g.proj(m.proj, cat, d);
                 try s.layer(g, m.layer, s.draft_cache, res, s.phase == .catch_up);
                 if (s.phase == .catch_up) return;
             } else {
-                res = g.tmp(n * wide);
-                for (0..e.hc) |j| try g.copyRows(res[j * d ..], wide, emb, d, d, n);
+                res = if (s.nextn != null) s.hidden[0 .. n * wide] else g.tmp(n * wide);
+                try g.broadcastRows(res, emb, null, d, e.hc);
                 const mark = g.cursor;
                 for (s.layers, s.caches, 0..) |w, c, i| {
                     if (s.ple) |p| if (i == p.layer) {
@@ -917,7 +917,6 @@ const CudaGraph = struct {
                     try s.layer(g, w, c, res, false);
                     g.cursor = mark;
                 }
-                if (s.nextn != null) try g.copy(s.hidden[0 .. n * wide], res);
                 if (s.phase == .prompt) return;
             }
             const x = (try s.mix(g, if (drafting) s.nextn.?.final else s.final, if (s.phase == .verify) res else res[(n - 1) * wide ..]))[0];
@@ -927,10 +926,13 @@ const CudaGraph = struct {
             for (0..logits.len / e.head.rows) |r| try g.argmax(logits[r * e.head.rows ..][0..e.head.rows], s.outputs[r..][0..1]);
         }
         fn run(s: *Session, g: *G, phase: Phase, pos: usize, n: usize) !void {
-            s.phase = phase;
-            s.rows = n;
             const ctl = backend.GraphCtl{ .pos = @intCast(pos), .kv_slot = @intCast(pos), .rope_base_bits = @bitCast(s.e.theta) };
             try g.put(g.ctl, std.mem.asBytes(&ctl));
+            try s.runAtCurrentPosition(g, phase, n);
+        }
+        fn runAtCurrentPosition(s: *Session, g: *G, phase: Phase, n: usize) !void {
+            s.phase = phase;
+            s.rows = n;
             // 长提示只运行少数几个批次，直接提交可省去数千个节点的录制和实例化成本。
             if (n >= 128 and (phase == .last or phase == .prompt or phase == .catch_up)) return g.runDirect(n, s, build);
             try g.run(&s.slots[n - 1][@backingInt(phase)], s, build);
@@ -980,8 +982,9 @@ const CudaGraph = struct {
             try s.inputs(&g, tokens, pos, n, emb, ple, indices);
             try s.run(&g, if (pos + n == prompt.len) .last else .prompt, pos, n);
             if (s.nextn != null) {
-                try s.run(&g, .catch_up, pos, n);
-                try g.persist(s.previous, s.hidden[(n - 1) * wide ..][0..wide]);
+                // 草稿缓存与主干读同一位置；同流顺序足以保证隐藏状态已就绪。
+                try s.runAtCurrentPosition(&g, .catch_up, n);
+                try g.persist(s.shifted_hidden[0..wide], s.hidden[(n - 1) * wide ..][0..wide]);
             }
             pos += n;
         }
@@ -1014,7 +1017,7 @@ const CudaGraph = struct {
             rounds += 1;
             pos += 1;
             // 验证行零的隐藏状态对应刚提交的锚点，下一次草稿输入与 llama.cpp 的右移配对一致。
-            try g.persist(s.previous, s.hidden[0..wide]);
+            try g.persist(s.shifted_hidden[0..wide], s.hidden[0..wide]);
             if (next != proposal) {
                 try s.run(&g, .restore, pos, 1);
                 continue;
@@ -1027,7 +1030,7 @@ const CudaGraph = struct {
             next = try s.token(&g, 1);
             try s.inputs(&g, tokens, pos, 1, emb, ple, indices);
             try s.run(&g, .catch_up, pos, 1);
-            try g.persist(s.previous, s.hidden[wide..][0..wide]);
+            try g.persist(s.shifted_hidden[0..wide], s.hidden[wide..][0..wide]);
             pos += 1;
         }
         const end = std.Io.Clock.Timestamp.now(e.io, .awake);

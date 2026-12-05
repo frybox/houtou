@@ -80,6 +80,7 @@ extern fn q35_launch_deinit_tables() void;
 extern fn ht_select_pools(F, F, F, F, c_int, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn ht_indexed_causal(F, F, F, F, F, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, ?F, c_int, P) c_int;
 extern fn ht_stream_norm(F, F, C, c_int, c_int, c_int, f32, P) c_int;
+extern fn ht_broadcast_rows(F, F, ?F, c_int, c_int, c_int, P) c_int;
 extern fn ht_sigmoid_mean(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_gated_add(F, F, F, c_int, c_int, c_int, f32, f32, P) c_int;
 extern fn ht_topk_softmax(F, F, F, c_int, c_int, c_int, f32, P) c_int;
@@ -228,6 +229,13 @@ pub const Graph = struct {
     pub fn copy(g: *Graph, dst: Vec, src: Vec) !void {
         std.debug.assert(dst.len == src.len);
         if (g.recording) try check(cudaMemcpyAsync(@ptrCast(dst.ptr), @ptrCast(src.ptr), src.len * 4, 3, g.stream));
+    }
+    pub fn broadcastRows(g: *Graph, dst: Vec, src: Vec, pairs: ?Vec, width: usize, repeat: usize) !void {
+        std.debug.assert(width > 0 and repeat > 0 and src.len % width == 0);
+        const repeated = src.len * repeat;
+        std.debug.assert(dst.len == repeated + if (pairs) |v| v.len else 0);
+        if (pairs) |v| std.debug.assert(v.len == repeated);
+        if (g.recording) try check(ht_broadcast_rows(dst.ptr, src.ptr, if (pairs) |v| v.ptr else null, ci(width), ci(repeat), ci(src.len / width), g.stream));
     }
     pub fn copyRows(g: *Graph, dst: Vec, dst_stride: usize, src: Vec, src_stride: usize, width: usize, rows: usize) !void {
         std.debug.assert((rows - 1) * dst_stride + width <= dst.len and (rows - 1) * src_stride + width <= src.len);
@@ -2169,6 +2177,35 @@ test "长上下文候选池排序与按分数和时间顺序枚举一致" {
                 }
             };
             try std.testing.expectEqual(@as(usize, keep), emitted);
+        }
+    }
+}
+
+test "行广播及配对拼接逐行匹配标量，覆盖非整块列和不同重复数" {
+    if (!@import("build_options").cuda_linked) return;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const width = 259;
+    const rows = 3;
+    var input: [rows * width]f32 = undefined;
+    var extra: [rows * width * 4]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = @floatFromInt(i + 1);
+    for (&extra, 0..) |*x, i| x.* = -@as(f32, @floatFromInt(i + 1));
+    const src = try g.upload(std.mem.asBytes(&input));
+    const pairs = try g.upload(std.mem.asBytes(&extra));
+    const dst = try g.alloc(extra.len * 2);
+    g.recording = true;
+    for ([_]usize{ 1, 4 }) |repeat| {
+        for ([_]bool{ false, true }) |paired| {
+            const stride: usize = if (paired) 2 * width else width;
+            const out = dst[0 .. rows * repeat * stride];
+            try g.broadcastRows(out, src, if (paired) pairs[0 .. rows * repeat * width] else null, width, repeat);
+            var result: [extra.len * 2]f32 = undefined;
+            try g.get(std.mem.sliceAsBytes(result[0..out.len]), out);
+            for (0..rows * repeat) |r| {
+                try std.testing.expectEqualSlices(f32, input[r / repeat * width ..][0..width], result[r * stride ..][0..width]);
+                if (paired) try std.testing.expectEqualSlices(f32, extra[r * width ..][0..width], result[r * stride + width ..][0..width]);
+            }
         }
     }
 }

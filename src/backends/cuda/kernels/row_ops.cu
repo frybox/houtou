@@ -6,6 +6,26 @@
 
 static __device__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
 
+// 每个输出段从对应输入行复制；有配对行时将它接在广播段之后。
+template<bool Paired>
+static __global__ void broadcast_rows(float *dst, const float *src, const float *pairs, int width, int repeat) {
+    const int j = blockIdx.y * blockDim.x + threadIdx.x;
+    if (j >= width) return;
+    const size_t row = blockIdx.x;
+    const size_t offset = row * width;
+    const size_t out = offset * (Paired ? 2 : 1) + j;
+    dst[out] = src[(row / repeat) * width + j];
+    if constexpr (Paired) dst[out + width] = pairs[offset + j];
+}
+extern "C" int ht_broadcast_rows(float *dst, const float *src, const float *pairs, int width, int repeat,
+                                 int rows, cudaStream_t stream) {
+    // 将展开的行放在 x 维以支持超过 grid.y 上限的批次。
+    const dim3 grid(rows * repeat, (width + 255) / 256);
+    if (pairs) broadcast_rows<true><<<grid, 256, 0, stream>>>(dst, src, pairs, width, repeat);
+    else broadcast_rows<false><<<grid, 256, 0, stream>>>(dst, src, pairs, width, repeat);
+    return cudaGetLastError();
+}
+
 static __global__ void sigmoid_mean(const float *x, const float *gate, float *out, int width, int streams) {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= width)
