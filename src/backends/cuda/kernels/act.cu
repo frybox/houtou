@@ -93,6 +93,16 @@ extern "C" __global__ void k_silu(float *__restrict__ x, int n) {
     if (i < n) x[i] = silu_dev(x[i]);
 }
 
+// 每行的前段缩放后激活，尾段原样输出；单行和无尾段时可就地更新。
+__global__ void k_scaled_silu_split(const float *x, float *active, float *tail, int width, int split, float scale) {
+    const size_t row = blockIdx.x;
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        const float v = x[row * width + j];
+        if (j < split) active[row * split + j] = silu_dev(__fmul_rn(v, scale));
+        else tail[row * (width - split) + j - split] = v;
+    }
+}
+
 // `x * (g / (1 + exp(-g)))` -- elementwise.zig `mulSiluVec`.
 __global__ void k_mul_silu(float *__restrict__ out, const float *__restrict__ gate, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -247,6 +257,12 @@ __global__ void k_conv_step_silu(float *__restrict__ conv, float *__restrict__ y
 }
 
 } // namespace
+
+extern "C" int q35_launch_scaled_silu_split(const float *x, float *active, float *tail, int width,
+                                           int split, float scale, int rows, void *stream) {
+    k_scaled_silu_split<<<rows, kThreads, 0, (cudaStream_t)stream>>>(x, active, tail, width, split, scale);
+    return (int)cudaGetLastError();
+}
 
 extern "C" int q35_launch_silu(float *d_x, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;

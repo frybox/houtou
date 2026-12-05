@@ -88,6 +88,7 @@ extern fn ht_dilated_conv(F, F, F, C, c_int, c_int, c_int, c_int, F, c_int, P) c
 extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn ht_rope_prefix(F, c_int, c_int, c_int, c_int, F, f32, P) c_int;
 extern fn q35_launch_scale_vec(F, f32, c_int, P) c_int;
+extern fn q35_launch_scaled_silu_split(F, F, ?F, c_int, c_int, f32, c_int, P) c_int;
 extern fn q35_launch_silu(F, c_int, P) c_int;
 extern fn q35_launch_l2norm_strided(F, c_int, c_int, c_int, f32, c_int, c_int, P) c_int;
 extern fn q35_launch_l2norm(F, c_int, c_int, f32, P) c_int;
@@ -526,6 +527,17 @@ pub const Graph = struct {
     }
     pub fn silu(g: *Graph, x: Vec) !void {
         if (g.recording) try check(q35_launch_silu(x.ptr, ci(x.len), g.stream));
+    }
+    pub fn scaledSiluSplit(g: *Graph, x: Vec, width: usize, split: usize, scale: f32) ![2]Vec {
+        std.debug.assert(split > 0 and split <= width and x.len % width == 0);
+        const rows = x.len / width;
+        const inplace = rows == 1 or split == width;
+        const active = if (inplace) x[0 .. rows * split] else g.tmp(rows * split);
+        const tail = if (inplace) x[active.len..] else g.tmp(rows * (width - split));
+        // 连续布局的尾段已在目标位置，设备只需处理激活部分。
+        const stride = if (inplace) split else width;
+        if (g.recording) try check(q35_launch_scaled_silu_split(x.ptr, active.ptr, if (inplace) null else tail.ptr, ci(stride), ci(split), scale, ci(rows), g.stream));
+        return .{ active, tail };
     }
     pub fn l2(g: *Graph, x: Vec, width: usize, eps: f32) !void {
         if (g.recording) try check(q35_launch_l2norm(x.ptr, ci(x.len / width), ci(width), eps, g.stream));
@@ -2157,6 +2169,43 @@ test "长上下文候选池排序与按分数和时间顺序枚举一致" {
                 }
             };
             try std.testing.expectEqual(@as(usize, keep), emitted);
+        }
+    }
+}
+
+test "分段缩放激活逐元素对拍，覆盖单行、跨线程块的行尾及无尾段" {
+    if (!@import("build_options").cuda_linked) return;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const width = 263;
+    const max_rows = 5;
+    var host: [max_rows * width]f32 = undefined;
+    for (&host, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 101)) - 50)) * 0.31;
+    const x = try g.alloc(host.len);
+    const work = try g.alloc(host.len + 64);
+    const reference = try g.alloc(host.len);
+    g.base = work.ptr;
+    g.recording = true;
+    for ([_][2]usize{ .{ 1, 257 }, .{ 5, 257 }, .{ 5, width } }) |shape| {
+        const rows, const split = shape;
+        try g.put(x, std.mem.sliceAsBytes(host[0 .. width * rows]));
+        try g.put(reference, std.mem.sliceAsBytes(host[0 .. width * rows]));
+        g.cursor = 0;
+        const parts = try g.scaledSiluSplit(x[0 .. width * rows], width, split, 0.25);
+        try g.scaleInPlace(reference[0 .. width * rows], 0.25);
+        try g.silu(reference[0 .. width * rows]);
+        var got: [host.len]f32 = undefined;
+        var ref: [host.len]f32 = undefined;
+        try g.get(std.mem.sliceAsBytes(got[0..parts[0].len]), parts[0]);
+        try g.get(std.mem.sliceAsBytes(ref[0 .. width * rows]), reference);
+        for (0..rows) |r| for (0..split) |j| {
+            const scaled = host[r * width + j] * 0.25;
+            try std.testing.expectApproxEqAbs(scaled / (1 + @exp(-scaled)), got[r * split + j], 2e-6);
+            try std.testing.expectEqual(ref[r * width + j], got[r * split + j]);
+        };
+        if (parts[1].len > 0) {
+            try g.get(std.mem.sliceAsBytes(got[0..parts[1].len]), parts[1]);
+            for (0..rows) |r| try std.testing.expectEqualSlices(f32, host[r * width + split ..][0 .. width - split], got[r * (width - split) ..][0 .. width - split]);
         }
     }
 }

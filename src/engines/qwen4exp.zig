@@ -760,9 +760,12 @@ const CudaGraph = struct {
         fn mix(s: *Session, g: *G, h: HC, res: V) ![2]V {
             const e = s.e;
             const xn = try s.norm(g, res, h.norm, e.d);
-            const p = try pair(g, h.down, xn);
-            try g.scaleInPlace(p[0], 1 / @as(f32, @floatFromInt(e.hc)));
-            try g.silu(p[0]);
+            const scale = 1 / @as(f32, @floatFromInt(e.hc));
+            const p = if (h.down.b != null) blk: {
+                const parts = try pair(g, h.down, xn);
+                _ = try g.scaledSiluSplit(parts[0], h.down.split, h.down.split, scale);
+                break :blk parts;
+            } else try g.scaledSiluSplit(try g.proj(h.down.a, xn, h.down.a.rows), h.down.a.rows, h.down.split, scale);
             return .{ try g.sigmoidMean(xn, try g.proj(h.up, p[0], h.up.rows), e.d, e.hc), p[1] };
         }
         fn inject(s: *Session, g: *G, res: V, x: V, gate: V) !void {
