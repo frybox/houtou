@@ -770,11 +770,7 @@ struct Q35Iq3S {
 };
 struct Q35Iq2S {
     static constexpr int block_bytes = 82;
-    // 16-element granularity, like IQ4_XS: scales[g] packs ls1 in the low nibble
-    // and ls2 in the high nibble, so the two halves of a group carry DIFFERENT
-    // scales.  See Q35Iq2S::group -- this is not a style choice, a k32 mma here
-    // mixes the two and MVCHECK catches it as mismatched=5209727 (the whole
-    // matrix), because every element with a non-equal nibble pair is wrong.
+    // IQ2_S 每半组各有一个比例，两个 16 元素点积必须分别缩放。
     static constexpr bool scale16 = true;
     static constexpr int out_scale_q = 1;
     static constexpr int out_scale_den = 8;   // 0.125f
@@ -792,11 +788,8 @@ struct Q35Iq2S {
 // vecdotq.cuh:710 q35_vec_dot_iq4_xs_q8_k_acc.
 struct Q35Iq4Xs {
     static constexpr int block_bytes = 136;
-    // THE ONE 16-element-granularity type: ls[0] != ls[1] (dequantize_row_iq4_xs,
-    // ggml-quants.c:2744), so a k32 mma would mix two different scales in one
-    // D fragment and the group() contract below forbids that.  This is why the
-    // kernel keeps a k16 path at all.
-    static constexpr bool scale16 = true;
+    // ggml-quants.c 的 dequantize_row_iq4_xs 对每个 32 元素组只解一个比例。
+    static constexpr bool scale16 = false;
     static constexpr int out_scale_q = 1;
     static constexpr int out_scale_den = 1;   // 1.0f
     __device__ static void group(const unsigned char *wb, int g, int p[8], int ls[2]);
@@ -1000,42 +993,18 @@ __device__ void Q35Iq2S::group(const unsigned char *wb, int g, int p[8], int ls[
 }
 
 __device__ void Q35Iq4Xs::group(const unsigned char *wb, int g, int p[8], int ls[2]) {
-    // 136 B = d@0 (f16) | scales_h@2 (u16) | scales_l[4]@4 | qs[128]@8.
-    // dequantize_row_iq4_xs (ggml-quants.c:2744) and the dp4a twin
-    // q35_vec_dot_iq4_xs_q8_k_acc (vecdotq.cuh:710):
-    //   ls = (scales_l[ib/2] nibble) | (((h >> 2*ib) & 3) << 4),  SCALE = ls-32
-    //   y[j+0] = d*(ls-32)*kvalues_iq4nl[qs[j] & 0xf]
-    //   y[j+16]= d*(ls-32)*kvalues_iq4nl[qs[j] >>  4]
-    // Two differences from IQ3_XXS/IQ3_S drive this implementation:
-    //  1. The 6-bit ls is biased by -32 and may be negative or zero -- IQ4_XS
-    //     is the only IQ type here with a signed per-group scale.  It is kept
-    //     in the INTEGER domain (`isum += ls * D.x[l]`), which is exact either
-    //     way; d is factored out to the final float scale.
-    //  2. kvalues_iq4nl is `int8_t` spanning -127..113, NOT an unsigned grid
-    //     byte.  Packing it with plain `<< 8` sign-extends each value into its
-    //     neighbours (`(int)(int8_t)-127 == 0xFFFFFF81`), so every byte must be
-    //     masked to 0x00FF before the shift.  (Measured before the mask: every
-    //     element of every row wrong, MVCHECK mismatched=161750.)
+    // 与 dequantize_row_iq4_xs 的低、高半字节顺序一致，查表保留有符号字节。
     const unsigned short h = q35_ld_u16(wb + 2);
     const unsigned char *sc_l = wb + 4;
     const unsigned char *qs = wb + 8 + 16 * g;
     const unsigned char sc = sc_l[g >> 1];
     const unsigned int nib = (g & 1) ? (unsigned int)(sc >> 4) : (unsigned int)(sc & 0xF);
     const int l = (int)nib | (int)(((unsigned int)h >> (2 * g)) & 3u) << 4;
-    // Low nibbles -> elements 0..15, high nibbles -> 16..31 (the two y[] rows).
-    // p[l] holds elements 4l..4l+3.
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        const int lo = ((int)(unsigned char)kvalues_iq4nl[qs[4 * q + 0] & 0xF]) |
-                       (((int)(unsigned char)kvalues_iq4nl[qs[4 * q + 1] & 0xF]) << 8) |
-                       (((int)(unsigned char)kvalues_iq4nl[qs[4 * q + 2] & 0xF]) << 16) |
-                       (((int)(unsigned char)kvalues_iq4nl[qs[4 * q + 3] & 0xF]) << 24);
-        const int hi = ((int)(unsigned char)kvalues_iq4nl[qs[4 * q + 0] >> 4]) |
-                       (((int)(unsigned char)kvalues_iq4nl[qs[4 * q + 1] >> 4]) << 8) |
-                       (((int)(unsigned char)kvalues_iq4nl[qs[4 * q + 2] >> 4]) << 16) |
-                       (((int)(unsigned char)kvalues_iq4nl[qs[4 * q + 3] >> 4]) << 24);
-        p[q] = lo;
-        p[4 + q] = hi;
+        const int2 decoded = q35_iq4nl_lut16(q35_ld_u32(qs + 4 * q), kvalues_iq4nl);
+        p[q] = decoded.x;
+        p[4 + q] = decoded.y;
     }
     ls[0] = ls[1] = l - 32;
 }
@@ -1197,21 +1166,35 @@ __device__ void Q35Iq1S::group(const unsigned char *wb, int g, int p[8], int ls[
 }
 
 // 对应 ggml-cuda/mmid.cu 的 ids_dst：每个分块记录同一专家的原输出槽。
-// 路由来自设备，同一张图重放时必须重新分组。每个 warp 只为本专家分配一次。
+// 同一专家内按原槽位递增排列。各 warp 扫描连续区间，块内前缀和给出其写入起点。
 template<int Width>
 static __global__ void group_expert_slots(const int *ids, int count, int *tile_count, ExpertSlots<Width> *tiles) {
-    const int lane = threadIdx.x, expert = blockIdx.x;
+    constexpr int Warps = 8;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, expert = blockIdx.x;
+    const int chunks = (count + 31) / 32;
+    const int begin = 32 * (chunks * warp / Warps), end = 32 * (chunks * (warp + 1) / Warps);
     int matches = 0;
-    for (int base = 0; base < count; base += 32) {
+    for (int base = begin; base < end; base += 32) {
         const int i = base + lane;
         matches += __popc(__ballot_sync(0xffffffff, i < count && ids[i] == expert));
     }
-    if (!matches) return;
-    int first = 0;
-    if (lane == 0) first = atomicAdd(tile_count, (matches + Width - 1) / Width);
-    first = __shfl_sync(0xffffffff, first, 0);
-    int offset = 0;
-    for (int base = 0; base < count; base += 32) {
+    __shared__ int starts[Warps], first, total;
+    if (!lane) starts[warp] = matches;
+    __syncthreads();
+    if (!tid) {
+        int sum = 0;
+        for (int w = 0; w < Warps; ++w) {
+            int n = starts[w];
+            starts[w] = sum;
+            sum += n;
+        }
+        total = sum;
+        first = sum ? atomicAdd(tile_count, (sum + Width - 1) / Width) : 0;
+    }
+    __syncthreads();
+    if (!total) return;
+    int offset = starts[warp];
+    for (int base = begin; base < end; base += 32) {
         const int i = base + lane;
         const bool hit = i < count && ids[i] == expert;
         const unsigned mask = __ballot_sync(0xffffffff, hit);
@@ -1223,7 +1206,7 @@ static __global__ void group_expert_slots(const int *ids, int count, int *tile_c
         }
         offset += __popc(mask);
     }
-    if (matches % Width && lane >= matches % Width && lane < Width) tiles[first + matches / Width].slots[lane] = -1;
+    if (total % Width && tid >= total % Width && tid < Width) tiles[first + total / Width].slots[tid] = -1;
 }
 
 // NVFP4 权重在 TF32 中可精确表示；激活保留 FP32 指数，按 TF32 精度舍入。
@@ -1447,6 +1430,8 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
 #pragma unroll
         for (int t = 0; t < Groups; ++t) {
             const unsigned char *yb = input[t] + b * 292;
+            // Q8_K 块跨距为 292 字节，比例和量化值起点均为四字节对齐。
+            const int *activation = reinterpret_cast<const int *>(yb + 4);
             int sum[4] = {}, correction[4] = {};
 #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
@@ -1468,7 +1453,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
                         q35_tile<16,4,int> a;
                         q35_tile<8,4,int> y;
                         a.x[0] = packed[warp][sub][group][col + 4*h]; a.x[1] = packed[warp][sub][group+8][col + 4*h];
-                        y.x[0] = q35_ld_u32(yb + 4 + g*32 + h*16 + col*4);
+                        y.x[0] = activation[g*8 + h*4 + col];
                         q35_mma::mma(dot, a, y);
                     } else {
                         q35_tile<16,8,int> a;
@@ -1476,7 +1461,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
 #pragma unroll
                         for (int k = 0; k < 2; ++k) {
                             a.x[2*k] = packed[warp][sub][group][col + 4*k]; a.x[2*k+1] = packed[warp][sub][group+8][col + 4*k];
-                            y.x[k] = q35_ld_u32(yb + 4 + g*32 + k*16 + col*4);
+                            y.x[k] = activation[g*8 + k*4 + col];
                         }
                         q35_mma::mma(dot, a, y);
                     }
@@ -1486,7 +1471,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float dx = __shfl_sync(0xffffffff, q35_q8k_d(yb), 4*(2*col + i%2));
+                const float dx = __shfl_sync(0xffffffff, *reinterpret_cast<const float *>(yb), 4*(2*col + i%2));
                 const float dw = __shfl_sync(0xffffffff, d, 2*(group + 8*(i/2)));
                 if constexpr (std::is_same_v<IQ, Q35GroupedQ4K>) {
                     const float dm = __shfl_sync(0xffffffff, q35_f16_at(wb, 2), 2*(group + 8*(i/2)));
@@ -1524,13 +1509,11 @@ extern "C" int q35_expert_tile_ints(int count, int experts, int type) {
     return 1 + min(count, count / width + experts) * (width + 1);
 }
 static int make_expert_tiles(const int *ids, int count, int experts, int width, int *scratch, cudaStream_t stream) {
-    ExpertTile *tiles = reinterpret_cast<ExpertTile *>(scratch + 1);
     cudaError_t err = cudaMemsetAsync(scratch, 0, sizeof(int), stream);
     if (err != cudaSuccess) return err;
-    auto wide_tiles = reinterpret_cast<ExpertSlots<16> *>(scratch + 1);
-    if (width == 32) group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, reinterpret_cast<ExpertSlots<32> *>(scratch + 1));
-    else if (width == 16) group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, wide_tiles);
-    else group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, tiles);
+    if (width == 32) group_expert_slots<<<experts, 256, 0, stream>>>(ids, count, scratch, reinterpret_cast<ExpertSlots<32> *>(scratch + 1));
+    else if (width == 16) group_expert_slots<<<experts, 256, 0, stream>>>(ids, count, scratch, reinterpret_cast<ExpertSlots<16> *>(scratch + 1));
+    else group_expert_slots<<<experts, 256, 0, stream>>>(ids, count, scratch, reinterpret_cast<ExpertTile *>(scratch + 1));
     return cudaGetLastError();
 }
 
@@ -1901,23 +1884,8 @@ __device__ __forceinline__ void q35_iq_panel(const unsigned char *w, const unsig
                 const int tb = (t_lo + ti) * TT;
                 // Row offset into the deeper sB: sub-tile su starts at su*TT rows.
                 int8_t *sBs = sB + (size_t)(su * TT) * SBT_STRIDE;
-                // Two mma paths, chosen by the scale granularity of T:
-                //
-                //  * scale16 == false (IQ3_XXS / IQ3_S / IQ2_XXS): ONE scale
-                //    per 32 elements, so `mma.sync.m16n8k32` gives the exact int32
-                //    dot of a whole group in D.x[l] and the scale applies once.
-                //    8 mma + 8 ldmatrix + 8 B-loads per super-block instead of 16.
-                //  * scale16 == true (IQ4_XS / IQ2_S): ls[0] != ls[1] -- IQ2_S packs
-                //    both nibbles into scales[g] -- so the two halves must stay
-                //    separate.  Keep the k16 loop for those two.
-                //
-                // The old comment here claimed "the tensor cores are nowhere near
-                // the bottleneck ... so this is free".  They are not free: at 16
-                // k16 mma per super-block the kernel measured 42 TFLOPS against
-                // llama.cpp's 127 on the same shape, and halving the instruction
-                // count is part of closing that.  Association is unchanged -- both
-                // paths accumulate `isum[l] += ls * D.x[l]` in the integer domain,
-                // so the result is the same exact int32 dot either way.
+                // 比例覆盖 32 个元素时一次 k32 MMA 即可；每 16 元素独立缩放时分两次 k16。
+                // 每个超块在整数域完成加权累加，之后统一乘权重和激活的浮点比例。
                 int isum[NACC];
     #pragma unroll
                 for (int l = 0; l < NACC; ++l) isum[l] = 0;

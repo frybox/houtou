@@ -1097,6 +1097,7 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
     try checkGroupedIq(19);
     try checkGroupedIq(33);
     try checkGroupedIq(61);
+    try checkGroupedIq(67);
 }
 
 fn checkGroupedIq(comptime tokens: usize) !void {
@@ -1118,7 +1119,10 @@ fn checkGroupedIq(comptime tokens: usize) !void {
     }
     const x = try g.upload(std.mem.asBytes(&input));
     var slots: [count]i32 = undefined;
-    for (&slots, 0..) |*slot, i| slot.* = @intCast((i + i / repeat) % experts);
+    // 偏斜分布覆盖空专家、多块热门专家以及最后一块里完全空的八槽组。
+    for (&slots, 0..) |*slot, i| {
+        slot.* = if (tokens == 67) @intCast(if (i < 7) i % 2 else 2 + i % 3) else @intCast((i + i / repeat) % experts);
+    }
     const ids = try g.upload(std.mem.asBytes(&slots));
     const qbuf = try g.alloc(input.len / 256 * 73);
     const out = try g.alloc(rows * count);
@@ -2191,10 +2195,11 @@ test "分块递推的输出、首行快照和末行状态与双精度逐行参�
     if (!@import("build_options").cuda_linked) return;
     const dim = 128;
     const rows = 9;
-    const nv = 2;
+    const nk = 2;
+    const nv = 4;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
-    var q: [rows * dim]f32 = undefined;
+    var q: [rows * nk * dim]f32 = undefined;
     var k: [q.len]f32 = undefined;
     var v: [rows * nv * dim]f32 = undefined;
     var initial: [nv * dim * dim]f32 = undefined;
@@ -2214,32 +2219,42 @@ test "分块递推的输出、首行快照和末行状态与双精度逐行参�
     const gain = try g.upload(std.mem.asBytes(&beta));
     const snap = try g.alloc(state.len);
     const out = try g.alloc(v.len);
-    try check(ht_delta_rows(state.ptr, query.ptr, key.ptr, value.ptr, decay.ptr, gain.ptr, out.ptr, snap.ptr, dim, 1, nv, rows, g.stream));
+    try check(ht_delta_rows(state.ptr, query.ptr, key.ptr, value.ptr, decay.ptr, gain.ptr, out.ptr, snap.ptr, dim, nk, nv, rows, g.stream));
     var actual: [v.len]f32 = undefined;
     var first: [initial.len]f32 = undefined;
     var last: [initial.len]f32 = undefined;
     try g.get(std.mem.asBytes(&actual), out);
     try g.get(std.mem.asBytes(&first), snap);
     try g.get(std.mem.asBytes(&last), state);
+    // 从同一初态再覆盖无快照的预填充，核验两种调用方式的输出和末态。
+    try g.put(state, std.mem.asBytes(&initial));
+    try check(ht_delta_rows(state.ptr, query.ptr, key.ptr, value.ptr, decay.ptr, gain.ptr, out.ptr, null, dim, nk, nv, rows, g.stream));
+    var prefill: [v.len]f32 = undefined;
+    var final_state: [initial.len]f32 = undefined;
+    try g.get(std.mem.asBytes(&prefill), out);
+    try g.get(std.mem.asBytes(&final_state), state);
     for (0..nv * dim) |j| {
         var col: [dim]f64 = undefined;
         for (&col, 0..) |*z, i| z.* = initial[j * dim + i];
         for (0..rows) |r| {
+            const ki = (r * nk + (j / dim) % nk) * dim;
             var dot: f64 = 0;
-            for (col, 0..) |z, i| dot += z * k[r * dim + i];
+            for (col, 0..) |z, i| dot += z * k[ki + i];
             const gidx = r * nv + j / dim;
             const vidx = r * nv * dim + j;
             const d = beta[gidx] * (v[vidx] - gamma[gidx] * dot);
             var result: f64 = 0;
             for (&col, 0..) |*z, i| {
-                z.* = gamma[gidx] * z.* + d * k[r * dim + i];
-                result += z.* * q[r * dim + i];
+                z.* = gamma[gidx] * z.* + d * k[ki + i];
+                result += z.* * q[ki + i];
                 if (r == 0 or r == rows - 1) {
                     const got = if (r == 0) first[j * dim + i] else last[j * dim + i];
                     try std.testing.expectApproxEqAbs(z.*, @as(f64, got), 2e-6);
+                    if (r == rows - 1) try std.testing.expectApproxEqAbs(z.*, @as(f64, final_state[j * dim + i]), 2e-6);
                 }
             }
-            try std.testing.expectApproxEqAbs(result / @sqrt(@as(f64, dim)), @as(f64, actual[vidx]), 2e-6);
+            for ([_]f32{ actual[vidx], prefill[vidx] }) |y|
+                try std.testing.expectApproxEqAbs(result / @sqrt(@as(f64, dim)), @as(f64, y), 2e-6);
         }
     }
 }
