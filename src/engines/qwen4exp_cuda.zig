@@ -7,7 +7,16 @@ const rg = b.row_graph;
 const G = rg.Graph;
 const V = rg.Vec;
 const A = std.mem.Allocator;
-const chunk = 32;
+const max_batch = 1024;
+
+fn prefillBatch(prompt_len: usize) !usize {
+    const limit = if (@import("../process_env.zig").get("WUKONG_QWEN4_BATCH_K")) |value|
+        std.fmt.parseInt(usize, value, 10) catch return error.InvalidBatchSize
+    else
+        max_batch;
+    if (limit == 0 or limit > max_batch) return error.InvalidBatchSize;
+    return @min(prompt_len, limit);
+}
 const Phase = enum { prompt, last, decode, verify, draft, catch_up, restore };
 const Cache = struct { raw: V = &.{}, pool: V = &.{}, k: V = &.{}, v: V = &.{}, hist: V = &.{}, state: V = &.{}, before_hist: V = &.{}, before_state: V = &.{} };
 
@@ -100,8 +109,12 @@ const Session = struct {
     sample_work: []f32,
     rows: usize = 1,
     phase: Phase = .prompt,
-    slots: [std.enums.values(Phase).len][chunk]rg.Slot = @splat(@splat(.{})),
-    fn init(e: *model.Engine, a: A, g: *G, cap: usize) !Session {
+    slots: [][std.enums.values(Phase).len]rg.Slot,
+    fn init(e: *model.Engine, a: A, g: *G, cap: usize, batch: usize) !Session {
+        // 验证需要两行，即使提示词只有一行或显式指定单行预填充。
+        const capacity = @max(batch, 2);
+        const slots = try a.alloc([std.enums.values(Phase).len]rg.Slot, capacity);
+        @memset(slots, @splat(.{}));
         const layers = try a.alloc(model.Layer, e.layers.len);
         const caches = try a.alloc(Cache, layers.len);
         for (e.layers, layers, caches) |src, *w, *c| {
@@ -137,11 +150,12 @@ const Session = struct {
             .ple = ple,
             .nextn = nextn,
             .draft_cache = dc,
-            .embeddings = try g.alloc(chunk * e.d),
-            .ple_rows = try g.alloc(chunk * e.d),
+            .slots = slots,
+            .embeddings = try g.alloc(capacity * e.d),
+            .ple_rows = try g.alloc(capacity * e.d),
             .ple_hist = ph,
             .ple_before = backup,
-            .hidden = try g.alloc(chunk * e.d * e.hc),
+            .hidden = try g.alloc(capacity * e.d * e.hc),
             .previous = try zero(g, e.d * e.hc),
             .outputs = try g.alloc(@max(2, 2 * vocab)),
             .host_logits = try a.alloc(f32, vocab),
@@ -255,6 +269,7 @@ const Session = struct {
         return mixed;
     }
     fn layer(s: *Session, g: *G, w: model.Layer, c: Cache, res: V, kv_only: bool) !void {
+        const mark = g.cursor;
         const pre = try s.mix(g, w.pre, res);
         const y = switch (w.mixer) {
             .linear => |l| try s.linear(g, l, c, pre[0]),
@@ -262,6 +277,7 @@ const Session = struct {
         };
         if (kv_only) return;
         try s.inject(g, res, y, pre[1]);
+        g.cursor = mark;
         const post = try s.mix(g, w.post, res);
         try s.inject(g, res, try s.ffn(g, w, post[0]), post[1]);
     }
@@ -302,6 +318,7 @@ const Session = struct {
             for (s.layers, s.caches, 0..) |w, c, i| {
                 if (s.ple) |p| if (i == p.layer) {
                     try s.embedLayer(g, p, res);
+                    g.cursor = mark;
                 };
                 try s.layer(g, w, c, res, false);
                 g.cursor = mark;
@@ -320,7 +337,7 @@ const Session = struct {
         s.rows = n;
         const ctl = b.GraphCtl{ .pos = @intCast(pos), .kv_slot = @intCast(pos), .rope_base_bits = @bitCast(s.e.theta) };
         try g.put(g.ctl, std.mem.asBytes(&ctl));
-        try g.run(&s.slots[@backingInt(phase)][n - 1], s, build);
+        try g.run(&s.slots[n - 1][@backingInt(phase)], s, build);
     }
     fn inputs(s: *Session, g: *G, tokens: []const u32, pos: usize, n: usize, emb: []f32, ple: []f32, indices: []usize) !void {
         const e = s.e;
@@ -352,17 +369,18 @@ pub fn generate(e: *model.Engine, a: A, prompt: []const u32, count: usize, reque
     var g = try G.init(mem);
     defer g.deinit();
     const cap = prompt.len + count;
-    var s = try Session.init(e, mem, &g, cap);
+    const batch = try prefillBatch(prompt.len);
+    var s = try Session.init(e, mem, &g, cap, batch);
     const tokens = try mem.alloc(u32, cap);
     @memcpy(tokens[0..prompt.len], prompt);
-    const emb = try mem.alloc(f32, chunk * e.d);
+    const emb = try mem.alloc(f32, @max(batch, 2) * e.d);
     const ple = try mem.alloc(f32, emb.len);
     const indices = try mem.alloc(usize, if (e.ple) |p| p.sizes.len else 0);
     const wide = e.d * e.hc;
     const start = std.Io.Clock.Timestamp.now(e.io, .awake);
     var pos: usize = 0;
     while (pos < prompt.len) {
-        const n = @min(chunk, prompt.len - pos);
+        const n = @min(batch, prompt.len - pos);
         try s.inputs(&g, tokens, pos, n, emb, ple, indices);
         try s.run(&g, if (pos + n == prompt.len) .last else .prompt, pos, n);
         if (s.nextn != null) {
@@ -436,8 +454,8 @@ pub fn checkFixture(e: *model.Engine, a: A, tokens: []const u32, gold: []const u
     var g = try G.init(a);
     defer g.deinit();
     e.sampler = @import("../sampler.zig").Sampler.init(.{ .temperature = 1 });
-    var s = try Session.init(e, a, &g, tokens.len);
-    const emb = try a.alloc(f32, chunk * e.d);
+    var s = try Session.init(e, a, &g, tokens.len, tokens.len);
+    const emb = try a.alloc(f32, tokens.len * e.d);
     const ple = try a.alloc(f32, emb.len);
     const indices = try a.alloc(usize, e.ple.?.sizes.len);
     const logits = try a.alloc(f32, e.head.rows);

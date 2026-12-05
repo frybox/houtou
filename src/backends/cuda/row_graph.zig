@@ -265,6 +265,7 @@ pub const Graph = struct {
         const mark = g.cursor;
         const grouped_iq = switch (m.kind) {
             .iq3_xxs, .iq2_s, .iq2_xxs, .iq2_xs => m.cols % 256 == 0,
+            .iq3_s, .iq4_xs => m.cols % 256 == 0 and ids.len / m.planes >= 4,
             else => false,
         };
         const grouped_iq4 = m.kind == .iq4_nl and m.cols % 32 == 0;
@@ -1064,7 +1065,7 @@ fn checkGroupedIq(comptime tokens: usize) !void {
             }
         }
         const weight = try g.upload(data);
-        if (count == 8 or kind == .iq3_s or kind == .iq4_xs or kind == .q4_k) {
+        if (count == 8 or kind == .q4_k) {
             try check(q35_graph_indexed(@ptrCast(weight.ptr), stride, x.ptr, qbuf.ptr, out.ptr, cols, rows, @backingInt(kind), ids.ptr, count, repeat, g.stream));
         } else {
             try check(q35_grouped_experts(@ptrCast(weight.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, repeat, experts, @backingInt(kind), qbuf.ptr, work.ptr, g.stream));

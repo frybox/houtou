@@ -716,3 +716,33 @@ test "双分片主干逐位置对拍 llama.cpp 的全词表 logits，覆盖 QSA 
         }
     }
 }
+
+test "CUDA 预填充一千零二十四行及尾行与 CPU 逐行前向一致" {
+    if (!backend.cuda_built) return;
+    const io = std.testing.io;
+    const path = "testdata/qwen4/ht-q4-tiny-00001-of-00002.gguf";
+    const a = std.testing.allocator;
+    var cpu: Engine = undefined;
+    try cpu.load(a, path, io, 1, .cpu, .f32, false);
+    defer cpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    var tokens: [1025]u32 = undefined;
+    var random = std.Random.DefaultPrng.init(47);
+    for (&tokens) |*t| t.* = random.random().int(u8);
+    const state = try cpu.initState(mem, tokens.len);
+    const gold = try mem.alloc(u8, tokens.len * cpu.head.rows * 4);
+    const logits = try mem.alloc(f32, cpu.head.rows);
+    var row = std.heap.ArenaAllocator.init(a);
+    defer row.deinit();
+    for (0..tokens.len) |i| {
+        try cpu.forward(row.allocator(), state.layers, tokens[0 .. i + 1], state.ple_history, logits);
+        if (i >= 1023) @memcpy(gold[i * logits.len * 4 ..][0 .. logits.len * 4], std.mem.sliceAsBytes(logits));
+        _ = row.reset(.retain_capacity);
+    }
+    var gpu: Engine = undefined;
+    try gpu.load(a, path, io, 1, .cuda, .f32, false);
+    defer gpu.deinit();
+    try @import("qwen4exp_cuda.zig").checkFixture(&gpu, mem, &tokens, gold, &.{ 1024, 1 });
+}

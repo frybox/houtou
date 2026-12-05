@@ -1488,7 +1488,8 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     }
 }
 static int expert_tile_width(int count, int experts, int type) {
-    return (type == Q35_TT_NVFP4 || type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ2_S) && count / experts >= 16 ? 16 : 8;
+    return (type == Q35_TT_NVFP4 || type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ2_S ||
+            type == Q35_TT_IQ3_S || type == Q35_TT_IQ4_XS) && count / experts >= 16 ? 16 : 8;
 }
 extern "C" int q35_expert_tile_ints(int count, int experts, int type) {
     const int width = expert_tile_width(count, experts, type);
@@ -1532,6 +1533,14 @@ extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const 
             grouped_iq<Q35Iq3Xxs, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
         else if (width == 16 && type == Q35_TT_IQ2_S)
             grouped_iq<Q35Iq2S, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
+        else if (type == Q35_TT_IQ3_S && width == 16)
+            grouped_iq<Q35Iq3S, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
+        else if (type == Q35_TT_IQ4_XS && width == 16)
+            grouped_iq<Q35Iq4Xs, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
+        else if (type == Q35_TT_IQ3_S)
+            grouped_iq<Q35Iq3S><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+        else if (type == Q35_TT_IQ4_XS)
+            grouped_iq<Q35Iq4Xs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
         else if (type == Q35_TT_IQ3_XXS)
             grouped_iq<Q35Iq3Xxs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
         else if (type == Q35_TT_IQ2_S)
