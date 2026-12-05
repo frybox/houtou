@@ -216,6 +216,26 @@ static float k32_q4_1_q8_0_avx2(int n, const void* vx, const void* vy) {
 /*   nibble indices into kvalues_iq4nl[16]                            */
 /* ------------------------------------------------------------------ */
 
+// 对应 ggml-quants.c 的 dequantize_row_iq4_nl。按 32 元素物理块读取，支持窄行及非对齐行首。
+void dequant_iq4_nl_avx2(float *dst, const uint8_t *src, size_t blocks) {
+    const __m128i lut = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);
+    const __m128i mask = _mm_set1_epi8(15);
+    for (size_t b = 0; b < blocks; ++b, src += 18, dst += 32) {
+        uint16_t bits;
+        memcpy(&bits, src, sizeof(bits));
+        const __m256 scale = _mm256_set1_ps(_cvtsh_ss(bits));
+        const __m128i packed = _mm_loadu_si128((const __m128i *)(src + 2));
+        const __m128i halves[2] = {packed, _mm_srli_epi16(packed, 4)};
+        for (int h = 0; h < 2; ++h) {
+            const __m128i values = _mm_shuffle_epi8(lut, _mm_and_si128(halves[h], mask));
+            const __m256 lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(values));
+            const __m256 hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(values, 8)));
+            _mm256_storeu_ps(dst + 16*h, _mm256_mul_ps(scale, lo));
+            _mm256_storeu_ps(dst + 16*h + 8, _mm256_mul_ps(scale, hi));
+        }
+    }
+}
+
 /* The 16 IQ4_NL values are an IRREGULAR table (-127,-104,-83,-65,-49,-35,
  * -22,-10,1,13,25,38,53,69,89,113), so they cannot be reconstructed
  * arithmetically from the nibble -- a lookup is unavoidable.  The scalar loop

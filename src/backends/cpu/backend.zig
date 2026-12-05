@@ -2095,6 +2095,13 @@ pub const MatvecContext = struct {
     }
 };
 pub fn readWeightRow(m: backend.Matrix, dst: []f32, id: usize) void {
+    if (m.kind == .iq4_nl and c_kernels.cpuHasAvx2() and c_kernels.cpuHasF16c()) {
+        const blocks = m.cols / gguf.blockElems(.iq4_nl);
+        const offset = id * blocks * gguf.blockBytes(.iq4_nl);
+        std.debug.assert(dst.len == m.cols);
+        c_kernels.dequant_iq4_nl_avx2(dst.ptr, m.bytes[offset..].ptr, blocks);
+        return;
+    }
     const rb = m.bytes.len / m.planes / m.rows;
     const data = m.bytes[id * rb ..][0..rb];
     switch (m.kind) {
@@ -2117,6 +2124,32 @@ pub fn readWeightRow(m: backend.Matrix, dst: []f32, id: usize) void {
                 @memcpy(dst[whole * elems ..], values[0 .. dst.len % elems]);
             }
         },
+    }
+}
+test "IQ4_NL 物理行覆盖短行、跨计算块和非对齐行首" {
+    const max_cols = 288;
+    var storage: [1 + 2 * (max_cols / 32) * 18]u8 = undefined;
+    for ([_]usize{ 32, 128, 256, max_cols }) |cols| {
+        const rb = cols / 32 * 18;
+        const data = storage[1..][0 .. 2 * rb];
+        @memset(data[0..rb], 0);
+        for (0..cols / 32) |b| {
+            const block = data[rb + b * 18 ..][0..18];
+            const scales = [_]u16{ 0x3c00, 0xb400, 0x0001, 0x8000 };
+            std.mem.writeInt(u16, block[0..2], scales[b % scales.len], .little);
+            for (block[2..], 0..) |*v, i| v.* = @truncate((i + b) * 29);
+        }
+        const m = backend.Matrix{ .kind = .iq4_nl, .planes = 1, .rows = 2, .cols = cols, .bytes = data };
+        var actual: [max_cols]f32 = undefined;
+        readWeightRow(m, actual[0..cols], 1);
+        for (0..cols) |i| {
+            const block = data[rb + i / 32 * 18 ..][0..18];
+            const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
+            const pair = block[2 + i % 16];
+            const code = if (i % 32 < 16) pair & 15 else pair >> 4;
+            const expected = d * @as(f32, @floatFromInt(quant.kvalues_iq4nl[code]));
+            try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual[i])));
+        }
     }
 }
 pub fn matvecPlane(o: *MatvecContext, m: backend.Matrix, dst: []f32, x: []const f32, offset: usize) void {

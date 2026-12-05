@@ -40,6 +40,7 @@ extern fn q6_k_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 // 32-element dot-product kernels
 extern fn q4_0_q8_0(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn q4_1_q8_0(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
+pub extern fn dequant_iq4_nl_avx2(dst: [*]f32, src: [*]const u8, blocks: usize) void;
 extern fn iq4_nl_q8_0(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn q8_0_q8_0(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn q5_0_q8_0(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
