@@ -128,6 +128,9 @@ runinkling-dspark-cuda: draft_args = --dspark "$(INKLING_DRAFT)"
 runinkling runinkling-cuda runinkling-dspark-cuda:
 	"$(HOUTOU)" run "$(INKLING_MODEL)" "$(PROMPT)" $(ink_backend) --threads 1 -n $(INKLING_TOKENS) $(draft_args)
 
+QWEN4_MODEL ?= $(MODEL_ROOT)/Qwen4-35B-A3B-GGUF/$(fmt_iq3xxs)/Qwen4-35B-A3B-$(fmt_iq3xxs)-00001-of-00002.gguf
+
 bench:
 	python3 scripts/bench_inkling_qwen.py --binary "$(HOUTOU)" --inkling "$(INKLING_MODEL)" \
-	  --dspark "$(INKLING_DRAFT)" --qwen "$(MODEL_27)-$(fmt_iq3xxs).gguf" $(BENCH_ARGS)
+	  --dspark "$(INKLING_DRAFT)" --qwen "$(MODEL_27)-$(fmt_iq3xxs).gguf" \
+	  --qwen4 "$(QWEN4_MODEL)" $(BENCH_ARGS)

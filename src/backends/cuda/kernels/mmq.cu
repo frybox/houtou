@@ -85,10 +85,8 @@
 // trivially-parallel kernel -- order still ascending, but the fold leaves the
 // critical path.  Re-measure both before flipping the default.
 //
-// `tokens > Q35_MMQ_MAX_TOKENS` (the engine's prefill chunk is 1024) is declined
-// at launch time: the launcher returns -1, which mmvq.cu reads as "use the
-// thread-per-row kernel".  A half-idle tile would be slower than the fallback,
-// and a silently wrong tile is worse than either.
+// 常规 tile 沿用预填充批宽上限；Q4_K 的大批宽投影按独立的 64 行 tile 发射。
+#include <type_traits>
 #include "k_group.cuh"
 #include "mma.cuh"
 
@@ -1400,6 +1398,21 @@ static __global__ void grouped_nvfp4(const unsigned char *weights, size_t stride
         }
     }
 }
+// ggml-quants.c 的 dequantize_row_q4_K：每组 32 个值共享 scale 和 min。
+struct Q35GroupedQ4K {
+    static constexpr int block_bytes = 144, out_scale_den = 1;
+    static constexpr bool scale16 = false;
+    __device__ static float d_of(const unsigned char *wb) { return q35_f16_at(wb, 0); }
+    __device__ static void group(const unsigned char *wb, int g, int words[8], int factors[2]) {
+        unsigned char scale, minimum;
+        q35_get_scale_min_k4(g, wb + 4, &scale, &minimum);
+        factors[0] = scale;
+        factors[1] = minimum;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            words[k] = (q35_ld_u32(wb + 16 + (g / 2) * 32 + k * 4) >> (4 * (g % 2))) & 0x0f0f0f0f;
+    }
+};
 // 每个 warp 处理同一专家的 16×8 小块。保持原 IQ 解包与 Q8_K 比例，
 // IQ2_S 每 16 列应用一次子比例，IQ3_XXS 每 32 列应用一次。
 template<class IQ, int Groups = 1>
@@ -1434,10 +1447,20 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
 #pragma unroll
         for (int t = 0; t < Groups; ++t) {
             const unsigned char *yb = input[t] + b * 292;
-            int sum[4] = {};
+            int sum[4] = {}, correction[4] = {};
 #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
                 const int g = warp * 2 + sub;
+                if constexpr (std::is_same_v<IQ, Q35GroupedQ4K>) {
+                    // 两个连续 16 元素的激活和对应同一组 min；保持两项独立累加至超块末尾。
+                    const int bsum = q35_q8k_bsum(yb, 2*g) + q35_q8k_bsum(yb, 2*g+1);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int activation = __shfl_sync(0xffffffff, bsum, 4*(2*col + i%2));
+                        const int minimum = __shfl_sync(0xffffffff, factors[1], 2*(group + 8*(i/2))+sub);
+                        correction[i] += activation * minimum;
+                    }
+                }
 #pragma unroll
                 for (int h = 0; h < (IQ::scale16 ? 2 : 1); ++h) {
                     q35_tile<16,8,int> dot;
@@ -1465,7 +1488,10 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
             for (int i = 0; i < 4; ++i) {
                 const float dx = __shfl_sync(0xffffffff, q35_q8k_d(yb), 4*(2*col + i%2));
                 const float dw = __shfl_sync(0xffffffff, d, 2*(group + 8*(i/2)));
-                acc[t][i] += dx * dw * (1.f / IQ::out_scale_den) * sum[i];
+                if constexpr (std::is_same_v<IQ, Q35GroupedQ4K>) {
+                    const float dm = __shfl_sync(0xffffffff, q35_f16_at(wb, 2), 2*(group + 8*(i/2)));
+                    acc[t][i] += dx * (dw * sum[i] - dm * correction[i]);
+                } else acc[t][i] += dx * dw * (1.f / IQ::out_scale_den) * sum[i];
             }
         }
         __syncwarp();
@@ -1489,7 +1515,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
 }
 static int expert_tile_width(int count, int experts, int type) {
     return (type == Q35_TT_NVFP4 || type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ2_S ||
-            type == Q35_TT_IQ3_S || type == Q35_TT_IQ4_XS) && count / experts >= 16 ? 16 : 8;
+            type == Q35_TT_IQ3_S || type == Q35_TT_IQ4_XS || type == Q35_TT_Q4_K) && count / experts >= 16 ? 16 : 8;
 }
 extern "C" int q35_expert_tile_ints(int count, int experts, int type) {
     const int width = expert_tile_width(count, experts, type);
@@ -1529,7 +1555,11 @@ extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const 
         // 同一输入若被多个专家选中，只做一次 Q8_K 量化。
         int rc = q35_launch_quantize_q8_K(x, q, (count / repeat) * (cols / 256), stream);
         if (rc) return rc;
-        if (width == 16 && type == Q35_TT_IQ3_XXS)
+        if (type == Q35_TT_Q4_K && width == 16)
+            grouped_iq<Q35GroupedQ4K, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
+        else if (type == Q35_TT_Q4_K)
+            grouped_iq<Q35GroupedQ4K><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+        else if (width == 16 && type == Q35_TT_IQ3_XXS)
             grouped_iq<Q35Iq3Xxs, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
         else if (width == 16 && type == Q35_TT_IQ2_S)
             grouped_iq<Q35Iq2S, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
@@ -2588,7 +2618,12 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v
     // Declines: "not my shape, use the caller's fallback".  -1 is outside the
     // cudaError_t range (those are >= 0), so it cannot be mistaken for a launch
     // failure that would need reporting.
-    if (tokens > Q35_MMQ_MAX_TOKENS) return -1;
+    if (tokens > Q35_MMQ_MAX_TOKENS) {
+        // 拼接多个输入流后投影行数可能超过预填充批宽。该内核的临时区只与 tile 有关。
+        if (ttype == Q35_TT_Q4_K && tokens <= 64 * 65535 && q35_mma_k_enabled(ttype))
+            return (int)mmq_mma_k_launch(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
+        return -1;
+    }
 
     // Tensor-core path: 32-element weight family.  mma gives the SAME exact
     // int32 per-block dot as the dp4a path, so the result is bit-identical

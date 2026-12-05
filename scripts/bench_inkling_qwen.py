@@ -1,4 +1,4 @@
-"""用同一 houtou 二进制串行比较 Inkling 2 Mini 与 Qwen3.8-27B 的普通解码和推测解码。"""
+"""用同一 houtou 二进制串行比较 Inkling 2 Mini、Qwen3.8-27B 与 Qwen4-35B-A3B 的普通解码和推测解码。"""
 import argparse
 import os
 from pathlib import Path
@@ -24,8 +24,10 @@ def measure(args, model, prompt, mode):
     if result.returncode:
         raise RuntimeError(f'{model.name} 退出码 {result.returncode}\n{result.stderr[-2000:]}')
     timings = {}
-    for phase, count, seconds in re.findall(r'^(Prefill|Generate): (\d+) tokens in ([\d.]+) s\b', result.stdout, re.M):
-        timings[phase] = int(count), float(seconds)
+    pattern = r'^(Prefill|Generate): (\d+) tokens in ([\d.]+) s(?: +\(([\d.]+) tok/s\))?$'
+    for phase, count, seconds, rate in re.findall(pattern, result.stdout, re.M):
+        if rate or float(seconds) > 0:
+            timings[phase] = int(count), float(rate) if rate else int(count) / float(seconds)
     if timings.keys() != {'Prefill', 'Generate'} or min(n for _, n in timings.values()) <= 0:
         raise RuntimeError(f'{model.name} 缺少有效计时：{timings}')
     inputs, prefill = timings['Prefill']
@@ -44,7 +46,7 @@ def measure(args, model, prompt, mode):
         if not (rounds > 0 and proposed > 0 and accepted <= proposed):
             raise RuntimeError(f'{model.name} 推测统计异常：{spec.group()}')
         stats = f'{rounds} / {accepted}/{proposed}'
-    return inputs, inputs / prefill, outputs / decode, stats
+    return inputs, prefill, decode, stats
 
 
 def main():
@@ -53,6 +55,7 @@ def main():
     parser.add_argument('--inkling', required=True, type=Path)
     parser.add_argument('--dspark', required=True, type=Path)
     parser.add_argument('--qwen', required=True, type=Path)
+    parser.add_argument('--qwen4', type=Path)
     parser.add_argument('--backend', choices=['cpu', 'cuda'], default='cuda')
     parser.add_argument('--threads', type=int, default=1)
     parser.add_argument('--tokens', type=int, default=64)
@@ -65,6 +68,12 @@ def main():
     if not prompt:
         parser.error('提示词为空')
     cases = [(args.inkling, '普通'), (args.qwen, '普通'), (args.inkling, 'DSpark'), (args.qwen, 'MTP')]
+    if args.qwen4:
+        cases.append((args.qwen4, '普通'))
+        if args.backend == 'cuda':
+            cases.append((args.qwen4, 'MTP'))
+        else:
+            print('Qwen4 的 MTP 基准需要 CUDA，CPU 仅测普通解码。', flush=True)
     samples = {case: [] for case in cases}
     print(f'{args.backend}, f16 KV, greedy, threads={args.threads}, n={args.tokens}, '
           f'prompt={args.prompt_file.name}, repeats={args.repeats}', flush=True)
@@ -82,7 +91,7 @@ def main():
     for ink, qwen in [('普通', '普通'), ('DSpark', 'MTP')]:
         pp, tg = rates[args.inkling, ink]
         qp, qt = rates[args.qwen, qwen]
-        print(f'Inkling / Qwen（{ink}/{qwen}）：prefill {pp / qp:.2f}×，decode {tg / qt:.2f}×')
+        print(f'Inkling / Qwen3.8-27B（{ink}/{qwen}）：prefill {pp / qp:.2f}×，decode {tg / qt:.2f}×')
 
 
 if __name__ == '__main__':

@@ -19,7 +19,6 @@ extern fn cudaGraphExecDestroy(P) c_int;
 extern fn cudaGraphLaunch(P, P) c_int;
 extern fn cudaMalloc(*P, usize) c_int;
 extern fn cudaFree(P) c_int;
-extern fn cudaMemcpy(P, ?*const anyopaque, usize, c_int) c_int;
 extern fn cudaMemcpyAsync(P, ?*const anyopaque, usize, c_int, P) c_int;
 extern fn cudaMemsetAsync(P, c_int, usize, P) c_int;
 extern fn cudaGetErrorString(c_int) [*:0]const u8;
@@ -130,7 +129,8 @@ pub const Graph = struct {
     }
     pub fn upload(g: *Graph, bytes: []const u8) !Vec {
         const v = try g.alloc((bytes.len + 3) / 4);
-        try check(cudaMemcpy(@ptrCast(v.ptr), bytes.ptr, bytes.len, 1));
+        // 图使用非阻塞流；沿同一条流上传并等待，调用方随后即可复用主机缓冲。
+        try g.put(v, bytes);
         return v;
     }
     pub fn concatWeights(g: *Graph, parts: []const []const f32) !Vec {
@@ -265,7 +265,7 @@ pub const Graph = struct {
         const mark = g.cursor;
         const grouped_iq = switch (m.kind) {
             .iq3_xxs, .iq2_s, .iq2_xxs, .iq2_xs => m.cols % 256 == 0,
-            .iq3_s, .iq4_xs => m.cols % 256 == 0 and ids.len / m.planes >= 4,
+            .iq3_s, .iq4_xs, .q4_k => m.cols % 256 == 0 and ids.len / m.planes >= 4,
             else => false,
         };
         const grouped_iq4 = m.kind == .iq4_nl and m.cols % 32 == 0;
@@ -1065,7 +1065,7 @@ fn checkGroupedIq(comptime tokens: usize) !void {
             }
         }
         const weight = try g.upload(data);
-        if (count == 8 or kind == .q4_k) {
+        if (count == 8) {
             try check(q35_graph_indexed(@ptrCast(weight.ptr), stride, x.ptr, qbuf.ptr, out.ptr, cols, rows, @backingInt(kind), ids.ptr, count, repeat, g.stream));
         } else {
             try check(q35_grouped_experts(@ptrCast(weight.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, repeat, experts, @backingInt(kind), qbuf.ptr, work.ptr, g.stream));
@@ -1092,6 +1092,39 @@ fn checkGroupedIq(comptime tokens: usize) !void {
             try std.testing.expectApproxEqAbs(want, got[slot * rows + row], 1e-4);
         };
     }
+}
+
+test "Q4_K 大批宽投影逐元素对拍，覆盖行尾与激活尾块" {
+    if (!@import("build_options").cuda_linked) return;
+    const tokens = 1025;
+    const rows = 7;
+    const cols = 256;
+    const T = @import("../../gguf.zig").TensorType;
+    var weights: [rows][144]u8 = undefined;
+    for (&weights, 0..) |*w, r| {
+        for (w, 0..) |*byte, i| byte.* = @truncate(17 * i + 3 * r);
+        std.mem.writeInt(u16, w[0..2], @bitCast(@as(f16, 0.03125)), .little);
+        std.mem.writeInt(u16, w[2..4], @bitCast(@as(f16, 0.015625)), .little);
+    }
+    const input = try std.testing.allocator.alloc(f32, tokens * cols);
+    defer std.testing.allocator.free(input);
+    for (input, 0..) |*v, i| {
+        const q: i32 = if (i % cols == 0) 127 else @as(i32, @intCast((i + 11 * (i / cols)) % 53)) - 26;
+        v.* = @as(f32, @floatFromInt(q)) / 32;
+    }
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const w = try g.upload(std.mem.asBytes(&weights));
+    const x = try g.upload(std.mem.sliceAsBytes(input));
+    const out = try g.alloc(tokens * rows);
+    const scratch = try g.alloc(tokens * 73);
+    try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, cols, rows, @backingInt(T.q4_k), scratch.ptr, tokens, g.stream));
+    var actual: [tokens * rows]f32 = undefined;
+    try g.get(std.mem.asBytes(&actual), out);
+    for (0..tokens) |t| for (&weights, 0..) |*weight, r| {
+        const want = @import("../../quant_dequant.zig").rowDotQ4K(weight, input[t * cols ..][0..cols]);
+        try std.testing.expectApproxEqAbs(want, actual[t * rows + r], 1e-4);
+    };
 }
 
 test "相对注意力 TF32 分块与双精度逐行一致，覆盖滑窗、尾块、相对偏置和 sink" {
