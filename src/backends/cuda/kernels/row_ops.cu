@@ -121,6 +121,7 @@ extern "C" int ht_dilated_conv(float *x, float *hist, const float *w, int width,
     return cudaGetLastError();
 }
 // 一个 warp 持有状态矩阵的一列，多行按因果顺序依次更新，验证时可在首行后保存状态。
+template<bool KeepState>
 static __global__ void delta_rows(float *state, const float *q, const float *k, const float *v,
                                   const float *gamma, const float *beta, float *out, float *snap, int dim,
                                   int nk, int nv, int rows) {
@@ -128,18 +129,29 @@ static __global__ void delta_rows(float *state, const float *q, const float *k, 
     if (j >= dim)
         return;
     int off = (h * dim + j) * dim;
+    // 128 通道时每个 lane 恰持四项，同一值列跨行递推期间可以常驻寄存器。
+    float column[4];
+    if constexpr (KeepState) {
+        for (int i = 0; i < 4; ++i) column[i] = state[off + lane + 32 * i];
+    }
+    const int slots = KeepState ? 4 : (dim + 31 - lane) / 32;
     for (int r = 0; r < rows; ++r) {
         int ki = (r * nk + h % nk) * dim, vi = (r * nv + h) * dim;
         float g = gamma[r * nv + h], dot = 0;
-        for (int i = lane; i < dim; i += 32)
-            dot += state[off + i] * k[ki + i];
+        for (int slot = 0; slot < slots; ++slot) {
+            const int i = lane + slot * 32;
+            const float z = KeepState ? column[slot] : state[off + i];
+            dot += z * k[ki + i];
+        }
         for (int d = 16; d; d >>= 1)
             dot += __shfl_xor_sync(~0u, dot, d);
         float delta = beta[r * nv + h] * (v[vi + j] - g * dot);
         float y = 0;
-        for (int i = lane; i < dim; i += 32) {
-            float z = g * state[off + i] + delta * k[ki + i];
-            state[off + i] = z;
+        for (int slot = 0; slot < slots; ++slot) {
+            const int i = lane + slot * 32;
+            float z = g * (KeepState ? column[slot] : state[off + i]) + delta * k[ki + i];
+            if constexpr (KeepState) column[slot] = z;
+            else state[off + i] = z;
             y += z * q[ki + i];
             if (snap && r == 0)
                 snap[off + i] = z;
@@ -149,11 +161,17 @@ static __global__ void delta_rows(float *state, const float *q, const float *k, 
         if (!lane)
             out[vi + j] = y * rsqrtf(float(dim));
     }
+    if constexpr (KeepState) {
+        for (int i = 0; i < 4; ++i) state[off + lane + 32 * i] = column[i];
+    }
 }
 extern "C" int ht_delta_rows(float *s, const float *q, const float *k, const float *v, const float *g,
                              const float *b, float *y, float *snap, int dim, int nk, int nv, int rows,
                              cudaStream_t st) {
-    delta_rows<<<dim3((dim + 3) / 4, nv), 128, 0, st>>>(s, q, k, v, g, b, y, snap, dim, nk, nv, rows);
+    const dim3 grid((dim + 3) / 4, nv);
+    if (dim == 128 && rows > 2)
+        delta_rows<true><<<grid, 128, 0, st>>>(s, q, k, v, g, b, y, snap, dim, nk, nv, rows);
+    else delta_rows<false><<<grid, 128, 0, st>>>(s, q, k, v, g, b, y, snap, dim, nk, nv, rows);
     return cudaGetLastError();
 }
 static __global__ void rope_prefix(float *x, int width, int rd, int heads, const int *pos, float base) {

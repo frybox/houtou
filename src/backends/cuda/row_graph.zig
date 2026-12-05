@@ -1993,17 +1993,79 @@ test "长上下文候选池排序与按分数和时间顺序枚举一致" {
     }
 }
 
+test "分块递推的输出、首行快照和末行状态与双精度逐行参照一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const dim = 128;
+    const rows = 9;
+    const nv = 2;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var q: [rows * dim]f32 = undefined;
+    var k: [q.len]f32 = undefined;
+    var v: [rows * nv * dim]f32 = undefined;
+    var initial: [nv * dim * dim]f32 = undefined;
+    for (&q, &k, 0..) |*qi, *ki, i| {
+        qi.* = @sin(@as(f32, @floatFromInt(i)) * 0.11) * 0.1;
+        ki.* = @cos(@as(f32, @floatFromInt(i)) * 0.07) * 0.1;
+    }
+    for (&v, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.21);
+    for (&initial, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i % 79)) * 0.13);
+    const gamma: [rows * nv]f32 = @splat(0.91);
+    const beta: [rows * nv]f32 = @splat(0.32);
+    const state = try g.upload(std.mem.asBytes(&initial));
+    const query = try g.upload(std.mem.asBytes(&q));
+    const key = try g.upload(std.mem.asBytes(&k));
+    const value = try g.upload(std.mem.asBytes(&v));
+    const decay = try g.upload(std.mem.asBytes(&gamma));
+    const gain = try g.upload(std.mem.asBytes(&beta));
+    const snap = try g.alloc(state.len);
+    const out = try g.alloc(v.len);
+    try check(ht_delta_rows(state.ptr, query.ptr, key.ptr, value.ptr, decay.ptr, gain.ptr, out.ptr, snap.ptr, dim, 1, nv, rows, g.stream));
+    var actual: [v.len]f32 = undefined;
+    var first: [initial.len]f32 = undefined;
+    var last: [initial.len]f32 = undefined;
+    try g.get(std.mem.asBytes(&actual), out);
+    try g.get(std.mem.asBytes(&first), snap);
+    try g.get(std.mem.asBytes(&last), state);
+    for (0..nv * dim) |j| {
+        var col: [dim]f64 = undefined;
+        for (&col, 0..) |*z, i| z.* = initial[j * dim + i];
+        for (0..rows) |r| {
+            var dot: f64 = 0;
+            for (col, 0..) |z, i| dot += z * k[r * dim + i];
+            const gidx = r * nv + j / dim;
+            const vidx = r * nv * dim + j;
+            const d = beta[gidx] * (v[vidx] - gamma[gidx] * dot);
+            var result: f64 = 0;
+            for (&col, 0..) |*z, i| {
+                z.* = gamma[gidx] * z.* + d * k[r * dim + i];
+                result += z.* * q[r * dim + i];
+                if (r == 0 or r == rows - 1) {
+                    const got = if (r == 0) first[j * dim + i] else last[j * dim + i];
+                    try std.testing.expectApproxEqAbs(z.*, @as(f64, got), 2e-6);
+                }
+            }
+            try std.testing.expectApproxEqAbs(result / @sqrt(@as(f64, dim)), @as(f64, actual[vidx]), 2e-6);
+        }
+    }
+}
+
 test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满池和两段输出通道" {
     if (!@import("build_options").cuda_linked) return;
+    try checkIndexedHalf(2, 1);
+    try checkIndexedHalf(16, 2);
+}
+
+fn checkIndexedHalf(comptime heads: usize, comptime kv: usize) !void {
     const hd = 256;
     const budget = 132;
     const ratio = 4;
     const rows = 2;
-    const heads = 2;
+
     const start: i32 = 145;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
-    var keys: [(start + rows) * hd]f16 = undefined;
+    var keys: [(start + rows) * kv * hd]f16 = undefined;
     var values: [keys.len]f16 = undefined;
     for (&keys, &values, 0..) |*k, *v, i| {
         k.* = @floatCast(@sin(@as(f32, @floatFromInt(i % 8191)) * 0.013));
@@ -2021,7 +2083,7 @@ test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满�
     const out = try g.alloc(queries.len);
     const splits = 3;
     const part = try g.alloc(rows * heads * splits * (hd + 2));
-    try check(ht_indexed_causal(q.ptr, q.ptr, k.ptr, v.ptr, out.ptr, ids.ptr, position.ptr, heads, 1, hd, ratio, budget, 0, rows, part.ptr, splits, g.stream));
+    try check(ht_indexed_causal(q.ptr, q.ptr, k.ptr, v.ptr, out.ptr, ids.ptr, position.ptr, heads, kv, hd, ratio, budget, 0, rows, part.ptr, splits, g.stream));
     var got: [queries.len]f32 = undefined;
     try g.get(std.mem.asBytes(&got), out);
     for (0..rows) |r| for (0..heads) |h| {
@@ -2031,11 +2093,12 @@ test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满�
         const off = (r * heads + h) * hd;
         for (0..budget + n % ratio) |j| {
             const row = if (j < budget) @as(usize, @intCast(selected[r * (budget / ratio) + j / ratio])) * ratio + j % ratio else n / ratio * ratio + j - budget;
+            const kv_off = (row * kv + h / (heads / kv)) * hd;
             var dot: f64 = 0;
-            for (0..hd) |i| dot += @as(f64, queries[off + i]) * @as(f64, keys[row * hd + i]);
+            for (0..hd) |i| dot += @as(f64, queries[off + i]) * @as(f64, keys[kv_off + i]);
             const weight = @exp(dot / @sqrt(@as(f64, hd)));
             mass += weight;
-            for (&sum, 0..) |*x, i| x.* += weight * @as(f64, values[row * hd + i]);
+            for (&sum, 0..) |*x, i| x.* += weight * @as(f64, values[kv_off + i]);
         }
         for (sum, 0..) |x, i| try std.testing.expectApproxEqAbs(x / mass / (1 + @exp(-@as(f64, queries[off + i]))), @as(f64, got[off + i]), 2e-5);
     };
