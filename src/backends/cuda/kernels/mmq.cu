@@ -2676,14 +2676,19 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v
     if (info.block_elems == 32) {
         if (ttype == Q35_TT_Q8_0) {
             if (cols < 256 || tokens < 8) return -1;
-            // 行数较少时按八个词元一组，增加并行块数。末块可以只写部分行。
-            if (rows % 16 || rows < 256) {
-                q35_mmq_q32_wide<false, 1, true><<<dim3((rows + 15) / 16, (tokens + 7) / 8), 128, 0, stream>>>(
-                    d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
+            if (rows >= 256 && tokens >= 32) {
+                // 尾部权重行只在最后一块屏蔽，其余块仍可在 32 个词元间复用权重。
+                const dim3 grid((rows + 15) / 16, (tokens + 31) / 32);
+                if (rows % 16)
+                    q35_mmq_q32_wide<false, 4, true><<<grid, 128, 0, stream>>>(
+                        d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
+                else
+                    q35_mmq_q32_wide<false, 4><<<grid, 128, 0, stream>>>(
+                        d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
                 return cudaGetLastError();
             }
-            if (tokens >= 32) {
-                q35_mmq_q32_wide<false,4><<<dim3(rows / 16, (tokens + 31) / 32), 128, 0, stream>>>(
+            if (rows % 16 || rows < 256) {
+                q35_mmq_q32_wide<false, 1, true><<<dim3((rows + 15) / 16, (tokens + 7) / 8), 128, 0, stream>>>(
                     d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
                 return cudaGetLastError();
             }

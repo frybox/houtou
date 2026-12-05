@@ -179,12 +179,14 @@ const Session = struct {
     fn inject(s: *Session, g: *G, res: V, x: V, gate: V) !void {
         try g.gatedAdd(res, x, gate, s.e.d, s.e.hc, 1 / @as(f32, @floatFromInt(s.e.hc)), 2);
     }
-    fn conv(s: *Session, g: *G, x: V, hist: V, before: V, w: []const f32, width: usize, taps: usize, dil: usize) !void {
+    fn conv(s: *Session, g: *G, x: V, hist: V, before: V, w: []const f32, width: usize, taps: usize, dil: usize) !V {
         if (s.phase == .verify) {
-            try g.dilatedConv(x[0..width], hist, w, width, taps, dil, 0);
+            _ = try g.dilatedConv(x[0..width], hist, w, width, taps, dil, 0);
             try g.copy(before, hist);
-            try g.dilatedConv(x[width..], hist, w, width, taps, dil, 1);
-        } else try g.dilatedConv(x, hist, w, width, taps, dil, 0);
+            _ = try g.dilatedConv(x[width..], hist, w, width, taps, dil, 1);
+            return x;
+        }
+        return g.dilatedConv(x, hist, w, width, taps, dil, 0);
     }
     fn embedLayer(s: *Session, g: *G, p: model.Ple, res: V) !void {
         const e = s.e;
@@ -192,8 +194,8 @@ const Session = struct {
         const k, const v = try g.projections(2, .{ p.key, p.value }, .{ x, x });
         const gate = try g.signedDotGate(try s.norm(g, res, p.qn, e.d), try s.norm(g, k, p.kn, e.d), v, e.d, e.hc);
         const cn = try s.norm(g, gate, p.cn, e.d);
-        try s.conv(g, cn, s.ple_hist, s.ple_before, p.conv, e.d * e.hc, p.taps, p.mul.len);
-        try g.add(gate, cn);
+        const convolved = try s.conv(g, cn, s.ple_hist, s.ple_before, p.conv, e.d * e.hc, p.taps, p.mul.len);
+        try g.add(gate, convolved);
         try g.add(res, gate);
     }
     fn linear(s: *Session, g: *G, l: model.Linear, c: Cache, x: V) !V {
@@ -203,10 +205,10 @@ const Session = struct {
         const width = 2 * n + v;
         const qz = try pair(g, l.qkvz, x);
         const ba = try pair(g, l.ba, x);
-        try s.conv(g, qz[0], c.hist, c.before_hist, l.conv, width, e.taps, 1);
-        const q = try segment(g, qz[0], width, 0, n);
-        const k = try segment(g, qz[0], width, n, n);
-        const value = try segment(g, qz[0], width, 2 * n, v);
+        const convolved = try s.conv(g, qz[0], c.hist, c.before_hist, l.conv, width, e.taps, 1);
+        const q = try segment(g, convolved, width, 0, n);
+        const k = try segment(g, convolved, width, n, n);
+        const value = try segment(g, convolved, width, 2 * n, v);
         try g.l2(q, e.dim, e.eps);
         try g.l2(k, e.dim, e.eps);
         const gamma = try g.decayRows(ba[1], ba[0], l.decay, l.dt);

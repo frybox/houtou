@@ -2065,9 +2065,9 @@ extern "C" int ht_indexed_causal(const float *q, const float *gate, const float 
                                  cudaStream_t st) {
     if (splits > 1) {
         const int slice = (budget + ratio - 1 + splits - 1) / splits;
-        if (rows > 1 && kind == 0 && dim == 256 && ratio == 4 && ids && slice <= 64) {
+        if (kind == 0 && dim == 256 && ratio == 4 && ids && slice <= 64) {
             // 同组查询头共用物理 KV 行；每个头仍独立归一化。
-            if (h % kv == 0 && (h / kv) % 4 == 0)
+            if (rows > 1 && h % kv == 0 && (h / kv) % 4 == 0)
                 indexed_half256<4><<<dim3(h / 4, splits, rows), 128, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
             else indexed_half256<1><<<dim3(h, splits, rows), 128, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
         } else indexed_causal<true><<<dim3(h, splits, rows), 128, slice * sizeof(float), st>>>(

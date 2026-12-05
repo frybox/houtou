@@ -80,7 +80,7 @@ extern fn ht_sigmoid_mean(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_gated_add(F, F, F, c_int, c_int, c_int, f32, f32, P) c_int;
 extern fn ht_topk_softmax(F, F, F, c_int, c_int, c_int, f32, P) c_int;
 extern fn ht_signed_dot_gate(F, F, F, F, c_int, c_int, c_int, P) c_int;
-extern fn ht_dilated_conv(F, F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
+extern fn ht_dilated_conv(F, F, F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, c_int, c_int, c_int, c_int, P) c_int;
 extern fn ht_rope_prefix(F, c_int, c_int, c_int, c_int, F, f32, P) c_int;
 extern fn q35_launch_scale_vec(F, f32, c_int, P) c_int;
@@ -465,8 +465,11 @@ pub const Graph = struct {
         if (g.recording) try check(ht_signed_dot_gate(q.ptr, k.ptr, v.ptr, out.ptr, ci(width), ci(streams), ci(v.len / width), g.stream));
         return out;
     }
-    pub fn dilatedConv(g: *Graph, x: Vec, hist: Vec, w: []const f32, width: usize, taps: usize, dilation: usize, offset: usize) !void {
-        if (g.recording) try check(ht_dilated_conv(x.ptr, hist.ptr, w.ptr, ci(width), ci(taps), ci(dilation), ci(x.len / width), g.ctl.ptr, ci(offset), g.stream));
+    pub fn dilatedConv(g: *Graph, x: Vec, hist: Vec, w: []const f32, width: usize, taps: usize, dilation: usize, offset: usize) !Vec {
+        const rows = x.len / width;
+        const out = if (rows >= 16 and rows <= 65535) g.tmp(x.len) else x;
+        if (g.recording) try check(ht_dilated_conv(x.ptr, out.ptr, hist.ptr, w.ptr, ci(width), ci(taps), ci(dilation), ci(rows), g.ctl.ptr, ci(offset), g.stream));
+        return out;
     }
     pub fn scaleInPlace(g: *Graph, x: Vec, factor: f32) !void {
         if (g.recording) try check(q35_launch_scale_vec(x.ptr, factor, ci(x.len), g.stream));
@@ -908,6 +911,7 @@ test "BatchK 的投影、残差查询、短卷积和跨滑窗注意力匹配逐�
 
 test "宽 Q8_0 批量投影与标量点积一致，覆盖 K 的余块和 token 尾块" {
     if (!@import("build_options").cuda_linked) return;
+    try checkQ8Rows(260, 9, 35);
     try checkQ8Rows(272, 9, 43);
     try checkQ8Rows(260, 9, 43);
     try checkQ8Rows(7, 65, 43);
@@ -1993,6 +1997,46 @@ test "长上下文候选池排序与按分数和时间顺序枚举一致" {
     }
 }
 
+test "批量膨胀卷积逐行对拍，覆盖历史回绕、未满历史和单抽头" {
+    if (!@import("build_options").cuda_linked) return;
+    const width = 137;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const pos: i32 = 31;
+    const offset = 2;
+    const position = try g.upload(std.mem.asBytes(&pos));
+    inline for (.{ .{ 4, 1, 19 }, .{ 5, 7, 17 }, .{ 1, 1, 16 } }) |shape| {
+        const taps, const dil, const rows = shape;
+        const span = (taps - 1) * dil;
+        var raw: [rows * width]f32 = undefined;
+        var weights: [width * taps]f32 = undefined;
+        var history: [@max(span, 1) * width]f32 = undefined;
+        for (&raw, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i % 631)) * 0.09);
+        for (&history, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i % 511)) * 0.07);
+        for (&weights, 0..) |*w, i| w.* = @as(f32, @floatFromInt(i % 19)) / 13 - 0.6;
+        const x = try g.upload(std.mem.asBytes(&raw));
+        const w = try g.upload(std.mem.asBytes(&weights));
+        const hist = try g.upload(std.mem.asBytes(&history));
+        const out = try g.alloc(raw.len);
+        try check(ht_dilated_conv(x.ptr, out.ptr, hist.ptr, w.ptr, width, taps, dil, rows, position.ptr, offset, g.stream));
+        var values: [raw.len]f32 = undefined;
+        try g.get(std.mem.asBytes(&values), out);
+        for (0..rows) |r| for (0..width) |j| {
+            const t = pos + offset + r;
+            const cur = raw[r * width + j];
+            var z: f64 = @as(f64, cur) * weights[j * taps + taps - 1];
+            if (span > 0) {
+                for (0..taps - 1) |k| z += @as(f64, weights[j * taps + k]) * history[(t + k * dil) % span * width + j];
+                history[t % span * width + j] = cur;
+            }
+            try std.testing.expectApproxEqAbs(z / (1 + @exp(-z)), @as(f64, values[r * width + j]), 2e-6);
+        };
+        var got: [history.len]f32 = undefined;
+        try g.get(std.mem.asBytes(&got), hist);
+        try std.testing.expectEqualSlices(f32, &history, &got);
+    }
+}
+
 test "分块递推的输出、首行快照和末行状态与双精度逐行参照一致" {
     if (!@import("build_options").cuda_linked) return;
     const dim = 128;
@@ -2052,16 +2096,15 @@ test "分块递推的输出、首行快照和末行状态与双精度逐行参�
 
 test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满池和两段输出通道" {
     if (!@import("build_options").cuda_linked) return;
-    try checkIndexedHalf(2, 1);
-    try checkIndexedHalf(16, 2);
+    try checkIndexedHalf(2, 1, 2);
+    try checkIndexedHalf(16, 2, 2);
+    try checkIndexedHalf(16, 2, 1);
 }
 
-fn checkIndexedHalf(comptime heads: usize, comptime kv: usize) !void {
+fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: usize) !void {
     const hd = 256;
     const budget = 132;
     const ratio = 4;
-    const rows = 2;
-
     const start: i32 = 145;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
@@ -2081,7 +2124,7 @@ fn checkIndexedHalf(comptime heads: usize, comptime kv: usize) !void {
     const ids = try g.upload(std.mem.asBytes(&selected));
     const position = try g.upload(std.mem.asBytes(&start));
     const out = try g.alloc(queries.len);
-    const splits = 3;
+    const splits = if (rows == 1) 33 else 3;
     const part = try g.alloc(rows * heads * splits * (hd + 2));
     try check(ht_indexed_causal(q.ptr, q.ptr, k.ptr, v.ptr, out.ptr, ids.ptr, position.ptr, heads, kv, hd, ratio, budget, 0, rows, part.ptr, splits, g.stream));
     var got: [queries.len]f32 = undefined;

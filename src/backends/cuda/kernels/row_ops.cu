@@ -115,8 +115,42 @@ static __global__ void dilated_conv(float *x, float *history, const float *w, in
         x[r * width + j] = z * sigmoid(z);
     }
 }
-extern "C" int ht_dilated_conv(float *x, float *hist, const float *w, int width, int taps, int dil, int rows,
+// 输入与输出分离后，各行可同时读取批内原值；只有负行号需要进入批前环形历史。
+static __global__ void dilated_conv_rows(const float *x, float *out, const float *history, const float *w,
+                                        int width, int taps, int dil, const int *pos, int offset) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (j >= width) return;
+    const int span = (taps - 1) * dil;
+    w += j * taps;
+    float z = x[(size_t)r * width + j] * w[taps - 1];
+    for (int i = 0; i < taps - 1; ++i) {
+        const int row = r - span + i * dil;
+        const float value = row >= 0 ? x[(size_t)row * width + j]
+            : history[(size_t)((*pos + offset + span + row) % span) * width + j];
+        z += w[i] * value;
+    }
+    out[(size_t)r * width + j] = z * sigmoid(z);
+}
+
+static __global__ void dilated_conv_history(const float *x, float *history, int width, int rows,
+                                            int span, const int *pos, int offset) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= width) return;
+    const int r = rows - gridDim.y + blockIdx.y;
+    history[(size_t)((*pos + offset + r) % span) * width + j] = x[(size_t)r * width + j];
+}
+
+extern "C" int ht_dilated_conv(float *x, float *out, float *hist, const float *w, int width, int taps, int dil, int rows,
                                const int *pos, int offset, cudaStream_t st) {
+    if (out != x) {
+        const int blocks = (width + 127) / 128, span = (taps - 1) * dil;
+        dilated_conv_rows<<<dim3(blocks, rows), 128, 0, st>>>(x, out, hist, w, width, taps, dil, pos, offset);
+        const int rc = cudaGetLastError();
+        if (rc || !span) return rc;
+        // 最后 min(rows, span) 行各自拥有不同槽位，未覆盖的旧历史保持有效。
+        dilated_conv_history<<<dim3(blocks, min(rows, span)), 128, 0, st>>>(x, hist, width, rows, span, pos, offset);
+        return cudaGetLastError();
+    }
     dilated_conv<<<(width + 255) / 256, 256, 0, st>>>(x, hist, w, width, taps, dil, rows, pos, offset);
     return cudaGetLastError();
 }
