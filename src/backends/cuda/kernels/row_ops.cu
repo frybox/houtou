@@ -294,9 +294,9 @@ static __global__ void select_pools(float *scores, int *ids, int cap, int keep, 
     }
 }
 // 中等上下文的池分数可整行放进一个线程块。稳定排序在同分时保留池的时间顺序。
+template<int per_thread>
 static __global__ void sort_pools(const float *scores, int *ids, int cap, int keep, int ratio,
                                   const int *pos) {
-    constexpr int per_thread = 8;
     using Sort = cub::BlockRadixSort<float, 128, per_thread, int>;
     __shared__ typename Sort::TempStorage scratch;
     const int t = blockIdx.x, n = (*pos + t + 1) / ratio;
@@ -327,7 +327,11 @@ extern "C" int ht_select_pools(const float *q, const float *k, float *scores, in
     if (rc)
         return rc;
     if (cap <= 1024)
-        sort_pools<<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
+        sort_pools<8><<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
+    else if (cap <= 2048)
+        sort_pools<16><<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
+    else if (cap <= 4096)
+        sort_pools<32><<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
     else
         select_pools<<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
     return cudaGetLastError();

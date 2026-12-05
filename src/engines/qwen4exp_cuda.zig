@@ -7,13 +7,13 @@ const rg = b.row_graph;
 const G = rg.Graph;
 const V = rg.Vec;
 const A = std.mem.Allocator;
-const max_batch = 1024;
+const max_batch = 4096;
 
 fn prefillBatch(prompt_len: usize) !usize {
     const limit = if (@import("../process_env.zig").get("WUKONG_QWEN4_BATCH_K")) |value|
         std.fmt.parseInt(usize, value, 10) catch return error.InvalidBatchSize
     else
-        max_batch;
+        1024;
     if (limit == 0 or limit > max_batch) return error.InvalidBatchSize;
     return @min(prompt_len, limit);
 }
@@ -255,10 +255,13 @@ const Session = struct {
         const ids = g.tmp(s.rows * e.top);
         const weights = g.tmp(ids.len);
         try g.topkSoftmax(logits, ids, weights, e.top, e.expert_scale);
-        const both = try g.indexed(w.experts.a, x, ids, e.top);
-        const gate, const up = if (w.experts.b) |u| .{ both, try g.indexed(u, x, ids, e.top) } else .{ try segment(g, both, 2 * w.experts.split, 0, w.experts.split), try segment(g, both, 2 * w.experts.split, w.experts.split, w.experts.split) };
-        try g.swiglu(gate, up);
-        const value = try g.indexed(w.down, gate, ids, 1);
+        const value = blk: {
+            if (w.experts.b) |up| if (try g.indexedSwiGLU(w.experts.a, up, w.down, x, ids, e.top)) |out| break :blk out;
+            const both = try g.indexed(w.experts.a, x, ids, e.top);
+            const gate, const up = if (w.experts.b) |u| .{ both, try g.indexed(u, x, ids, e.top) } else .{ try segment(g, both, 2 * w.experts.split, 0, w.experts.split), try segment(g, both, 2 * w.experts.split, w.experts.split, w.experts.split) };
+            try g.swiglu(gate, up);
+            break :blk try g.indexed(w.down, gate, ids, 1);
+        };
         const mixed = g.tmp(x.len);
         try g.weighted(mixed, value, weights, s.rows);
         const sg, const su = try g.projections(2, .{ w.sg, w.su }, .{ x, x });

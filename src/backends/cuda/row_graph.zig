@@ -28,6 +28,7 @@ extern fn q35_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
 extern fn q35_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
 extern fn q35_expert_tile_ints(c_int, c_int, c_int) c_int;
+extern fn q35_grouped_swiglu([*]const u8, [*]const u8, [*]const u8, usize, usize, F, F, c_int, c_int, c_int, F, c_int, c_int, c_int, c_int, c_int, F, F, F, F, P) c_int;
 extern fn q35_grouped_experts([*]const u8, usize, F, F, c_int, c_int, F, c_int, c_int, c_int, c_int, F, F, P) c_int;
 extern fn q35_graph_indexed([*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
 extern fn q35_graph_gather_prompt(c_int, [*]const u8, F, c_int, c_int, F, F, F, c_int, F, P) c_int;
@@ -70,6 +71,8 @@ fn check(rc: c_int) !void {
     }
 }
 extern fn ht_pool_keys(F, F, C, c_int, c_int, c_int, f32, f32, F, c_int, P) c_int;
+extern fn q35_launch_init_tables(P) c_int;
+extern fn q35_launch_deinit_tables() void;
 extern fn ht_select_pools(F, F, F, F, c_int, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn ht_indexed_causal(F, F, F, F, F, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, ?F, c_int, P) c_int;
 extern fn ht_stream_norm(F, F, C, c_int, c_int, c_int, f32, P) c_int;
@@ -258,6 +261,26 @@ pub const Graph = struct {
             const q = g.tmp(tokens * count * (bytes / 4));
             if (g.recording) try check(q35_graph_q8_group(&group, ci(count), ci(cols), q.ptr, ci(tokens), g.stream));
         }
+        return out;
+    }
+    pub fn indexedSwiGLU(g: *Graph, gate: b.Matrix, up: b.Matrix, down: b.Matrix, x: Vec, ids: Vec, repeat: usize) !?Vec {
+        for ([_]b.Matrix{ gate, down }) |m| switch (m.kind) {
+            .iq3_xxs, .iq3_s, .iq4_xs, .q4_k => {},
+            else => return null,
+        };
+        if (gate.planes == 0 or ids.len < 64 or ids.len / gate.planes < 4) return null;
+        if (gate.kind != up.kind or gate.planes != up.planes or gate.planes != down.planes) return null;
+        if (gate.bytes.len != up.bytes.len or gate.rows != up.rows or gate.cols != up.cols) return null;
+        if (gate.rows != down.cols or gate.cols % 256 != 0 or down.cols % 256 != 0 or down.rows % 64 != 0) return null;
+        const out = g.tmp(ids.len * down.rows);
+        const mark = g.cursor;
+        defer g.cursor = mark;
+        const gt = g.tmp(ids.len * gate.rows);
+        const u = g.tmp(gt.len);
+        const q = g.tmp(@max(x.len, gt.len) / 256 * 73);
+        const kind: c_int = @intCast(@backingInt(gate.kind));
+        const scratch = g.tmp(@intCast(q35_expert_tile_ints(ci(ids.len), ci(gate.planes), kind)));
+        if (g.recording) try check(q35_grouped_swiglu(gate.device.?, up.device.?, down.device.?, gate.bytes.len / gate.planes, down.bytes.len / down.planes, x.ptr, out.ptr, ci(gate.cols), ci(gate.rows), ci(down.rows), ids.ptr, ci(ids.len), ci(repeat), ci(gate.planes), kind, @intCast(@backingInt(down.kind)), gt.ptr, u.ptr, q.ptr, scratch.ptr, g.stream));
         return out;
     }
     pub fn indexed(g: *Graph, m: b.Matrix, x: Vec, ids: Vec, repeat: usize) !Vec {
@@ -885,15 +908,15 @@ test "BatchK 的投影、残差查询、短卷积和跨滑窗注意力匹配逐�
 
 test "宽 Q8_0 批量投影与标量点积一致，覆盖 K 的余块和 token 尾块" {
     if (!@import("build_options").cuda_linked) return;
-    try checkQ8Rows(272, 9);
-    try checkQ8Rows(260, 9);
-    try checkQ8Rows(7, 65);
-    try checkQ8Rows(7, 257);
+    try checkQ8Rows(272, 9, 43);
+    try checkQ8Rows(260, 9, 43);
+    try checkQ8Rows(7, 65, 43);
+    try checkQ8Rows(7, 257, 43);
+    try checkQ8Rows(7, 9, 1025);
 }
 
-fn checkQ8Rows(comptime rows: usize, comptime blocks: usize) !void {
+fn checkQ8Rows(comptime rows: usize, comptime blocks: usize, comptime tokens: usize) !void {
     const cols = blocks * 32;
-    const tokens = 43;
     var weights: [rows * blocks * 34]u8 = undefined;
     var input: [tokens * cols]f32 = undefined;
     for (0..rows * blocks) |i| {
@@ -1020,6 +1043,7 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
     try checkGroupedIq(2);
     try checkGroupedIq(19);
     try checkGroupedIq(33);
+    try checkGroupedIq(61);
 }
 
 fn checkGroupedIq(comptime tokens: usize) !void {
@@ -1032,12 +1056,8 @@ fn checkGroupedIq(comptime tokens: usize) !void {
     const count = repeat * tokens;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
-    const Tables = struct {
-        extern fn q35_launch_init_tables(P) c_int;
-        extern fn q35_launch_deinit_tables() void;
-    };
-    try check(Tables.q35_launch_init_tables(g.stream));
-    defer Tables.q35_launch_deinit_tables();
+    try check(q35_launch_init_tables(g.stream));
+    defer q35_launch_deinit_tables();
     var input: [tokens * cols]f32 = undefined;
     for (&input, 0..) |*v, i| {
         const q: i32 = if (i % 32 == 0) 127 else @as(i32, @intCast((i + i / cols * 11) % 29)) - 14;
@@ -1094,15 +1114,23 @@ fn checkGroupedIq(comptime tokens: usize) !void {
     }
 }
 
-test "Q4_K 大批宽投影逐元素对拍，覆盖行尾与激活尾块" {
+test "Q4_K 和 Q6_K 大批宽投影逐元素对拍，覆盖行尾与激活尾块" {
     if (!@import("build_options").cuda_linked) return;
+    try checkLargeKRows(.q4_k);
+    try checkLargeKRows(.q6_k);
+}
+
+fn checkLargeKRows(comptime kind: @import("../../gguf.zig").TensorType) !void {
     const tokens = 1025;
     const rows = 7;
     const cols = 256;
-    const T = @import("../../gguf.zig").TensorType;
-    var weights: [rows][144]u8 = undefined;
+    var weights: [rows][if (kind == .q4_k) 144 else 210]u8 = undefined;
     for (&weights, 0..) |*w, r| {
         for (w, 0..) |*byte, i| byte.* = @truncate(17 * i + 3 * r);
+        if (kind == .q6_k) {
+            std.mem.writeInt(u16, w[208..210], @bitCast(@as(f16, 0.03125)), .little);
+            continue;
+        }
         std.mem.writeInt(u16, w[0..2], @bitCast(@as(f16, 0.03125)), .little);
         std.mem.writeInt(u16, w[2..4], @bitCast(@as(f16, 0.015625)), .little);
     }
@@ -1118,11 +1146,13 @@ test "Q4_K 大批宽投影逐元素对拍，覆盖行尾与激活尾块" {
     const x = try g.upload(std.mem.sliceAsBytes(input));
     const out = try g.alloc(tokens * rows);
     const scratch = try g.alloc(tokens * 73);
-    try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, cols, rows, @backingInt(T.q4_k), scratch.ptr, tokens, g.stream));
+    try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, cols, rows, @backingInt(kind), scratch.ptr, tokens, g.stream));
     var actual: [tokens * rows]f32 = undefined;
     try g.get(std.mem.asBytes(&actual), out);
     for (0..tokens) |t| for (&weights, 0..) |*weight, r| {
-        const want = @import("../../quant_dequant.zig").rowDotQ4K(weight, input[t * cols ..][0..cols]);
+        const quant = @import("../../quant_dequant.zig");
+        const dot = if (kind == .q6_k) quant.rowDotQ6K else quant.rowDotQ4K;
+        const want = dot(weight, input[t * cols ..][0..cols]);
         try std.testing.expectApproxEqAbs(want, actual[t * rows + r], 1e-4);
     };
 }
@@ -1932,6 +1962,37 @@ test "短批门控和专家残差卷积逐行匹配标量并保存每行历史" 
     }
 }
 
+test "长上下文候选池排序与按分数和时间顺序枚举一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const keep = 512;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const queries = try g.upload(std.mem.asBytes(&[2]f32{ 1, 2 }));
+    for ([_]usize{ 1066, 2100 }) |cap| {
+        const keys = try std.testing.allocator.alloc(f32, cap);
+        defer std.testing.allocator.free(keys);
+        for (keys, 0..) |*v, i| v.* = @floatFromInt((i * 7) % 17);
+        const k = try g.upload(std.mem.sliceAsBytes(keys));
+        const pos: i32 = @intCast(cap - 2);
+        const position = try g.upload(std.mem.asBytes(&pos));
+        const scores = try g.alloc(2 * cap);
+        const ids = try g.alloc(2 * keep);
+        try check(ht_select_pools(queries.ptr, k.ptr, scores.ptr, ids.ptr, 1, 1, 1, ci(cap), keep, position.ptr, 2, g.stream));
+        var got: [2][keep]i32 = undefined;
+        try g.get(std.mem.asBytes(&got), ids);
+        for (got, 0..) |row, t| {
+            var emitted: usize = 0;
+            for (0..17) |rank| for (keys[0 .. cap - 1 + t], 0..) |v, index| {
+                if (emitted < keep and v == @as(f32, @floatFromInt(16 - rank))) {
+                    try std.testing.expectEqual(@as(i32, @intCast(index)), row[emitted]);
+                    emitted += 1;
+                }
+            };
+            try std.testing.expectEqual(@as(usize, keep), emitted);
+        }
+    }
+}
+
 test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满池和两段输出通道" {
     if (!@import("build_options").cuda_linked) return;
     const hd = 256;
@@ -1978,4 +2039,66 @@ test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满�
         }
         for (sum, 0..) |x, i| try std.testing.expectApproxEqAbs(x / mass / (1 + @exp(-@as(f64, queries[off + i]))), @as(f64, got[off + i]), 2e-5);
     };
+}
+
+test "分组门控投影与独立投影逐槽一致，SwiGLU 量化结果含半组和" {
+    if (!@import("build_options").cuda_linked) return;
+    const a = std.testing.allocator;
+    var graph = try Graph.init(a);
+    defer graph.deinit();
+    try check(q35_launch_init_tables(graph.stream));
+    defer q35_launch_deinit_tables();
+    const experts = 8;
+    const dim = 256;
+    const repeat = 2;
+    const strides = [_]usize{ 98, 98, 144 };
+    var matrices: [3]b.Matrix = undefined;
+    for (&matrices, strides, 0..) |*m, block_size, j| {
+        const bytes = try a.alloc(u8, experts * dim * block_size);
+        defer a.free(bytes);
+        for (0..experts * dim) |r| {
+            const w = bytes[r * block_size ..][0..block_size];
+            for (w, 0..) |*byte, i| byte.* = @truncate(i * 31 + r * 17 + j * 7 + (r / 13));
+            std.mem.writeInt(u16, w[0..2], @bitCast(@as(f16, 0.0009765625)), .little);
+            if (j == 2) std.mem.writeInt(u16, w[2..4], @bitCast(@as(f16, 0.00048828125)), .little);
+        }
+        const device = try graph.upload(bytes);
+        m.* = .{ .kind = if (j == 2) .q4_k else .iq3_xxs, .rows = dim, .cols = dim, .planes = experts, .device = @ptrCast(device.ptr), .bytes = @as([*]const u8, @ptrCast(device.ptr))[0..bytes.len] };
+    }
+    for ([_]usize{ 66, 158, 286 }) |count| {
+        const ids = try a.alloc(i32, count);
+        defer a.free(ids);
+        for (ids, 0..) |*id, i| id.* = @intCast((3 * i + i / 5) % experts);
+        const indices = try graph.upload(std.mem.sliceAsBytes(ids));
+        const input = try a.alloc(f32, count / repeat * dim);
+        defer a.free(input);
+        for (input, 0..) |*v, i| v.* = if (i < dim) 0 else @sin(@as(f32, @floatFromInt(i % 997)) * 0.037);
+        const x = try graph.upload(std.mem.sliceAsBytes(input));
+        const expected = try graph.alloc(count * dim);
+        const actual = try graph.alloc(expected.len);
+        const Ctx = struct {
+            m: [3]b.Matrix,
+            x: Vec,
+            ids: Vec,
+            expected: Vec,
+            actual: Vec,
+            fn build(c: @This(), g: *Graph) !void {
+                const gate = try g.indexed(c.m[0], c.x, c.ids, repeat);
+                const up = try g.indexed(c.m[1], c.x, c.ids, repeat);
+                try g.swiglu(gate, up);
+                try g.copy(c.expected, try g.indexed(c.m[2], gate, c.ids, 1));
+                try g.copy(c.actual, (try g.indexedSwiGLU(c.m[0], c.m[1], c.m[2], c.x, c.ids, repeat)).?);
+            }
+        };
+        var slot: Slot = .{};
+        try graph.run(&slot, Ctx{ .m = matrices, .x = x, .ids = indices, .expected = expected, .actual = actual }, Ctx.build);
+        const ref = try a.alloc(f32, expected.len);
+        defer a.free(ref);
+        const got = try a.alloc(f32, expected.len);
+        defer a.free(got);
+        try graph.get(std.mem.sliceAsBytes(ref), expected);
+        try graph.get(std.mem.sliceAsBytes(got), actual);
+        try std.testing.expect(@abs(ref[3 * dim]) > 0);
+        try std.testing.expectEqualSlices(f32, ref, got);
+    }
 }

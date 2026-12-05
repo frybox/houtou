@@ -2003,13 +2003,62 @@ static __global__ void indexed_causal(const float *q, const float *gate, const f
         else out[i] = sum * prob[used] / (1.f + expf(-gate[i]));
     }
 }
+// 256 通道的半精度缓存按相邻通道成对读取，每个分片共享一次池索引转换。
+static __global__ void indexed_half256(const float *q, const half2 *k, const half2 *v, float *out,
+                                      const int *ids, const int *pos, int h, int kv, int budget) {
+    const int t = blockIdx.z, head = blockIdx.x, n = *pos + t + 1;
+    const int pools = n / 4, keep = min(budget / 4, pools), visible = keep * 4 + n % 4;
+    const int first = visible * blockIdx.y / gridDim.y;
+    const int used = visible * (blockIdx.y + 1) / gridDim.y - first;
+    const int tid = threadIdx.x, lane = tid % 32;
+    const int kh = head / (h / kv);
+    __shared__ int physical[64];
+    __shared__ float prob[64];
+    q += ((size_t)t * h + head) * 256;
+    out += (((size_t)t * h + head) * gridDim.y + blockIdx.y) * 258;
+    if (tid < used) physical[tid] = pool_row(first + tid, ids + (size_t)t * (budget / 4), pools, keep, 4);
+    __syncthreads();
+    float2 query[4];
+    for (int i = 0; i < 4; ++i) query[i] = reinterpret_cast<const float2 *>(q)[lane + i * 32];
+    for (int j = tid / 32; j < used; j += 4) {
+        const half2 *key = k + ((size_t)physical[j] * kv + kh) * 128;
+        float sum = 0;
+        for (int i = 0; i < 4; ++i) {
+            const float2 val = __half22float2(key[lane + i * 32]);
+            sum = fmaf(query[i].x, val.x, sum);
+            sum = fmaf(query[i].y, val.y, sum);
+        }
+        for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(~0u, sum, d);
+        if (!lane) prob[j] = sum / 16.f;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float peak = -CUDART_INF_F;
+        for (int j = lane; j < used; j += 32) peak = fmaxf(peak, prob[j]);
+        for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, d));
+        float mass = 0;
+        for (int j = lane; j < used; j += 32) mass += prob[j] = expf(prob[j] - peak);
+        for (int d = 16; d; d >>= 1) mass += __shfl_down_sync(~0u, mass, d);
+        if (!lane) { out[256] = peak; out[257] = mass; }
+    }
+    __syncthreads();
+    float2 sum = make_float2(0, 0);
+    for (int j = 0; j < used; ++j) {
+        const float2 val = __half22float2(v[((size_t)physical[j] * kv + kh) * 128 + tid]);
+        sum.x = fmaf(prob[j], val.x, sum.x);
+        sum.y = fmaf(prob[j], val.y, sum.y);
+    }
+    reinterpret_cast<float2 *>(out)[tid] = sum;
+}
 extern "C" int ht_indexed_causal(const float *q, const float *gate, const float *k, const float *v,
                                  float *out, const int *ids, const int *pos, int h, int kv, int dim,
                                  int ratio, int budget, int kind, int rows, float *partial, int splits,
                                  cudaStream_t st) {
     if (splits > 1) {
         const int slice = (budget + ratio - 1 + splits - 1) / splits;
-        indexed_causal<true><<<dim3(h, splits, rows), 128, slice * sizeof(float), st>>>(
+        if (rows > 1 && kind == 0 && dim == 256 && ratio == 4 && ids && slice <= 64)
+            indexed_half256<<<dim3(h, splits, rows), 128, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
+        else indexed_causal<true><<<dim3(h, splits, rows), 128, slice * sizeof(float), st>>>(
             q, gate, k, v, partial, ids, pos, h, kv, dim, ratio, budget, kind);
         int rc = cudaGetLastError();
         if (rc) return rc;

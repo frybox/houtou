@@ -1514,6 +1514,8 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     }
 }
 static int expert_tile_width(int count, int experts, int type) {
+    if (count / experts >= 32 && (type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ3_S ||
+                                  type == Q35_TT_IQ4_XS || type == Q35_TT_Q4_K)) return 32;
     return (type == Q35_TT_NVFP4 || type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ2_S ||
             type == Q35_TT_IQ3_S || type == Q35_TT_IQ4_XS || type == Q35_TT_Q4_K) && count / experts >= 16 ? 16 : 8;
 }
@@ -1521,18 +1523,83 @@ extern "C" int q35_expert_tile_ints(int count, int experts, int type) {
     const int width = expert_tile_width(count, experts, type);
     return 1 + min(count, count / width + experts) * (width + 1);
 }
-extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const float *x, float *out,
-                                 int cols, int rows, const int *ids, int count, int repeat,
-                                 int experts, int type, unsigned char *q, int *scratch, cudaStream_t stream) {
+static int make_expert_tiles(const int *ids, int count, int experts, int width, int *scratch, cudaStream_t stream) {
     ExpertTile *tiles = reinterpret_cast<ExpertTile *>(scratch + 1);
     cudaError_t err = cudaMemsetAsync(scratch, 0, sizeof(int), stream);
     if (err != cudaSuccess) return err;
-    const int width = expert_tile_width(count, experts, type);
     auto wide_tiles = reinterpret_cast<ExpertSlots<16> *>(scratch + 1);
-    if (width == 16) group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, wide_tiles);
+    if (width == 32) group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, reinterpret_cast<ExpertSlots<32> *>(scratch + 1));
+    else if (width == 16) group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, wide_tiles);
     else group_expert_slots<<<experts, 32, 0, stream>>>(ids, count, scratch, tiles);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) return err;
+    return cudaGetLastError();
+}
+
+template<typename Format, int Groups>
+static int launch_expert_tile(dim3 grid, const unsigned char *w, size_t stride, const unsigned char *q,
+                              float *out, int cols, int rows, int repeat, int *scratch, cudaStream_t stream) {
+    auto *tiles = reinterpret_cast<ExpertSlots<8 * Groups> *>(scratch + 1);
+    grouped_iq<Format, Groups><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+    return cudaGetLastError();
+}
+
+template<typename Format, int MaxGroups>
+static int launch_expert_width(int width, dim3 grid, const unsigned char *w, size_t stride, const unsigned char *q,
+                               float *out, int cols, int rows, int repeat, int *scratch, cudaStream_t stream) {
+    if constexpr (MaxGroups >= 4) {
+        if (width == 32) return launch_expert_tile<Format, 4>(grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+    }
+    if constexpr (MaxGroups >= 2) {
+        if (width == 16) return launch_expert_tile<Format, 2>(grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+    }
+    return launch_expert_tile<Format, 1>(grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+}
+
+static int launch_grouped_iq(const unsigned char *w, size_t stride, const unsigned char *q, float *out,
+                             int cols, int rows, int count, int repeat, int experts, int type,
+                             int width, int *scratch, cudaStream_t stream) {
+    const dim3 grid(rows / 16, min(count, count / width + experts));
+    switch (type) {
+    case Q35_TT_IQ3_XXS: return launch_expert_width<Q35Iq3Xxs, 4>(width, grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+    case Q35_TT_IQ3_S: return launch_expert_width<Q35Iq3S, 4>(width, grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+    case Q35_TT_IQ4_XS: return launch_expert_width<Q35Iq4Xs, 4>(width, grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+    case Q35_TT_Q4_K: return launch_expert_width<Q35GroupedQ4K, 4>(width, grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+    case Q35_TT_IQ2_S: return launch_expert_width<Q35Iq2S, 2>(width, grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+    case Q35_TT_IQ2_XXS: return launch_expert_width<Q35Iq2Xxs, 1>(width, grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+    case Q35_TT_IQ2_XS: return launch_expert_width<Q35Iq2Xs, 1>(width, grid, w, stride, q, out, cols, rows, repeat, scratch, stream);
+    default: return cudaErrorInvalidValue;
+    }
+}
+
+extern "C" int q35_quantize_swiglu_q8k(const float *, const float *, void *, int, void *);
+
+// 三个投影共享路由槽；gate/up 共享同一份量化输入。down 的输入在 SwiGLU 收尾时量化。
+extern "C" int q35_grouped_swiglu(const unsigned char *gate_w, const unsigned char *up_w,
+                                  const unsigned char *down_w, size_t gu_stride, size_t down_stride,
+                                  const float *x, float *out, int cols, int hidden, int rows,
+                                  const int *ids, int count, int repeat, int experts, int gu_type, int down_type,
+                                  float *gate, float *up, unsigned char *q, int *scratch, cudaStream_t stream) {
+    const int width = expert_tile_width(count, experts, gu_type);
+    int rc = make_expert_tiles(ids, count, experts, width, scratch, stream);
+    if (rc) return rc;
+    rc = q35_launch_quantize_q8_K(x, q, (count / repeat) * (cols / 256), stream);
+    if (rc) return rc;
+    rc = launch_grouped_iq(gate_w, gu_stride, q, gate, cols, hidden, count, repeat, experts, gu_type, width, scratch, stream);
+    if (rc) return rc;
+    rc = launch_grouped_iq(up_w, gu_stride, q, up, cols, hidden, count, repeat, experts, gu_type, width, scratch, stream);
+    if (rc) return rc;
+    rc = q35_quantize_swiglu_q8k(gate, up, q, count * (hidden / 256), stream);
+    if (rc) return rc;
+    return launch_grouped_iq(down_w, down_stride, q, out, hidden, rows, count, 1, experts, down_type, width, scratch, stream);
+}
+
+extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const float *x, float *out,
+                                 int cols, int rows, const int *ids, int count, int repeat,
+                                 int experts, int type, unsigned char *q, int *scratch, cudaStream_t stream) {
+    auto *tiles = reinterpret_cast<ExpertTile *>(scratch + 1);
+    const int width = expert_tile_width(count, experts, type);
+    int err = make_expert_tiles(ids, count, experts, width, scratch, stream);
+    if (err) return err;
+    auto *wide_tiles = reinterpret_cast<ExpertSlots<16> *>(scratch + 1);
     const dim3 grid(rows / 16, min(count, count / width + experts));
     if (type == Q35_TT_NVFP4) {
         const int tokens = count / repeat;
@@ -1555,31 +1622,7 @@ extern "C" int q35_grouped_experts(const unsigned char *w, size_t stride, const 
         // 同一输入若被多个专家选中，只做一次 Q8_K 量化。
         int rc = q35_launch_quantize_q8_K(x, q, (count / repeat) * (cols / 256), stream);
         if (rc) return rc;
-        if (type == Q35_TT_Q4_K && width == 16)
-            grouped_iq<Q35GroupedQ4K, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
-        else if (type == Q35_TT_Q4_K)
-            grouped_iq<Q35GroupedQ4K><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-        else if (width == 16 && type == Q35_TT_IQ3_XXS)
-            grouped_iq<Q35Iq3Xxs, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
-        else if (width == 16 && type == Q35_TT_IQ2_S)
-            grouped_iq<Q35Iq2S, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
-        else if (type == Q35_TT_IQ3_S && width == 16)
-            grouped_iq<Q35Iq3S, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
-        else if (type == Q35_TT_IQ4_XS && width == 16)
-            grouped_iq<Q35Iq4Xs, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, wide_tiles);
-        else if (type == Q35_TT_IQ3_S)
-            grouped_iq<Q35Iq3S><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-        else if (type == Q35_TT_IQ4_XS)
-            grouped_iq<Q35Iq4Xs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-        else if (type == Q35_TT_IQ3_XXS)
-            grouped_iq<Q35Iq3Xxs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-        else if (type == Q35_TT_IQ2_S)
-            grouped_iq<Q35Iq2S><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-        else if (type == Q35_TT_IQ2_XXS)
-            grouped_iq<Q35Iq2Xxs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-        else if (type == Q35_TT_IQ2_XS)
-            grouped_iq<Q35Iq2Xs><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-        else return cudaErrorInvalidValue;
+        return launch_grouped_iq(w, stride, q, out, cols, rows, count, repeat, experts, type, width, scratch, stream);
     }
     return cudaGetLastError();
 }
@@ -2618,9 +2661,10 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v
     // Declines: "not my shape, use the caller's fallback".  -1 is outside the
     // cudaError_t range (those are >= 0), so it cannot be mistaken for a launch
     // failure that would need reporting.
-    if (tokens > Q35_MMQ_MAX_TOKENS) {
+    // Q8_0 的每个 tile 最多处理 32 行，增加 tile 数不增加块内临时存储。
+    if (tokens > Q35_MMQ_MAX_TOKENS && !(ttype == Q35_TT_Q8_0 && tokens <= 4096)) {
         // 拼接多个输入流后投影行数可能超过预填充批宽。该内核的临时区只与 tile 有关。
-        if (ttype == Q35_TT_Q4_K && tokens <= 64 * 65535 && q35_mma_k_enabled(ttype))
+        if ((ttype == Q35_TT_Q4_K || ttype == Q35_TT_Q6_K) && tokens <= 64 * 65535 && q35_mma_k_enabled(ttype))
             return (int)mmq_mma_k_launch(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
         return -1;
     }

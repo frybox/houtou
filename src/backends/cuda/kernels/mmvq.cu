@@ -534,10 +534,11 @@ __global__ void q35_k_mul_mat_vec_f32(const float *__restrict__ w,
 // block `half` of super-block `blk` of token `t`):
 //   [0..15]    float d4[4]  -- one scale per 32 int8  (all == q8_K's d)
 //   [16..143]  128 int8     -- qs[half*128 .. half*128+128)
+template<bool Gated = false>
 __global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
                                     unsigned char *__restrict__ out,
                                     int nblocks,
-                                    unsigned char *__restrict__ out_mmq) {
+                                    unsigned char *__restrict__ out_mmq, const float *up = nullptr) {
     // ONE WARP PER 256-ELEMENT SUPER-BLOCK.  The original mapping was one
     // THREAD per super-block, which for the decode shapes (20 blocks for a
     // 5120-wide activation) launched a single 20-thread block: 1 SM active, 20
@@ -568,6 +569,11 @@ __global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         v[k] = xb[lane + k * 32];
+        if constexpr (Gated) {
+            // 与 act.cu 的 k_swiglu 保持相同舍入顺序，直接送入本 warp 的量化归约。
+            const float silu = __fdiv_rn(v[k], __fadd_rn(1.0f, expf(-v[k])));
+            v[k] = __fmul_rn(silu, up[(size_t)b * Q35_QK8K + lane + k * 32]);
+        }
         const float a = v[k] < 0.0f ? -v[k] : v[k];
         if (a > amax) amax = a;
     }
@@ -1278,8 +1284,14 @@ extern "C" int q35_launch_quantize_q8_K(const float *d_x, void *d_out_v,
     const int threads = 128;
     const int warps_per_block = threads / 32;
     const int blocks = (nblocks + warps_per_block - 1) / warps_per_block;
-    q35_k_quantize_q8_K<<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, nullptr);
+    q35_k_quantize_q8_K<><<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, nullptr);
     return (int)cudaGetLastError();
+}
+
+extern "C" int q35_quantize_swiglu_q8k(const float *gate, const float *up, void *q, int blocks, void *stream) {
+    q35_k_quantize_q8_K<true><<<(blocks + 3) / 4, 128, 0, (cudaStream_t)stream>>>(
+        gate, (unsigned char *)q, blocks, nullptr, up);
+    return cudaGetLastError();
 }
 
 // Same as above but also emits the block_q8_1_mmq reshape (see the kernel's
@@ -1294,7 +1306,7 @@ extern "C" int q35_launch_quantize_q8_K_mmq(const float *d_x, void *d_out_v,
     const int threads = 128;
     const int warps_per_block = threads / 32;
     const int blocks = (nblocks + warps_per_block - 1) / warps_per_block;
-    q35_k_quantize_q8_K<<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, d_mmq_v);
+    q35_k_quantize_q8_K<><<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, d_mmq_v);
     return (int)cudaGetLastError();
 }
 
