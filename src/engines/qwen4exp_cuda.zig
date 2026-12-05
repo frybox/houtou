@@ -342,6 +342,8 @@ const Session = struct {
         s.rows = n;
         const ctl = b.GraphCtl{ .pos = @intCast(pos), .kv_slot = @intCast(pos), .rope_base_bits = @bitCast(s.e.theta) };
         try g.put(g.ctl, std.mem.asBytes(&ctl));
+        // 长提示只运行少数几个批次，直接提交可省去数千个节点的录制和实例化成本。
+        if (n >= 128 and (phase == .last or phase == .prompt or phase == .catch_up)) return g.runDirect(s, build);
         try g.run(&s.slots[n - 1][@backingInt(phase)], s, build);
     }
     fn inputs(s: *Session, g: *G, tokens: []const u32, pos: usize, n: usize, emb: []f32, ple: []f32, indices: []usize) !void {

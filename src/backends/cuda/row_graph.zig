@@ -8,6 +8,10 @@ pub const Vec = []f32;
 pub const Slot = struct { exec: P = null, loop: bool = false };
 extern fn q35_graph_begin_loop(P, *P, *u64) c_int;
 extern fn q35_graph_verify_end(u64, F, F, c_int, F, F, c_int, P) c_int;
+extern fn q35_gpu_cc() c_int;
+extern fn q35_dense_create(*P, P, F, usize) c_int;
+extern fn q35_dense_destroy(P) void;
+extern fn q35_dense_project(P, [*]const u8, F, F, c_int, c_int, c_int, c_int, c_int, F, F, P) c_int;
 extern fn cudaStreamCreateWithFlags(*P, c_uint) c_int;
 extern fn cudaStreamDestroy(P) c_int;
 extern fn cudaStreamSynchronize(P) c_int;
@@ -103,6 +107,7 @@ pub const Graph = struct {
     ctl: Vec = undefined,
     history_trace: ?struct { history: Vec, rows: Vec } = null,
     sample_work: P = null,
+    dense: P = null,
     pub fn init(a: std.mem.Allocator) !Graph {
         var g = Graph{ .a = a };
         errdefer g.deinit();
@@ -115,6 +120,7 @@ pub const Graph = struct {
     pub fn deinit(g: *Graph) void {
         if (g.stream != null) _ = cudaStreamSynchronize(g.stream);
         for (g.graphs.items) |v| _ = cudaGraphExecDestroy(v);
+        if (g.dense != null) q35_dense_destroy(g.dense);
         for (g.allocs.items) |v| _ = cudaFree(v);
         if (g.sample_work != null) _ = cudaFree(g.sample_work);
         if (g.stream != null) _ = cudaStreamDestroy(g.stream);
@@ -161,20 +167,29 @@ pub const Graph = struct {
     fn weight(w: ?[]const f32) C {
         return if (w) |v| v.ptr else null;
     }
+    fn prepare(g: *Graph, ctx: anytype, comptime build: anytype) !void {
+        g.recording = false;
+        g.cursor = 0;
+        g.peak = 0;
+        g.base = @ptrFromInt(4096);
+        try build(ctx, g);
+        // 同一会话的图只在同一条流上顺序执行。永久状态单独分配，临时区
+        // 可从头复用；扩容时旧地址由 allocs 保留，已有图仍能重放。
+        if (g.scratch == null or g.scratch.?.len < g.peak) {
+            g.scratch = try g.alloc(@max(1, g.peak));
+        }
+        g.base = g.scratch.?.ptr;
+        g.cursor = 0;
+    }
+    pub fn runDirect(g: *Graph, ctx: anytype, comptime build: anytype) !void {
+        try g.prepare(ctx, build);
+        g.recording = true;
+        defer g.recording = false;
+        try build(ctx, g);
+    }
     pub fn run(g: *Graph, slot: *Slot, ctx: anytype, comptime build: anytype) !void {
         if (slot.exec == null) {
-            g.recording = false;
-            g.cursor = 0;
-            g.peak = 0;
-            g.base = @ptrFromInt(4096);
-            try build(ctx, g);
-            // 同一会话的图只在同一条流上顺序执行。永久状态单独分配，临时区
-            // 可从头复用；扩容时旧地址由 allocs 保留，已有图仍能重放。
-            if (g.scratch == null or g.scratch.?.len < g.peak) {
-                g.scratch = try g.alloc(@max(1, g.peak));
-            }
-            g.base = g.scratch.?.ptr;
-            g.cursor = 0;
+            try g.prepare(ctx, build);
             var parent: P = null;
             defer if (parent != null) {
                 _ = cudaGraphDestroy(parent);
@@ -225,6 +240,31 @@ pub const Graph = struct {
         std.debug.assert(x.len == tokens * m.cols and tokens > 0);
         const out = g.tmp(rows * tokens);
         const mark = g.cursor;
+        // 首次初始化 cuBLAS 的成本由长批次摊销，同一会话的短尾批次可复用句柄。
+        const dense_batch = tokens >= 1024 or (g.dense != null and tokens >= 128);
+        if (dense_batch and rows >= 256 and (m.kind == .q8_0 or m.kind == .q6_k) and q35_gpu_cc() >= 800) {
+            if (g.dense == null) {
+                const workspace = try g.alloc(1024 * 1024);
+                const rc = q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4);
+                if (rc != 0) {
+                    std.log.err("cuBLAS 初始化失败，状态码 {d}", .{rc});
+                    return error.CublasInitFailed;
+                }
+            }
+            // 每次最多展开 16 MiB 权重，临时区可供下一次投影复用。
+            const tile: usize = @min(rows, @max(1, (8 * 1024 * 1024) / m.cols));
+            const input = g.tmp(x.len / 2);
+            const weights = g.tmp(tile * m.cols / 2);
+            if (g.recording) {
+                const rc = q35_dense_project(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens), @intFromBool(m.kind == .q6_k), ci(tile), input.ptr, weights.ptr, g.stream);
+                if (rc != 0) {
+                    std.log.err("稠密投影失败，状态码 {d}", .{rc});
+                    return error.CublasGemmFailed;
+                }
+            }
+            g.cursor = mark;
+            return out;
+        }
         const q = g.tmp(x.len + 64);
         if (g.recording) {
             const kind = @backingInt(m.kind);
@@ -1159,6 +1199,80 @@ fn checkLargeKRows(comptime kind: @import("../../gguf.zig").TensorType) !void {
         const want = dot(weight, input[t * cols ..][0..cols]);
         try std.testing.expectApproxEqAbs(want, actual[t * rows + r], 1e-4);
     };
+}
+
+test "BF16 稠密投影录图与重放逐元素对拍，覆盖两种量化、多行块和非零尾行" {
+    if (!@import("build_options").cuda_linked or q35_gpu_cc() < 800) return;
+    try checkDenseGemm(.q8_0);
+    try checkDenseGemm(.q6_k);
+}
+
+fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
+    const rows = 259;
+    const tokens = 1025;
+    const cols = 512;
+    const elems = if (kind == .q8_0) 32 else 256;
+    const bytes = if (kind == .q8_0) 34 else 210;
+    const stride = cols / elems * bytes;
+    var weight_bytes: [rows * stride]u8 = undefined;
+    var weights: [rows * cols]f32 = undefined;
+    var input: [tokens * cols]f32 = undefined;
+    const Ref = struct {
+        fn bf(v: f32) f32 {
+            const bits: u32 = @bitCast(v);
+            return @bitCast((bits +% (0x7fff + ((bits >> 16) & 1))) & 0xffff0000);
+        }
+    };
+    for (0..rows * (cols / elems)) |bidx| {
+        const block = weight_bytes[bidx * bytes ..][0..bytes];
+        for (block, 0..) |*v, j| v.* = @truncate(j * 17 + bidx * 13);
+        const scale_at = if (kind == .q6_k) 208 else 0;
+        const d: f16 = @floatCast(@as(f32, @floatFromInt(1 + bidx % 5)) * 0.013);
+        std.mem.writeInt(u16, block[scale_at..][0..2], @bitCast(d), .little);
+        const deq = @import("../../quant_dequant.zig");
+        const dst = weights[bidx * elems ..][0..elems];
+        if (kind == .q8_0) deq.dequantQ8_0(block, dst) else deq.dequantQ6K(block, dst);
+        for (dst) |*v| v.* = Ref.bf(v.*);
+    }
+    const Case = struct {
+        m: b.Matrix,
+        x: Vec,
+        y: Vec,
+        split: Vec,
+        fn record(c: *@This(), g: *Graph) !void {
+            try g.copy(c.y, try g.proj(c.m, c.x, rows));
+            // 较小权重块强制同一张图多次使用临时区，覆盖末块的输出跨距。
+            const a = g.tmp(tokens * cols / 2);
+            const w = g.tmp(112 * cols / 2);
+            if (g.recording and q35_dense_project(g.dense, c.m.device.?, c.x.ptr, c.split.ptr, cols, rows, tokens, @intFromBool(kind == .q6_k), 112, a.ptr, w.ptr, g.stream) != 0) return error.CublasGemmFailed;
+        }
+    };
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const w = try g.upload(&weight_bytes);
+    var c = Case{ .m = .{ .bytes = &weight_bytes, .device = @ptrCast(w.ptr), .rows = rows, .cols = cols, .planes = 1, .kind = kind }, .x = try g.alloc(input.len), .y = try g.alloc(tokens * rows), .split = try g.alloc(tokens * rows) };
+    var slot: Slot = .{};
+    for (0..3) |pass| {
+        for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt((i + 71 * pass) % 439)) * 0.053);
+        try g.put(c.x, std.mem.asBytes(&input));
+        if (pass == 2) try g.runDirect(&c, Case.record) else try g.run(&slot, &c, Case.record);
+        for (&input) |*v| v.* = Ref.bf(v.*);
+        var actual: [tokens * rows]f32 = undefined;
+        var split: [tokens * rows]f32 = undefined;
+        try g.get(std.mem.asBytes(&actual), c.y);
+        try g.get(std.mem.asBytes(&split), c.split);
+        for (0..tokens) |t| for (0..rows) |r| {
+            var sum: f64 = 0;
+            var magnitude: f64 = 0;
+            for (weights[r * cols ..][0..cols], input[t * cols ..][0..cols]) |wv, xv| {
+                const term = @as(f64, wv) * xv;
+                sum += term;
+                magnitude += @abs(term);
+            }
+            for ([_]f32{ actual[t * rows + r], split[t * rows + r] }) |v|
+                try std.testing.expectApproxEqAbs(sum, @as(f64, v), 2e-5 * magnitude + 1e-6);
+        };
+    }
 }
 
 test "相对注意力 TF32 分块与双精度逐行一致，覆盖滑窗、尾块、相对偏置和 sink" {

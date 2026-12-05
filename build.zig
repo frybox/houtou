@@ -120,6 +120,7 @@ const cuda_sources = [_][]const u8{
     // device expf is not glibc's), see the file header.
     "act.cu",
     "row_ops.cu",
+    "dense_gemm.cu",
     // P2c: the state-machine kernels that only became device-able once KV and
     // the GDN state are device regions -- q35_launch_attn_decode
     // (scores/softmax/PV/gate) and q35_launch_gdn_step + _gdn_gamma (delta
@@ -621,6 +622,8 @@ pub fn build(b: *std.Build) void {
         // all `extern "C"`.  Nothing else in the graph pulls it in -- the Zig
         // half is C-ABI only -- so the link fails with "undefined symbol:
         // __cxa_guard_abort" without it.
+        exe.root_module.linkSystemLibrary("cublas", .{});
+        test_mod.linkSystemLibrary("cublas", .{});
         exe.root_module.linkSystemLibrary("cudart", .{});
         exe.root_module.linkSystemLibrary("c++", .{});
         test_mod.linkSystemLibrary("cudart", .{});
