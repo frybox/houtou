@@ -85,10 +85,11 @@ extern fn ht_gated_add(F, F, F, c_int, c_int, c_int, f32, f32, P) c_int;
 extern fn ht_topk_softmax(F, F, F, c_int, c_int, c_int, f32, P) c_int;
 extern fn ht_signed_dot_gate(F, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_dilated_conv(F, F, F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
-extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, c_int, c_int, c_int, c_int, P) c_int;
+extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn ht_rope_prefix(F, c_int, c_int, c_int, c_int, F, f32, P) c_int;
 extern fn q35_launch_scale_vec(F, f32, c_int, P) c_int;
 extern fn q35_launch_silu(F, c_int, P) c_int;
+extern fn q35_launch_l2norm_strided(F, c_int, c_int, c_int, f32, c_int, c_int, P) c_int;
 extern fn q35_launch_l2norm(F, c_int, c_int, f32, P) c_int;
 extern fn q35_launch_mul_sigmoid(F, F, c_int, P) c_int;
 extern fn q35_launch_gdn_gamma_rows(F, F, C, C, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
@@ -529,6 +530,10 @@ pub const Graph = struct {
     pub fn l2(g: *Graph, x: Vec, width: usize, eps: f32) !void {
         if (g.recording) try check(q35_launch_l2norm(x.ptr, ci(x.len / width), ci(width), eps, g.stream));
     }
+    pub fn l2Strided(g: *Graph, x: Vec, stride: usize, heads: usize, width: usize, eps: f32) !void {
+        std.debug.assert(x.len % stride == 0 and heads * width <= stride);
+        if (g.recording) try check(q35_launch_l2norm_strided(x.ptr, 0, ci(heads), ci(width), eps, ci(x.len / stride), ci(stride), g.stream));
+    }
     pub fn mulSigmoid(g: *Graph, x: Vec, gate: Vec) !void {
         if (g.recording) try check(q35_launch_mul_sigmoid(x.ptr, gate.ptr, ci(x.len), g.stream));
     }
@@ -539,8 +544,13 @@ pub const Graph = struct {
         return out;
     }
     pub fn deltaRows(g: *Graph, state: Vec, q: Vec, k: Vec, v: Vec, gamma: Vec, beta: Vec, snap: ?Vec, dim: usize, nk: usize, nv: usize) !Vec {
-        const out = g.tmp(v.len);
-        if (g.recording) try check(ht_delta_rows(state.ptr, q.ptr, k.ptr, v.ptr, gamma.ptr, beta.ptr, out.ptr, if (snap) |s| s.ptr else null, ci(dim), ci(nk), ci(nv), ci(gamma.len / nv), g.stream));
+        return g.deltaRowsStrided(state, q, k, v, gamma, beta, snap, dim, nk, nv, nk * dim, nv * dim);
+    }
+    pub fn deltaRowsStrided(g: *Graph, state: Vec, q: Vec, k: Vec, v: Vec, gamma: Vec, beta: Vec, snap: ?Vec, dim: usize, nk: usize, nv: usize, qk_stride: usize, v_stride: usize) !Vec {
+        const rows = gamma.len / nv;
+        std.debug.assert(rows > 0 and (rows - 1) * qk_stride + nk * dim <= @min(q.len, k.len) and (rows - 1) * v_stride + nv * dim <= v.len);
+        const out = g.tmp(rows * nv * dim);
+        if (g.recording) try check(ht_delta_rows(state.ptr, q.ptr, k.ptr, v.ptr, gamma.ptr, beta.ptr, out.ptr, if (snap) |s| s.ptr else null, ci(dim), ci(nk), ci(nv), ci(rows), ci(qk_stride), ci(v_stride), g.stream));
         return out;
     }
     pub fn ropePrefix(g: *Graph, x: Vec, width: usize, rd: usize, heads: usize, base: f32) !void {
@@ -2217,22 +2227,48 @@ test "分块递推的输出、首行快照和末行状态与双精度逐行参�
     const value = try g.upload(std.mem.asBytes(&v));
     const decay = try g.upload(std.mem.asBytes(&gamma));
     const gain = try g.upload(std.mem.asBytes(&beta));
+    const stride = (2 * nk + nv) * dim;
+    var interleaved: [rows * stride]f32 = undefined;
+    for (0..rows) |r| {
+        const row = interleaved[r * stride ..][0..stride];
+        @memcpy(row[0 .. nk * dim], q[r * nk * dim ..][0 .. nk * dim]);
+        @memcpy(row[nk * dim ..][0 .. nk * dim], k[r * nk * dim ..][0 .. nk * dim]);
+        @memcpy(row[2 * nk * dim ..], v[r * nv * dim ..][0 .. nv * dim]);
+    }
+    const qkv = try g.upload(std.mem.asBytes(&interleaved));
+    g.recording = true;
+    try g.l2(query, dim, 1e-6);
+    try g.l2(key, dim, 1e-6);
+    try g.l2Strided(qkv, stride, 2 * nk, dim, 1e-6);
+    try g.get(std.mem.asBytes(&q), query);
+    try g.get(std.mem.asBytes(&k), key);
     const snap = try g.alloc(state.len);
     const out = try g.alloc(v.len);
-    try check(ht_delta_rows(state.ptr, query.ptr, key.ptr, value.ptr, decay.ptr, gain.ptr, out.ptr, snap.ptr, dim, nk, nv, rows, g.stream));
+    g.base = out.ptr;
+    _ = try g.deltaRows(state, query, key, value, decay, gain, snap, dim, nk, nv);
     var actual: [v.len]f32 = undefined;
     var first: [initial.len]f32 = undefined;
     var last: [initial.len]f32 = undefined;
     try g.get(std.mem.asBytes(&actual), out);
     try g.get(std.mem.asBytes(&first), snap);
     try g.get(std.mem.asBytes(&last), state);
-    // 从同一初态再覆盖无快照的预填充，核验两种调用方式的输出和末态。
+    // 交错输入与连续输入共享同一参照；短验证批次另验逐行分支及首行快照。
     try g.put(state, std.mem.asBytes(&initial));
-    try check(ht_delta_rows(state.ptr, query.ptr, key.ptr, value.ptr, decay.ptr, gain.ptr, out.ptr, null, dim, nk, nv, rows, g.stream));
+    g.cursor = 0;
+    const prefill_out = try g.deltaRowsStrided(state, qkv, qkv[nk * dim ..], qkv[2 * nk * dim ..], decay, gain, null, dim, nk, nv, stride, stride);
     var prefill: [v.len]f32 = undefined;
     var final_state: [initial.len]f32 = undefined;
-    try g.get(std.mem.asBytes(&prefill), out);
+    try g.get(std.mem.asBytes(&prefill), prefill_out);
     try g.get(std.mem.asBytes(&final_state), state);
+    try g.put(state, std.mem.asBytes(&initial));
+    g.cursor = 0;
+    const verify_out = try g.deltaRowsStrided(state, qkv, qkv[nk * dim ..], qkv[2 * nk * dim ..], decay[0 .. 2 * nv], gain[0 .. 2 * nv], snap, dim, nk, nv, stride, stride);
+    var verify: [2 * nv * dim]f32 = undefined;
+    var verify_snap: [initial.len]f32 = undefined;
+    try g.get(std.mem.asBytes(&verify), verify_out);
+    try g.get(std.mem.asBytes(&verify_snap), snap);
+    for (verify, actual[0..verify.len]) |y, ref| try std.testing.expectApproxEqAbs(ref, y, 2e-6);
+    for (verify_snap, first) |z, ref| try std.testing.expectApproxEqAbs(ref, z, 2e-6);
     for (0..nv * dim) |j| {
         var col: [dim]f64 = undefined;
         for (&col, 0..) |*z, i| z.* = initial[j * dim + i];

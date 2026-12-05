@@ -795,13 +795,10 @@ const CudaGraph = struct {
             const qz = try pair(g, l.qkvz, x);
             const ba = try pair(g, l.ba, x);
             const convolved = try s.conv(g, qz[0], c.hist, c.before_hist, l.conv, width, e.taps, 1);
-            const q = try segment(g, convolved, width, 0, n);
-            const k = try segment(g, convolved, width, n, n);
-            const value = try segment(g, convolved, width, 2 * n, v);
-            try g.l2(q, e.dim, e.eps);
-            try g.l2(k, e.dim, e.eps);
+            // 卷积行中的 Q、K 头连续，可一起原地归一化；递推直接跨行读取同一份 QKV。
+            try g.l2Strided(convolved, width, 2 * e.nk, e.dim, e.eps);
             const gamma = try g.decayRows(ba[1], ba[0], l.decay, l.dt);
-            const y = try g.deltaRows(c.state, q, k, value, gamma, ba[0], if (s.phase == .verify) c.before_state else null, e.dim, e.nk, e.nv);
+            const y = try g.deltaRowsStrided(c.state, convolved, convolved[n..], convolved[2 * n ..], gamma, ba[0], if (s.phase == .verify) c.before_state else null, e.dim, e.nk, e.nv, width, width);
             try g.norm(y, y, l.norm, e.dim, e.eps);
             try g.mulSigmoid(y, qz[1]);
             return g.proj(l.out, y, l.out.rows);
