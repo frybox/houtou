@@ -328,7 +328,7 @@ static_assert(sizeof(ExpertTile) == 9 * sizeof(int));
 
 // 每个 CTA 算 16 行权重 × 8 行激活。四个 warp 分担 K 块；每块各自应用两侧比例。
 // 寄存器坐标对应 PTX mma.m16n8k32 的 A/B fragment。34 字节块仅保证 2 字节对齐。
-template<bool IndexedIQ4, int NT = 1>
+template<bool IndexedIQ4, int NT = 1, bool Tail = false>
 static __global__ void q35_mmq_q32_wide(const unsigned char *w, const unsigned char *x,
                                        float *out, int rows, int blocks, int tokens,
                                        size_t stride, int repeat, const int *tile_count, const ExpertTile *tiles) {
@@ -350,7 +350,9 @@ static __global__ void q35_mmq_q32_wide(const unsigned char *w, const unsigned c
         float dw[2];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const unsigned char *wb = w + ((size_t)(row + 8*i) * blocks + b) * (IndexedIQ4 ? 18 : 34);
+            // 末块的无效行复用最后一条有效行；整个 warp 一起执行 MMA，写回时屏蔽尾行。
+            const int weight_row = Tail ? min(row + 8*i, rows - 1) : row + 8*i;
+            const unsigned char *wb = w + ((size_t)weight_row * blocks + b) * (IndexedIQ4 ? 18 : 34);
             dw[i] = q35_f16_at(wb, 0);
             if constexpr (IndexedIQ4) {
                 // 低、高半字节分别对应当前 32 列块的前、后 16 列。
@@ -393,11 +395,12 @@ static __global__ void q35_mmq_q32_wide(const unsigned char *w, const unsigned c
 #pragma unroll
     for (int t8 = 0; t8 < NT; ++t8) {
         const int t = IndexedIQ4 ? tiles[blockIdx.y].slots[col_out] : (int)blockIdx.y * (8*NT) + t8*8 + col_out;
-        if (IndexedIQ4 ? t >= 0 : t < tokens) {
+        const int out_row = row + 8 * (warp/2);
+        if ((!Tail || out_row < rows) && (IndexedIQ4 ? t >= 0 : t < tokens)) {
             float sum = 0;
 #pragma unroll
             for (int j = 0; j < 4; ++j) sum += partial[t8][j][warp][lane];
-            out[(size_t)t * rows + row + 8 * (warp/2)] = sum;
+            out[(size_t)t * rows + out_row] = sum;
         }
     }
 }
@@ -2584,8 +2587,13 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v
     // family (K/IQ) routes here per-type once each is implemented and verified.
     if (info.block_elems == 32) {
         if (ttype == Q35_TT_Q8_0) {
-            // 窄投影沿用原分派；宽投影的完整行块直接读入 MMA 寄存器。
-            if (rows < 256 || rows % 16 || cols < 256 || tokens < 8) return -1;
+            if (cols < 256 || tokens < 8) return -1;
+            // 行数较少时按八个词元一组，增加并行块数。末块可以只写部分行。
+            if (rows % 16 || rows < 256) {
+                q35_mmq_q32_wide<false, 1, true><<<dim3((rows + 15) / 16, (tokens + 7) / 8), 128, 0, stream>>>(
+                    d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
+                return cudaGetLastError();
+            }
             if (tokens >= 32) {
                 q35_mmq_q32_wide<false,4><<<dim3(rows / 16, (tokens + 31) / 32), 128, 0, stream>>>(
                     d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);

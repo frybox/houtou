@@ -884,8 +884,13 @@ test "BatchK 的投影、残差查询、短卷积和跨滑窗注意力匹配逐�
 
 test "宽 Q8_0 批量投影与标量点积一致，覆盖 K 的余块和 token 尾块" {
     if (!@import("build_options").cuda_linked) return;
-    const rows = 272;
-    const blocks = 9;
+    try checkQ8Rows(272, 9);
+    try checkQ8Rows(260, 9);
+    try checkQ8Rows(7, 65);
+    try checkQ8Rows(7, 257);
+}
+
+fn checkQ8Rows(comptime rows: usize, comptime blocks: usize) !void {
     const cols = blocks * 32;
     const tokens = 43;
     var weights: [rows * blocks * 34]u8 = undefined;
@@ -1551,11 +1556,14 @@ test "双输入归一化及双投影门控与标量一致，覆盖输出别名�
 
 test "并列 Q8 投影支持共享输入、混合精度及独立尾行" {
     if (!@import("build_options").cuda_linked) return;
-    for ([_]usize{ 1, 3 }) |n| try checkProjectionGroup(n);
+    for ([_]usize{ 1, 2, 3 }) |n| {
+        try checkProjectionGroup(n, 288);
+        try checkProjectionGroup(n, 2080);
+        try checkProjectionGroup(n, 8224);
+    }
 }
 
-fn checkProjectionGroup(tokens: usize) !void {
-    const cols = 288;
+fn checkProjectionGroup(tokens: usize, comptime cols: usize) !void {
     const Case = struct {
         matrices: [6]b.Matrix,
         inputs: [6]Vec,
@@ -1571,8 +1579,8 @@ fn checkProjectionGroup(tokens: usize) !void {
     };
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
-    var weights: [17 * 9 * 34]u8 = undefined;
-    for (0..17 * 9) |i| {
+    var weights: [17 * (cols / 32) * 34]u8 = undefined;
+    for (0..17 * (cols / 32)) |i| {
         const row = weights[i * 34 ..][0..34];
         const scale: f16 = @as(f16, @floatFromInt(i % 9 + 1)) / 127;
         std.mem.writeInt(u16, row[0..2], @bitCast(scale), .little);

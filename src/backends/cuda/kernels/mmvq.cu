@@ -1740,7 +1740,7 @@ static __global__ void quantize_q8_planes(const float *x, unsigned char *out, in
     quantize_q8_plane(x, out, blocks, blockIdx.x * 4 + threadIdx.x / 32);
 }
 // 四个 lane 共同读取一个 34 字节块，先合并整数点积再应用块比例。
-template<int Tokens = 1>
+template<int Tokens = 1, int Warps = 1>
 static __device__ __forceinline__ void q8_dot_row(const unsigned char *weights, const unsigned char *x,
                                    float *out, int blocks, int rows, int row, int stride = 0) {
     const int lane = threadIdx.x % 32;
@@ -1748,8 +1748,8 @@ static __device__ __forceinline__ void q8_dot_row(const unsigned char *weights, 
     const int part = lane % 4;
     weights += (size_t)row * blocks * 34;
     float acc[Tokens] = {};
-    for (int base = 0; base < blocks; base += 8) {
-        const int b = base + lane / 4;
+    for (int base = 0; base < blocks; base += 8 * Warps) {
+        const int b = base + (Warps == 1 ? lane : threadIdx.x) / 4;
         unsigned lo = 0, hi = 0;
         float dw = 0;
         if (b < blocks) {
@@ -1778,11 +1778,28 @@ static __device__ __forceinline__ void q8_dot_row(const unsigned char *weights, 
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
         for (int d = 16; d >= 4; d >>= 1) acc[t] += __shfl_down_sync(0xffffffff, acc[t], d);
-        if (!lane) out[(size_t)t * rows + row] = acc[t];
+        if constexpr (Warps == 1) {
+            if (!lane) out[(size_t)t * rows + row] = acc[t];
+        }
+    }
+    if constexpr (Warps > 1) {
+        // 各 warp 的块范围互不重叠，各自归约后只需跨 warp 合并一次。
+        __shared__ float partial[Tokens][Warps];
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t)
+            if (!lane) partial[t][threadIdx.x / 32] = acc[t];
+        __syncthreads();
+        if (threadIdx.x < Tokens) {
+            float sum = 0;
+#pragma unroll
+            for (int w = 0; w < Warps; ++w) sum += partial[threadIdx.x][w];
+            out[(size_t)threadIdx.x * rows + row] = sum;
+        }
     }
 }
+template<int Warps = 1>
 static __global__ void q8_row_dot(const unsigned char *weights, const unsigned char *x, float *out, int blocks, int rows) {
-    q8_dot_row(weights, x, out, blocks, rows, blockIdx.x * 4 + threadIdx.x / 32);
+    q8_dot_row<1, Warps>(weights, x, out, blocks, rows, Warps == 1 ? blockIdx.x * 4 + threadIdx.x / 32 : blockIdx.x);
 }
 // 这些矩阵的列数相同，行数和输入可以不同。按实际行数拼接网格，
 // 输入地址相同的矩阵只量化一次，地址和分段边界随图节点录制。
@@ -1802,20 +1819,37 @@ static __global__ void quantize_q8_group(Q8Group group, unsigned char *q, int st
     quantize_q8_plane(group.input[blockIdx.y / tokens] + (size_t)(blockIdx.y % tokens) * blocks * 32, q + (size_t)blockIdx.y * stride, blocks,
                       blockIdx.x * 4 + threadIdx.x / 32);
 }
-template<int Tokens>
+template<int Tokens, int Warps = 1>
 static __global__ void q8_group_dot(Q8Group group, const unsigned char *q, int stride, int blocks, int count) {
     int i = count - 1;
     while (blockIdx.x < group.first[i]) --i;
     const Q8Projection &m = group.matrix[i];
-    const int row = (blockIdx.x - group.first[i]) * 4 + threadIdx.x / 32;
+    const int block = blockIdx.x - group.first[i];
+    const int row = Warps == 1 ? block * 4 + threadIdx.x / 32 : block;
     const int first = (group.source[i] * gridDim.y + blockIdx.y) * Tokens;
-    q8_dot_row<Tokens>(m.weights, q + (size_t)stride * first, m.output + (size_t)blockIdx.y * Tokens * m.rows,
+    q8_dot_row<Tokens, Warps>(m.weights, q + (size_t)stride * first, m.output + (size_t)blockIdx.y * Tokens * m.rows,
                        blocks, m.rows, row, stride);
+}
+// 短宽矩阵按输出行分块时并行度不足。按实测列宽分配四或八个 warp。
+static int q8_row_warps(int cols, int rows) {
+    if (rows > 1024 || cols < 2048) return 1;
+    return cols >= 8192 ? 8 : 4;
+}
+template<int Tokens>
+static void launch_q8_group(const Q8Group &group, const unsigned char *q, int stride, int blocks, int count,
+                            int grid, int batches, int warps, cudaStream_t stream) {
+    const dim3 shape(grid, batches);
+    if (warps == 8) q8_group_dot<Tokens, 8><<<shape, 256, 0, stream>>>(group, q, stride, blocks, count);
+    else if (warps == 4) q8_group_dot<Tokens, 4><<<shape, 128, 0, stream>>>(group, q, stride, blocks, count);
+    else q8_group_dot<Tokens><<<shape, 128, 0, stream>>>(group, q, stride, blocks, count);
 }
 extern "C" int q35_graph_q8_group(const Q8Projection *matrices, int count, int cols, unsigned char *q, int tokens,
                                     cudaStream_t stream) {
     if (count < 1 || count > max_q8_projections || cols < 32 || cols % 32) return cudaErrorInvalidValue;
     Q8Group group{};
+    int total_rows = 0;
+    for (int i = 0; i < count; ++i) total_rows = min(1025, total_rows + min(matrices[i].rows, 1025));
+    const int warps = q8_row_warps(cols, total_rows);
     int inputs = 0, grid = 0;
     for (int i = 0; i < count; ++i) {
         const Q8Projection &m = matrices[i];
@@ -1826,15 +1860,15 @@ extern "C" int q35_graph_q8_group(const Q8Projection *matrices, int count, int c
         group.source[i] = src;
         group.matrix[i] = m;
         group.first[i] = grid;
-        grid += (m.rows + 3) / 4;
+        grid += warps == 1 ? (m.rows + 3) / 4 : m.rows;
     }
     const int blocks = cols / 32, stride = (blocks * 34 + 7) & ~7;
     quantize_q8_group<<<dim3((blocks + 3) / 4, inputs * tokens), 128, 0, stream>>>(group, q, stride, blocks, tokens);
     int rc = cudaGetLastError();
     if (rc) return rc;
-    if (tokens == 2) q8_group_dot<2><<<grid, 128, 0, stream>>>(group, q, stride, blocks, count);
-    else if (tokens == 3) q8_group_dot<3><<<grid, 128, 0, stream>>>(group, q, stride, blocks, count);
-    else q8_group_dot<1><<<dim3(grid, tokens), 128, 0, stream>>>(group, q, stride, blocks, count);
+    if (tokens == 2) launch_q8_group<2>(group, q, stride, blocks, count, grid, 1, warps, stream);
+    else if (tokens == 3) launch_q8_group<3>(group, q, stride, blocks, count, grid, 1, warps, stream);
+    else launch_q8_group<1>(group, q, stride, blocks, count, grid, tokens, warps, stream);
     return cudaGetLastError();
 }
 extern "C" int q35_graph_matvec(const void *w, const float *x, float *out, int cols, int rows,
@@ -1844,7 +1878,11 @@ extern "C" int q35_graph_matvec(const void *w, const float *x, float *out, int c
         quantize_q8_planes<<<(blocks + 3) / 4, 128, 0, stream>>>(x, (unsigned char *)q, blocks);
         int rc = cudaGetLastError();
         if (rc) return rc;
-        q8_row_dot<<<(rows + 3) / 4, 128, 0, stream>>>((const unsigned char *)w, (const unsigned char *)q, out, blocks, rows);
+        const int warps = q8_row_warps(cols, rows);
+        const auto weights = (const unsigned char *)w, activations = (const unsigned char *)q;
+        if (warps == 8) q8_row_dot<8><<<rows, 256, 0, stream>>>(weights, activations, out, blocks, rows);
+        else if (warps == 4) q8_row_dot<4><<<rows, 128, 0, stream>>>(weights, activations, out, blocks, rows);
+        else q8_row_dot<><<<(rows + 3) / 4, 128, 0, stream>>>(weights, activations, out, blocks, rows);
         return cudaGetLastError();
     }
     return matvec(w, x, out, cols, rows, type, q, stream);
