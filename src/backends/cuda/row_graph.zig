@@ -594,16 +594,18 @@ pub const Graph = struct {
     pub fn poolKeys(g: *Graph, raw: Vec, pool: Vec, w: []const f32, ratio: usize, rd: usize, eps: f32, theta: f32, rows: usize) !void {
         if (g.recording) try check(ht_pool_keys(raw.ptr, pool.ptr, w.ptr, ci(w.len), ci(ratio), ci(rd), eps, theta, g.ctl.ptr, ci(rows), g.stream));
     }
-    pub fn selectPools(g: *Graph, q: Vec, pool: Vec, width: usize, heads: usize, ratio: usize, keep: usize) !Vec {
+    pub fn selectPools(g: *Graph, q: Vec, pool: Vec, width: usize, heads: usize, ratio: usize, keep: usize, pools: usize) !Vec {
         const n = q.len / width / heads;
         const cap = pool.len / width;
+        std.debug.assert(pools <= cap);
         const ids = g.tmp(n * keep);
         const mark = g.cursor;
         defer g.cursor = mark;
+        // 按会话容量预留临时区，避免前缀每变长一批就要扩容并保留旧分配。
         const scores = g.tmp(n * cap);
         const size = ht_pool_workspace(ci(cap), ci(keep), ci(n));
         const work = if (size > 0) g.tmp(size).ptr else null;
-        if (g.recording) try check(ht_select_pools(q.ptr, pool.ptr, scores.ptr, ids.ptr, ci(width), ci(heads), ci(ratio), ci(cap), ci(keep), g.ctl.ptr, ci(n), work, g.stream));
+        if (g.recording) try check(ht_select_pools(q.ptr, pool.ptr, scores.ptr, ids.ptr, ci(width), ci(heads), ci(ratio), ci(@max(1, pools)), ci(keep), g.ctl.ptr, ci(n), work, g.stream));
         return ids;
     }
     pub fn indexedAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, ids: Vec, h: usize, kv: usize, hd: usize, ratio: usize, budget: usize, kind: c_int) !Vec {
@@ -2250,15 +2252,29 @@ test "长上下文候选池排序与按分数和时间顺序枚举一致" {
         defer std.testing.allocator.free(keys);
         for (keys, 0..) |*v, i| v.* = @floatFromInt((i * 7) % 17);
         const k = try g.upload(std.mem.sliceAsBytes(keys));
-        const position = try g.alloc(1);
-        const scores = try g.alloc(2 * cap);
         const ids = try g.alloc(2 * keep);
-        const size = ht_pool_workspace(ci(cap), keep, 2);
-        const work = if (size > 0) (try g.alloc(size)).ptr else null;
-        for ([_]usize{ keep - 1, cap - 2 }) |start| {
+        const Case = struct {
+            queries: Vec,
+            keys: Vec,
+            ids: Vec,
+            pools: usize,
+            fn build(c: *@This(), graph: *Graph) !void {
+                try graph.copy(c.ids, try graph.selectPools(c.queries, c.keys, 1, 1, 1, keep, c.pools));
+            }
+        };
+        var c = Case{ .queries = queries, .keys = k, .ids = ids, .pools = cap };
+        var slot = Slot{};
+        // 直发只启动当前前缀；同一张图重放时则要看到后来追加的池。
+        for ([_]usize{ keep - 1, @min(cap - 2, 2001), keep - 1, cap - 2 }, 0..) |start, pass| {
             const pos: i32 = @intCast(start);
-            try g.put(position, std.mem.asBytes(&pos));
-            try check(ht_select_pools(queries.ptr, k.ptr, scores.ptr, ids.ptr, 1, 1, 1, ci(cap), keep, position.ptr, 2, work, g.stream));
+            try g.put(g.ctl, std.mem.asBytes(&pos));
+            if (pass < 2) {
+                c.pools = start + 2;
+                try g.runDirect(2, &c, Case.build);
+            } else {
+                c.pools = cap;
+                try g.run(&slot, &c, Case.build);
+            }
             var got: [2][keep]i32 = undefined;
             try g.get(std.mem.asBytes(&got), ids);
             for (got, 0..) |row, t| {

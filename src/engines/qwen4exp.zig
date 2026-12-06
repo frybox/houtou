@@ -698,6 +698,8 @@ const CudaGraph = struct {
         sample_work: []f32,
         rows: usize = 1,
         phase: Phase = .prompt,
+        position: usize = 0,
+        pool_end: ?usize = null,
         slots: [][std.enums.values(Phase).len]rg.Slot,
         fn init(e: *Engine, a: A, g: *G, cap: usize, batch: usize) !Session {
             // 验证需要两行，即使提示词只有一行或显式指定单行预填充。
@@ -838,7 +840,8 @@ const CudaGraph = struct {
                 const iq = try g.proj(w.iq, x, w.iq.rows);
                 try g.norm(iq, iq, w.iqn, e.idim, e.eps);
                 try g.ropePrefix(iq, e.idim, e.rd, e.ih, e.theta);
-                const ids = try g.selectPools(iq, c.pool, e.idim, e.ih, w.ratio, e.budget / w.ratio);
+                const pools = if (s.pool_end) |end| end / w.ratio else c.pool.len / e.idim;
+                const ids = try g.selectPools(iq, c.pool, e.idim, e.ih, w.ratio, e.budget / w.ratio, pools);
                 break :blk try g.indexedAttention(q, gate, c.k, c.v, ids, e.heads, e.kv, e.hd, w.ratio, e.budget, kind);
             } else if (e.hd % 32 != 0) try g.indexedAttention(q, gate, c.k, c.v, &.{}, e.heads, e.kv, e.hd, 1, s.cap, kind) else try g.causalAttention(q, gate, c.k, c.v, e.heads, e.kv, e.hd, kind);
             return g.proj(w.out, y, w.out.rows);
@@ -930,13 +933,19 @@ const CudaGraph = struct {
         fn run(s: *Session, g: *G, phase: Phase, pos: usize, n: usize) !void {
             const ctl = backend.GraphCtl{ .pos = @intCast(pos), .kv_slot = @intCast(pos), .rope_base_bits = @bitCast(s.e.theta) };
             try g.put(g.ctl, std.mem.asBytes(&ctl));
+            s.position = pos;
             try s.runAtCurrentPosition(g, phase, n);
         }
         fn runAtCurrentPosition(s: *Session, g: *G, phase: Phase, n: usize) !void {
             s.phase = phase;
             s.rows = n;
             // 长提示只运行少数几个批次，直接提交可省去数千个节点的录制和实例化成本。
-            if (n >= 128 and (phase == .last or phase == .prompt or phase == .catch_up)) return g.runDirect(n, s, build);
+            if (n >= 128 and (phase == .last or phase == .prompt or phase == .catch_up)) {
+                // 直发批次只需给末行之前完整的池打分。可重放图的位置由设备控制块决定。
+                s.pool_end = s.position + n;
+                defer s.pool_end = null;
+                return g.runDirect(n, s, build);
+            }
             try g.run(&s.slots[n - 1][@backingInt(phase)], s, build);
         }
         fn inputs(s: *Session, g: *G, tokens: []const u32, pos: usize, n: usize, dst_row: usize, emb: []f32, ple: []f32, indices: []usize) !void {
