@@ -45,7 +45,7 @@ fn run(
         try err_out.print(
             \\usage: {s} <file.gguf> [--full | --chat-template | --render-chat <context.json> | --chat-ids <context.json>]
             \\       {s} run <file.gguf> <prompt> [-n N]
-            \\       {s} chat <file.gguf> <context.json> [-n N]
+            \\       {s} chat <file.gguf> <context.json> [-n N] [--ctx-size N] [--timings]
             \\       {s} serve <file.gguf> [--host IP] [--port N] [--model NAME] [--mmproj FILE]
             \\
         , .{ args[0], args[0], args[0], args[0] });

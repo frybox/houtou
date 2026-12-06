@@ -45,6 +45,17 @@ pub fn run(
     opts.speculate = !std.mem.eql(u8, houtou.process_env.get("WUKONG_SPEC") orelse "1", "0");
     var i: usize = if (serving) 3 else 4;
     while (i < args.len) : (i += 1) {
+        if (opts.mode == .chat and std.mem.eql(u8, args[i], "--timings")) {
+            opts.timings = true;
+            continue;
+        }
+        if (opts.mode == .chat and std.mem.eql(u8, args[i], "--ctx-size")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.load.context_size = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.load.context_size.? == 0) return error.InvalidArgument;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--no-spec")) {
             opts.speculate = false;
             continue;

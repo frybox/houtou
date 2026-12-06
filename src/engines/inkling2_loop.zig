@@ -210,7 +210,7 @@ pub const Engine = struct {
     onorm: []const f32,
     query: []const f32,
     layers: []Layer,
-    pub fn load(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kv_type: backend.KvType) !void {
+    pub fn load(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kv_type: backend.KvType, context_size: ?u32) !void {
         e.arena = .init(parent);
         errdefer e.arena.deinit();
         const a = e.arena.allocator();
@@ -239,7 +239,9 @@ pub const Engine = struct {
         e.experts = try integer(g, "expert_count");
         e.vocab = try integer(g, "vocab_size_unpadded");
         e.eos = @intCast(g.getUint("tokenizer.ggml.eos_token_id") orelse return error.MissingConfig);
-        e.limit = @min(max_seq, try integer(g, "context_length"));
+        const model_limit = try integer(g, "context_length");
+        e.limit = context_size orelse @min(max_seq, model_limit);
+        if (e.limit > model_limit) return error.ContextLengthExceeded;
         e.eps = try real(g, "attention.layer_norm_rms_epsilon", null);
         e.qclip = try real(g, "attention.qk_clip", null);
         e.rclip = try real(g, "attention.relative_clip", null);
@@ -800,7 +802,9 @@ const GraphSession = struct {
         const capacity = prompt.len + count;
         const visits = e.layers.len + (e.passes - 1) * (e.end - e.start);
         const states = try tmp.alloc(GraphState, visits);
-        const batch: usize = if (@import("../process_env.zig").get("WUKONG_NO_BATCH") != null) 1 else @min(704, prompt.len);
+        // 相对注意力的分片临时区随批宽和上下文长度的乘积增长。
+        const batch_limit = @max(1, 704 * @as(usize, Engine.max_seq) / @max(capacity, Engine.max_seq));
+        const batch: usize = if (@import("../process_env.zig").get("WUKONG_NO_BATCH") != null) 1 else @min(batch_limit, prompt.len);
         const max = if (e.draft) |m| @min(e.draft_max, m.block - 1) else 0;
         var history_len: usize = 0;
         for (0..visits) |i| history_len += 2 * (e.taps - 1) * (e.layers[e.layerVisit(i).layer].kv * e.hd + e.d);

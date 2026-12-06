@@ -28,6 +28,7 @@ pub fn probeArch(arena: std.mem.Allocator, io: std.Io, path: []const u8) !Probe 
 }
 
 pub const Options = struct {
+    context_size: ?u32 = null,
     threads: usize = 0,
     backend_kind: backend.Kind = .cpu,
     kv_type: backend.KvType = .f16,
@@ -51,16 +52,21 @@ pub const Engine = union(Architecture) {
             .qwen3 => self.* = .{ .qwen3 = try qwen3.Engine.load(arena, path, io, opts.threads, opts.backend_kind, .f16, qwen3.Engine.max_seq) },
             .qwen35 => {
                 self.* = .{ .qwen35 = undefined };
-                try self.qwen35.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp);
+                try self.qwen35.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp, opts.context_size);
             },
             .qwen4exp => {
                 self.* = .{ .qwen4exp = undefined };
                 try self.qwen4exp.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp);
+                errdefer self.qwen4exp.deinit();
+                if (opts.context_size) |size| {
+                    if (size > self.qwen4exp.limit) return error.ContextLengthExceeded;
+                    self.qwen4exp.limit = size;
+                }
             },
             .inkling2_loop => {
                 if (opts.mtp) return error.UnsupportedOption;
                 self.* = .{ .inkling2_loop = undefined };
-                try self.inkling2_loop.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type);
+                try self.inkling2_loop.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.context_size);
                 errdefer self.inkling2_loop.deinit();
                 if (opts.draft_path) |draft| try self.inkling2_loop.loadDraft(draft, opts.threads);
                 if (opts.draft_max) |limit| self.inkling2_loop.draft_max = limit;

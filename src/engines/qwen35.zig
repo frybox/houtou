@@ -754,6 +754,7 @@ pub const Engine = struct {
     /// Which backend `exec` drives.  Only consulted by the CPU-only debug
     /// helpers (`allocHiddenRow`), which must refuse a device buffer.
     backend_kind: backend.Kind = .cpu,
+    limit: u32 = max_seq,
 
 
     /// Packed weight types are defined by the GGUF module (`gguf.QuantRow` is
@@ -1066,7 +1067,7 @@ pub const Engine = struct {
     /// （草稿链的 `setDraftBuild`），所以引擎不能先"按值返回"再被拷走 ——
     /// 那样指针指向的是 `load` 的栈帧，第一帧就被复用（实测：草稿链第一步
     /// 拿到的引擎地址与真实引擎不同，`draft_src.len` 读到 0，段错误）。
-    pub fn load(out: *Engine, alloc: std.mem.Allocator, path: []const u8, io: std.Io, n_threads: usize, backend_kind: backend.Kind, kv_type: backend.KvType, request_spec: bool) !void {
+    pub fn load(out: *Engine, alloc: std.mem.Allocator, path: []const u8, io: std.Io, n_threads: usize, backend_kind: backend.Kind, kv_type: backend.KvType, request_spec: bool, context_size: ?u32) !void {
         var nt = n_threads;
         if (nt == 0) {
             const ncpu = std.Thread.getCpuCount() catch 1;
@@ -1087,6 +1088,12 @@ pub const Engine = struct {
 
         var g = try gguf.parse(alloc, mm.memory);
         errdefer g.deinit();
+
+        if (context_size) |size| {
+            // attn.cu 的 Q35_ATTN_MAX_ROWS 决定每个头的概率缓冲区跨距。
+            if (backend_kind == .cuda and size > 8192) return error.CudaAttentionContextExceeds8192;
+            if (size > (g.getUint("qwen35.context_length") orelse max_seq)) return error.ContextLengthExceeded;
+        }
 
         // Create the hardware backend now that the file is parsed: the CPU
         // backend keeps `&g` to resolve tensor names into mmap views.  Its
@@ -1166,6 +1173,7 @@ pub const Engine = struct {
 
         const e = out;
         e.* = Engine{
+            .limit = context_size orelse max_seq,
             .mtp_enabled = spec,
             .alloc = alloc,
             .cfg = cfg,
@@ -1281,7 +1289,7 @@ pub const Engine = struct {
             @as(usize, cfg.gdn_n_heads) * cfg.gdn_head_dim;
         for (0..n_layers) |li| {
             if (cfg.isFullAttention(@intCast(li))) {
-                const region = try exec.allocKv(kv_dim, max_seq);
+                const region = try exec.allocKv(kv_dim, e.limit);
                 e.kv[li] = .{ .k = region.k, .v = region.v, .len = 0 };
                 e.gdn[li] = .{ .conv = backend.Buf.empty, .conv_len = 0, .state = backend.Buf.empty, .state_all = backend.Buf.empty, .rs_idx = 0 };
             } else {
@@ -1314,7 +1322,7 @@ pub const Engine = struct {
         // actually ships, not by the periodic formula.
         if (n_nextn > 0) {
             const li = n_layers;
-            const region = try exec.allocKv(kv_dim, max_seq);
+            const region = try exec.allocKv(kv_dim, e.limit);
             e.kv[li] = .{ .k = region.k, .v = region.v, .len = 0 };
             e.gdn[li] = .{ .conv = backend.Buf.empty, .conv_len = 0, .state = backend.Buf.empty, .state_all = backend.Buf.empty, .rs_idx = 0 };
             inited += 1;
@@ -1451,7 +1459,7 @@ pub const Engine = struct {
         e.q = try e.exec.allocBuf(@as(usize, cfg.n_heads) * cfg.head_dim);
         e.k = try e.exec.allocBuf(@as(usize, cfg.n_kv_heads) * cfg.head_dim);
         e.v = try e.exec.allocBuf(@as(usize, cfg.n_kv_heads) * cfg.head_dim);
-        e.attn = try e.exec.allocBuf(max_seq);
+        e.attn = try e.exec.allocBuf(e.limit);
         e.mlp_h = try e.exec.allocBuf(cfg.n_ff);
         e.mlp_h1 = try e.exec.allocBuf(cfg.n_ff);
         e.logits = try e.exec.allocBuf(cfg.vocab);
@@ -2389,7 +2397,7 @@ pub const Engine = struct {
         const gqa: usize = heads / kv_heads;
 
         const cache = &self.kv[li];
-        std.debug.assert(cache.len + k <= max_seq);
+        std.debug.assert(cache.len + k <= self.limit);
         const slot0: usize = cache.len;
 
         // [q|gate] split for the whole chunk in ONE launch (was `k` launches of
@@ -2675,7 +2683,7 @@ pub const Engine = struct {
         // `slot` 是逐 token 的行号，decode 图不再重定向节点，而是让 kernel 从
         // 设备控制块读它）。
         const cache = &self.kv[li];
-        std.debug.assert(cache.len < max_seq);
+        std.debug.assert(cache.len < self.limit);
         const slot: usize = cache.len;
         self.exec.kvAppend(self.gctx, cache.k, self.k.span(0, kv_dim), slot, kv_dim, 1);
         self.exec.kvAppend(self.gctx, cache.v, self.v.span(0, kv_dim), slot, kv_dim, 1);
@@ -3479,8 +3487,7 @@ pub const Engine = struct {
     }
 
     pub fn maxSeqForSpec(self: *const Engine) usize {
-        _ = self;
-        return max_seq;
+        return self.limit;
     }
 
     pub fn embedRows(self: *const Engine) !gguf.QuantRow {
@@ -3763,10 +3770,10 @@ pub const Engine = struct {
         // room for at least the sampled-but-not-yet-appended token, otherwise
         // the prefill loop would run past the end of the cache.
         if (prompt.len == 0) return error.EmptyPrompt;
-        if (prompt.len >= max_seq) {
+        if (prompt.len >= self.limit) {
             std.debug.print(
                 "generate: prompt is {d} tokens, but the context holds {d}\n",
-                .{ prompt.len, max_seq },
+                .{ prompt.len, self.limit },
             );
             return error.ContextLengthExceeded;
         }
@@ -3829,7 +3836,7 @@ pub const Engine = struct {
         // Two independent limits: how many tokens the caller asked for, and how
         // many slots the KV cache has left.  `pos` advances regardless.
         while (generated < n_predict) {
-            if (pos >= max_seq) {
+            if (pos >= self.limit) {
                 hit_context_limit = true;
                 break;
             }
@@ -3845,7 +3852,7 @@ pub const Engine = struct {
             // 已经得到请求的最后一个 token，可以结束本轮；
             // 再做前向只会预测多余的 token，还可能触发首次录图。
             if (generated + 1 == n_predict) break;
-            if (pos + 1 == max_seq) {
+            if (pos + 1 == self.limit) {
                 hit_context_limit = true;
                 break;
             }
@@ -3942,10 +3949,10 @@ pub const Engine = struct {
         self.reset();
 
         if (prompt.len == 0) return error.EmptyPrompt;
-        if (prompt.len >= max_seq) {
+        if (prompt.len >= self.limit) {
             std.debug.print(
                 "generateSpec: prompt is {d} tokens, but the context holds {d}\n",
-                .{ prompt.len, max_seq },
+                .{ prompt.len, self.limit },
             );
             return error.ContextLengthExceeded;
         }
@@ -4007,7 +4014,7 @@ pub const Engine = struct {
         defer alloc.free(draft_buf);
 
         while (generated < n_predict and (halt == null or !halt.?.*)) {
-            if (pos >= max_seq) {
+            if (pos >= self.limit) {
                 hit_context_limit = true;
                 break;
             }
@@ -4021,7 +4028,7 @@ pub const Engine = struct {
             // 已经得到请求的最后一个 token，可以结束本轮；
             // 再做前向只会预测多余的 token，还可能触发首次录图。
             if (generated + 1 == n_predict or (halt != null and halt.?.*)) break;
-            if (pos + 1 == max_seq) {
+            if (pos + 1 == self.limit) {
                 hit_context_limit = true;
                 break;
             }
@@ -4030,7 +4037,7 @@ pub const Engine = struct {
             // `next` sits at `pos` and is already committed.  The block the
             // draft may fill occupies positions `pos+1 ..`.
             const block_pos = pos + 1;
-            const room = @min(@min(max_draft, @min(self.nbatch, spec_verify_rows) -| 1), @min(n_predict - generated - 1, max_seq - block_pos));
+            const room = @min(@min(max_draft, @min(self.nbatch, spec_verify_rows) -| 1), @min(n_predict - generated - 1, self.limit - block_pos));
 
             var advanced: usize = 1;
             // Set when the verify block already advanced the target over this

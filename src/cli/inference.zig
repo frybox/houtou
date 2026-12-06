@@ -39,6 +39,7 @@ pub const Options = struct {
     n_predict: usize = houtou.engines.common.default_context_limit,
     load: houtou.engine.Options = .{},
     speculate: bool = true,
+    timings: bool = false,
     projector: ?[]const u8 = null,
     host: []const u8 = "127.0.0.1",
     port: u16 = 8080,
@@ -113,7 +114,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
     if (opts.mode != .run) switch (engine) {
         .qwen3 => unreachable,
         inline else => |*e| {
-            if (opts.mode == .chat) return runStructuredChat(arena, io, e, &tok, opts.text, opts.n_predict, out, err_out) catch |err| {
+            if (opts.mode == .chat) return runStructuredChat(arena, io, e, &tok, opts.text, opts.n_predict, opts.timings, out, err_out) catch |err| {
                 try err_out.print("chat: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -194,10 +195,43 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         return;
     }
     try out.print("\n\n-------------------\n", .{});
+    try printTimings(out, prompt.len, res);
+    if (houtou.process_env.get("WUKONG_DUMP_IDS") != null) {
+        try out.print("IDS:", .{});
+        for (res.tokens) |id| try out.print(" {d}", .{id});
+        try out.print("\n", .{});
+    }
+    if (arch == .qwen35 and houtou.engines.qwen35.prof) {
+        engine.qwen35.profBackendReport();
+        houtou.engines.qwen35.profReport();
+        houtou.backend_cpu.profReportMatvec();
+    }
+    try out.flush();
+}
+
+const ChatStream = struct {
+    parser: houtou.chat_output.Parser,
+    tokenizer: *const houtou.tokenizer.Tokenizer,
+    failure: ?anyerror = null,
+
+    fn consume(ctx: ?*anyopaque, token: u32) void {
+        const self: *ChatStream = @ptrCast(@alignCast(ctx.?));
+        if (self.failure != null) return;
+        self.push(token) catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn push(self: *ChatStream, token: u32) !void {
+        try self.parser.feedToken(self.tokenizer, token);
+    }
+};
+
+fn printTimings(out: *Io.Writer, input_tokens: usize, res: houtou.engines.common.GenResult) !void {
     try out.print("Prefill: {d} tokens in {d:.3} s  ({d:.2} tok/s)\n", .{
-        prompt.len,
+        input_tokens,
         res.prefill_ms / 1000.0,
-        if (res.prefill_ms > 0) @as(f64, @floatFromInt(prompt.len)) / (res.prefill_ms / 1000.0) else 0.0,
+        if (res.prefill_ms > 0) @as(f64, @floatFromInt(input_tokens)) / (res.prefill_ms / 1000.0) else 0.0,
     });
     try out.print("Generate: {d} tokens in {d:.3} s  ({d:.2} tok/s)\n", .{
         res.tokens.len,
@@ -231,38 +265,9 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         "Stop reason: context limit reached"
     else
         "Stop reason: max tokens reached"});
-    if (houtou.process_env.get("WUKONG_DUMP_IDS") != null) {
-        try out.print("IDS:", .{});
-        for (res.tokens) |id| try out.print(" {d}", .{id});
-        try out.print("\n", .{});
-    }
-    if (arch == .qwen35 and houtou.engines.qwen35.prof) {
-        engine.qwen35.profBackendReport();
-        houtou.engines.qwen35.profReport();
-        houtou.backend_cpu.profReportMatvec();
-    }
-    try out.flush();
 }
 
-const ChatStream = struct {
-    parser: houtou.chat_output.Parser,
-    tokenizer: *const houtou.tokenizer.Tokenizer,
-    failure: ?anyerror = null,
-
-    fn consume(ctx: ?*anyopaque, token: u32) void {
-        const self: *ChatStream = @ptrCast(@alignCast(ctx.?));
-        if (self.failure != null) return;
-        self.push(token) catch |err| {
-            self.failure = err;
-        };
-    }
-
-    fn push(self: *ChatStream, token: u32) !void {
-        try self.parser.feedToken(self.tokenizer, token);
-    }
-};
-
-fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.tokenizer.Tokenizer, path: []const u8, n_predict: usize, out: *Io.Writer, err_out: *Io.Writer) !void {
+fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.tokenizer.Tokenizer, path: []const u8, n_predict: usize, timings: bool, out: *Io.Writer, err_out: *Io.Writer) !void {
     const data = try Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
     var context = try std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{});
     if (context != .object) return error.ExpectedChatContext;
@@ -277,6 +282,10 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.
     const prefix = try std.fmt.allocPrint(arena, "call_{x}", .{&nonce});
     var stream = ChatStream{ .parser = houtou.chat_output.Parser.init(arena, if (@TypeOf(e.*) == houtou.engines.inkling2_loop.Engine) .inkling else .qwen35, tools, prefix, if (@TypeOf(e.*) == houtou.engines.qwen4exp.Engine) tok.endsInThinking(prompt) else thinking == .bool and thinking.bool), .tokenizer = tok };
     const result = try e.generate(arena, prompt, n_predict, ChatStream.consume, &stream);
+    if (timings) {
+        try printTimings(err_out, prompt.len, result);
+        try err_out.flush();
+    }
     if (stream.failure) |err| return err;
     const message = try stream.parser.finish(!result.hit_eos);
     const reason: []const u8 = if (!result.hit_eos) "length" else if (message.tool_calls.len != 0) "tool_calls" else "stop";
