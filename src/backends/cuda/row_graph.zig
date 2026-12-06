@@ -79,7 +79,8 @@ fn check(rc: c_int) !void {
 extern fn ht_pool_keys(F, F, C, c_int, c_int, c_int, f32, f32, F, c_int, P) c_int;
 extern fn q35_launch_init_tables(P) c_int;
 extern fn q35_launch_deinit_tables() void;
-extern fn ht_select_pools(F, F, F, F, c_int, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
+extern fn ht_pool_workspace(c_int, c_int, c_int) usize;
+extern fn ht_select_pools(F, F, F, F, c_int, c_int, c_int, c_int, c_int, F, c_int, ?F, P) c_int;
 extern fn ht_indexed_causal(F, F, F, F, F, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, ?F, c_int, P) c_int;
 extern fn ht_stream_norm(F, F, C, c_int, c_int, c_int, f32, P) c_int;
 extern fn ht_broadcast_rows(F, F, ?F, c_int, c_int, c_int, P) c_int;
@@ -596,9 +597,13 @@ pub const Graph = struct {
     pub fn selectPools(g: *Graph, q: Vec, pool: Vec, width: usize, heads: usize, ratio: usize, keep: usize) !Vec {
         const n = q.len / width / heads;
         const cap = pool.len / width;
-        const scores = g.tmp(n * cap);
         const ids = g.tmp(n * keep);
-        if (g.recording) try check(ht_select_pools(q.ptr, pool.ptr, scores.ptr, ids.ptr, ci(width), ci(heads), ci(ratio), ci(cap), ci(keep), g.ctl.ptr, ci(n), g.stream));
+        const mark = g.cursor;
+        defer g.cursor = mark;
+        const scores = g.tmp(n * cap);
+        const size = ht_pool_workspace(ci(cap), ci(keep), ci(n));
+        const work = if (size > 0) g.tmp(size).ptr else null;
+        if (g.recording) try check(ht_select_pools(q.ptr, pool.ptr, scores.ptr, ids.ptr, ci(width), ci(heads), ci(ratio), ci(cap), ci(keep), g.ctl.ptr, ci(n), work, g.stream));
         return ids;
     }
     pub fn indexedAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, ids: Vec, h: usize, kv: usize, hd: usize, ratio: usize, budget: usize, kind: c_int) !Vec {
@@ -2189,33 +2194,88 @@ test "短批门控和专家残差卷积逐行匹配标量并保存每行历史" 
     }
 }
 
+test "批量四头池打分逐项匹配标量并遵守各行可见范围" {
+    if (!@import("build_options").cuda_linked) return;
+    const rows = 15;
+    const heads = 4;
+    const width = 128;
+    const keep = 31;
+    const cap = 37;
+    const pos: i32 = 119;
+    var queries: [rows][heads][width]f32 = undefined;
+    var keys: [cap][width]f32 = undefined;
+    for (&queries, 0..) |*query, t| for (query, 0..) |*head, h| {
+        for (head, 0..) |*v, j| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((j * (h + 1) + t * 3) % 19)) - 9)) / 13;
+    };
+    for (&keys, 0..) |*key, p| {
+        for (key, 0..) |*v, j| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((j * (p + 3) + p) % 23)) - 11)) / 17;
+    }
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const q = try g.upload(std.mem.asBytes(&queries));
+    const k = try g.upload(std.mem.asBytes(&keys));
+    const position = try g.upload(std.mem.asBytes(&pos));
+    const ids = try g.alloc(rows * keep);
+    var got: [rows][cap]f32 = undefined;
+    for (&got) |*row| @memset(row, -1);
+    const scores = try g.upload(std.mem.asBytes(&got));
+    try check(ht_select_pools(q.ptr, k.ptr, scores.ptr, ids.ptr, width, heads, 4, cap, keep, position.ptr, rows, null, g.stream));
+    try g.get(std.mem.asBytes(&got), scores);
+    for (got, 0..) |row, t| {
+        const n = (@as(usize, pos) + t + 1) / 4;
+        for (row, 0..) |score, p| {
+            if (n <= keep or p >= n) {
+                try std.testing.expectEqual(@as(f32, -1), score);
+                continue;
+            }
+            var expected: f64 = 0;
+            for (queries[t]) |head| {
+                var dot: f64 = 0;
+                for (head, keys[p]) |x, y| dot += @as(f64, x) * y;
+                expected += @max(0, dot);
+            }
+            try std.testing.expectApproxEqAbs(expected, @as(f64, score), 2e-5);
+        }
+    }
+}
+
 test "长上下文候选池排序与按分数和时间顺序枚举一致" {
     if (!@import("build_options").cuda_linked) return;
     const keep = 512;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
     const queries = try g.upload(std.mem.asBytes(&[2]f32{ 1, 2 }));
-    for ([_]usize{ 1066, 2100 }) |cap| {
+    for ([_]usize{ 1066, 2100, 4097, 33072 }) |cap| {
         const keys = try std.testing.allocator.alloc(f32, cap);
         defer std.testing.allocator.free(keys);
         for (keys, 0..) |*v, i| v.* = @floatFromInt((i * 7) % 17);
         const k = try g.upload(std.mem.sliceAsBytes(keys));
-        const pos: i32 = @intCast(cap - 2);
-        const position = try g.upload(std.mem.asBytes(&pos));
+        const position = try g.alloc(1);
         const scores = try g.alloc(2 * cap);
         const ids = try g.alloc(2 * keep);
-        try check(ht_select_pools(queries.ptr, k.ptr, scores.ptr, ids.ptr, 1, 1, 1, ci(cap), keep, position.ptr, 2, g.stream));
-        var got: [2][keep]i32 = undefined;
-        try g.get(std.mem.asBytes(&got), ids);
-        for (got, 0..) |row, t| {
-            var emitted: usize = 0;
-            for (0..17) |rank| for (keys[0 .. cap - 1 + t], 0..) |v, index| {
-                if (emitted < keep and v == @as(f32, @floatFromInt(16 - rank))) {
-                    try std.testing.expectEqual(@as(i32, @intCast(index)), row[emitted]);
-                    emitted += 1;
+        const size = ht_pool_workspace(ci(cap), keep, 2);
+        const work = if (size > 0) (try g.alloc(size)).ptr else null;
+        for ([_]usize{ keep - 1, cap - 2 }) |start| {
+            const pos: i32 = @intCast(start);
+            try g.put(position, std.mem.asBytes(&pos));
+            try check(ht_select_pools(queries.ptr, k.ptr, scores.ptr, ids.ptr, 1, 1, 1, ci(cap), keep, position.ptr, 2, work, g.stream));
+            var got: [2][keep]i32 = undefined;
+            try g.get(std.mem.asBytes(&got), ids);
+            for (got, 0..) |row, t| {
+                const n = start + t + 1;
+                if (n <= keep) {
+                    for (row[0..n], 0..) |id, index| try std.testing.expectEqual(@as(i32, @intCast(index)), id);
+                    continue;
                 }
-            };
-            try std.testing.expectEqual(@as(usize, keep), emitted);
+                var emitted: usize = 0;
+                for (0..17) |rank| for (keys[0..n], 0..) |v, index| {
+                    if (emitted < keep and v == @as(f32, @floatFromInt(16 - rank))) {
+                        try std.testing.expectEqual(@as(i32, @intCast(index)), row[emitted]);
+                        emitted += 1;
+                    }
+                };
+                try std.testing.expectEqual(@as(usize, keep), emitted);
+            }
         }
     }
 }

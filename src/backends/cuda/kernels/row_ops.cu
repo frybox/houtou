@@ -353,6 +353,44 @@ static __global__ void pool_scores(const float *q, const float *k, float *scores
     if (!lane)
         scores[(size_t)t * cap + p] = sum;
 }
+// 四个头分别点积、截断到非负再求和。每块复用八行查询和 32 个池键，
+// 转置后的键让相邻 lane 读取相邻池，同一个查询分量由共享内存广播。
+static __global__ void pool_scores_rows(const float *q, const float *k, float *scores, int ratio,
+                                        int cap, int keep, const int *pos, int rows) {
+    constexpr int width = 128, heads = 4, batch = 8, pools = 32;
+    const int first_row = blockIdx.y * batch, first_pool = blockIdx.x * pools;
+    const int start = *pos, end = min(first_row + batch, rows);
+    const int visible = (start + end) / ratio;
+    if (first_pool >= visible || visible <= keep) return;
+
+    __shared__ float queries[batch][heads][width];
+    __shared__ float keys[width][pools + 1];
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    for (int i = tid; i < batch * heads * width; i += blockDim.x) {
+        const int t = i / (heads * width), offset = i % (heads * width);
+        if (first_row + t < end)
+            queries[t][offset / width][offset % width] = q[(size_t)first_row * heads * width + i];
+    }
+    for (int i = tid; i < pools * width; i += blockDim.x) {
+        const int p = i / width, j = i % width;
+        if (first_pool + p < visible) keys[j][p] = k[(size_t)first_pool * width + i];
+    }
+    __syncthreads();
+
+    const int t = first_row + warp, p = first_pool + lane;
+    const int n = (start + t + 1) / ratio;
+    if (t >= end || n <= keep || p >= n) return;
+    float acc[heads] = {};
+#pragma unroll 8
+    for (int j = 0; j < width; ++j) {
+        const float key = keys[j][lane];
+#pragma unroll
+        for (int h = 0; h < heads; ++h) acc[h] += queries[warp][h][j] * key;
+    }
+    float sum = 0;
+    for (int h = 0; h < heads; ++h) sum += fmaxf(0.f, acc[h]);
+    scores[(size_t)t * cap + p] = sum;
+}
 static __global__ void select_pools(float *scores, int *ids, int cap, int keep, int ratio, const int *pos) {
     int t = blockIdx.x, n = (*pos + t + 1) / ratio;
     ids += (size_t)t * keep;
@@ -423,9 +461,52 @@ static __global__ void sort_pools(const float *scores, int *ids, int cap, int ke
             ids[p] = indices[j];
     }
 }
+// 对应 llama.cpp 的 ggml_top_k。一个片段以后的候选至少已有 keep 个前驱，
+// 可在归并前丢弃。相邻片段始终左片在前，稳定排序保留同分时的时间顺序。
+static constexpr int pool_tile = 1024;
+extern "C" size_t ht_pool_workspace(int cap, int keep, int rows) {
+    if (cap <= 4096 || keep > pool_tile / 2) return 0;
+    return 2 * (size_t)rows * ((cap + pool_tile - 1) / pool_tile) * keep;
+}
+
+template<bool Merge>
+static __global__ void pool_top_tiles(const float *scores, const int *previous, int *out,
+                                      int cap, int keep, int ratio, const int *pos, int groups) {
+    constexpr int items = pool_tile / 128;
+    using Sort = cub::BlockRadixSort<float, 128, items, int>;
+    __shared__ typename Sort::TempStorage scratch;
+    const int row = blockIdx.y, group = blockIdx.x, n = (*pos + row + 1) / ratio;
+    out += ((size_t)row * gridDim.x + group) * keep;
+    if (n <= keep) {
+        if (gridDim.x == 1) for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = i;
+        return;
+    }
+    scores += (size_t)row * cap;
+    float keys[items];
+    int ids[items];
+    for (int j = 0; j < items; ++j) {
+        const int lane = threadIdx.x * items + j;
+        int id = group * pool_tile + lane;
+        if constexpr (Merge) {
+            const int offset = 2 * group * keep + lane;
+            id = lane < 2 * keep && offset < groups * keep ? previous[(size_t)row * groups * keep + offset] : -1;
+        }
+        ids[j] = id >= 0 && id < n ? id : -1;
+        keys[j] = ids[j] >= 0 ? scores[id] : -CUDART_INF_F;
+    }
+    Sort(scratch).SortDescending(keys, ids);
+    for (int j = 0; j < items; ++j) {
+        const int lane = threadIdx.x * items + j;
+        if (lane < keep) out[lane] = ids[j];
+    }
+}
 extern "C" int ht_select_pools(const float *q, const float *k, float *scores, int *ids, int width, int heads,
-                               int ratio, int cap, int keep, const int *pos, int rows, cudaStream_t st) {
-    pool_scores<<<dim3((cap + 3) / 4, rows), 128, 0, st>>>(q, k, scores, width, heads, ratio, cap, keep, pos);
+                               int ratio, int cap, int keep, const int *pos, int rows, int *work, cudaStream_t st) {
+    if (width == 128 && heads == 4 && rows >= 8)
+        pool_scores_rows<<<dim3((cap + 31) / 32, (rows + 7) / 8), 256, 0, st>>>(
+            q, k, scores, ratio, cap, keep, pos, rows);
+    else
+        pool_scores<<<dim3((cap + 3) / 4, rows), 128, 0, st>>>(q, k, scores, width, heads, ratio, cap, keep, pos);
     int rc = cudaGetLastError();
     if (rc)
         return rc;
@@ -435,7 +516,19 @@ extern "C" int ht_select_pools(const float *q, const float *k, float *scores, in
         sort_pools<16><<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
     else if (cap <= 4096)
         sort_pools<32><<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
-    else
+    else if (work) {
+        int groups = (cap + pool_tile - 1) / pool_tile;
+        int *next = work + (size_t)rows * groups * keep;
+        pool_top_tiles<false><<<dim3(groups, rows), 128, 0, st>>>(scores, nullptr, work, cap, keep, ratio, pos, groups);
+        while (groups > 1) {
+            if ((rc = cudaGetLastError())) return rc;
+            const int pairs = (groups + 1) / 2;
+            pool_top_tiles<true><<<dim3(pairs, rows), 128, 0, st>>>(scores, work, pairs == 1 ? ids : next,
+                                                                     cap, keep, ratio, pos, groups);
+            int *swap = work; work = next; next = swap;
+            groups = pairs;
+        }
+    } else
         select_pools<<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
     return cudaGetLastError();
 }
