@@ -530,6 +530,19 @@ extern "C" int q35_launch_argmax_conf_buffered(const float *x, int n, int *out, 
     return (int)cudaGetLastError();
 }
 
+// 由图会话提供临时区，捕获时无需分配，多个会话可以独立重放。
+extern "C" int q35_launch_argmax_buffered(const float *x, int n, int *out, float *work, int words, void *stream_v) {
+    const int blocks = min(min((n - 1) / (kArgmaxThreads * 4) + 1, words / 2), kArgmaxMaxBlocks);
+    if (blocks < 2 || n <= kArgmaxThreads * 8) return q35_launch_argmax_batch(x, n, 1, out, stream_v);
+    int *indices = reinterpret_cast<int *>(work + blocks);
+    cudaStream_t stream = (cudaStream_t)stream_v;
+    k_argmax_partial<<<blocks, kArgmaxThreads, 0, stream>>>(x, n, work, indices, blocks);
+    const cudaError_t rc = cudaGetLastError();
+    if (rc != cudaSuccess) return rc;
+    k_argmax_final<><<<1, kArgmaxThreads, 0, stream>>>(work, indices, blocks, out);
+    return cudaGetLastError();
+}
+
 extern "C" int q35_launch_argmax(const float *d_x, int n, int *d_out, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;

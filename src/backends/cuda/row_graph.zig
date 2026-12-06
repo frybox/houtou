@@ -58,6 +58,7 @@ extern fn q35_graph_weighted(F, F, C, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_softcap(F, c_int, f32, P) c_int;
 extern fn q35_graph_store(F, F, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_graph_relative(F, F, F, F, F, F, C, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn q35_launch_argmax_buffered(F, c_int, F, F, c_int, P) c_int;
 extern fn q35_launch_argmax_batch(F, c_int, c_int, F, P) c_int;
 extern fn q35_launch_sample_init(*P, *P) c_int;
 extern fn q35_launch_sample(F, c_int, F, P, P) c_int;
@@ -654,6 +655,20 @@ pub const Graph = struct {
         if (g.recording) try check(q35_graph_verify_rows(chain.ptr, samples.ptr, ci(chain.len), @intCast(eos), accepted.ptr, row.ptr, g.field("token_out").ptr, g.stream));
         // 下一轮从首个失配行或奖励行继续，丢弃后续行的随机数消耗。
         if (states) |saved| try g.selectRow(rng, saved, row);
+    }
+    pub fn argmaxRows(g: *Graph, x: Vec, width: usize, out: Vec) !void {
+        std.debug.assert(width > 0 and x.len == width * out.len);
+        if (width <= 2048) {
+            if (g.recording) try check(q35_launch_argmax_batch(x.ptr, ci(width), ci(out.len), out.ptr, g.stream));
+            return;
+        }
+        const mark = g.cursor;
+        defer g.cursor = mark;
+        // 各行在同一流上顺序提交，一份部分最大值与下标缓冲可供所有行复用。
+        const work = g.tmp(1024);
+        if (g.recording) for (0..out.len) |r| {
+            try check(q35_launch_argmax_buffered(x[r * width ..].ptr, ci(width), out[r..].ptr, work.ptr, ci(work.len), g.stream));
+        };
     }
     pub fn argmax(g: *Graph, x: Vec, out: Vec) !void {
         if (g.recording) try check(q35_launch_argmax_batch(x.ptr, ci(x.len), 1, out.ptr, g.stream));
@@ -2187,6 +2202,38 @@ test "长上下文候选池排序与按分数和时间顺序枚举一致" {
                 }
             };
             try std.testing.expectEqual(@as(usize, keep), emitted);
+        }
+    }
+}
+
+test "分块词表 argmax 逐行匹配标量，跨块并列取较小下标" {
+    if (!@import("build_options").cuda_linked) return;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    for ([_]usize{ 97, 8193 }) |width| {
+        const values = try std.testing.allocator.alloc(f32, 3 * width);
+        defer std.testing.allocator.free(values);
+        @memset(values, -std.math.inf(f32));
+        values[width - 1] = -1;
+        values[width + 7] = 3;
+        values[width * 2 - 8] = 3;
+        values[width] = std.math.nan(f32);
+        const x = try g.upload(std.mem.sliceAsBytes(values));
+        const out = try g.alloc(3);
+        g.base = (try g.alloc(1024)).ptr;
+        g.cursor = 0;
+        g.recording = true;
+        try g.argmaxRows(x, width, out);
+        var ids: [3]u32 = undefined;
+        try g.get(std.mem.asBytes(&ids), out);
+        for (ids, 0..) |id, r| {
+            var best: f32 = -std.math.inf(f32);
+            var expected: usize = 0;
+            for (values[r * width ..][0..width], 0..) |v, j| if (v > best) {
+                best = v;
+                expected = j;
+            };
+            try std.testing.expectEqual(expected, @as(usize, id));
         }
     }
 }

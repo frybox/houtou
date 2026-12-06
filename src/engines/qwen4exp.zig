@@ -606,7 +606,7 @@ const CudaGraph = struct {
         if (limit == 0 or limit > max_batch) return error.InvalidBatchSize;
         return @min(prompt_len, limit);
     }
-    const Phase = enum { prompt, last, decode, verify, draft, catch_up, restore };
+    const Phase = enum { prompt, last, decode, verify, draft, catch_up, accepted_draft, restore };
     const Cache = struct { raw: V = &.{}, pool: V = &.{}, k: V = &.{}, v: V = &.{}, hist: V = &.{}, state: V = &.{}, before_hist: V = &.{}, before_state: V = &.{} };
 
     fn vec(g: *G, x: []const f32) !V {
@@ -891,19 +891,22 @@ const CudaGraph = struct {
                 if (s.ple != null) try g.copy(s.ple_hist, s.ple_before);
                 return;
             }
-            const emb = s.embeddings[0 .. n * d];
-            const drafting = s.phase == .draft or s.phase == .catch_up;
+            // 接受后的补算使用验证行一的嵌入与行零的主干隐藏状态，单独录图以固定这两个行地址。
+            const accepted_draft = s.phase == .accepted_draft;
+            const emb = if (accepted_draft) s.embeddings[d..][0..d] else s.embeddings[0 .. n * d];
+            const cache_only = accepted_draft or s.phase == .catch_up;
+            const drafting = s.phase == .draft or cache_only;
             var res: V = undefined;
             if (drafting) {
                 const m = s.nextn.?;
-                const hn = try s.norm(g, s.shifted_hidden[0 .. n * wide], m.hnorm, d);
+                const hn = try s.norm(g, if (accepted_draft) s.hidden[0..wide] else s.shifted_hidden[0 .. n * wide], m.hnorm, d);
                 const en = g.tmp(emb.len);
                 try g.norm(en, emb, m.enorm, d, e.eps);
                 const cat = g.tmp(2 * n * wide);
                 try g.broadcastRows(cat, en, hn, d, e.hc);
                 res = try g.proj(m.proj, cat, d);
-                try s.layer(g, m.layer, s.draft_cache, res, s.phase == .catch_up);
-                if (s.phase == .catch_up) return;
+                try s.layer(g, m.layer, s.draft_cache, res, cache_only);
+                if (cache_only) return;
             } else {
                 res = if (s.nextn != null) s.hidden[0 .. n * wide] else g.tmp(n * wide);
                 try g.broadcastRows(res, emb, null, d, e.hc);
@@ -922,7 +925,7 @@ const CudaGraph = struct {
             const logits = try g.proj(e.head, x, e.head.rows);
             // 大词表的温度采样直接读取目标 logits；每轮只在实际提交的行消耗随机数。
             if (!drafting and e.sampler.temperature > 0) return g.copy(s.outputs[0..logits.len], logits);
-            for (0..logits.len / e.head.rows) |r| try g.argmax(logits[r * e.head.rows ..][0..e.head.rows], s.outputs[r..][0..1]);
+            try g.argmaxRows(logits, e.head.rows, s.outputs[0 .. logits.len / e.head.rows]);
         }
         fn run(s: *Session, g: *G, phase: Phase, pos: usize, n: usize) !void {
             const ctl = backend.GraphCtl{ .pos = @intCast(pos), .kv_slot = @intCast(pos), .rope_base_bits = @bitCast(s.e.theta) };
@@ -936,7 +939,7 @@ const CudaGraph = struct {
             if (n >= 128 and (phase == .last or phase == .prompt or phase == .catch_up)) return g.runDirect(n, s, build);
             try g.run(&s.slots[n - 1][@backingInt(phase)], s, build);
         }
-        fn inputs(s: *Session, g: *G, tokens: []const u32, pos: usize, n: usize, emb: []f32, ple: []f32, indices: []usize) !void {
+        fn inputs(s: *Session, g: *G, tokens: []const u32, pos: usize, n: usize, dst_row: usize, emb: []f32, ple: []f32, indices: []usize) !void {
             const e = s.e;
             for (0..n) |r| {
                 const id = tokens[pos + r];
@@ -944,8 +947,8 @@ const CudaGraph = struct {
                 e.embed.row(emb[r * e.d ..][0..e.d], id);
                 if (s.ple) |p| readPleRow(p, ple[r * e.d ..][0..e.d], indices, tokens[0 .. pos + r + 1]);
             }
-            try g.put(s.embeddings, std.mem.sliceAsBytes(emb[0 .. n * e.d]));
-            if (s.ple != null) try g.put(s.ple_rows, std.mem.sliceAsBytes(ple[0 .. n * e.d]));
+            try g.put(s.embeddings[dst_row * e.d ..][0 .. n * e.d], std.mem.sliceAsBytes(emb[0 .. n * e.d]));
+            if (s.ple != null) try g.put(s.ple_rows[dst_row * e.d ..][0 .. n * e.d], std.mem.sliceAsBytes(ple[0 .. n * e.d]));
         }
         fn token(s: *Session, g: *G, row: usize) !u32 {
             if (s.phase != .draft and s.e.sampler.temperature > 0) {
@@ -978,7 +981,7 @@ const CudaGraph = struct {
         var pos: usize = 0;
         while (pos < prompt.len) {
             const n = @min(batch, prompt.len - pos);
-            try s.inputs(&g, tokens, pos, n, emb, ple, indices);
+            try s.inputs(&g, tokens, pos, n, 0, emb, ple, indices);
             try s.run(&g, if (pos + n == prompt.len) .last else .prompt, pos, n);
             if (s.nextn != null) {
                 // 草稿缓存与主干读同一位置；同流顺序足以保证隐藏状态已就绪。
@@ -1000,7 +1003,7 @@ const CudaGraph = struct {
             produced += 1;
             if (progress) |cb| cb(ctx, next);
             if (produced == count or (halt != null and halt.?.*)) break;
-            try s.inputs(&g, tokens, pos, 1, emb, ple, indices);
+            try s.inputs(&g, tokens, pos, 1, 0, emb, ple, indices);
             if (s.nextn == null) {
                 try s.run(&g, .decode, pos, 1);
                 next = try s.token(&g, 0);
@@ -1010,15 +1013,18 @@ const CudaGraph = struct {
             try s.run(&g, .draft, pos, 1);
             const proposal = try s.token(&g, 0);
             tokens[pos + 1] = proposal;
-            try s.inputs(&g, tokens, pos, 2, emb, ple, indices);
-            try s.run(&g, .verify, pos, 2);
-            next = try s.token(&g, 0);
+            try s.inputs(&g, tokens, pos + 1, 1, 1, emb, ple, indices);
+            try s.runAtCurrentPosition(&g, .verify, 2);
+            var greedy_ids: [2]u32 = undefined;
+            const sampling = e.sampler.temperature > 0;
+            if (!sampling) try g.get(std.mem.asBytes(&greedy_ids), s.outputs[0..2]);
+            next = if (sampling) try s.token(&g, 0) else greedy_ids[0];
             rounds += 1;
             pos += 1;
-            // 验证行零的隐藏状态对应刚提交的锚点，下一次草稿输入与 llama.cpp 的右移配对一致。
-            try g.persist(s.shifted_hidden[0..wide], s.hidden[0..wide]);
             if (next != proposal) {
-                try s.run(&g, .restore, pos, 1);
+                // 拒绝后仅锚点生效，恢复缓存并为下一轮保留它的隐藏状态。
+                try g.persist(s.shifted_hidden[0..wide], s.hidden[0..wide]);
+                try s.runAtCurrentPosition(&g, .restore, 1);
                 continue;
             }
             accepted += 1;
@@ -1026,9 +1032,8 @@ const CudaGraph = struct {
             produced += 1;
             if (progress) |cb| cb(ctx, next);
             if (produced == count or (halt != null and halt.?.*)) break;
-            next = try s.token(&g, 1);
-            try s.inputs(&g, tokens, pos, 1, emb, ple, indices);
-            try s.run(&g, .catch_up, pos, 1);
+            next = if (sampling) try s.token(&g, 1) else greedy_ids[1];
+            try s.run(&g, .accepted_draft, pos, 1);
             try g.persist(s.shifted_hidden[0..wide], s.hidden[wide..][0..wide]);
             pos += 1;
         }
@@ -1064,13 +1069,17 @@ const CudaGraph = struct {
         s.ple_before = try g.alloc(s.ple_hist.len);
         var pos: usize = 0;
         for (widths) |n| {
-            try s.inputs(&g, tokens, pos, n, emb, ple, indices);
             if (pos == 6) {
+                try s.inputs(&g, tokens, pos, 1, 0, emb, ple, indices);
+                try s.inputs(&g, tokens, pos + 1, 1, 1, emb, ple, indices);
                 try s.run(&g, .verify, pos, 2);
                 try s.run(&g, .restore, pos + 1, 1);
-                try s.inputs(&g, tokens, pos + 1, 1, emb, ple, indices);
+                try s.inputs(&g, tokens, pos + 1, 1, 0, emb, ple, indices);
                 try s.run(&g, .decode, pos + 1, 1);
-            } else try s.run(&g, .last, pos, n);
+            } else {
+                try s.inputs(&g, tokens, pos, n, 0, emb, ple, indices);
+                try s.run(&g, .last, pos, n);
+            }
             try g.get(std.mem.sliceAsBytes(logits), s.outputs);
             pos += n;
             var err: f64 = 0;
