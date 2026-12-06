@@ -1408,6 +1408,14 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     const int warp = threadIdx.x / 32, group = lane / 4;
     const int first_row = blockIdx.x * 16, blocks = cols / 256;
     const unsigned char *weight = weights + tile.expert * stride + (size_t)first_row * blocks * IQ::block_bytes;
+    // 16 槽小块的后八槽有时全空。槽按路由次序连续写入，检查首槽即可；
+    // 同块判断一致，warp 内 MMA 和 shuffle 保持收敛。32 槽大批实测直接计算更快。
+    unsigned empty_groups = 0;
+    if constexpr (Groups == 2) {
+#pragma unroll
+        for (int t = 1; t < Groups; ++t)
+            if (tile.slots[8*t] < 0) empty_groups |= 1u << t;
+    }
     const unsigned char *input[Groups];
 #pragma unroll
     for (int t = 0; t < Groups; ++t)
@@ -1429,6 +1437,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
         // 两个八槽小块共享本轮解包的权重，各自保留激活比例和累加顺序。
 #pragma unroll
         for (int t = 0; t < Groups; ++t) {
+            if (empty_groups & (1u << t)) continue;
             const unsigned char *yb = input[t] + b * 292;
             // Q8_K 块跨距为 292 字节，比例和量化值起点均为四字节对齐。
             const int *activation = reinterpret_cast<const int *>(yb + 4);
