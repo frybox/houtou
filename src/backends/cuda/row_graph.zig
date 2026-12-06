@@ -263,8 +263,10 @@ pub const Graph = struct {
             .bf16 => rows >= 128 and m.cols % 2 == 0,
             else => false,
         };
-        if (dense_batch and dense_shape and q35_gpu_cc() >= 800) {
-            if (g.dense == null) {
+        // 冷启动的短批次在对齐形状上直接用张量核，省去首次创建句柄的时间。
+        const short_tile = !dense_batch and @min(tokens, g.batch_tokens) >= 128 and m.cols % 16 == 0 and rows % 16 == 0;
+        if ((dense_batch or short_tile) and dense_shape and q35_gpu_cc() >= 800) {
+            if (dense_batch and g.dense == null) {
                 const workspace = try g.alloc(1024 * 1024);
                 const rc = q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4);
                 if (rc != 0) {
@@ -273,7 +275,8 @@ pub const Graph = struct {
                 }
             }
             // 每次最多展开 16 MiB 权重，临时区可供下一次投影复用。
-            const tile: usize = if (m.kind == .bf16) rows else @min(rows, @max(1, (8 * 1024 * 1024) / m.cols));
+            const tile_limit = @max(1, (8 * 1024 * 1024) / m.cols);
+            const tile: usize = if (m.kind == .bf16) rows else @min(rows, if (short_tile) @max(16, tile_limit / 16 * 16) else tile_limit);
             const input = g.tmp(x.len / 2);
             const weights = if (m.kind == .bf16) null else g.tmp(tile * m.cols / 2).ptr;
             if (g.recording) {
@@ -1328,6 +1331,9 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
         fn project(c: *@This(), g: *Graph) !void {
             try g.copy(c.y, try g.proj(c.m, c.x, rows));
         }
+        fn short(c: *@This(), g: *Graph) !void {
+            try g.copy(c.split[0 .. 145 * 256], try g.proj(c.m, c.x[0 .. 145 * cols], 256));
+        }
         fn record(c: *@This(), g: *Graph) !void {
             try c.project(g);
             // 较小权重块强制同一张图多次使用临时区，覆盖末块的输出跨距。
@@ -1342,7 +1348,7 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
     var c = Case{ .m = .{ .bytes = &weight_bytes, .device = @ptrCast(w.ptr), .rows = rows, .cols = cols, .planes = 1, .kind = kind }, .x = try g.alloc(input.len), .y = try g.alloc(tokens * rows), .split = try g.alloc(tokens * rows) };
     if (kind == .q4_k) {
         try g.clear(c.x);
-        // 205 个词元各展开为 5 行，短批次仍应走原量化路径。
+        // 205 个词元各展开为 5 行，展开后的行数也应遵守会话的冷启动门槛。
         try g.runDirect(tokens / 5, &c, Case.project);
         try std.testing.expect(g.dense == null);
     }
@@ -1350,6 +1356,12 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
     for (0..3) |pass| {
         for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt((i + 71 * pass) % 439)) * 0.053);
         try g.put(c.x, std.mem.asBytes(&input));
+        var short: [145 * 256]f32 = undefined;
+        if (pass == 0) {
+            try g.runDirect(145, &c, Case.short);
+            try std.testing.expect(g.dense == null);
+            try g.get(std.mem.asBytes(&short), c.split[0..short.len]);
+        }
         if (pass == 2) try g.runDirect(tokens, &c, Case.record) else try g.run(&slot, &c, Case.record);
         for (&input) |*v| v.* = Ref.bf(v.*);
         var actual: [tokens * rows]f32 = undefined;
@@ -1364,6 +1376,8 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
                 sum += term;
                 magnitude += @abs(term);
             }
+            if (pass == 0 and t < 145 and r < 256)
+                try std.testing.expectApproxEqAbs(sum, @as(f64, short[t * 256 + r]), 2e-5 * magnitude + 1e-6);
             for ([_]f32{ actual[t * rows + r], split[t * rows + r] }) |v|
                 try std.testing.expectApproxEqAbs(sum, @as(f64, v), 2e-5 * magnitude + 1e-6);
         };

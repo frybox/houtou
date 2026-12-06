@@ -1,5 +1,6 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <mma.h>
 #include "k_group.cuh"
 
 // 句柄与工作区属于录图会话；显式工作区避免 cuBLAS 在捕获期间分配临时内存。
@@ -46,6 +47,52 @@ static __global__ void dense_weights(const unsigned char *w, __nv_bfloat162 *dst
     }
 }
 
+// 每块计算 64×64 个输出。四个 warp 共用输入和权重的 K 分片，
+// 两个操作数各载入一个片段后，可在四次 MMA 中复用。
+static __global__ void short_bf16_gemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weights,
+                                       float *out, int cols, int stride, int rows, int tokens) {
+    namespace wm = nvcuda::wmma;
+    __shared__ __align__(32) __nv_bfloat16 xs[64][40], ws[64][40];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int row = blockIdx.x * 64, token = blockIdx.y * 64;
+    const int tx = (warp / 2) * 32, wr = (warp % 2) * 32;
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc[2][2];
+    for (auto &pair : acc) for (auto &f : pair) wm::fill_fragment(f, 0.f);
+    for (int k = 0; k < cols; k += 32) {
+        for (int i = threadIdx.x; i < 64 * 4; i += blockDim.x) {
+            const int r = i / 4, c = (i % 4) * 8;
+            *reinterpret_cast<uint4 *>(&xs[r][c]) = token + r < tokens && k + c < cols ?
+                *reinterpret_cast<const uint4 *>(input + (size_t)(token + r) * cols + k + c) : uint4{};
+            *reinterpret_cast<uint4 *>(&ws[r][c]) = row + r < rows && k + c < cols ?
+                *reinterpret_cast<const uint4 *>(weights + (size_t)(row + r) * cols + k + c) : uint4{};
+        }
+        __syncthreads();
+#pragma unroll
+        for (int sub = 0; sub < 32; sub += 16) {
+            wm::fragment<wm::matrix_b, 16, 16, 16, __nv_bfloat16, wm::col_major> w[2];
+            for (int j = 0; j < 2; ++j) wm::load_matrix_sync(w[j], &ws[wr + 16*j][sub], 40);
+            for (int i = 0; i < 2; ++i) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, __nv_bfloat16, wm::row_major> x;
+                wm::load_matrix_sync(x, &xs[tx + 16*i][sub], 40);
+                for (int j = 0; j < 2; ++j) wm::mma_sync(acc[i][j], x, w[j], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    __shared__ __align__(32) float tail[4][256];
+    for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) {
+        const int t = token + tx + 16*i, r = row + wr + 16*j;
+        if (t >= tokens || r >= rows) continue;
+        if (t + 16 <= tokens) wm::store_matrix_sync(out + (size_t)t * stride + r, acc[i][j], stride, wm::mem_row_major);
+        else {
+            wm::store_matrix_sync(tail[warp], acc[i][j], 16, wm::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < (tokens-t)*16; e += 32) out[(size_t)(t+e/16)*stride+r+e%16] = tail[warp][e];
+            __syncwarp();
+        }
+    }
+}
+
 extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, const float *x, float *out,
                                  int cols, int rows, int tokens, int kind, int tile, __nv_bfloat16 *input,
                                  __nv_bfloat16 *weights, cudaStream_t stream) {
@@ -76,6 +123,12 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
         }
         if (kind != Q35_TT_BF16 && cudaGetLastError() != cudaSuccess) return -1;
         // 行主序 Y=XWᵀ 在列主序库中计算为 Yᵀ=WXᵀ；每块使用完整输出行跨距。
+        if (!handle) {
+            short_bf16_gemm<<<dim3((nr + 63) / 64, (tokens + 63) / 64), 128, 0, stream>>>(
+                input, matrix, out + r, cols, rows, nr, tokens);
+            if (cudaGetLastError() != cudaSuccess) return -1;
+            continue;
+        }
         const auto rc = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, nr, tokens, cols, &alpha,
                                      matrix, CUDA_R_16BF, cols, input, CUDA_R_16BF, cols, &beta,
                                      out + r, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
