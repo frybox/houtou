@@ -60,6 +60,6 @@ help:
 	  '批量推理    make run0.8b | run0.8b-cuda | run27b | run27b-cuda' \
 	  '单模型示例  make run0.8biq3xxs-cuda | run27biq3xxs-llamacpp-cuda-long' \
 	  'Inkling      make runinkling | runinkling-cuda | runinkling-dspark-cuda' \
-	  '三模型对比  make bench BENCH_ARGS="--tokens 64 --repeats 3"' \
+	  '三模型对比  make bench（短输入、32K、128K）；单档 BENCH_ARGS="--input-sizes 32768 --tokens 64 --repeats 1"' \
 	  '27B 基准    make test27b TEST27B_ARGS="--help"' \
 	  '模型列表、运行参数及长提示词目标见 make/models.mk。'
