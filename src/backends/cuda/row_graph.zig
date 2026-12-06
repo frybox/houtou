@@ -37,6 +37,7 @@ extern fn q35_grouped_experts([*]const u8, usize, F, F, c_int, c_int, F, c_int, 
 extern fn q35_graph_indexed([*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
 extern fn q35_graph_gather_prompt(c_int, [*]const u8, F, c_int, c_int, F, F, F, c_int, F, P) c_int;
 extern fn q35_graph_gather(c_int, [*]const u8, F, c_int, c_int, F, F, P) c_int;
+extern fn q35_launch_rmsnorm_sigmoid128(F, F, C, c_int, f32, P) c_int;
 extern fn q35_launch_rmsnorm(F, F, C, c_int, c_int, f32, P) c_int;
 extern fn q35_launch_add_resid(F, F, c_int, P) c_int;
 extern fn q35_graph_mix(C, ?[*]const F, C, F, F, c_int, c_int, c_int, c_int, P) c_int;
@@ -382,6 +383,15 @@ pub const Graph = struct {
     pub fn norm(g: *Graph, out: Vec, x: Vec, w: ?[]const f32, width: usize, eps: f32) !void {
         const dw = weight(w);
         if (g.recording) try check(q35_launch_rmsnorm(out.ptr, x.ptr, dw, ci(x.len / width), ci(width), eps, g.stream));
+    }
+    pub fn normMulSigmoid(g: *Graph, x: Vec, gate: Vec, w: []const f32, width: usize, eps: f32) !void {
+        std.debug.assert(x.len == gate.len and w.len == width and x.len % width == 0);
+        if (width == 128) {
+            if (g.recording) try check(q35_launch_rmsnorm_sigmoid128(x.ptr, gate.ptr, w.ptr, ci(x.len / width), eps, g.stream));
+        } else {
+            try g.norm(x, x, w, width, eps);
+            try g.mulSigmoid(x, gate);
+        }
     }
     pub fn add(g: *Graph, out: Vec, x: Vec) !void {
         if (g.recording) try check(q35_launch_add_resid(out.ptr, x.ptr, ci(x.len), g.stream));
@@ -2177,6 +2187,45 @@ test "长上下文候选池排序与按分数和时间顺序枚举一致" {
                 }
             };
             try std.testing.expectEqual(@as(usize, keep), emitted);
+        }
+    }
+}
+
+test "门控 RMSNorm 对拍原设备运算和双精度参照，覆盖零行与饱和门" {
+    if (!@import("build_options").cuda_linked) return;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    g.recording = true;
+    inline for (.{ 128, 67 }) |width| {
+        const eps: f32 = 1e-5;
+        var values: [3 * width]f32 = undefined;
+        var gates: [values.len]f32 = undefined;
+        var weights: [width]f32 = undefined;
+        for (&values, &gates, 0..) |*v, *gate, i| {
+            v.* = if (i < width) 0 else @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.17;
+            gate.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 15)) - 7)) * 15;
+        }
+        for (&weights, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.3;
+        const x = try g.upload(std.mem.asBytes(&values));
+        const gate = try g.upload(std.mem.asBytes(&gates));
+        const w = try g.upload(std.mem.asBytes(&weights));
+        const ref = try g.upload(std.mem.asBytes(&values));
+        try g.normMulSigmoid(x, gate, w, width, eps);
+        try g.norm(ref, ref, w, width, eps);
+        try g.mulSigmoid(ref, gate);
+        var result: [values.len]f32 = undefined;
+        var expected: [values.len]f32 = undefined;
+        try g.get(std.mem.asBytes(&result), x);
+        try g.get(std.mem.asBytes(&expected), ref);
+        try std.testing.expectEqualSlices(f32, &expected, &result);
+        for (0..3) |r| {
+            var ss: f64 = 0;
+            for (values[r * width ..][0..width]) |v| ss += @as(f64, v) * v;
+            for (0..width) |j| {
+                const i = r * width + j;
+                const y = @as(f64, values[i]) * weights[j] / @sqrt(ss / width + eps) / (1 + @exp(-@as(f64, gates[i])));
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(y)), result[i], 2e-6);
+            }
         }
     }
 }

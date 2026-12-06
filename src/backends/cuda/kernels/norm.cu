@@ -117,6 +117,16 @@ extern "C" __global__ void k_rmsnorm(float *__restrict__ out, const float *__res
         orow[i] = __fmul_rn(__fmul_rn(xr[i], scale), w ? w[i] : 1.f);
 }
 
+// 128 列时每个线程保留一个输入值，沿用普通 RMSNorm 的平方和归约顺序。
+__global__ void rmsnorm_sigmoid128(float *x, const float *gate, const float *w, float eps) {
+    const size_t i = (size_t)blockIdx.x * 128 + threadIdx.x;
+    const float v = x[i];
+    const float scale = 1.0f / sqrtf(block_reduce(__fmul_rn(v, v)) / 128.0f + eps);
+    const float normalized = __fmul_rn(__fmul_rn(v, scale), w[threadIdx.x]);
+    const float sigmoid = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gate[i])));
+    x[i] = __fmul_rn(normalized, sigmoid);
+}
+
 // 两个块各自归一化一个来源，结果直接按一对连续行写回。
 static __global__ void rms_pair(float *out, const float *a, const float *b, int n, float eps) {
     const float *x = (blockIdx.x ? b : a) + (size_t)blockIdx.y * n;
@@ -210,6 +220,12 @@ extern "C" int q35_launch_l2norm_qk_scale(float *d_x, int nk, int kd, int k_offs
     if (k_offset < nk * kd) return (int)cudaErrorInvalidValue;
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_l2norm_qk_scale<<<2 * nk, kThreads, 0, stream>>>(d_x, nk, kd, k_offset, eps, qscale);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int q35_launch_rmsnorm_sigmoid128(float *x, const float *gate, const float *w, int rows,
+                                             float eps, void *stream) {
+    rmsnorm_sigmoid128<<<rows, 128, 0, (cudaStream_t)stream>>>(x, gate, w, eps);
     return (int)cudaGetLastError();
 }
 

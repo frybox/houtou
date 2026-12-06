@@ -806,8 +806,7 @@ const CudaGraph = struct {
             try g.l2Strided(convolved, width, 2 * e.nk, e.dim, e.eps);
             const gamma = try g.decayRows(ba[1], ba[0], l.decay, l.dt);
             const y = try g.deltaRowsStrided(c.state, convolved, convolved[n..], convolved[2 * n ..], gamma, ba[0], if (s.phase == .verify) c.before_state else null, e.dim, e.nk, e.nv, width, width);
-            try g.norm(y, y, l.norm, e.dim, e.eps);
-            try g.mulSigmoid(y, qz[1]);
+            try g.normMulSigmoid(y, qz[1], l.norm, e.dim, e.eps);
             return g.proj(l.out, y, l.out.rows);
         }
         fn attention(s: *Session, g: *G, w: Attn, c: Cache, x: V, kv_only: bool) !V {
