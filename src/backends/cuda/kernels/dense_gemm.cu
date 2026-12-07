@@ -108,14 +108,16 @@ extern "C" int q35_dense_expand(const unsigned char *w, __nv_bfloat16 *weights, 
 }
 
 extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, const float *x, float *out,
-                                 int cols, int rows, int tokens, int kind, int tile, __nv_bfloat16 *input,
+                                 int cols, int rows, int tokens, int kind, int tile, int split, __nv_bfloat16 *input,
                                  __nv_bfloat16 *weights, cudaStream_t stream) {
     const size_t n = (size_t)tokens * cols;
     dense_input<<<(n + 255) / 256, 256, 0, stream>>>(x, input, n);
     if (cudaGetLastError() != cudaSuccess) return -1;
     const float alpha = 1, beta = 0;
-    for (int r = 0; r < rows; r += tile) {
-        const int nr = min(tile, rows - r);
+    for (int r = 0; r < rows;) {
+        const int stride = r < split ? split : rows - split;
+        const int nr = min(tile, (r < split ? split : rows) - r);
+        float *dst = r < split ? out + r : out + (size_t)tokens * split + (r - split);
         const size_t count = (size_t)nr * cols;
         const __nv_bfloat16 *matrix = weights;
         if (kind == Q35_TT_BF16) {
@@ -126,17 +128,19 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
                                  offset / 256 * (kind == Q35_TT_Q6_K ? 210 : 144);
             if (q35_dense_expand(w + bytes, weights, count, kind, stream) != 0) return -1;
         }
-        // 行主序 Y=XWᵀ 在列主序库中计算为 Yᵀ=WXᵀ；每块使用完整输出行跨距。
+        // 行主序 Y=XWᵀ 在列主序库中计算为 Yᵀ=WXᵀ；每块写入所属分段的行跨距。
         if (!handle) {
             short_bf16_gemm<<<dim3((nr + 63) / 64, (tokens + 63) / 64), 128, 0, stream>>>(
-                input, matrix, out + r, cols, rows, nr, tokens);
+                input, matrix, dst, cols, stride, nr, tokens);
             if (cudaGetLastError() != cudaSuccess) return -1;
+            r += nr;
             continue;
         }
         const auto rc = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, nr, tokens, cols, &alpha,
                                      matrix, CUDA_R_16BF, cols, input, CUDA_R_16BF, cols, &beta,
-                                     out + r, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                                     dst, CUDA_R_32F, stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         if (rc != CUBLAS_STATUS_SUCCESS) return rc;
+        r += nr;
     }
     return 0;
 }

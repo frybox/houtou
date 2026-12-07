@@ -12,7 +12,7 @@ extern fn q35_gpu_cc() c_int;
 extern fn q35_dense_create(*P, P, F, usize) c_int;
 extern fn q35_dense_destroy(P) void;
 extern fn q35_dense_expand([*]const u8, F, usize, c_int, P) c_int;
-extern fn q35_dense_project(P, [*]const u8, F, F, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
+extern fn q35_dense_project(P, [*]const u8, F, F, c_int, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
 extern fn cudaStreamCreateWithFlags(*P, c_uint) c_int;
 extern fn cudaStreamDestroy(P) c_int;
 extern fn cudaStreamSynchronize(P) c_int;
@@ -316,9 +316,14 @@ pub const Graph = struct {
         try check(cudaMemsetAsync(@ptrCast(v.ptr), 0, v.len * 4, g.stream));
     }
     pub fn proj(g: *Graph, m: b.Matrix, x: Vec, rows: usize) !Vec {
+        return (try g.projSegments(m, x, rows, rows))[0];
+    }
+    pub fn projSegments(g: *Graph, m: b.Matrix, x: Vec, rows: usize, split: usize) ![2]Vec {
+        std.debug.assert(split > 0 and split <= rows);
         const tokens = x.len / m.cols;
         std.debug.assert(x.len == tokens * m.cols and tokens > 0);
         const out = g.tmp(rows * tokens);
+        const segments = [2]Vec{ out[0 .. split * tokens], out[split * tokens ..] };
         const mark = g.cursor;
         // 首次初始化 cuBLAS 的成本由长批次摊销，同一会话的短尾批次可复用句柄。
         // 多流输入会将同一词元展开为多行，冷启动门槛按实际词元数判断。
@@ -348,32 +353,41 @@ pub const Graph = struct {
                 try g.cachedProjection(m, rows)
             else
                 null;
+            // cuBLAS 可直接用每段的宽度作为输出行跨距；短批的 WMMA 使用原来的对齐行。
+            // 后续算子可按临时区的 128 字节对齐做向量读取。
+            const direct_split = dense_batch and split < rows and tokens > 1 and split * tokens % 32 == 0;
             if (g.recording) {
                 const kind = if (cached != null) .bf16 else m.kind;
                 const src: [*]const u8 = if (cached) |ptr| @ptrCast(ptr) else m.device.?;
-                const rc = q35_dense_project(g.dense, src, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens), @intCast(@backingInt(kind)), ci(tile), input.ptr, weights, g.stream);
+                const rc = q35_dense_project(g.dense, src, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens), @intCast(@backingInt(kind)), ci(tile), ci(if (direct_split) split else rows), input.ptr, weights, g.stream);
                 if (rc != 0) {
                     std.log.err("稠密投影失败，状态码 {d}", .{rc});
                     return error.CublasGemmFailed;
                 }
             }
             g.cursor = mark;
-            return out;
-        }
-        const q = g.tmp(x.len + 64);
-        if (g.recording) {
-            const kind = @backingInt(m.kind);
-            if (tokens == 1) {
-                try check(q35_graph_matvec(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, g.stream));
-            } else if (m.kind == .q8_0 and tokens <= 8 and m.cols >= 256) {
-                const group = [_]Q8Projection{.{ .weights = m.device.?, .input = x.ptr, .output = out.ptr, .rows = ci(rows) }};
-                try check(q35_graph_q8_group(&group, 1, ci(m.cols), q.ptr, ci(tokens), g.stream));
-            } else {
-                try check(q35_graph_matvec_rows(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, ci(tokens), g.stream));
+            if (direct_split) return segments;
+        } else {
+            const q = g.tmp(x.len + 64);
+            if (g.recording) {
+                const kind = @backingInt(m.kind);
+                if (tokens == 1) {
+                    try check(q35_graph_matvec(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, g.stream));
+                } else if (m.kind == .q8_0 and tokens <= 8 and m.cols >= 256) {
+                    const group = [_]Q8Projection{.{ .weights = m.device.?, .input = x.ptr, .output = out.ptr, .rows = ci(rows) }};
+                    try check(q35_graph_q8_group(&group, 1, ci(m.cols), q.ptr, ci(tokens), g.stream));
+                } else {
+                    try check(q35_graph_matvec_rows(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, ci(tokens), g.stream));
+                }
             }
+            g.cursor = mark;
         }
-        g.cursor = mark;
-        return out;
+        if (split == rows or tokens == 1) return segments;
+        const left = g.tmp(tokens * split);
+        const right = g.tmp(tokens * (rows - split));
+        try g.copyRows(left, split, out, rows, split, tokens);
+        try g.copyRows(right, rows - split, out[split..], rows, rows - split, tokens);
+        return .{ left, right };
     }
     pub fn projections(g: *Graph, comptime n: usize, matrices: [n]b.Matrix, inputs: [n]Vec) ![n]Vec {
         comptime std.debug.assert(n > 0 and n <= 6);
@@ -1435,14 +1449,16 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
             try g.copy(c.y, try g.proj(c.m, c.x, rows));
         }
         fn short(c: *@This(), g: *Graph) !void {
-            try g.copy(c.split[0 .. 145 * 256], try g.proj(c.m, c.x[0 .. 145 * cols], 256));
+            const parts = try g.projSegments(c.m, c.x[0 .. 145 * cols], 256, 96);
+            for (parts, [_]usize{ 0, 96 }) |part, offset|
+                try g.copyRows(c.split[offset..], 256, part, part.len / 145, part.len / 145, 145);
         }
         fn record(c: *@This(), g: *Graph) !void {
             try c.project(g);
             // 较小权重块强制同一张图多次使用临时区，覆盖末块的输出跨距。
             const a = g.tmp(tokens * cols / 2);
             const w = g.tmp(112 * cols / 2);
-            if (g.recording and q35_dense_project(g.dense, c.m.device.?, c.x.ptr, c.split.ptr, cols, rows, tokens, @intCast(@backingInt(kind)), 112, a.ptr, w.ptr, g.stream) != 0) return error.CublasGemmFailed;
+            if (g.recording and q35_dense_project(g.dense, c.m.device.?, c.x.ptr, c.split.ptr, cols, rows, tokens, @intCast(@backingInt(kind)), 112, 173, a.ptr, w.ptr, g.stream) != 0) return error.CublasGemmFailed;
         }
     };
     var g = try Graph.init(std.testing.allocator);
@@ -1498,7 +1514,7 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
             }
             if (pass == 0 and t < 145 and r < 256)
                 try std.testing.expectApproxEqAbs(sum, @as(f64, short[t * 256 + r]), 2e-5 * magnitude + 1e-6);
-            for ([_]f32{ actual[t * rows + r], split[t * rows + r] }) |v|
+            for ([_]f32{ actual[t * rows + r], split[if (r < 173) t * 173 + r else tokens * 173 + t * (rows - 173) + r - 173] }) |v|
                 try std.testing.expectApproxEqAbs(sum, @as(f64, v), 2e-5 * magnitude + 1e-6);
         };
     }

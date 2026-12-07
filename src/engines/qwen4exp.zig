@@ -675,8 +675,7 @@ const CudaGraph = struct {
     }
     fn pair(g: *G, p: Pair, x: V) ![2]V {
         if (p.b) |second| return g.projections(2, .{ p.a, second }, .{ x, x });
-        const y = try g.proj(p.a, x, p.a.rows);
-        return .{ try segment(g, y, p.a.rows, 0, p.split), if (p.a.rows > p.split) try segment(g, y, p.a.rows, p.split, p.a.rows - p.split) else &.{} };
+        return g.projSegments(p.a, x, p.a.rows, p.split);
     }
     const Session = struct {
         e: *Engine,
