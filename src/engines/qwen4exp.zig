@@ -919,7 +919,9 @@ const CudaGraph = struct {
                         try s.embedLayer(g, p, res);
                         g.cursor = mark;
                     };
-                    try s.layer(g, w, c, res, false);
+                    // 普通提示词的中间批次只需留下末层状态；草稿追赶还要读取每行的主干输出。
+                    const cache_only_layer = i + 1 == s.layers.len and s.phase == .prompt and s.nextn == null;
+                    try s.layer(g, w, c, res, cache_only_layer);
                     g.cursor = mark;
                 }
                 if (s.phase == .prompt) return;
@@ -1064,7 +1066,7 @@ const CudaGraph = struct {
     }
 
     // 交替录制和重放不同批宽，逐次检查末行的完整分布，覆盖池边界和 PLE 历史。
-    fn checkFixture(e: *Engine, a: A, tokens: []const u32, gold: []const u8, widths: []const usize) !void {
+    fn checkFixture(e: *Engine, a: A, tokens: []const u32, gold: []const u8, widths: []const usize, prompt_batches: usize) !void {
         var g = try G.init(a);
         defer g.deinit();
         e.sampler = Sampler.init(.{ .temperature = 1 });
@@ -1079,7 +1081,13 @@ const CudaGraph = struct {
         };
         s.ple_before = try g.alloc(s.ple_hist.len);
         var pos: usize = 0;
-        for (widths) |n| {
+        for (widths, 0..) |n, batch| {
+            if (batch < prompt_batches) {
+                try s.inputs(&g, tokens, pos, n, 0, emb, ple, indices);
+                try s.run(&g, .prompt, pos, n);
+                pos += n;
+                continue;
+            }
             if (pos == 6) {
                 try s.inputs(&g, tokens, pos, 1, 0, emb, ple, indices);
                 try s.inputs(&g, tokens, pos + 1, 1, 1, emb, ple, indices);
@@ -1212,8 +1220,9 @@ test "双分片主干逐位置对拍 llama.cpp 的全词表 logits，覆盖 QSA 
         defer arena.deinit();
         const a = arena.allocator();
         if (backend.cuda_built and kind == .cuda) {
-            try CudaGraph.checkFixture(&e, a, &tokens, gold, &.{ 1, 2, 3, 2, 2 });
-            try CudaGraph.checkFixture(&e, a, tokens[0..4], gold, &.{ 2, 2 });
+            try CudaGraph.checkFixture(&e, a, &tokens, gold, &.{ 1, 2, 3, 2, 2 }, 0);
+            try CudaGraph.checkFixture(&e, a, tokens[0..4], gold, &.{ 2, 2 }, 0);
+            try CudaGraph.checkFixture(&e, a, &tokens, gold, &.{ 2, 2, 1, 3, 2 }, 2);
         }
         const state = try e.initState(a, tokens.len);
         var logits: [256]f32 = undefined;
@@ -1259,5 +1268,6 @@ test "CUDA 预填充一千零二十四行及尾行与 CPU 逐行前向一致" {
     var gpu: Engine = undefined;
     try gpu.load(a, path, io, 1, .cuda, .f32, false);
     defer gpu.deinit();
-    try CudaGraph.checkFixture(&gpu, mem, &tokens, gold, &.{ 1024, 1 });
+    try CudaGraph.checkFixture(&gpu, mem, &tokens, gold, &.{ 1024, 1 }, 0);
+    try CudaGraph.checkFixture(&gpu, mem, &tokens, gold, &.{ 1024, 1 }, 1);
 }
