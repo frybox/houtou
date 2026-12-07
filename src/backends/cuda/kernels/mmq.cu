@@ -1397,6 +1397,134 @@ struct Q35GroupedQ4K {
             words[k] = (q35_ld_u32(wb + 16 + (g / 2) * 32 + k * 4) >> (4 * (g % 2))) & 0x0f0f0f0f;
     }
 };
+// 四个 warp 按固定次序合并部分和；无效的尾槽不写输出。
+template<int Groups>
+static __device__ __forceinline__ void store_grouped_tile(const float (&acc)[Groups][4],
+        float (&partial)[Groups][4][4][32], const ExpertSlots<8*Groups> &tile,
+        float *out, int first_row, int rows) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, col = lane % 4, group = lane / 4;
+#pragma unroll
+    for (int t = 0; t < Groups; ++t) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) partial[t][warp][i][lane] = acc[t][i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < Groups; ++t) {
+        const int dst = tile.slots[8*t + 2*col + warp%2];
+        if (dst >= 0) {
+            float total = 0;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) total += partial[t][w][warp][lane];
+            out[(size_t)dst * rows + first_row + group + 8*(warp/2)] = total;
+        }
+    }
+}
+
+// 一个 warp 处理相邻的两个 32 元素组。每个线程直接从四位权重装配
+// mma.m16n8k32 对应的四字节片段，四组八槽激活共用这两个片段。
+template<class Format, int Blocks>
+static __global__ void grouped_four_bit(const unsigned char *weights, size_t stride, const unsigned char *q,
+                                       float *out, int rows, int repeat, const int *tile_count,
+                                       const ExpertSlots<32> *tiles) {
+    if (blockIdx.y >= *tile_count) return;
+    const auto &tile = tiles[blockIdx.y];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int group = lane / 4, col = lane % 4, first_row = blockIdx.x * 16;
+    constexpr bool has_min = std::is_same_v<Format, Q35GroupedQ4K>;
+    constexpr bool stage = Blocks == 8;
+    const unsigned char *weight = weights + tile.expert * stride + (size_t)first_row * Blocks * Format::block_bytes;
+    __shared__ union {
+        alignas(16) unsigned char raw[stage ? 16 * Blocks * Format::block_bytes : 1];
+        float partial[4][4][4][32];
+    } scratch;
+    // 长行一次合并搬运 16 行权重；短行直接读取可省去整块同步。
+    if constexpr (stage) {
+        for (unsigned i = threadIdx.x * 16; i < sizeof(scratch.raw); i += blockDim.x * 16)
+            __pipeline_memcpy_async(scratch.raw + i, weight + i, 16);
+        __pipeline_commit();
+    }
+    const unsigned char *input[4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t)
+        input[t] = q + (size_t)(max(tile.slots[8*t + group], 0) / repeat) * Blocks * 292;
+    if constexpr (stage) {
+        __pipeline_wait_prior(0);
+        __syncthreads();
+        weight = scratch.raw;
+    }
+    float acc[4][4] = {};
+    for (int b = 0; b < Blocks; ++b) {
+        q35_tile<16,8,int> a[2];
+        int scales[2][2], minima[2][2];
+        float dw[2], dm[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const unsigned char *wb = weight + ((group + 8*r) * Blocks + b) * Format::block_bytes;
+            dw[r] = Format::d_of(wb);
+            if constexpr (has_min) dm[r] = q35_f16_at(wb, 2);
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int g = 2*warp + sub;
+                if constexpr (has_min) {
+                    // dequantize_row_q4_K：相邻两组分别占同一行字节的低、高半字节。
+                    unsigned char scale, minimum;
+                    q35_get_scale_min_k4(g, wb + 4, &scale, &minimum);
+                    scales[sub][r] = scale;
+                    minima[sub][r] = minimum;
+                    const auto *bits = reinterpret_cast<const uint32_t *>(wb + 16 + 32*warp);
+                    a[sub].x[r] = (bits[col] >> (4*sub)) & 0x0f0f0f0f;
+                    a[sub].x[2+r] = (bits[col+4] >> (4*sub)) & 0x0f0f0f0f;
+                } else {
+                    // dequantize_row_iq4_xs：同一个字的低、高半字节分属 K 片段的两半。
+                    const int lo = (wb[4 + warp] >> (4*sub)) & 15;
+                    const int hi = (*reinterpret_cast<const uint16_t *>(wb + 2) >> (2*g)) & 3;
+                    scales[sub][r] = (lo | (hi << 4)) - 32;
+                    const auto *bits = reinterpret_cast<const uint32_t *>(wb + 8 + 16*g);
+                    const int2 values = q35_iq4nl_lut16(bits[col], kvalues_iq4nl);
+                    a[sub].x[r] = values.x;
+                    a[sub].x[2+r] = values.y;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const unsigned char *yb = input[t] + b * 292;
+            const auto *activation = reinterpret_cast<const int *>(yb + 4);
+            int sum[4] = {}, correction[4] = {};
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int g = 2*warp + sub;
+                q35_tile<8,8,int> y;
+                y.x[0] = activation[g*8 + col];
+                y.x[1] = activation[g*8 + col + 4];
+                q35_tile<16,8,int> dot;
+                q35_mma::mma(dot, a[sub], y);
+                int bsum = 0;
+                if constexpr (has_min) {
+                    // Q8_K 的两个有符号半组和相邻且按四字节对齐。
+                    const unsigned halves = reinterpret_cast<const uint32_t *>(yb + 260)[g];
+                    bsum = (int16_t)halves + (int16_t)(halves >> 16);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sum[i] += dot.x[i] * scales[sub][i/2];
+                    if constexpr (has_min)
+                        correction[i] += __shfl_sync(0xffffffff, bsum, 4*(2*col + i%2)) * minima[sub][i/2];
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float dx = __shfl_sync(0xffffffff, *reinterpret_cast<const float *>(yb), 4*(2*col + i%2));
+                if constexpr (has_min) acc[t][i] += dx * (dw[i/2] * sum[i] - dm[i/2] * correction[i]);
+                else acc[t][i] += dx * dw[i/2] * sum[i];
+            }
+        }
+    }
+    if constexpr (stage) __syncthreads();
+    store_grouped_tile<4>(acc, scratch.partial, tile, out, first_row, rows);
+}
+
 // 解包阶段结束后，四个 warp 可复用同一段共享内存归约部分和。
 // 两个阶段之间的块同步保证所有读取都先于下一阶段的写入。
 template<class IQ, int Groups, int Blocks>
@@ -1528,22 +1656,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
         __syncwarp();
     }
     if constexpr (Blocks != 0) __syncthreads();
-#pragma unroll
-    for (int t = 0; t < Groups; ++t) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) partial[t][warp][i][lane] = acc[t][i];
-    }
-    __syncthreads();
-#pragma unroll
-    for (int t = 0; t < Groups; ++t) {
-        const int dst = tile.slots[8*t + 2*col + warp%2];
-        if (dst >= 0) {
-            float total = 0;
-#pragma unroll
-            for (int w = 0; w < 4; ++w) total += partial[t][w][warp][lane];
-            out[(size_t)dst * rows + first_row + group + 8*(warp/2)] = total;
-        }
-    }
+    store_grouped_tile<Groups>(acc, partial, tile, out, first_row, rows);
 }
 static int expert_tile_width(int count, int experts, int type) {
     if (count / experts >= 32 && (type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ3_S ||
@@ -1568,17 +1681,17 @@ template<typename Format, int Groups>
 static int launch_expert_tile(dim3 grid, const unsigned char *w, size_t stride, const unsigned char *q,
                               float *out, int cols, int rows, int repeat, int *scratch, cudaStream_t stream) {
     auto *tiles = reinterpret_cast<ExpertSlots<8 * Groups> *>(scratch + 1);
-    if constexpr (Groups == 4 && (std::is_same_v<Format, Q35Iq3Xxs> || std::is_same_v<Format, Q35Iq3S>)) {
+    if constexpr (Groups == 4) {
         // 每块读取连续的 16 行；专家基址和跨距均对齐时，整块可按 16 字节搬入。
-        if (((reinterpret_cast<uintptr_t>(w) | stride) % 16) == 0) {
-            if (cols == 512) {
-                grouped_iq<Format, Groups, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-                return cudaGetLastError();
+        if (((reinterpret_cast<uintptr_t>(w) | stride) % 16) == 0 && (cols == 512 || cols == 2048)) {
+            if constexpr (std::is_same_v<Format, Q35Iq4Xs> || std::is_same_v<Format, Q35GroupedQ4K>) {
+                if (cols == 512) grouped_four_bit<Format, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, repeat, scratch, tiles);
+                else grouped_four_bit<Format, 8><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, repeat, scratch, tiles);
+            } else {
+                if (cols == 512) grouped_iq<Format, Groups, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+                else grouped_iq<Format, Groups, 8><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
             }
-            if (cols == 2048) {
-                grouped_iq<Format, Groups, 8><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-                return cudaGetLastError();
-            }
+            return cudaGetLastError();
         }
     }
     grouped_iq<Format, Groups><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);

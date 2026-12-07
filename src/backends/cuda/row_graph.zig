@@ -1162,16 +1162,22 @@ fn checkGroupedNvfp4(comptime count: usize) !void {
 
 test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个专家" {
     if (!@import("build_options").cuda_linked) return;
-    try checkGroupedIq(2, 5);
-    try checkGroupedIq(19, 5);
-    try checkGroupedIq(33, 5);
-    try checkGroupedIq(61, 5);
-    try checkGroupedIq(67, 5);
-    try checkGroupedIq(61, 2);
-    try checkGroupedIq(67, 8);
+    try checkGroupedIq(2, 5, false);
+    try checkGroupedIq(19, 5, false);
+    try checkGroupedIq(33, 5, false);
+    try checkGroupedIq(61, 5, false);
+    try checkGroupedIq(67, 5, false);
+    try checkGroupedIq(61, 2, false);
+    try checkGroupedIq(67, 8, false);
 }
 
-fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize) !void {
+test "四位专家片段按行应用比例和最小值，逐块脉冲与标量精确一致" {
+    if (!@import("build_options").cuda_linked) return;
+    try checkGroupedIq(61, 2, true);
+    try checkGroupedIq(67, 8, true);
+}
+
+fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize, comptime impulses: bool) !void {
     const quant = @import("../../quant_dequant.zig");
     const rows = 64;
     // 两块和八块覆盖共享码本路径，五块覆盖通用路径；各块轮换激活比例。
@@ -1185,6 +1191,15 @@ fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize) !void {
     defer q35_launch_deinit_tables();
     var input: [tokens * cols]f32 = undefined;
     for (&input, 0..) |*v, i| {
+        if (impulses) {
+            // 每块一个可精确量化的脉冲。以 1/8192 为单位，八块绝对值之和
+            // 至多 8×127×127×32×4，小于 2^24；任一 FP32 归约顺序均精确。
+            const block = i / 256 % blocks;
+            const token = i / cols;
+            const at = (73 * token + 31 * block) % 256;
+            v.* = if (i % 256 != at) 0 else if ((token + block) % 2 == 0) 127.0 / 64.0 else -127.0 / 64.0;
+            continue;
+        }
         const q: i32 = if (i % 32 == 0) 127 else @as(i32, @intCast((i + i / cols * 11) % 29)) - 14;
         v.* = @as(f32, @floatFromInt(q)) / (if (i / 256 % 2 == 0) @as(f32, 64) else @as(f32, 32));
     }
@@ -1199,6 +1214,7 @@ fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize) !void {
     const out = try g.alloc(rows * count);
     const T = @import("../../gguf.zig").TensorType;
     inline for (.{ T.iq3_xxs, T.iq2_s, T.iq2_xxs, T.iq2_xs, T.iq4_nl, T.iq3_s, T.iq4_xs, T.q4_k }, .{ 98, 82, 66, 74, 144, 110, 136, 144 }) |kind, bytes| {
+        if (impulses and kind != .iq4_xs and kind != .q4_k) continue;
         const work = try g.alloc(@intCast(q35_expert_tile_ints(count, experts, @backingInt(kind))));
         const stride = rows * (cols / 256) * bytes;
         const data = try std.testing.allocator.alloc(u8, experts * stride);
@@ -1206,9 +1222,13 @@ fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize) !void {
         for (0..data.len / bytes) |i| {
             const block = data[i * bytes ..][0..bytes];
             for (block, 0..) |*v, j| v.* = @truncate((i + 13 * j) * 21);
-            if (kind == .q4_k) std.mem.writeInt(u16, block[2..4], @bitCast(@as(f16, 0.015625)), .little);
+            // 四位片段在一个线程中加载两行，每行的 d 和 dmin 应独立生效。
+            if (kind == .q4_k) {
+                const minimum: f16 = if (impulses and (i / blocks + i % blocks) % 3 == 0) 0.0078125 else 0.015625;
+                std.mem.writeInt(u16, block[2..4], @bitCast(minimum), .little);
+            }
             for (0..if (kind == .iq4_nl) @as(usize, 8) else 1) |k| {
-                const scale: f16 = if (k % 2 == 0) 0.03125 else 0.015625;
+                const scale: f16 = if (impulses and (i + i / blocks) % 5 == 0) 0.0078125 else if (k % 2 == 0) 0.03125 else 0.015625;
                 std.mem.writeInt(u16, block[k * 18 ..][0..2], @bitCast(scale), .little);
             }
         }
@@ -1237,7 +1257,7 @@ fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize) !void {
                     else => unreachable,
                 };
             }
-            try std.testing.expectApproxEqAbs(want, got[slot * rows + row], 1e-4);
+            if (impulses) try std.testing.expectEqual(want, got[slot * rows + row]) else try std.testing.expectApproxEqAbs(want, got[slot * rows + row], 1e-4);
         };
     }
 }
