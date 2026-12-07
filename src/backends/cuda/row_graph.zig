@@ -11,7 +11,7 @@ extern fn q35_graph_verify_end(u64, F, F, c_int, F, F, c_int, P) c_int;
 extern fn q35_gpu_cc() c_int;
 extern fn q35_dense_create(*P, P, F, usize) c_int;
 extern fn q35_dense_destroy(P) void;
-extern fn q35_dense_expand([*]const u8, F, usize, c_int, P) c_int;
+extern fn q35_dense_expand([*]const u8, F, usize, usize, c_int, P) c_int;
 extern fn q35_dense_project(P, [*]const u8, F, F, c_int, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
 extern fn cudaStreamCreateWithFlags(*P, c_uint) c_int;
 extern fn cudaStreamDestroy(P) c_int;
@@ -233,9 +233,14 @@ pub const Graph = struct {
         try check(rc);
         cache.storage = @as(F, @ptrCast(@alignCast(ptr.?)))[0 .. bytes / 4];
     }
+    // 窄投影的 BF16 权重补到八行后，cuBLAS 可使用对齐的张量核路径。
+    fn denseStorageRows(rows: usize) usize {
+        return if (rows >= 256 and rows <= 512) std.mem.alignForward(usize, rows, 8) else rows;
+    }
     fn cachedProjection(g: *Graph, m: b.Matrix, rows: usize) !?F {
         const cache = &g.dense_cache;
-        const slots = std.mem.alignForward(usize, rows * m.cols / 2, 32);
+        const capacity = denseStorageRows(rows) * m.cols;
+        const slots = std.mem.alignForward(usize, capacity / 2, 32);
         if (!g.recording) {
             cache.requested += slots * 4;
             return null;
@@ -245,7 +250,7 @@ pub const Graph = struct {
         if (cache.entries.get(key)) |ptr| return ptr;
         if (slots > storage.len - cache.used) return null;
         const dst = storage[cache.used..].ptr;
-        try check(q35_dense_expand(m.device.?, dst, rows * m.cols, @intCast(@backingInt(m.kind)), g.stream));
+        try check(q35_dense_expand(m.device.?, dst, rows * m.cols, capacity, @intCast(@backingInt(m.kind)), g.stream));
         try cache.entries.put(g.a, key, dst);
         cache.used += slots;
         return dst;
@@ -347,8 +352,11 @@ pub const Graph = struct {
             // 每次最多展开 16 MiB 权重，临时区可供下一次投影复用。
             const tile_limit = @max(1, (8 * 1024 * 1024) / m.cols);
             const tile: usize = if (m.kind == .bf16) rows else @min(rows, if (short_tile) @max(16, tile_limit / 16 * 16) else tile_limit);
+            const padded = if (dense_batch and m.kind != .bf16 and split == rows and tile == rows) denseStorageRows(rows) else rows;
+            const tile_rows = if (padded == rows) tile else padded;
+            const output = if (padded == rows) out else g.tmp(tokens * padded);
             const input = g.tmp(x.len / 2);
-            const weights = if (m.kind == .bf16) null else g.tmp(tile * m.cols / 2).ptr;
+            const weights = if (m.kind == .bf16) null else g.tmp(tile_rows * m.cols / 2).ptr;
             const cached = if (g.dense_cache.enabled and g.batch_tokens != std.math.maxInt(usize) and dense_batch and weights != null)
                 try g.cachedProjection(m, rows)
             else
@@ -357,14 +365,20 @@ pub const Graph = struct {
             // 后续算子可按临时区的 128 字节对齐做向量读取。
             const direct_split = dense_batch and split < rows and tokens > 1 and split * tokens % 32 == 0;
             if (g.recording) {
-                const kind = if (cached != null) .bf16 else m.kind;
-                const src: [*]const u8 = if (cached) |ptr| @ptrCast(ptr) else m.device.?;
-                const rc = q35_dense_project(g.dense, src, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens), @intCast(@backingInt(kind)), ci(tile), ci(if (direct_split) split else rows), input.ptr, weights, g.stream);
+                var expanded = cached;
+                if (padded != rows and expanded == null) {
+                    try check(q35_dense_expand(m.device.?, weights.?, rows * m.cols, padded * m.cols, @intCast(@backingInt(m.kind)), g.stream));
+                    expanded = weights;
+                }
+                const kind = if (expanded != null) .bf16 else m.kind;
+                const src: [*]const u8 = if (expanded) |ptr| @ptrCast(ptr) else m.device.?;
+                const rc = q35_dense_project(g.dense, src, x.ptr, output.ptr, ci(m.cols), ci(padded), ci(tokens), @intCast(@backingInt(kind)), ci(tile_rows), ci(if (direct_split) split else padded), input.ptr, weights, g.stream);
                 if (rc != 0) {
                     std.log.err("稠密投影失败，状态码 {d}", .{rc});
                     return error.CublasGemmFailed;
                 }
             }
+            if (padded != rows) try g.copyRows(out, rows, output, padded, rows, tokens);
             g.cursor = mark;
             if (direct_split) return segments;
         } else {
@@ -1489,7 +1503,11 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
                 try g.runDirect(tokens, &c, Case.record);
                 if (kind != .bf16) {
                     try std.testing.expectEqual(@as(usize, 1), g.dense_cache.entries.count());
-                    try std.testing.expectEqual(std.mem.alignForward(usize, rows * cols / 2, 32), g.dense_cache.used);
+                    try std.testing.expectEqual(@as(usize, 264 * cols / 2), g.dense_cache.used);
+                    var padding: [(264 - rows) * cols / 2]u32 = undefined;
+                    const cached_weights = g.dense_cache.storage.?;
+                    try g.get(std.mem.asBytes(&padding), cached_weights[rows * cols / 2 ..][0..padding.len]);
+                    for (padding) |pair| try std.testing.expectEqual(@as(u32, 0), pair);
                 }
                 // 缓存可用时录图，释放后以另一批激活重放，检查图内权重指针的生命周期。
                 if (pass == 3) try g.run(&cached_slot, &c, Case.record);

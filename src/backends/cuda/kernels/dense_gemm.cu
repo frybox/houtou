@@ -18,9 +18,12 @@ static __global__ void dense_input(const float *x, __nv_bfloat16 *dst, size_t n)
 }
 
 template<int Kind>
-static __global__ void dense_weights(const unsigned char *w, __nv_bfloat162 *dst, size_t count) {
+static __global__ void dense_weights(const unsigned char *w, __nv_bfloat162 *dst, size_t count, size_t capacity) {
     const size_t pair = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (pair >= count / 2) return;
+    if (pair >= count / 2) {
+        if (pair < capacity / 2) dst[pair] = __float2bfloat162_rn(0.f);
+        return;
+    }
     constexpr int width = Kind == Q35_TT_Q8_0 ? 32 : 256;
     const int j = 2 * (pair % (width / 2));
     constexpr int bytes = Kind == Q35_TT_Q8_0 ? 34 : Kind == Q35_TT_Q6_K ? 210 : 144;
@@ -94,14 +97,14 @@ static __global__ void short_bf16_gemm(const __nv_bfloat16 *input, const __nv_bf
 }
 
 // 展开结果与投影的 BF16 输入布局相同，直发批次可在权重只读期间复用。
-extern "C" int q35_dense_expand(const unsigned char *w, __nv_bfloat16 *weights, size_t count,
+extern "C" int q35_dense_expand(const unsigned char *w, __nv_bfloat16 *weights, size_t count, size_t capacity,
                                 int kind, cudaStream_t stream) {
-    const unsigned blocks = (count + 511) / 512;
+    const unsigned blocks = (capacity + 511) / 512;
     auto *pairs = reinterpret_cast<__nv_bfloat162 *>(weights);
     switch (kind) {
-        case Q35_TT_Q6_K: dense_weights<Q35_TT_Q6_K><<<blocks, 256, 0, stream>>>(w, pairs, count); break;
-        case Q35_TT_Q8_0: dense_weights<Q35_TT_Q8_0><<<blocks, 256, 0, stream>>>(w, pairs, count); break;
-        case Q35_TT_Q4_K: dense_weights<Q35_TT_Q4_K><<<blocks, 256, 0, stream>>>(w, pairs, count); break;
+        case Q35_TT_Q6_K: dense_weights<Q35_TT_Q6_K><<<blocks, 256, 0, stream>>>(w, pairs, count, capacity); break;
+        case Q35_TT_Q8_0: dense_weights<Q35_TT_Q8_0><<<blocks, 256, 0, stream>>>(w, pairs, count, capacity); break;
+        case Q35_TT_Q4_K: dense_weights<Q35_TT_Q4_K><<<blocks, 256, 0, stream>>>(w, pairs, count, capacity); break;
         default: return -1;
     }
     return cudaGetLastError();
@@ -126,7 +129,7 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
             const size_t offset = (size_t)r * cols;
             const size_t bytes = kind == Q35_TT_Q8_0 ? offset / 32 * 34 :
                                  offset / 256 * (kind == Q35_TT_Q6_K ? 210 : 144);
-            if (q35_dense_expand(w + bytes, weights, count, kind, stream) != 0) return -1;
+            if (q35_dense_expand(w + bytes, weights, count, count, kind, stream) != 0) return -1;
         }
         // 行主序 Y=XWᵀ 在列主序库中计算为 Yᵀ=WXᵀ；每块写入所属分段的行跨距。
         if (!handle) {
