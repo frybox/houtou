@@ -212,52 +212,67 @@ static __global__ void delta_rows(float *state, const float *q, const float *k, 
             out[((size_t)r * nv + h) * dim + j] = y * rsqrtf(float(dim));
     }
 }
-// 四个部分和依次对应原 warp 的 lane、lane+8、lane+16 和 lane+24。
-// 先做原归约树的 16、8 两级，再在八个 lane 内完成剩余三级。
+// 8 个 lane 的部分和归约（lane 宽度 8，先两两合并再加上最后三级）。
 static __device__ __forceinline__ float delta_sum8(const float (&parts)[4]) {
     float sum = (parts[0] + parts[2]) + (parts[1] + parts[3]);
     for (int d = 4; d; d >>= 1) sum += __shfl_xor_sync(~0u, sum, d, 8);
     return sum;
 }
 
+// 每个 lane 拥有一个值列的 4 段 4 通道（通道 = 4*lane + 32*u）：8 个 lane 合起来一次读写
+// 128 个连续字节，正好 4 个 sector 全用满（逐通道标量读要先发 32 条指令才覆盖同样的字节，
+// 每 SM 只有 ~13 个 warp 时全卡在 L1TEX 依赖上）。归约仍在 8 个 lane 内完成。
 static __global__ void delta_rows128(float *state, const float *query, const float *key, const float *value,
                                      const float *gamma, const float *beta, float *out, float *snap,
                                      int nk, int nv, int rows, int scale_dim, int qk_stride, int v_stride) {
-    constexpr int lanes = 8, items = 128 / lanes;
-    const int head = blockIdx.y, j = blockIdx.x * 4 + threadIdx.x / lanes, lane = threadIdx.x % lanes;
-    const int off = (head * 128 + j) * 128 + lane;
-    float column[items];
-    for (int i = 0; i < items; ++i) column[i] = state[off + i * lanes];
-    // 每个 warp 更新四个值列，寄存器只保留当前行的键和查询。
+    constexpr int lanes = 8, items = 128 / lanes, chunks = items / 4;
+    const int head = blockIdx.y, lane = threadIdx.x % lanes;
+    const int j = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
+    const int off = (head * 128 + j) * 128 + lane * 4;
+    float4 c[chunks];
+#pragma unroll
+    for (int u = 0; u < chunks; ++u) c[u] = reinterpret_cast<const float4 *>(state + off + 32 * u)[0];
+    // 每个 lane 更新一个值列的四段，寄存器只保留当前行的键和查询。
+    // 每块 16 列（128 线程 / 8 lane）共享同一行键/查询，命中 L1。
 #pragma unroll 1
     for (int r = 0; r < rows; ++r) {
-        const size_t kh = (size_t)r * qk_stride + (head % nk) * 128 + lane;
+        const size_t kh = (size_t)r * qk_stride + (head % nk) * 128 + lane * 4;
         const int vh = r * nv + head;
         const float decay = gamma[vh], gain = beta[vh], v = value[(size_t)r * v_stride + head * 128 + j];
-        float k[items], q[items], dots[4] = {}, outputs[4] = {};
-        for (int i = 0; i < items; ++i) {
-            k[i] = key[kh + i * lanes];
-            q[i] = query[kh + i * lanes];
-            dots[i % 4] += column[i] * k[i];
+        float4 k[chunks], q[chunks];
+        float dots[chunks] = {}, outputs[chunks] = {};
+#pragma unroll
+        for (int u = 0; u < chunks; ++u) {
+            k[u] = reinterpret_cast<const float4 *>(key + kh + 32 * u)[0];
+            q[u] = reinterpret_cast<const float4 *>(query + kh + 32 * u)[0];
+            dots[u] = c[u].x * k[u].x + c[u].y * k[u].y + c[u].z * k[u].z + c[u].w * k[u].w;
         }
         const float delta = gain * (v - decay * delta_sum8(dots));
-        for (int i = 0; i < items; ++i) {
-            column[i] = decay * column[i] + delta * k[i];
-            outputs[i % 4] += column[i] * q[i];
-            if (snap && !r) snap[off + i * lanes] = column[i];
+#pragma unroll
+        for (int u = 0; u < chunks; ++u) {
+            c[u].x = fmaf(decay, c[u].x, delta * k[u].x);
+            c[u].y = fmaf(decay, c[u].y, delta * k[u].y);
+            c[u].z = fmaf(decay, c[u].z, delta * k[u].z);
+            c[u].w = fmaf(decay, c[u].w, delta * k[u].w);
+            outputs[u] = c[u].x * q[u].x + c[u].y * q[u].y + c[u].z * q[u].z + c[u].w * q[u].w;
         }
         const float y = delta_sum8(outputs);
         // 沿用逐行路径的运行期归一化，避免常量折叠改变末位舍入。
         if (!lane) out[vh * 128 + j] = y * rsqrtf(float(scale_dim));
+        if (snap && !r) {
+#pragma unroll
+            for (int u = 0; u < chunks; ++u) reinterpret_cast<float4 *>(snap + off + 32 * u)[0] = c[u];
+        }
     }
-    for (int i = 0; i < items; ++i) state[off + i * lanes] = column[i];
+#pragma unroll
+    for (int u = 0; u < chunks; ++u) reinterpret_cast<float4 *>(state + off + 32 * u)[0] = c[u];
 }
 extern "C" int ht_delta_rows(float *s, const float *q, const float *k, const float *v, const float *g,
                              const float *b, float *y, float *snap, int dim, int nk, int nv, int rows,
                              int qk_stride, int v_stride, cudaStream_t st) {
     const dim3 grid((dim + 3) / 4, nv);
     if (dim == 128 && rows > 2)
-        delta_rows128<<<grid, 32, 0, st>>>(s, q, k, v, g, b, y, snap, nk, nv, rows, dim, qk_stride, v_stride);
+        delta_rows128<<<dim3((dim + 15) / 16, nv), 128, 0, st>>>(s, q, k, v, g, b, y, snap, nk, nv, rows, dim, qk_stride, v_stride);
     else delta_rows<<<grid, 128, 0, st>>>(s, q, k, v, g, b, y, snap, dim, nk, nv, rows, qk_stride, v_stride);
     return cudaGetLastError();
 }
