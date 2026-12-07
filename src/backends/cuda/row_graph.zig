@@ -611,7 +611,9 @@ pub const Graph = struct {
     pub fn indexedAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, ids: Vec, h: usize, kv: usize, hd: usize, ratio: usize, budget: usize, kind: c_int) !Vec {
         const out = g.tmp(q.len);
         const rows = q.len / h / hd;
-        const splits: usize = if (ids.len > 0) @max(2, std.math.divCeil(usize, budget + ratio - 1, 64) catch unreachable) else 1;
+        // 大批查询已有足够多的块；扩展分片可少写、少读每片的输出和归一化统计量。
+        const slice: usize = if (rows >= 128 and kind == 0 and hd == 256 and ratio == 4 and h % kv == 0 and (h / kv) % 4 == 0) 512 else 64;
+        const splits: usize = if (ids.len > 0) @max(2, std.math.divCeil(usize, budget + ratio - 1, slice) catch unreachable) else 1;
         const partial = if (splits > 1) g.tmp(rows * h * splits * (hd + 2)).ptr else null;
         if (g.recording) try check(ht_indexed_causal(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, if (ids.len != 0) ids.ptr else null, g.ctl.ptr, ci(h), ci(kv), ci(hd), ci(ratio), ci(budget), kind, ci(rows), partial, ci(splits), g.stream));
         return out;
@@ -2662,35 +2664,36 @@ test "分块递推的输出、首行快照和末行状态与双精度逐行参�
 
 test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满池和两段输出通道" {
     if (!@import("build_options").cuda_linked) return;
-    try checkIndexedHalf(2, 1, 2);
-    try checkIndexedHalf(16, 2, 2);
-    try checkIndexedHalf(16, 2, 1);
+    try checkIndexedHalf(2, 1, 2, 132, 3);
+    try checkIndexedHalf(16, 2, 2, 132, 3);
+    try checkIndexedHalf(8, 2, 2, 2048, 5);
+    try checkIndexedHalf(16, 2, 1, 132, 33);
 }
 
-fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: usize) !void {
+fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: usize, comptime budget: usize, comptime splits: usize) !void {
     const hd = 256;
-    const budget = 132;
     const ratio = 4;
-    const start: i32 = 145;
+    const start: i32 = budget + 13;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
-    var keys: [(start + rows) * kv * hd]f16 = undefined;
-    var values: [keys.len]f16 = undefined;
-    for (&keys, &values, 0..) |*k, *v, i| {
+    const keys = try std.testing.allocator.alloc(f16, (start + rows) * kv * hd);
+    defer std.testing.allocator.free(keys);
+    const values = try std.testing.allocator.alloc(f16, keys.len);
+    defer std.testing.allocator.free(values);
+    for (keys, values, 0..) |*k, *v, i| {
         k.* = @floatCast(@sin(@as(f32, @floatFromInt(i % 8191)) * 0.013));
         v.* = @floatCast(@cos(@as(f32, @floatFromInt(i % 8179)) * 0.017));
     }
     var queries: [rows * heads * hd]f32 = undefined;
     for (&queries, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.019);
     var selected: [rows * (budget / ratio)]i32 = undefined;
-    for (&selected, 0..) |*id, i| id.* = @intCast((i * 5) % 36);
-    const k = try g.upload(std.mem.asBytes(&keys));
-    const v = try g.upload(std.mem.asBytes(&values));
+    for (&selected, 0..) |*id, i| id.* = @intCast((i * 5) % (start / ratio));
+    const k = try g.upload(std.mem.sliceAsBytes(keys));
+    const v = try g.upload(std.mem.sliceAsBytes(values));
     const q = try g.upload(std.mem.asBytes(&queries));
     const ids = try g.upload(std.mem.asBytes(&selected));
     const position = try g.upload(std.mem.asBytes(&start));
     const out = try g.alloc(queries.len);
-    const splits = if (rows == 1) 33 else 3;
     const part = try g.alloc(rows * heads * splits * (hd + 2));
     try check(ht_indexed_causal(q.ptr, q.ptr, k.ptr, v.ptr, out.ptr, ids.ptr, position.ptr, heads, kv, hd, ratio, budget, 0, rows, part.ptr, splits, g.stream));
     var got: [queries.len]f32 = undefined;

@@ -2004,7 +2004,7 @@ static __global__ void indexed_causal(const float *q, const float *gate, const f
     }
 }
 // 256 通道的半精度缓存按相邻通道成对读取，每个分片共享一次池索引转换。
-template<int Heads>
+template<int Heads, int Slice = 64>
 static __global__ void indexed_half256(const float *q, const half2 *k, const half2 *v, float *out,
                                       const int *ids, const int *pos, int h, int kv, int budget) {
     const int t = blockIdx.z, head = blockIdx.x * Heads, n = *pos + t + 1;
@@ -2013,12 +2013,13 @@ static __global__ void indexed_half256(const float *q, const half2 *k, const hal
     const int used = visible * (blockIdx.y + 1) / gridDim.y - first;
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int kh = head / (h / kv);
-    __shared__ int physical[64];
-    __shared__ float prob[Heads][64];
+    __shared__ int physical[Slice];
+    __shared__ float prob[Heads][Slice];
     q += ((size_t)t * h + head) * 256;
     out += (((size_t)t * h + head) * gridDim.y + blockIdx.y) * 258;
     const int stride = gridDim.y * 258;
-    if (tid < used) physical[tid] = pool_row(first + tid, ids + (size_t)t * (budget / 4), pools, keep, 4);
+    for (int j = tid; j < used; j += blockDim.x)
+        physical[j] = pool_row(first + j, ids + (size_t)t * (budget / 4), pools, keep, 4);
     __syncthreads();
     float2 query[Heads][4];
     for (int r = 0; r < Heads; ++r) for (int i = 0; i < 4; ++i)
@@ -2065,9 +2066,14 @@ extern "C" int ht_indexed_causal(const float *q, const float *gate, const float 
                                  cudaStream_t st) {
     if (splits > 1) {
         const int slice = (budget + ratio - 1 + splits - 1) / splits;
-        if (kind == 0 && dim == 256 && ratio == 4 && ids && slice <= 64) {
+        const bool half256 = kind == 0 && dim == 256 && ratio == 4 && ids;
+        const bool grouped = rows > 1 && h % kv == 0 && (h / kv) % 4 == 0;
+        if (half256 && grouped && slice > 64 && slice <= 512) {
+            indexed_half256<4, 512><<<dim3(h / 4, splits, rows), 128, 0, st>>>(
+                q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
+        } else if (half256 && slice <= 64) {
             // 同组查询头共用物理 KV 行；每个头仍独立归一化。
-            if (rows > 1 && h % kv == 0 && (h / kv) % 4 == 0)
+            if (grouped)
                 indexed_half256<4><<<dim3(h / 4, splits, rows), 128, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
             else indexed_half256<1><<<dim3(h, splits, rows), 128, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
         } else indexed_causal<true><<<dim3(h, splits, rows), 128, slice * sizeof(float), st>>>(
