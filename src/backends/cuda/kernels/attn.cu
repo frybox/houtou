@@ -2060,6 +2060,193 @@ static __global__ void indexed_half256(const float *q, const half2 *k, const hal
     }
     for (int r = 0; r < Heads; ++r) reinterpret_cast<float2 *>(out + r * stride)[tid] = sum[r];
 }
+// ---- 稀疏注意力的 tensor-core 版本（h = 16 个查询头、kv = 2、dim = 256、fp16 KV）----
+// 一个 block 处理 1 个查询行 × 16 个头 × 一个分片内的连续一段位置，按 PT 个位置一个 tile 做在线 softmax
+// （flash-attention 形式），QK 与 PV 都用 mma.sync.m16n8k16.f16：
+//   QK：S[pos][head] = Σ_dim K[pos][dim] · Q[head][dim]   （m = 位置，n = 头，k = 通道）
+//   PV：O^T[dim][head] = Σ_pos V^T[dim][pos] · P^T[pos][head]
+// K/V 按池索引搬进共享内存，Q 转成 fp16 放共享内存，P（softmax 概率）以 fp16 经共享内存转置给 PV。
+// 行内 16 字节块按行号 XOR 扰动，避免 ldmatrix 的 8 行落在同一组存储体。
+// 分片输出布局与 indexed_half256 相同：[((t*h + head)*splits + split)*258] = 256 个值 + peak + mass。
+// 精度：Q 与 P 是 fp16（与 llama.cpp 的 fattn-mma-f16 同级），K/V 本来就是 fp16，累加全部在 f32。
+// ldmatrix 的地址用 64 位通用指针（与本目录 mma.cuh 的 load_ldmatrix 一致）：CUDA 13 / sm_89 下
+// 把 __cvta_generic_to_shared 截成 32 位传入会报 illegal memory access（最小探针实证）。
+__device__ __forceinline__ void attn_mma16816(float *d, const unsigned int *a, unsigned int b0, unsigned int b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// 8x8 矩阵 × 4：寄存器顺序 = (行 0-7, 块 c) (行 8-15, c) (行 0-7, c+8) (行 8-15, c+8)，TRANS 时每个矩阵转置。
+template <bool TRANS>
+__device__ __forceinline__ void attn_ldsm4(const half *p, unsigned int &r0, unsigned int &r1, unsigned int &r2, unsigned int &r3) {
+    if constexpr (TRANS)
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "l"(p) : "memory");
+    else
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "l"(p) : "memory");
+}
+__device__ __forceinline__ void attn_ldsm2(const half *p, unsigned int &r0, unsigned int &r1) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0,%1}, [%2];" : "=r"(r0), "=r"(r1) : "l"(p) : "memory");
+}
+template <int PT>
+static __global__ void __launch_bounds__(256) indexed_mma(const float *q, const half2 *k, const half2 *v, float *out,
+                                                          const int *ids, const int *pos, int h, int kv, int budget) {
+    constexpr int PROW = 64; // sP 每头 64 个位置（PT ≤ 32 时按 8 位置一行做 XOR 扰动）
+    static_assert(PT == 16 || PT == 32, "PT 只支持 16 / 32");
+    const int t = blockIdx.z, n = *pos + t + 1;
+    const int pools = n / 4, keep = min(budget / 4, pools), visible = keep * 4 + n % 4;
+    const int first = visible * blockIdx.y / gridDim.y;
+    const int used = visible * (blockIdx.y + 1) / gridDim.y - first;
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, g = lane / 4, c = lane % 4;
+    extern __shared__ __align__(16) unsigned char smem[];
+    half *sK = reinterpret_cast<half *>(smem), *sV = sK + PT * 512, *sQ = sV + PT * 512, *sP = sQ + 16 * 256;
+    int *sPhys = reinterpret_cast<int *>(sP + 16 * PROW);
+    float *sMax = reinterpret_cast<float *>(sPhys + PT), *sSum = sMax + 32,
+          *sAlpha = sSum + 32, *sPeak = sAlpha + 16, *sMass = sPeak + 16;
+    q += (size_t)t * h * 256;
+    out += ((size_t)t * h) * gridDim.y * 258 + blockIdx.y * 258;
+    const int stride = gridDim.y * 258;
+    ids += (size_t)t * (budget / 4);
+    // Q → sQ（fp16）：每线程 2 个 16 字节块。
+    for (int i = tid; i < 512; i += 256) {
+        const int head = i / 32, d8 = i % 32;
+        const float4 *src = reinterpret_cast<const float4 *>(q + head * 256 + d8 * 8);
+        const float4 a = src[0], b = src[1];
+        const __half2 x = __floats2half2_rn(a.x, a.y), y = __floats2half2_rn(a.z, a.w),
+                      z = __floats2half2_rn(b.x, b.y), w = __floats2half2_rn(b.z, b.w);
+        *reinterpret_cast<uint4 *>(&sQ[head * 256 + (d8 ^ (head & 7)) * 8]) =
+            make_uint4(*(const unsigned int *)&x, *(const unsigned int *)&y, *(const unsigned int *)&z, *(const unsigned int *)&w);
+    }
+    if (tid < 16) { sPeak[tid] = -CUDART_INF_F; sMass[tid] = 0.f; }
+    __syncthreads();
+    float o[4][4] = {}, s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    // PV：8 个 warp，每个负责 (KV 组, 64 个通道 = 4 个 16 维 mma tile)
+    const int grp = warp / 4, db = (warp % 4) * 64;
+    for (int j0 = 0; j0 < used; j0 += PT) {
+        const int cnt = min(PT, used - j0);
+        __syncthreads(); // 上一 tile 的 K/V 读完才能覆盖
+        if (tid < PT) sPhys[tid] = tid < cnt ? pool_row(first + j0 + tid, ids, pools, keep, 4) : 0;
+        __syncthreads();
+        for (int i = tid; i < PT * 64; i += 256) {
+            const int p = i / 64, kh = (i / 32) % 2, d8 = i % 32;
+            const int row = sPhys[p], chunk = (d8 ^ (p & 7)) * 8;
+            *reinterpret_cast<uint4 *>(&sK[(p * 2 + kh) * 256 + chunk]) =
+                *reinterpret_cast<const uint4 *>(k + ((size_t)row * kv + kh) * 128 + d8 * 4);
+            *reinterpret_cast<uint4 *>(&sV[(p * 2 + kh) * 256 + chunk]) =
+                *reinterpret_cast<const uint4 *>(v + ((size_t)row * kv + kh) * 128 + d8 * 4);
+        }
+        __syncthreads();
+        // ---- QK：warp 0 / 1 各做一个 (KV 组, 16 位置) 块；PT=32 时 warp 2 / 3 做后 16 个位置 ----
+        if (warp < 2 * (PT / 16)) {
+            const int kg = warp % 2, p0 = (warp / 2) * 16;
+            const int p = p0 + lane % 16;
+            float ss[4] = {};
+#pragma unroll
+            for (int kk = 0; kk < 256; kk += 16) {
+                unsigned int a[4], b[2];
+                attn_ldsm4<false>(&sK[(p * 2 + kg) * 256 + ((kk / 8 + lane / 16) ^ (p & 7)) * 8], a[0], a[1], a[2], a[3]);
+                const int head = kg * 8 + lane % 8;
+                attn_ldsm2(&sQ[head * 256 + ((kk / 8 + lane / 8) ^ (head & 7)) * 8], b[0], b[1]);
+                attn_mma16816(ss, a, b[0], b[1]);
+            }
+            // ss = S[pos][head]：s0 = S[p0+g][2c]，s1 = S[p0+g][2c+1]，s2 = S[p0+g+8][2c]，s3 = S[p0+g+8][2c+1]
+            s0 = p0 + g < cnt ? ss[0] * 0.0625f : -CUDART_INF_F;
+            s1 = p0 + g < cnt ? ss[1] * 0.0625f : -CUDART_INF_F;
+            s2 = p0 + g + 8 < cnt ? ss[2] * 0.0625f : -CUDART_INF_F;
+            s3 = p0 + g + 8 < cnt ? ss[3] * 0.0625f : -CUDART_INF_F;
+            float m0 = fmaxf(s0, s2), m1 = fmaxf(s1, s3);
+            m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 4)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 8));
+            m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 16));
+            m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 4)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 8));
+            m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 16));
+            if (!g) { sMax[(warp / 2) * 16 + kg * 8 + 2 * c] = m0; sMax[(warp / 2) * 16 + kg * 8 + 2 * c + 1] = m1; }
+        }
+        __syncthreads();
+        if (warp < 2 * (PT / 16)) {
+            const int kg = warp % 2, sub = warp / 2, p0 = sub * 16;
+            float pk0 = sPeak[kg * 8 + 2 * c], pk1 = sPeak[kg * 8 + 2 * c + 1];
+#pragma unroll
+            for (int u = 0; u < PT / 16; ++u) {
+                pk0 = fmaxf(pk0, sMax[u * 16 + kg * 8 + 2 * c]);
+                pk1 = fmaxf(pk1, sMax[u * 16 + kg * 8 + 2 * c + 1]);
+            }
+            // 新峰值为 -inf（本 tile 没有可见位置且之前也没有）时取 0，避免 inf-inf。
+            const float al0 = pk0 == -CUDART_INF_F ? 0.f : __expf(sPeak[kg * 8 + 2 * c] - pk0);
+            const float al1 = pk1 == -CUDART_INF_F ? 0.f : __expf(sPeak[kg * 8 + 2 * c + 1] - pk1);
+            const float e0 = pk0 == -CUDART_INF_F ? 0.f : __expf(s0 - pk0);
+            const float e1 = pk1 == -CUDART_INF_F ? 0.f : __expf(s1 - pk1);
+            const float e2 = pk0 == -CUDART_INF_F ? 0.f : __expf(s2 - pk0);
+            const float e3 = pk1 == -CUDART_INF_F ? 0.f : __expf(s3 - pk1);
+            const int h0 = kg * 8 + 2 * c, h1 = h0 + 1, pa = p0 + g, pb = pa + 8;
+            sP[h0 * PROW + ((pa >> 3) ^ (h0 & 7)) * 8 + (pa & 7)] = __float2half(e0);
+            sP[h1 * PROW + ((pa >> 3) ^ (h1 & 7)) * 8 + (pa & 7)] = __float2half(e1);
+            sP[h0 * PROW + ((pb >> 3) ^ (h0 & 7)) * 8 + (pb & 7)] = __float2half(e2);
+            sP[h1 * PROW + ((pb >> 3) ^ (h1 & 7)) * 8 + (pb & 7)] = __float2half(e3);
+            float r0 = e0 + e2, r1 = e1 + e3;
+            r0 += __shfl_xor_sync(~0u, r0, 4); r0 += __shfl_xor_sync(~0u, r0, 8); r0 += __shfl_xor_sync(~0u, r0, 16);
+            r1 += __shfl_xor_sync(~0u, r1, 4); r1 += __shfl_xor_sync(~0u, r1, 8); r1 += __shfl_xor_sync(~0u, r1, 16);
+            if (!g) {
+                sSum[sub * 16 + kg * 8 + 2 * c] = r0; sSum[sub * 16 + kg * 8 + 2 * c + 1] = r1;
+                sAlpha[kg * 8 + 2 * c] = al0; sAlpha[kg * 8 + 2 * c + 1] = al1;
+            }
+        }
+        __syncthreads();
+        if (tid < 16) {
+            float pk = sPeak[tid], ms = 0.f;
+#pragma unroll
+            for (int u = 0; u < PT / 16; ++u) { pk = fmaxf(pk, sMax[u * 16 + tid]); ms += sSum[u * 16 + tid]; }
+            sPeak[tid] = pk;
+            sMass[tid] = sMass[tid] * sAlpha[tid] + ms;
+        }
+        // ---- PV：A = V^T（ldmatrix.trans），B = P^T（sP 按头存放，按 [pos][head] 列主序读出） ----
+        const float al0 = sAlpha[grp * 8 + 2 * c], al1 = sAlpha[grp * 8 + 2 * c + 1];
+#pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            o[dt][0] *= al0; o[dt][1] *= al1; o[dt][2] *= al0; o[dt][3] *= al1;
+        }
+#pragma unroll
+        for (int kk = 0; kk < PT; kk += 16) {
+            unsigned int b[2];
+            const int head = grp * 8 + lane % 8;
+            attn_ldsm2(&sP[head * PROW + (((kk >> 3) + lane / 8) ^ (head & 7)) * 8], b[0], b[1]);
+            const int p = kk + lane % 16;
+#pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                unsigned int a[4];
+                const int d8 = db / 8 + dt * 2 + lane / 16;
+                attn_ldsm4<true>(&sV[(p * 2 + grp) * 256 + ((d8 ^ (p & 7)) * 8)], a[0], a[2], a[1], a[3]);
+                attn_mma16816(o[dt], a, b[0], b[1]);
+            }
+        }
+    }
+    // o[dt] = O^T[dim][head]：o0 = O[head 2c][dim g]，o1 = O[head 2c+1][dim g]，o2/o3 = dim g+8。
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) {
+        const int h0 = grp * 8 + 2 * c, d = db + dt * 16 + g;
+        out[h0 * stride + d] = o[dt][0];
+        out[(h0 + 1) * stride + d] = o[dt][1];
+        out[h0 * stride + d + 8] = o[dt][2];
+        out[(h0 + 1) * stride + d + 8] = o[dt][3];
+    }
+    __syncthreads();
+    if (tid < 16) { out[tid * stride + 256] = sPeak[tid]; out[tid * stride + 257] = sMass[tid]; }
+}
+// 动态共享内存：K/V 各 PT*2*256 个 half，Q 16*256，P 16*64，再加 PT 个物理行号、
+// sMax/sSum 各 32 个 float（PT=32 时两个位置子块）、sAlpha/sPeak/sMass 各 16 个 float。
+template <int PT>
+static int launch_indexed_mma(const float *q, const half2 *k, const half2 *v, float *partial, const int *ids, const int *pos,
+                              int h, int kv, int budget, int splits, int rows, cudaStream_t st) {
+    const size_t bytes = (size_t)(PT * 1024 + 16 * 256 + 16 * 64) * 2 + (PT + 112) * 4 + 64;
+    static bool done = false;
+    if (!done) {
+        cudaError_t rc = cudaFuncSetAttribute(indexed_mma<PT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+        if (rc) return rc;
+        done = true;
+    }
+    indexed_mma<PT><<<dim3(1, splits, rows), 256, bytes, st>>>(q, k, v, partial, ids, pos, h, kv, budget);
+    return cudaGetLastError();
+}
 extern "C" int ht_indexed_causal(const float *q, const float *gate, const float *k, const float *v,
                                  float *out, const int *ids, const int *pos, int h, int kv, int dim,
                                  int ratio, int budget, int kind, int rows, float *partial, int splits,
@@ -2068,7 +2255,11 @@ extern "C" int ht_indexed_causal(const float *q, const float *gate, const float 
         const int slice = (budget + ratio - 1 + splits - 1) / splits;
         const bool half256 = kind == 0 && dim == 256 && ratio == 4 && ids;
         const bool grouped = rows > 1 && h % kv == 0 && (h / kv) % 4 == 0;
-        if (half256 && grouped && slice > 64 && slice <= 512) {
+        // 16 个查询头 × 2 个 KV 头：走 tensor-core 内核（分片数由 Zig 侧按行数选定，与这里无关）。
+        if (half256 && h == 16 && kv == 2) {
+            int rc = launch_indexed_mma<16>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget, splits, rows, st);
+            if (rc) return rc;
+        } else if (half256 && grouped && slice > 64 && slice <= 512) {
             indexed_half256<4, 512><<<dim3(h / 4, splits, rows), 128, 0, st>>>(
                 q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
         } else if (half256 && slice <= 64) {

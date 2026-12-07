@@ -613,7 +613,9 @@ pub const Graph = struct {
         const rows = q.len / h / hd;
         // 大批查询已有足够多的块；扩展分片可少写、少读每片的输出和归一化统计量。
         const slice: usize = if (rows >= 128 and kind == 0 and hd == 256 and ratio == 4 and h % kv == 0 and (h / kv) % 4 == 0) 512 else 64;
-        const splits: usize = if (ids.len > 0) @max(2, std.math.divCeil(usize, budget + ratio - 1, slice) catch unreachable) else 1;
+        // tensor-core 内核（16 头 × 2 KV）一个块只处理 1 行，分片数按行数取：总块数落在 150~700 之间最快
+        // （每 SM 驻留 2 块，约 1~3 波；再多的分片只会多写 partial 与多跑归并）。
+        const splits: usize = if (ids.len == 0) 1 else if (kind == 0 and hd == 256 and ratio == 4 and h == 16 and kv == 2) @min(@as(usize, 33), @max(@as(usize, 2), 768 / rows)) else @max(2, std.math.divCeil(usize, budget + ratio - 1, slice) catch unreachable);
         const partial = if (splits > 1) g.tmp(rows * h * splits * (hd + 2)).ptr else null;
         if (g.recording) try check(ht_indexed_causal(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, if (ids.len != 0) ids.ptr else null, g.ctl.ptr, ci(h), ci(kv), ci(hd), ci(ratio), ci(budget), kind, ci(rows), partial, ci(splits), g.stream));
         return out;
@@ -2664,13 +2666,15 @@ test "分块递推的输出、首行快照和末行状态与双精度逐行参�
 
 test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满池和两段输出通道" {
     if (!@import("build_options").cuda_linked) return;
-    try checkIndexedHalf(2, 1, 2, 132, 3);
-    try checkIndexedHalf(16, 2, 2, 132, 3);
-    try checkIndexedHalf(8, 2, 2, 2048, 5);
-    try checkIndexedHalf(16, 2, 1, 132, 33);
+    try checkIndexedHalf(2, 1, 2, 132, 3, 2e-5);
+    // 16 头 × 2 KV 走 tensor-core 内核：Q 与 P 舍入到 fp16（实测最大偏差 5.7e-5），容差取 fp16 舍入量级；
+    // 池索引、分片边界或 softmax 的结构性错误偏差在 1e-2 以上，仍会被抓到。
+    try checkIndexedHalf(16, 2, 2, 132, 3, 2e-4);
+    try checkIndexedHalf(8, 2, 2, 2048, 5, 2e-5);
+    try checkIndexedHalf(16, 2, 1, 132, 33, 2e-4);
 }
 
-fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: usize, comptime budget: usize, comptime splits: usize) !void {
+fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: usize, comptime budget: usize, comptime splits: usize, comptime tol: f64) !void {
     const hd = 256;
     const ratio = 4;
     const start: i32 = budget + 13;
@@ -2712,7 +2716,7 @@ fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: us
             mass += weight;
             for (&sum, 0..) |*x, i| x.* += weight * @as(f64, values[kv_off + i]);
         }
-        for (sum, 0..) |x, i| try std.testing.expectApproxEqAbs(x / mass / (1 + @exp(-@as(f64, queries[off + i]))), @as(f64, got[off + i]), 2e-5);
+        for (sum, 0..) |x, i| try std.testing.expectApproxEqAbs(x / mass / (1 + @exp(-@as(f64, queries[off + i]))), @as(f64, got[off + i]), tol);
     };
 }
 
