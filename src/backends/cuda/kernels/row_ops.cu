@@ -1,5 +1,6 @@
 // 行投影图中的门控、膨胀卷积与按行选择。行维度连续，批次维度在最外层。
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 #include <cub/block/block_radix_sort.cuh>
 #include <limits.h>
 #include <math_constants.h>
@@ -465,8 +466,12 @@ static __global__ void sort_pools(const float *scores, int *ids, int cap, int ke
 // 可在归并前丢弃。相邻片段始终左片在前，稳定排序保留同分时的时间顺序。
 static constexpr int pool_tile = 1024;
 extern "C" size_t ht_pool_workspace(int cap, int keep, int rows) {
-    if (cap <= 4096 || keep > pool_tile / 2) return 0;
-    return 2 * (size_t)rows * ((cap + pool_tile - 1) / pool_tile) * keep;
+    if (cap < 2048 || keep > pool_tile / 2) return 0;
+    const size_t size = 2 * (size_t)rows * ((cap + pool_tile - 1) / pool_tile) * keep;
+    // 单块排序无需暂存；中等长度的预填充最多用 4 MiB 分批计算点积。
+    // 用量随 cap 单调增长，使按全容量预留的空间也能容纳任意裁剪前缀。
+    if (cap <= 4096) return rows >= 128 ? min(size, (size_t)1024 * 1024) : 0;
+    return size;
 }
 
 template<bool Merge>
@@ -500,9 +505,49 @@ static __global__ void pool_top_tiles(const float *scores, const int *previous, 
         if (lane < keep) out[lane] = ids[j];
     }
 }
+// 每个头独立完成点积和正部截断；尚未组成完整池的历史由注意力单独处理。
+static __global__ void fold_pool_scores(const float *dots, float *scores, const int *pos, int first,
+                                        int heads, int ratio, int cap, int keep) {
+    const int pool = blockIdx.x * blockDim.x + threadIdx.x, row = first + blockIdx.y;
+    const int visible = (*pos + row + 1) / ratio;
+    if (pool >= visible || visible <= keep) return;
+    float sum = 0;
+    for (int h = 0; h < heads; ++h)
+        sum += fmaxf(0.f, dots[((size_t)blockIdx.y * heads + h) * cap + pool]);
+    scores[(size_t)row * cap + pool] = sum;
+}
+
+static int pool_scores_gemm(cublasHandle_t handle, const float *q, const float *k, float *scores,
+                            int width, int heads, int ratio, int cap, int keep, const int *pos,
+                            int rows, float *scratch, int batch, cudaStream_t stream) {
+    // 将查询头展平为矩阵列；严格 FP32 保留原点积精度，防止相近候选受 TF32 舍入影响。
+    const float one = 1.f, zero = 0.f;
+    for (int first = 0; first < rows; first += batch) {
+        const int count = min(batch, rows - first);
+        const auto rc = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                     cap, count * heads, width, &one, k, CUDA_R_32F, width,
+                                     q + (size_t)first * heads * width, CUDA_R_32F, width,
+                                     &zero, scratch, CUDA_R_32F, cap, CUBLAS_COMPUTE_32F_PEDANTIC,
+                                     CUBLAS_GEMM_DEFAULT);
+        if (rc != CUBLAS_STATUS_SUCCESS) return rc;
+        fold_pool_scores<<<dim3((cap + 127) / 128, count), 128, 0, stream>>>(
+            scratch, scores, pos, first, heads, ratio, cap, keep);
+        const auto err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+    }
+    return 0;
+}
+
 extern "C" int ht_select_pools(const float *q, const float *k, float *scores, int *ids, int width, int heads,
-                               int ratio, int cap, int keep, const int *pos, int rows, int *work, cudaStream_t st) {
-    if (width == 128 && heads == 4 && rows >= 8)
+                               int ratio, int cap, int keep, const int *pos, int rows, int *work, cublasHandle_t dense, cudaStream_t st) {
+    // GEMM 和排序在同一流上依次使用暂存区；小批次继续按行计算。
+    const int batch = dense && work && rows >= 128 ?
+        min((size_t)rows, ht_pool_workspace(cap, keep, rows) / ((size_t)heads * cap)) : 0;
+    if (batch >= 16) {
+        const int rc = pool_scores_gemm(dense, q, k, scores, width, heads, ratio, cap, keep, pos,
+                                       rows, reinterpret_cast<float *>(work), batch, st);
+        if (rc) return rc;
+    } else if (width == 128 && heads == 4 && rows >= 8)
         pool_scores_rows<<<dim3((cap + 31) / 32, (rows + 7) / 8), 256, 0, st>>>(
             q, k, scores, ratio, cap, keep, pos, rows);
     else

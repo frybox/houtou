@@ -80,7 +80,7 @@ extern fn ht_pool_keys(F, F, C, c_int, c_int, c_int, f32, f32, F, c_int, P) c_in
 extern fn q35_launch_init_tables(P) c_int;
 extern fn q35_launch_deinit_tables() void;
 extern fn ht_pool_workspace(c_int, c_int, c_int) usize;
-extern fn ht_select_pools(F, F, F, F, c_int, c_int, c_int, c_int, c_int, F, c_int, ?F, P) c_int;
+extern fn ht_select_pools(F, F, F, F, c_int, c_int, c_int, c_int, c_int, F, c_int, ?F, P, P) c_int;
 extern fn ht_indexed_causal(F, F, F, F, F, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, ?F, c_int, P) c_int;
 extern fn ht_stream_norm(F, F, C, c_int, c_int, c_int, f32, P) c_int;
 extern fn ht_broadcast_rows(F, F, ?F, c_int, c_int, c_int, P) c_int;
@@ -605,7 +605,7 @@ pub const Graph = struct {
         const scores = g.tmp(n * cap);
         const size = ht_pool_workspace(ci(cap), ci(keep), ci(n));
         const work = if (size > 0) g.tmp(size).ptr else null;
-        if (g.recording) try check(ht_select_pools(q.ptr, pool.ptr, scores.ptr, ids.ptr, ci(width), ci(heads), ci(ratio), ci(@max(1, pools)), ci(keep), g.ctl.ptr, ci(n), work, g.stream));
+        if (g.recording) try check(ht_select_pools(q.ptr, pool.ptr, scores.ptr, ids.ptr, ci(width), ci(heads), ci(ratio), ci(@max(1, pools)), ci(keep), g.ctl.ptr, ci(n), work, g.dense, g.stream));
         return ids;
     }
     pub fn indexedAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, ids: Vec, h: usize, kv: usize, hd: usize, ratio: usize, budget: usize, kind: c_int) !Vec {
@@ -2221,7 +2221,7 @@ test "批量四头池打分逐项匹配标量并遵守各行可见范围" {
     var got: [rows][cap]f32 = undefined;
     for (&got) |*row| @memset(row, -1);
     const scores = try g.upload(std.mem.asBytes(&got));
-    try check(ht_select_pools(q.ptr, k.ptr, scores.ptr, ids.ptr, width, heads, 4, cap, keep, position.ptr, rows, null, g.stream));
+    try check(ht_select_pools(q.ptr, k.ptr, scores.ptr, ids.ptr, width, heads, 4, cap, keep, position.ptr, rows, null, null, g.stream));
     try g.get(std.mem.asBytes(&got), scores);
     for (got, 0..) |row, t| {
         const n = (@as(usize, pos) + t + 1) / 4;
@@ -2237,6 +2237,62 @@ test "批量四头池打分逐项匹配标量并遵守各行可见范围" {
                 expected += @max(0, dot);
             }
             try std.testing.expectApproxEqAbs(expected, @as(f64, score), 2e-5);
+        }
+    }
+}
+
+test "分批矩阵打分复用排序暂存区并保留因果边界和同分顺序" {
+    if (!@import("build_options").cuda_linked) return;
+    try checkPoolGemm(2049);
+    try checkPoolGemm(4099);
+}
+
+fn checkPoolGemm(comptime cap: usize) !void {
+    const rows = 131;
+    const keep = 512;
+    const width = 128;
+    const heads = 4;
+    const pos: i32 = 2040;
+    const a = std.testing.allocator;
+    const queries = try a.alloc(f32, rows * heads * width);
+    defer a.free(queries);
+    const keys = try a.alloc(f32, cap * width);
+    defer a.free(keys);
+    @memset(queries, 0);
+    @memset(keys, 0);
+    for (0..rows * heads) |i| queries[i * width + width - 1] = @floatFromInt(@as(i32, @intCast(i % 5)) - 2);
+    for (0..cap) |p| keys[p * width + width - 1] = @floatFromInt(@as(i32, @intCast(p % 17)) - 8);
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const workspace = try g.alloc(1024 * 1024);
+    try check(q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4));
+    const q = try g.upload(std.mem.sliceAsBytes(queries));
+    const k = try g.upload(std.mem.sliceAsBytes(keys));
+    try g.put(g.ctl, std.mem.asBytes(&pos));
+    const scores = try g.alloc(rows * cap);
+    const ids = try g.alloc(rows * keep);
+    const size = ht_pool_workspace(cap, keep, rows);
+    try std.testing.expect(size >= 16 * heads * cap and size < rows * heads * cap);
+    const work = try g.alloc(size);
+    const got = try a.alloc(i32, rows * keep);
+    defer a.free(got);
+    const ref = try a.alloc(i32, rows * keep);
+    defer a.free(ref);
+    for ([_]P{ null, g.dense }) |handle| {
+        try check(ht_select_pools(q.ptr, k.ptr, scores.ptr, ids.ptr, width, heads, 4, cap, keep, g.ctl.ptr, rows, work.ptr, handle, g.stream));
+        try g.get(std.mem.sliceAsBytes(if (handle == null) ref else got), ids);
+    }
+    var values: [cap]f32 = undefined;
+    for (0..rows) |r| {
+        const visible = (@as(usize, pos) + r + 1) / 4;
+        const count = @min(visible, keep);
+        try std.testing.expectEqualSlices(i32, ref[r * keep ..][0..count], got[r * keep ..][0..count]);
+        if (visible <= keep) continue;
+        try g.get(std.mem.asBytes(&values), scores[r * cap ..][0..cap]);
+        for (values[0..visible], 0..) |v, p| {
+            var sum: f32 = 0;
+            for (0..heads) |h| sum += @max(0, keys[p * width + width - 1] * queries[(r * heads + h) * width + width - 1]);
+            try std.testing.expectEqual(sum, v);
         }
     }
 }
