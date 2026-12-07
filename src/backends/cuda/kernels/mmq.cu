@@ -86,6 +86,7 @@
 // critical path.  Re-measure both before flipping the default.
 //
 // 常规 tile 沿用预填充批宽上限；Q4_K 的大批宽投影按独立的 64 行 tile 发射。
+#include <cuda_pipeline.h>
 #include <type_traits>
 #include "k_group.cuh"
 #include "mma.cuh"
@@ -727,12 +728,12 @@ static cudaError_t mmq_mma_k_launch(const unsigned char *d_w, const unsigned cha
 // into out[0..7], each holding 4 int8 (elements 0..3, 4..7, ... 28..31).
 // Byte-identical to the dp4a path's __vsub4(iq3xxs_grid[..] ^ s, s).
 __device__ __forceinline__ void q35_iq3xxs_group32(const unsigned char *q3,
-                                                   unsigned int aux7, int out[8]) {
+                                                   unsigned int aux7, int out[8], const uint32_t *grid) {
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const unsigned int sgn = q35_iq_signs8((aux7 >> (7 * l)) & 127u);
-        const int g1 = (int)iq3xxs_grid[q3[2 * l + 0]];
-        const int g2 = (int)iq3xxs_grid[q3[2 * l + 1]];
+        const int g1 = (int)grid[q3[2 * l + 0]];
+        const int g2 = (int)grid[q3[2 * l + 1]];
         const int s0 = __vcmpne4(sgn & 0x08040201u, 0u);
         const int s1 = __vcmpne4(sgn & 0x80402010u, 0u);
         out[2 * l + 0] = __vsub4(g1 ^ s0, s0);
@@ -755,7 +756,7 @@ struct Q35Iq3Xxs {
     static constexpr bool scale16 = false;
     static constexpr int out_scale_q = 1;
     static constexpr int out_scale_den = 4;   // 0.25f
-    __device__ static void group(const unsigned char *wb, int g, int p[8], int ls[2]);
+    __device__ static void group(const unsigned char *wb, int g, int p[8], int ls[2], const uint32_t *grid = iq3xxs_grid);
     /// The super-block's f16 `d`; overridden only by IQ1_M.
     __device__ static float d_of(const unsigned char *wb) { return q35_f16_at(wb, 0); }
 };
@@ -764,7 +765,7 @@ struct Q35Iq3S {
     static constexpr bool scale16 = false;
     static constexpr int out_scale_q = 1;
     static constexpr int out_scale_den = 1;   // 1.0f
-    __device__ static void group(const unsigned char *wb, int g, int p[8], int ls[2]);
+    __device__ static void group(const unsigned char *wb, int g, int p[8], int ls[2], const uint32_t *grid = iq3s_grid);
     /// The super-block's f16 `d`; overridden only by IQ1_M.
     __device__ static float d_of(const unsigned char *wb) { return q35_f16_at(wb, 0); }
 };
@@ -929,15 +930,15 @@ __device__ __forceinline__ int q35_iq_pack8(int a, int b, int c, int d) {
 // Per-type unpacker for the generic IQ tensor-core kernel below: decompose one
 // 32-element group of a 256-element super-block into 8 int32 of int8 and
 // return that group's integer scale `ls`.
-__device__ void Q35Iq3Xxs::group(const unsigned char *wb, int g, int p[8], int ls[2]) {
+__device__ void Q35Iq3Xxs::group(const unsigned char *wb, int g, int p[8], int ls[2], const uint32_t *grid) {
     // gas[4g] packs four 7-bit sign codes plus the 4-bit group scale.
     // IQ3_XXS has ONE scale per 32 elements, so both halves share it.
     const unsigned int aux32 = q35_ld_u32(wb + 66 + 4 * g);
-    q35_iq3xxs_group32(wb + 2 + 8 * g, aux32 & 0x0FFFFFFFu, p);
+    q35_iq3xxs_group32(wb + 2 + 8 * g, aux32 & 0x0FFFFFFFu, p, grid);
     ls[0] = ls[1] = 2 * (int)(aux32 >> 28) + 1;
 }
 
-__device__ void Q35Iq3S::group(const unsigned char *wb, int g, int p[8], int ls[2]) {
+__device__ void Q35Iq3S::group(const unsigned char *wb, int g, int p[8], int ls[2], const uint32_t *grid) {
     // IQ3_S differs from IQ3_XXS in three ways, all handled here: the grid
     // index needs a 9th bit from qh[g], the sign field is a plain 8-bit mask
     // per 4-lane chunk (signs[4g+l] * 0x01010101, no 7-bit expansion), and the
@@ -952,8 +953,8 @@ __device__ void Q35Iq3S::group(const unsigned char *wb, int g, int p[8], int ls[
         const unsigned int sgn = (unsigned int)signs[l] * 0x01010101u;
         const int s0 = __vcmpne4(sgn & 0x08040201u, 0u);
         const int s1 = __vcmpne4(sgn & 0x80402010u, 0u);
-        p[2 * l + 0] = __vsub4((int)iq3s_grid[i1] ^ s0, s0);
-        p[2 * l + 1] = __vsub4((int)iq3s_grid[i2] ^ s1, s1);
+        p[2 * l + 0] = __vsub4((int)grid[i1] ^ s0, s0);
+        p[2 * l + 1] = __vsub4((int)grid[i2] ^ s1, s1);
     }
     // One scale per 32 elements, so both halves share it.
     const unsigned char sc = wb[106 + (g >> 1)];
@@ -1396,9 +1397,29 @@ struct Q35GroupedQ4K {
             words[k] = (q35_ld_u32(wb + 16 + (g / 2) * 32 + k * 4) >> (4 * (g % 2))) & 0x0f0f0f0f;
     }
 };
+// 解包阶段结束后，四个 warp 可复用同一段共享内存归约部分和。
+// 两个阶段之间的块同步保证所有读取都先于下一阶段的写入。
+template<class IQ, int Groups, int Blocks>
+struct GroupedIqScratch {
+    union {
+        struct {
+            alignas(16) unsigned char raw[16 * Blocks * IQ::block_bytes];
+            uint32_t grid[std::is_same_v<IQ, Q35Iq3Xxs> ? 256 : 512];
+            int packed[4][2][16][9];
+        } tile;
+        float partial[Groups][4][4][32];
+    };
+};
+
+template<class IQ, int Groups>
+struct GroupedIqScratch<IQ, Groups, 0> {
+    struct { int packed[4][2][16][9]; } tile;
+    float partial[Groups][4][4][32];
+};
+
 // 每个 warp 处理同一专家的 16×8 小块。保持原 IQ 解包与 Q8_K 比例，
 // IQ2_S 每 16 列应用一次子比例，IQ3_XXS 每 32 列应用一次。
-template<class IQ, int Groups = 1>
+template<class IQ, int Groups = 1, int Blocks = 0>
 static __global__ void grouped_iq(const unsigned char *weights, size_t stride, const unsigned char *q,
                                   float *out, int rows, int cols, int repeat,
                                   const int *tile_count, const ExpertSlots<8 * Groups> *tiles) {
@@ -1406,8 +1427,20 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     const auto &tile = tiles[blockIdx.y];
     const int lane = threadIdx.x % 32, col = lane % 4;
     const int warp = threadIdx.x / 32, group = lane / 4;
-    const int first_row = blockIdx.x * 16, blocks = cols / 256;
+    const int first_row = blockIdx.x * 16, blocks = Blocks ? Blocks : cols / 256;
     const unsigned char *weight = weights + tile.expert * stride + (size_t)first_row * blocks * IQ::block_bytes;
+    __shared__ GroupedIqScratch<IQ, Groups, Blocks> scratch;
+    auto &packed = scratch.tile.packed;
+    auto &partial = scratch.partial;
+    if constexpr (Blocks != 0) {
+        const uint32_t *grid = std::is_same_v<IQ, Q35Iq3Xxs> ? iq3xxs_grid : iq3s_grid;
+        // iq_tables.cu 按表长紧密排列码本，只依赖 uint32_t 元素本身的对齐。
+        for (unsigned i = threadIdx.x; i < sizeof(scratch.tile.grid) / sizeof(uint32_t); i += blockDim.x)
+            __pipeline_memcpy_async(scratch.tile.grid + i, grid + i, sizeof(uint32_t));
+        for (unsigned i = threadIdx.x * 16; i < sizeof(scratch.tile.raw); i += blockDim.x * 16)
+            __pipeline_memcpy_async(scratch.tile.raw + i, weight + i, 16);
+        __pipeline_commit();
+    }
     // 16 槽小块的后八槽有时全空。槽按路由次序连续写入，检查首槽即可；
     // 同块判断一致，warp 内 MMA 和 shuffle 保持收敛。32 槽大批实测直接计算更快。
     unsigned empty_groups = 0;
@@ -1422,14 +1455,18 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
         input[t] = q + (size_t)(max(tile.slots[8*t + group], 0) / repeat) * blocks * 292;
     // 每个 warp 解包 16 行的两个子组，也消费这两个子组。共享区按 warp
     // 划分，各 K 块之间只需 warp 内同步；比例和 d 通过 shuffle 传递。
-    __shared__ int packed[4][2][16][9];
-    __shared__ float partial[Groups][4][4][32];
+    if constexpr (Blocks != 0) {
+        __pipeline_wait_prior(0);
+        __syncthreads();
+        weight = scratch.tile.raw;
+    }
     float acc[Groups][4] = {};
     for (int b = 0; b < blocks; ++b) {
         const int wr = lane / 2, wg = 2 * warp + lane % 2;
         const unsigned char *wb = weight + ((size_t)wr * blocks + b) * IQ::block_bytes;
         int words[8], factors[2];
-        IQ::group(wb, wg, words, factors);
+        if constexpr (Blocks != 0) IQ::group(wb, wg, words, factors, scratch.tile.grid);
+        else IQ::group(wb, wg, words, factors);
 #pragma unroll
         for (int k = 0; k < 8; ++k) packed[warp][lane%2][wr][k] = words[k];
         const float d = IQ::d_of(wb);
@@ -1490,6 +1527,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
         }
         __syncwarp();
     }
+    if constexpr (Blocks != 0) __syncthreads();
 #pragma unroll
     for (int t = 0; t < Groups; ++t) {
 #pragma unroll
@@ -1530,6 +1568,19 @@ template<typename Format, int Groups>
 static int launch_expert_tile(dim3 grid, const unsigned char *w, size_t stride, const unsigned char *q,
                               float *out, int cols, int rows, int repeat, int *scratch, cudaStream_t stream) {
     auto *tiles = reinterpret_cast<ExpertSlots<8 * Groups> *>(scratch + 1);
+    if constexpr (Groups == 4 && (std::is_same_v<Format, Q35Iq3Xxs> || std::is_same_v<Format, Q35Iq3S>)) {
+        // 每块读取连续的 16 行；专家基址和跨距均对齐时，整块可按 16 字节搬入。
+        if (((reinterpret_cast<uintptr_t>(w) | stride) % 16) == 0) {
+            if (cols == 512) {
+                grouped_iq<Format, Groups, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+                return cudaGetLastError();
+            }
+            if (cols == 2048) {
+                grouped_iq<Format, Groups, 8><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+                return cudaGetLastError();
+            }
+        }
+    }
     grouped_iq<Format, Groups><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
     return cudaGetLastError();
 }

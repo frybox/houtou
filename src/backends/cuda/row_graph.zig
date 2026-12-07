@@ -1162,18 +1162,20 @@ fn checkGroupedNvfp4(comptime count: usize) !void {
 
 test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个专家" {
     if (!@import("build_options").cuda_linked) return;
-    try checkGroupedIq(2);
-    try checkGroupedIq(19);
-    try checkGroupedIq(33);
-    try checkGroupedIq(61);
-    try checkGroupedIq(67);
+    try checkGroupedIq(2, 5);
+    try checkGroupedIq(19, 5);
+    try checkGroupedIq(33, 5);
+    try checkGroupedIq(61, 5);
+    try checkGroupedIq(67, 5);
+    try checkGroupedIq(61, 2);
+    try checkGroupedIq(67, 8);
 }
 
-fn checkGroupedIq(comptime tokens: usize) !void {
+fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize) !void {
     const quant = @import("../../quant_dequant.zig");
     const rows = 64;
-    // 五个连续 K 块覆盖多轮共享区复用，轮换不同的激活比例。
-    const cols = 5 * 256;
+    // 两块和八块覆盖共享码本路径，五块覆盖通用路径；各块轮换激活比例。
+    const cols = blocks * 256;
     const experts = 7;
     const repeat = 4;
     const count = repeat * tokens;
