@@ -11,6 +11,7 @@ extern fn q35_graph_verify_end(u64, F, F, c_int, F, F, c_int, P) c_int;
 extern fn q35_gpu_cc() c_int;
 extern fn q35_dense_create(*P, P, F, usize) c_int;
 extern fn q35_dense_destroy(P) void;
+extern fn q35_dense_expand([*]const u8, F, usize, c_int, P) c_int;
 extern fn q35_dense_project(P, [*]const u8, F, F, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
 extern fn cudaStreamCreateWithFlags(*P, c_uint) c_int;
 extern fn cudaStreamDestroy(P) c_int;
@@ -22,6 +23,8 @@ extern fn cudaGraphInstantiateWithFlags(*P, P, u64) c_int;
 extern fn cudaGraphExecDestroy(P) c_int;
 extern fn cudaGraphLaunch(P, P) c_int;
 extern fn cudaMalloc(*P, usize) c_int;
+extern fn cudaMemGetInfo(*usize, *usize) c_int;
+extern fn cudaGetLastError() c_int;
 extern fn cudaFree(P) c_int;
 extern fn cudaMemcpyAsync(P, ?*const anyopaque, usize, c_int, P) c_int;
 extern fn cudaMemsetAsync(P, c_int, usize, P) c_int;
@@ -99,6 +102,14 @@ extern fn q35_launch_l2norm(F, c_int, c_int, f32, P) c_int;
 extern fn q35_launch_mul_sigmoid(F, F, c_int, P) c_int;
 extern fn q35_launch_gdn_gamma_rows(F, F, C, C, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_launch_attn_chunk_dyn(F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, f32, c_int, P) c_int;
+const DenseKey = struct { address: usize, rows: usize, cols: usize, kind: @FieldType(b.Matrix, "kind") };
+const DenseCache = struct {
+    enabled: bool = false,
+    requested: usize = 0,
+    storage: ?Vec = null,
+    used: usize = 0,
+    entries: std.AutoHashMapUnmanaged(DenseKey, F) = .empty,
+};
 pub const Graph = struct {
     a: std.mem.Allocator,
     stream: P = null,
@@ -114,6 +125,7 @@ pub const Graph = struct {
     history_trace: ?struct { history: Vec, rows: Vec } = null,
     sample_work: P = null,
     dense: P = null,
+    dense_cache: DenseCache = .{},
     batch_tokens: usize = std.math.maxInt(usize),
     pub fn init(a: std.mem.Allocator) !Graph {
         var g = Graph{ .a = a };
@@ -127,6 +139,7 @@ pub const Graph = struct {
     pub fn deinit(g: *Graph) void {
         if (g.stream != null) _ = cudaStreamSynchronize(g.stream);
         for (g.graphs.items) |v| _ = cudaGraphExecDestroy(v);
+        g.endReadOnlyProjections();
         if (g.dense != null) q35_dense_destroy(g.dense);
         for (g.allocs.items) |v| _ = cudaFree(v);
         if (g.sample_work != null) _ = cudaFree(g.sample_work);
@@ -136,7 +149,12 @@ pub const Graph = struct {
     }
     pub fn alloc(g: *Graph, n: usize) !Vec {
         var p: P = null;
-        const rc = cudaMalloc(&p, n * 4);
+        var rc = cudaMalloc(&p, n * 4);
+        if (rc == 2 and g.dense_cache.storage != null) {
+            _ = cudaGetLastError();
+            g.endReadOnlyProjections();
+            rc = cudaMalloc(&p, n * 4);
+        }
         if (rc == 2) return error.CudaOutOfMemory;
         try check(rc);
         errdefer _ = cudaFree(p);
@@ -188,10 +206,56 @@ pub const Graph = struct {
         g.base = g.scratch.?.ptr;
         g.cursor = 0;
     }
+    /// 调用方保证直到 endReadOnlyProjections 前矩阵权重与地址均保持有效。
+    pub fn beginReadOnlyProjections(g: *Graph) void {
+        g.dense_cache.enabled = true;
+    }
+    pub fn endReadOnlyProjections(g: *Graph) void {
+        if (g.dense_cache.storage) |v| _ = cudaFree(@ptrCast(v.ptr));
+        g.dense_cache.entries.deinit(g.a);
+        g.dense_cache = .{};
+    }
+    fn reserveDenseCache(g: *Graph) !void {
+        const cache = &g.dense_cache;
+        if (!cache.enabled or cache.storage != null or cache.requested == 0) return;
+        var free: usize = 0;
+        var total: usize = 0;
+        try check(cudaMemGetInfo(&free, &total));
+        // 先分配必需的临时区，再从剩余显存中取最多一半；后续扩容优先于权重缓存。
+        const bytes = @min(cache.requested, free / 2);
+        var ptr: P = null;
+        const rc = if (bytes >= 256) cudaMalloc(&ptr, bytes) else 2;
+        if (rc == 2) {
+            if (bytes >= 256) _ = cudaGetLastError();
+            cache.enabled = false;
+            return;
+        }
+        try check(rc);
+        cache.storage = @as(F, @ptrCast(@alignCast(ptr.?)))[0 .. bytes / 4];
+    }
+    fn cachedProjection(g: *Graph, m: b.Matrix, rows: usize) !?F {
+        const cache = &g.dense_cache;
+        const slots = std.mem.alignForward(usize, rows * m.cols / 2, 32);
+        if (!g.recording) {
+            cache.requested += slots * 4;
+            return null;
+        }
+        const storage = cache.storage orelse return null;
+        const key = DenseKey{ .address = @intFromPtr(m.device.?), .rows = rows, .cols = m.cols, .kind = m.kind };
+        if (cache.entries.get(key)) |ptr| return ptr;
+        if (slots > storage.len - cache.used) return null;
+        const dst = storage[cache.used..].ptr;
+        try check(q35_dense_expand(m.device.?, dst, rows * m.cols, @intCast(@backingInt(m.kind)), g.stream));
+        try cache.entries.put(g.a, key, dst);
+        cache.used += slots;
+        return dst;
+    }
     pub fn runDirect(g: *Graph, tokens: usize, ctx: anytype, comptime build: anytype) !void {
         g.batch_tokens = tokens;
         defer g.batch_tokens = std.math.maxInt(usize);
+        g.dense_cache.requested = 0;
         try g.prepare(ctx, build);
+        try g.reserveDenseCache();
         g.recording = true;
         defer g.recording = false;
         try build(ctx, g);
@@ -280,8 +344,14 @@ pub const Graph = struct {
             const tile: usize = if (m.kind == .bf16) rows else @min(rows, if (short_tile) @max(16, tile_limit / 16 * 16) else tile_limit);
             const input = g.tmp(x.len / 2);
             const weights = if (m.kind == .bf16) null else g.tmp(tile * m.cols / 2).ptr;
+            const cached = if (g.dense_cache.enabled and g.batch_tokens != std.math.maxInt(usize) and dense_batch and weights != null)
+                try g.cachedProjection(m, rows)
+            else
+                null;
             if (g.recording) {
-                const rc = q35_dense_project(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens), @intCast(@backingInt(m.kind)), ci(tile), input.ptr, weights, g.stream);
+                const kind = if (cached != null) .bf16 else m.kind;
+                const src: [*]const u8 = if (cached) |ptr| @ptrCast(ptr) else m.device.?;
+                const rc = q35_dense_project(g.dense, src, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens), @intCast(@backingInt(kind)), ci(tile), input.ptr, weights, g.stream);
                 if (rc != 0) {
                     std.log.err("稠密投影失败，状态码 {d}", .{rc});
                     return error.CublasGemmFailed;
@@ -1386,7 +1456,8 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
         try std.testing.expect(g.dense == null);
     }
     var slot: Slot = .{};
-    for (0..3) |pass| {
+    var cached_slot: Slot = .{};
+    for (0..5) |pass| {
         for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt((i + 71 * pass) % 439)) * 0.053);
         try g.put(c.x, std.mem.asBytes(&input));
         var short: [145 * 256]f32 = undefined;
@@ -1395,7 +1466,23 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
             try std.testing.expect(g.dense == null);
             try g.get(std.mem.asBytes(&short), c.split[0..short.len]);
         }
-        if (pass == 2) try g.runDirect(tokens, &c, Case.record) else try g.run(&slot, &c, Case.record);
+        switch (pass) {
+            0, 1 => try g.run(&slot, &c, Case.record),
+            2, 3 => {
+                if (pass == 2) g.beginReadOnlyProjections();
+                try g.runDirect(tokens, &c, Case.record);
+                if (kind != .bf16) {
+                    try std.testing.expectEqual(@as(usize, 1), g.dense_cache.entries.count());
+                    try std.testing.expectEqual(std.mem.alignForward(usize, rows * cols / 2, 32), g.dense_cache.used);
+                }
+                // 缓存可用时录图，释放后以另一批激活重放，检查图内权重指针的生命周期。
+                if (pass == 3) try g.run(&cached_slot, &c, Case.record);
+            },
+            else => {
+                g.endReadOnlyProjections();
+                try g.run(&cached_slot, &c, Case.record);
+            },
+        }
         for (&input) |*v| v.* = Ref.bf(v.*);
         var actual: [tokens * rows]f32 = undefined;
         var split: [tokens * rows]f32 = undefined;

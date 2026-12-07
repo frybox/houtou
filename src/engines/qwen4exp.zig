@@ -987,6 +987,7 @@ const CudaGraph = struct {
         const indices = try mem.alloc(usize, if (e.ple) |p| p.sizes.len else 0);
         const wide = e.d * e.hc;
         const start = std.Io.Clock.Timestamp.now(e.io, .awake);
+        if (batch >= 128 and prompt.len / batch >= 4) g.beginReadOnlyProjections();
         var pos: usize = 0;
         while (pos < prompt.len) {
             const n = @min(batch, prompt.len - pos);
@@ -999,6 +1000,7 @@ const CudaGraph = struct {
             }
             pos += n;
         }
+        g.endReadOnlyProjections();
         var next = if (count > 0) try s.token(&g, 0) else blk: {
             try g.sync();
             break :blk @as(u32, 0);
