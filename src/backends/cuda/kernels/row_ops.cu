@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <limits.h>
 #include <math_constants.h>
 
@@ -462,6 +463,81 @@ static __global__ void sort_pools(const float *scores, int *ids, int cap, int ke
             ids[p] = indices[j];
     }
 }
+// 先按分数的高位找出包含第 keep 名的桶，只有桶过大时才细分下一字节。
+// 分数是多个非负值之和，其 FP32 位模式按无符号整数比较即可保持顺序。
+static __global__ void select_pool_prefix(const float *scores, int *ids, int cap, int keep,
+                                         int ratio, const int *pos) {
+    constexpr int threads = 256, items = 4, limit = threads * items;
+    using Sort = cub::BlockRadixSort<float, threads, items, int>;
+    __shared__ union { unsigned hist[threads]; typename Sort::TempStorage sort; } tmp;
+    __shared__ int candidates[limit];
+    __shared__ unsigned prefix, mask;
+    __shared__ int above, equal, total;
+    const int tid = threadIdx.x, row = blockIdx.x, n = (*pos + row + 1) / ratio;
+    scores += (size_t)row * cap;
+    ids += (size_t)row * keep;
+    if (n <= keep) {
+        for (int i = tid; i < n; i += threads) ids[i] = i;
+        return;
+    }
+    if (!tid) { prefix = mask = 0; above = 0; }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        tmp.hist[tid] = 0;
+        __syncthreads();
+        const unsigned bits = prefix, filter = mask;
+        for (int i = tid; i < n; i += threads) {
+            const unsigned key = __float_as_uint(scores[i]);
+            if ((key & filter) == bits) atomicAdd(&tmp.hist[(key >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (!tid) {
+            int bucket = 255;
+            while (above + tmp.hist[bucket] < keep) above += tmp.hist[bucket--];
+            prefix |= (unsigned)bucket << shift;
+            mask |= 255u << shift;
+            equal = min((int)tmp.hist[bucket], limit - above);
+            total = above + tmp.hist[bucket];
+        }
+        __syncthreads();
+        if (total <= limit) break;
+    }
+    // 按池编号递增收集；阈值桶全同分时，只保留最早的并列项。
+    int written = 0, ties = 0;
+    using Scan = cub::BlockScan<int, threads>;
+    __shared__ typename Scan::TempStorage scan;
+    for (int first = 0; first < n; first += threads) {
+        const int i = first + tid;
+        const unsigned key = i < n ? (__float_as_uint(scores[i]) & mask) : 0;
+        int take = i < n && key >= prefix;
+        if (total > limit) {
+            const int tie = i < n && key == prefix;
+            int rank, count;
+            Scan(scan).ExclusiveSum(tie, rank, count);
+            __syncthreads();
+            if (tie && ties + rank >= equal) take = 0;
+            ties += count;
+        }
+        int rank, count;
+        Scan(scan).ExclusiveSum(take, rank, count);
+        __syncthreads();
+        if (take) candidates[written + rank] = i;
+        written += count;
+    }
+    __syncthreads();
+    float keys[items];
+    int index[items];
+    for (int j = 0; j < items; ++j) {
+        const int i = tid * items + j;
+        index[j] = i < written ? candidates[i] : -1;
+        keys[j] = i < written ? scores[index[j]] : -CUDART_INF_F;
+    }
+    Sort(tmp.sort).SortDescending(keys, index);
+    for (int j = 0; j < items; ++j) {
+        const int i = tid * items + j;
+        if (i < keep) ids[i] = index[j];
+    }
+}
 // 对应 llama.cpp 的 ggml_top_k。一个片段以后的候选至少已有 keep 个前驱，
 // 可在归并前丢弃。相邻片段始终左片在前，稳定排序保留同分时的时间顺序。
 static constexpr int pool_tile = 1024;
@@ -555,7 +631,9 @@ extern "C" int ht_select_pools(const float *q, const float *k, float *scores, in
     int rc = cudaGetLastError();
     if (rc)
         return rc;
-    if (cap <= 1024)
+    if (rows >= 128 && cap > 2048 && keep <= pool_tile / 2)
+        select_pool_prefix<<<rows, 256, 0, st>>>(scores, ids, cap, keep, ratio, pos);
+    else if (cap <= 1024)
         sort_pools<8><<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);
     else if (cap <= 2048)
         sort_pools<16><<<rows, 128, 0, st>>>(scores, ids, cap, keep, ratio, pos);

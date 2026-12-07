@@ -2297,6 +2297,43 @@ fn checkPoolGemm(comptime cap: usize) !void {
     }
 }
 
+test "批量候选筛选在阈值处按时间截断大量同分池" {
+    if (!@import("build_options").cuda_linked) return;
+    const rows = 129;
+    const cap = 8195;
+    const keep = 507;
+    const pos: i32 = cap - rows;
+    var queries: [rows]f32 = undefined;
+    var keys: [cap]f32 = undefined;
+    for (&queries, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 3)) - 1);
+    for (&keys, 0..) |*v, i| v.* = if (i % 73 == 0) 2 else if (i % 3 == 0) 1 else -1;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const q = try g.upload(std.mem.asBytes(&queries));
+    const k = try g.upload(std.mem.asBytes(&keys));
+    try g.put(g.ctl, std.mem.asBytes(&pos));
+    const scores = try g.alloc(rows * cap);
+    const ids = try g.alloc(rows * keep);
+    try check(ht_select_pools(q.ptr, k.ptr, scores.ptr, ids.ptr, 1, 1, 1, cap, keep, g.ctl.ptr, rows, null, null, g.stream));
+    const got = try std.testing.allocator.alloc(i32, rows * keep);
+    defer std.testing.allocator.free(got);
+    try g.get(std.mem.sliceAsBytes(got), ids);
+    for (queries, 0..) |query, row| {
+        const n = @as(usize, pos) + row + 1;
+        var emitted: usize = 0;
+        for ([_]f32{ 2, 1, 0 }) |score| {
+            for (keys[0..n], 0..) |key, id| {
+                if (emitted == keep) break;
+                if (@max(0, key * query) == score) {
+                    try std.testing.expectEqual(@as(i32, @intCast(id)), got[row * keep + emitted]);
+                    emitted += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, keep), emitted);
+    }
+}
+
 test "长上下文候选池排序与按分数和时间顺序枚举一致" {
     if (!@import("build_options").cuda_linked) return;
     const keep = 512;
