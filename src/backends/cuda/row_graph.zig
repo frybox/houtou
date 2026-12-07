@@ -12,6 +12,7 @@ extern fn q35_gpu_cc() c_int;
 extern fn q35_dense_create(*P, P, F, usize) c_int;
 extern fn q35_dense_destroy(P) void;
 extern fn q35_dense_expand([*]const u8, F, usize, usize, c_int, P) c_int;
+extern fn q35_dense_project_f32(P, [*]const u8, F, F, c_int, c_int, c_int) c_int;
 extern fn q35_dense_project(P, [*]const u8, F, F, c_int, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
 extern fn cudaStreamCreateWithFlags(*P, c_uint) c_int;
 extern fn cudaStreamDestroy(P) c_int;
@@ -333,6 +334,12 @@ pub const Graph = struct {
         // 首次初始化 cuBLAS 的成本由长批次摊销，同一会话的短尾批次可复用句柄。
         // 多流输入会将同一词元展开为多行，冷启动门槛按实际词元数判断。
         const dense_batch = @min(tokens, g.batch_tokens) >= 1024 or (g.dense != null and tokens >= 128);
+        // 长批窄投影直接输出 FP32，复用会话句柄可省去 K 切片的写回和归约。
+        if (m.kind == .f32 and g.dense != null and tokens >= 128 and rows >= 128 and rows <= 512 and m.cols >= 1024 and split == rows) {
+            if (g.recording and q35_dense_project_f32(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens)) != 0)
+                return error.CublasGemmFailed;
+            return segments;
+        }
         const dense_shape = switch (m.kind) {
             .q8_0, .q6_k, .q4_k => rows >= 256,
             .bf16 => rows >= 128 and m.cols % 2 == 0,
@@ -1709,6 +1716,49 @@ test "FP32 分块投影与双精度逐行点积一致，覆盖词元尾块和不
             try std.testing.expectApproxEqAbs(want, @as(f64, got[t * rows + r]), 6e-5);
         };
     }
+}
+
+test "长批窄 FP32 投影保留低位尾数并覆盖词元尾行" {
+    if (!@import("build_options").cuda_linked) return;
+    const rows = 256;
+    const cols = 2048;
+    const tokens = 129;
+    const a = std.testing.allocator;
+    const weights = try a.alloc(f32, rows * cols);
+    defer a.free(weights);
+    const input = try a.alloc(f32, tokens * cols);
+    defer a.free(input);
+    @memset(input, 0);
+    for (weights, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 1031)) / 1009;
+    // 每行的两个脉冲位置不同，同时检查权重跨距、词元顺序和 FP32 尾数。
+    for (0..tokens) |t| {
+        input[t * cols + t] = 1.00031;
+        input[t * cols + cols - 1 - t] = -0.99813;
+    }
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const workspace = try g.alloc(1024 * 1024);
+    try check(q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4));
+    const bytes = std.mem.sliceAsBytes(weights);
+    const w = try g.upload(bytes);
+    const Case = struct {
+        m: b.Matrix,
+        x: Vec,
+        out: Vec,
+        fn build(c: *@This(), graph: *Graph) !void {
+            try graph.copy(c.out, try graph.proj(c.m, c.x, rows));
+        }
+    };
+    var c = Case{ .m = .{ .bytes = bytes, .device = @ptrCast(w.ptr), .rows = rows, .cols = cols, .planes = 1, .kind = .f32 }, .x = try g.upload(std.mem.sliceAsBytes(input)), .out = try g.alloc(rows * tokens) };
+    try g.runDirect(tokens, &c, Case.build);
+    const got = try a.alloc(f32, c.out.len);
+    defer a.free(got);
+    try g.get(std.mem.sliceAsBytes(got), c.out);
+    for (0..tokens) |t| for (0..rows) |r| {
+        const j = cols - 1 - t;
+        const want = @as(f64, input[t * cols + t]) * weights[r * cols + t] + @as(f64, input[t * cols + j]) * weights[r * cols + j];
+        try std.testing.expectApproxEqAbs(want, @as(f64, got[t * rows + r]), 2e-7);
+    };
 }
 
 test "Q8_0 批量激活量化与逐块结果逐字节一致，覆盖零块、半整数和尾子组" {

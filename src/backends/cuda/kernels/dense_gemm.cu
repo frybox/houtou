@@ -12,6 +12,15 @@ extern "C" int q35_dense_create(cublasHandle_t *handle, cudaStream_t stream, voi
 }
 extern "C" void q35_dense_destroy(cublasHandle_t handle) { cublasDestroy(handle); }
 
+// FP32 投影保留输入尾数；路由分数接近时舍入到 TF32 会影响专家选择。
+extern "C" int q35_dense_project_f32(cublasHandle_t handle, const float *weights, const float *input,
+                                    float *output, int cols, int rows, int tokens) {
+    const float one = 1.f, zero = 0.f;
+    return cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &one,
+                        weights, CUDA_R_32F, cols, input, CUDA_R_32F, cols, &zero,
+                        output, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT);
+}
+
 static __global__ void dense_input(const float *x, __nv_bfloat16 *dst, size_t n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2bfloat16_rn(x[i]);
