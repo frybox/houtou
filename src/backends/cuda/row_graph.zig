@@ -2902,6 +2902,35 @@ test "分块递推的输出、首行快照和末行状态与双精度逐行参�
     }
 }
 
+test "四流门控残差按词元共享输入，各流保留各自的门和原值" {
+    if (!@import("build_options").cuda_linked) return;
+    const rows = 129;
+    const width = 260;
+    const a = std.testing.allocator;
+    const input = try a.alloc(f32, rows * width);
+    defer a.free(input);
+    const residual = try a.alloc(f32, rows * 4 * width);
+    defer a.free(residual);
+    var gates: [rows * 4]f32 = undefined;
+    for (&gates, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) - 6;
+    for (input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 71)) / 32;
+    for (residual, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 17)) / 16;
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const dst = try g.upload(std.mem.sliceAsBytes(residual));
+    const src = try g.upload(std.mem.sliceAsBytes(input));
+    const gate = try g.upload(std.mem.asBytes(&gates));
+    try check(ht_gated_add(dst.ptr, src.ptr, gate.ptr, width, 4, rows, 0.25, 2, g.stream));
+    const got = try a.alloc(f32, residual.len);
+    defer a.free(got);
+    try g.get(std.mem.sliceAsBytes(got), dst);
+    for (residual, got, 0..) |old, result, i| {
+        const gain = 2 / (1 + @exp(-0.25 * gates[i / width]));
+        const x = input[i / (4 * width) * width + i % width];
+        try std.testing.expectApproxEqAbs(old + gain * x, result, 1e-6);
+    }
+}
+
 test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满池和两段输出通道" {
     if (!@import("build_options").cuda_linked) return;
     try checkIndexedHalf(2, 1, 2, 132, 3, 2e-5);

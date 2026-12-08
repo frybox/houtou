@@ -50,8 +50,29 @@ static __global__ void gated_add(float *dst, const float *x, const float *gate, 
         dst[(t * streams + s) * width + j] +=
             gain * sigmoid(gate[t * streams + s] * factor) * x[t * width + j];
 }
+// 四个门共享同一行输入。每个线程只读一次连续的四个通道，再更新四行残差。
+static __global__ void gated_add_four_streams(float4 *dst, const float4 *x, const float *gate,
+                                              int vectors, float factor, float gain) {
+    const int t = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= vectors) return;
+    const float4 v = x[(size_t)t * vectors + j];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float a = gain * sigmoid(gate[4*t + s] * factor);
+        float4 &target = dst[((size_t)t * 4 + s) * vectors + j];
+        const float4 z = target;
+        target = make_float4(z.x + a*v.x, z.y + a*v.y, z.z + a*v.z, z.w + a*v.w);
+    }
+}
 extern "C" int ht_gated_add(float *dst, const float *x, const float *gate, int width, int streams, int rows,
                             float factor, float gain, cudaStream_t st) {
+    if (streams == 4 && rows >= 128 && width % 4 == 0 &&
+        ((reinterpret_cast<size_t>(dst) | reinterpret_cast<size_t>(x)) % 16) == 0) {
+        const int vectors = width / 4;
+        gated_add_four_streams<<<dim3((vectors + 63) / 64, rows), 64, 0, st>>>(
+            reinterpret_cast<float4 *>(dst), reinterpret_cast<const float4 *>(x), gate, vectors, factor, gain);
+        return cudaGetLastError();
+    }
     gated_add<<<dim3((width + 255) / 256, streams, rows), 256, 0, st>>>(dst, x, gate, width, streams, factor,
                                                                         gain);
     return cudaGetLastError();
