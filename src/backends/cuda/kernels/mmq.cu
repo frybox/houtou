@@ -1453,6 +1453,12 @@ static __global__ void grouped_four_bit(const unsigned char *weights, size_t str
         __syncthreads();
         weight = scratch.raw;
     }
+    // IQ4_XS 的尾组可整组跳过；带最小值修正的 Q4_K 保留无分支循环。
+    unsigned empty_groups = 0;
+    if constexpr (!has_min) {
+#pragma unroll
+        for (int t = 1; t < 4; ++t) if (tile.slots[8*t] < 0) empty_groups |= 1u << t;
+    }
     float acc[4][4] = {};
     for (int b = 0; b < Blocks; ++b) {
         q35_tile<16,8,int> a[2];
@@ -1489,7 +1495,14 @@ static __global__ void grouped_four_bit(const unsigned char *weights, size_t str
         }
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
+            if (empty_groups & (1u << t)) continue;
             const unsigned char *yb = input[t] + b * 292;
+            float token_scale[2];
+            if constexpr (!has_min) {
+                const float dy = *reinterpret_cast<const float *>(yb);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) token_scale[j] = __shfl_sync(0xffffffff, dy, 4*(2*col + j));
+            }
             const auto *activation = reinterpret_cast<const int *>(yb + 4);
             int sum[4] = {}, correction[4] = {};
 #pragma unroll
@@ -1515,7 +1528,7 @@ static __global__ void grouped_four_bit(const unsigned char *weights, size_t str
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float dx = __shfl_sync(0xffffffff, *reinterpret_cast<const float *>(yb), 4*(2*col + i%2));
+                const float dx = has_min ? __shfl_sync(0xffffffff, *reinterpret_cast<const float *>(yb), 4*(2*col + i%2)) : token_scale[i%2];
                 if constexpr (has_min) acc[t][i] += dx * (dw[i/2] * sum[i] - dm[i/2] * correction[i]);
                 else acc[t][i] += dx * dw[i/2] * sum[i];
             }
@@ -1545,6 +1558,53 @@ struct GroupedIqScratch<IQ, Groups, 0> {
     float partial[Groups][4][4][32];
 };
 
+// IQ3 每 32 个权重共用一个整数比例。一个 warp 的两段权重由所有八槽小块复用，
+// 先按 mma 的寄存器布局读出片段和比例，避免每组激活都重新读共享内存、交换比例。
+template<class IQ, int Groups>
+static __device__ __forceinline__ void accumulate_iq3_tiles(float (&acc)[Groups][4],
+        const int (&packed)[2][16][9], const unsigned char *const (&input)[Groups],
+        int block, int factor, float d, unsigned empty_groups) {
+    const int lane = threadIdx.x % 32, group = lane / 4, col = lane % 4;
+    const int warp = threadIdx.x / 32;
+    q35_tile<16,8,int> weight[2];
+    int scales[2][2];
+    float dw[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = group + 8*r;
+        dw[r] = __shfl_sync(0xffffffff, d, 2*row);
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            scales[sub][r] = __shfl_sync(0xffffffff, factor, 2*row + sub);
+#pragma unroll
+            for (int k = 0; k < 2; ++k) weight[sub].x[2*k + r] = packed[sub][row][col + 4*k];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Groups; ++t) {
+        if (empty_groups & (1u << t)) continue;
+        const unsigned char *yb = input[t] + block * 292;
+        const int *activation = reinterpret_cast<const int *>(yb + 4);
+        const float dy = *reinterpret_cast<const float *>(yb);
+        float dx[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) dx[j] = __shfl_sync(0xffffffff, dy, 4*(2*col + j));
+        int sum[4] = {};
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            q35_tile<8,8,int> y;
+            q35_tile<16,8,int> dot;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) y.x[k] = activation[(2*warp + sub)*8 + col + 4*k];
+            q35_mma::mma(dot, weight[sub], y);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sum[i] += dot.x[i] * scales[sub][i/2];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[t][i] += dx[i%2] * dw[i/2] * (1.f / IQ::out_scale_den) * sum[i];
+    }
+}
+
 // 每个 warp 处理同一专家的 16×8 小块。保持原 IQ 解包与 Q8_K 比例，
 // IQ2_S 每 16 列应用一次子比例，IQ3_XXS 每 32 列应用一次。
 template<class IQ, int Groups = 1, int Blocks = 0>
@@ -1569,10 +1629,9 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
             __pipeline_memcpy_async(scratch.tile.raw + i, weight + i, 16);
         __pipeline_commit();
     }
-    // 16 槽小块的后八槽有时全空。槽按路由次序连续写入，检查首槽即可；
-    // 同块判断一致，warp 内 MMA 和 shuffle 保持收敛。32 槽大批实测直接计算更快。
+    // 槽按路由次序连续写入，首槽为空即整组为空；同块判断一致，warp 内操作保持收敛。
     unsigned empty_groups = 0;
-    if constexpr (Groups == 2) {
+    if constexpr (Groups == 2 || Blocks != 0) {
 #pragma unroll
         for (int t = 1; t < Groups; ++t)
             if (tile.slots[8*t] < 0) empty_groups |= 1u << t;
@@ -1599,58 +1658,62 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
         for (int k = 0; k < 8; ++k) packed[warp][lane%2][wr][k] = words[k];
         const float d = IQ::d_of(wb);
         __syncwarp();
-        // 两个八槽小块共享本轮解包的权重，各自保留激活比例和累加顺序。
+        if constexpr (Blocks != 0) {
+            accumulate_iq3_tiles<IQ>(acc, packed[warp], input, b, factors[0], d, empty_groups);
+        } else {
+            // 通用布局按类型选择 16 或 32 元素片段。
 #pragma unroll
-        for (int t = 0; t < Groups; ++t) {
-            if (empty_groups & (1u << t)) continue;
-            const unsigned char *yb = input[t] + b * 292;
-            // Q8_K 块跨距为 292 字节，比例和量化值起点均为四字节对齐。
-            const int *activation = reinterpret_cast<const int *>(yb + 4);
-            int sum[4] = {}, correction[4] = {};
+            for (int t = 0; t < Groups; ++t) {
+                if (empty_groups & (1u << t)) continue;
+                const unsigned char *yb = input[t] + b * 292;
+                // Q8_K 块跨距为 292 字节，比例和量化值起点均为四字节对齐。
+                const int *activation = reinterpret_cast<const int *>(yb + 4);
+                int sum[4] = {}, correction[4] = {};
 #pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int g = warp * 2 + sub;
-                if constexpr (std::is_same_v<IQ, Q35GroupedQ4K>) {
-                    // 两个连续 16 元素的激活和对应同一组 min；保持两项独立累加至超块末尾。
-                    const int bsum = q35_q8k_bsum(yb, 2*g) + q35_q8k_bsum(yb, 2*g+1);
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int g = warp * 2 + sub;
+                    if constexpr (std::is_same_v<IQ, Q35GroupedQ4K>) {
+                        // 两个连续 16 元素的激活和对应同一组 min；保持两项独立累加至超块末尾。
+                        const int bsum = q35_q8k_bsum(yb, 2*g) + q35_q8k_bsum(yb, 2*g+1);
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int activation = __shfl_sync(0xffffffff, bsum, 4*(2*col + i%2));
-                        const int minimum = __shfl_sync(0xffffffff, factors[1], 2*(group + 8*(i/2))+sub);
-                        correction[i] += activation * minimum;
-                    }
-                }
-#pragma unroll
-                for (int h = 0; h < (IQ::scale16 ? 2 : 1); ++h) {
-                    q35_tile<16,8,int> dot;
-                    if constexpr (IQ::scale16) {
-                        q35_tile<16,4,int> a;
-                        q35_tile<8,4,int> y;
-                        a.x[0] = packed[warp][sub][group][col + 4*h]; a.x[1] = packed[warp][sub][group+8][col + 4*h];
-                        y.x[0] = activation[g*8 + h*4 + col];
-                        q35_mma::mma(dot, a, y);
-                    } else {
-                        q35_tile<16,8,int> a;
-                        q35_tile<8,8,int> y;
-#pragma unroll
-                        for (int k = 0; k < 2; ++k) {
-                            a.x[2*k] = packed[warp][sub][group][col + 4*k]; a.x[2*k+1] = packed[warp][sub][group+8][col + 4*k];
-                            y.x[k] = activation[g*8 + k*4 + col];
+                        for (int i = 0; i < 4; ++i) {
+                            const int activation = __shfl_sync(0xffffffff, bsum, 4*(2*col + i%2));
+                            const int minimum = __shfl_sync(0xffffffff, factors[1], 2*(group + 8*(i/2))+sub);
+                            correction[i] += activation * minimum;
                         }
-                        q35_mma::mma(dot, a, y);
                     }
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) sum[i] += dot.x[i] * __shfl_sync(0xffffffff, factors[h], 2*(group + 8*(i/2))+sub);
-                }
-            }
+                    for (int h = 0; h < (IQ::scale16 ? 2 : 1); ++h) {
+                        q35_tile<16,8,int> dot;
+                        if constexpr (IQ::scale16) {
+                            q35_tile<16,4,int> a;
+                            q35_tile<8,4,int> y;
+                            a.x[0] = packed[warp][sub][group][col + 4*h]; a.x[1] = packed[warp][sub][group+8][col + 4*h];
+                            y.x[0] = activation[g*8 + h*4 + col];
+                            q35_mma::mma(dot, a, y);
+                        } else {
+                            q35_tile<16,8,int> a;
+                            q35_tile<8,8,int> y;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float dx = __shfl_sync(0xffffffff, *reinterpret_cast<const float *>(yb), 4*(2*col + i%2));
-                const float dw = __shfl_sync(0xffffffff, d, 2*(group + 8*(i/2)));
-                if constexpr (std::is_same_v<IQ, Q35GroupedQ4K>) {
-                    const float dm = __shfl_sync(0xffffffff, q35_f16_at(wb, 2), 2*(group + 8*(i/2)));
-                    acc[t][i] += dx * (dw * sum[i] - dm * correction[i]);
-                } else acc[t][i] += dx * dw * (1.f / IQ::out_scale_den) * sum[i];
+                            for (int k = 0; k < 2; ++k) {
+                                a.x[2*k] = packed[warp][sub][group][col + 4*k]; a.x[2*k+1] = packed[warp][sub][group+8][col + 4*k];
+                                y.x[k] = activation[g*8 + k*4 + col];
+                            }
+                            q35_mma::mma(dot, a, y);
+                        }
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) sum[i] += dot.x[i] * __shfl_sync(0xffffffff, factors[h], 2*(group + 8*(i/2))+sub);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float dx = __shfl_sync(0xffffffff, *reinterpret_cast<const float *>(yb), 4*(2*col + i%2));
+                    const float dw = __shfl_sync(0xffffffff, d, 2*(group + 8*(i/2)));
+                    if constexpr (std::is_same_v<IQ, Q35GroupedQ4K>) {
+                        const float dm = __shfl_sync(0xffffffff, q35_f16_at(wb, 2), 2*(group + 8*(i/2)));
+                        acc[t][i] += dx * (dw * sum[i] - dm * correction[i]);
+                    } else acc[t][i] += dx * dw * (1.f / IQ::out_scale_den) * sum[i];
+                }
             }
         }
         __syncwarp();

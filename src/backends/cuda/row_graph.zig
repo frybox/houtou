@@ -1276,7 +1276,7 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
     try checkGroupedIq(67, 8, false);
 }
 
-test "四位专家片段按行应用比例和最小值，逐块脉冲与标量精确一致" {
+test "三位和四位专家片段按行应用比例，逐块脉冲与标量精确一致" {
     if (!@import("build_options").cuda_linked) return;
     try checkGroupedIq(61, 2, true);
     try checkGroupedIq(67, 8, true);
@@ -1319,7 +1319,7 @@ fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize, comptime impul
     const out = try g.alloc(rows * count);
     const T = @import("../../gguf.zig").TensorType;
     inline for (.{ T.iq3_xxs, T.iq2_s, T.iq2_xxs, T.iq2_xs, T.iq4_nl, T.iq3_s, T.iq4_xs, T.q4_k }, .{ 98, 82, 66, 74, 144, 110, 136, 144 }) |kind, bytes| {
-        if (impulses and kind != .iq4_xs and kind != .q4_k) continue;
+        if (impulses and kind != .iq3_xxs and kind != .iq3_s and kind != .iq4_xs and kind != .q4_k) continue;
         const work = try g.alloc(@intCast(q35_expert_tile_ints(count, experts, @backingInt(kind))));
         const stride = rows * (cols / 256) * bytes;
         const data = try std.testing.allocator.alloc(u8, experts * stride);
@@ -1327,7 +1327,7 @@ fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize, comptime impul
         for (0..data.len / bytes) |i| {
             const block = data[i * bytes ..][0..bytes];
             for (block, 0..) |*v, j| v.* = @truncate((i + 13 * j) * 21);
-            // 四位片段在一个线程中加载两行，每行的 d 和 dmin 应独立生效。
+            // 同一线程的两行分别使用自己的 d，Q4_K 的最小值也随行变化。
             if (kind == .q4_k) {
                 const minimum: f16 = if (impulses and (i / blocks + i % blocks) % 3 == 0) 0.0078125 else 0.015625;
                 std.mem.writeInt(u16, block[2..4], @bitCast(minimum), .little);
