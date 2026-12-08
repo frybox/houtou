@@ -942,12 +942,29 @@ const CudaGraph = struct {
             }
             const x = (try s.mix(g, if (drafting) s.nextn.?.final else s.final, if (s.phase == .verify) res else res[(n - 1) * wide ..]))[0];
             const logits = try g.proj(e.head, x, e.head.rows);
-            // 大词表的温度采样直接读取目标 logits；每轮只在实际提交的行消耗随机数。
-            if (!drafting and e.sampler.temperature > 0) return g.copy(s.outputs[0..logits.len], logits);
-            try g.argmaxRows(logits, e.head.rows, s.outputs[0 .. logits.len / e.head.rows]);
+            // 普通单词元 decode 直接在设备上采样，避免把整行词表 logits 搬回主机。
+            // verify 的多行结果仍保留完整 logits，供 Host 拒绝采样逐行处理。
+            if (!drafting and e.sampler.temperature > 0 and n == 1) {
+                try g.sample(logits[0..e.head.rows], false);
+            } else if (!drafting and e.sampler.temperature > 0) {
+                try g.copy(s.outputs[0..logits.len], logits);
+            } else {
+                try g.argmaxRows(logits, e.head.rows, s.outputs[0 .. logits.len / e.head.rows]);
+            }
         }
         fn run(s: *Session, g: *G, phase: Phase, pos: usize, n: usize) !void {
-            const ctl = backend.GraphCtl{ .pos = @intCast(pos), .kv_slot = @intCast(pos), .rope_base_bits = @bitCast(s.e.theta) };
+            const state = s.e.sampler.state;
+            const ctl = backend.GraphCtl{
+                .pos = @intCast(pos),
+                .kv_slot = @intCast(pos),
+                .rope_base_bits = @bitCast(s.e.theta),
+                .vocab = @intCast(s.e.head.rows),
+                .temperature_bits = @bitCast(s.e.sampler.temperature),
+                .top_k = @intCast(s.e.sampler.top_k),
+                .top_p_bits = @bitCast(s.e.sampler.top_p),
+                .rng_lo = @bitCast(@as(u32, @truncate(state))),
+                .rng_hi = @bitCast(@as(u32, @truncate(state >> 32))),
+            };
             try g.putAsync(g.ctl, std.mem.asBytes(&ctl));
             if (s.pending_token) |pending| {
                 try g.setToken(s.pending_token_row, pending);
@@ -1011,6 +1028,16 @@ const CudaGraph = struct {
             if (s.ple != null) try g.put(s.ple_rows[dst_row * e.d ..][0 .. n * e.d], std.mem.sliceAsBytes(ple[0 .. n * e.d]));
         }
         fn token(s: *Session, g: *G, row: usize) !u32 {
+            if (s.phase != .draft and s.e.sampler.temperature > 0 and s.rows == 1) {
+                var id: u32 = undefined;
+                var rng: [2]i32 = undefined;
+                try g.get(std.mem.asBytes(&id), g.field("token_out"));
+                try g.get(std.mem.sliceAsBytes(&rng), g.field("rng_out_lo")[0..2]);
+                const lo: u32 = @bitCast(rng[0]);
+                const hi: u32 = @bitCast(rng[1]);
+                s.e.sampler.state = (@as(u64, hi) << 32) | lo;
+                return id;
+            }
             if (s.phase != .draft and s.e.sampler.temperature > 0) {
                 const n = s.host_logits.len;
                 try g.get(std.mem.sliceAsBytes(s.host_logits), s.outputs[row * n ..][0..n]);
