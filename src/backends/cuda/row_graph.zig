@@ -3058,6 +3058,33 @@ fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: us
     };
 }
 
+test "短批四流的归一化与逐行双精度参照一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const width = 2048;
+    const streams = 4;
+    const rows = 8;
+    const eps = 1e-6;
+    var graph = try Graph.init(std.testing.allocator);
+    defer graph.deinit();
+    var input: [rows * width]f32 = undefined;
+    var weights: [streams * width]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = if (i < width) 0 else @as(f32, @floatFromInt(@as(i32, @intCast(i % 107)) - 53)) / 32;
+    for (&weights, 0..) |*w, i| w.* = @as(f32, @floatFromInt(i % 17)) / 16;
+    const values = try graph.upload(std.mem.asBytes(&input));
+    const scale = try graph.upload(std.mem.asBytes(&weights));
+    graph.recording = true;
+    try graph.streamNorm(values, values, scale, width, eps);
+    var actual: [input.len]f32 = undefined;
+    try graph.get(std.mem.asBytes(&actual), values);
+    for (0..rows) |r| {
+        const row = input[r * width ..][0..width];
+        var squares: f64 = 0;
+        for (row) |x| squares += @as(f64, x) * x;
+        const inv = 1 / @sqrt(squares / width + eps);
+        for (row, 0..) |x, j| try std.testing.expectApproxEqAbs(@as(f64, x) * inv * weights[(r % streams) * width + j], @as(f64, actual[r * width + j]), 2e-6);
+    }
+}
+
 test "分组门控投影与独立投影逐槽一致，SwiGLU 量化结果含半组和" {
     if (!@import("build_options").cuda_linked) return;
     try checkGroupedProjection(256, .q4_k);

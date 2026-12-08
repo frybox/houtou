@@ -332,9 +332,31 @@ static __global__ void stream_norm(float *out, const float *x, const float *w, i
     for (int j = lane; j < width; j += 128)
         out[j] = x[j] * inv * w[j];
 }
+// 短批的每个流独占一块。用整块协作读写，并沿用原 128 路平方和的累加顺序。
+static __global__ void stream_norm_short(float *out, const float *x, const float *w, int streams, float eps) {
+    __shared__ float values[2048], partial[4];
+    const int row = blockIdx.x, t = threadIdx.x;
+    const float4 v = reinterpret_cast<const float4 *>(x + row * 2048)[t];
+    reinterpret_cast<float4 *>(values)[t] = v;
+    const float4 weights = reinterpret_cast<const float4 *>(w + (row % streams) * 2048)[t];
+    __syncthreads();
+    if (t < 128) {
+        float sum = 0;
+#pragma unroll
+        for (int i = t; i < 2048; i += 128) sum += values[i] * values[i];
+        for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(~0u, sum, d);
+        if (!(t % 32)) partial[t / 32] = sum;
+    }
+    __syncthreads();
+    const float inv = rsqrtf((partial[0] + partial[1] + partial[2] + partial[3]) / 2048 + eps);
+    reinterpret_cast<float4 *>(out + row * 2048)[t] = make_float4(v.x * inv * weights.x, v.y * inv * weights.y,
+                                                                 v.z * inv * weights.z, v.w * inv * weights.w);
+}
 extern "C" int ht_stream_norm(float *out, const float *x, const float *w, int width, int streams, int rows,
                               float eps, cudaStream_t st) {
-    stream_norm<<<rows, 128, 0, st>>>(out, x, w, width, streams, eps);
+    if (rows <= 8 && width == 2048 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(out)) % 16) == 0)
+        stream_norm_short<<<rows, 512, 0, st>>>(out, x, w, streams, eps);
+    else stream_norm<<<rows, 128, 0, st>>>(out, x, w, width, streams, eps);
     return cudaGetLastError();
 }
 
