@@ -197,8 +197,12 @@ pub const Graph = struct {
         return dst;
     }
     pub fn put(g: *Graph, dst: Vec, bytes: []const u8) !void {
-        try check(cudaMemcpyAsync(@ptrCast(dst.ptr), bytes.ptr, bytes.len, 1, g.stream));
+        try g.putAsync(dst, bytes);
         try g.sync();
+    }
+    /// 同一 CUDA stream 上的后续节点会自然等待这次 H2D，控制块无需主机同步。
+    pub fn putAsync(g: *Graph, dst: Vec, bytes: []const u8) !void {
+        try check(cudaMemcpyAsync(@ptrCast(dst.ptr), bytes.ptr, bytes.len, 1, g.stream));
     }
     pub fn unpackIq4Nl(g: *Graph, dst: Vec, src: Vec) !void {
         const kind = @import("../../gguf.zig").TensorType.iq4_nl;

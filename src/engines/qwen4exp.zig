@@ -941,7 +941,7 @@ const CudaGraph = struct {
         }
         fn run(s: *Session, g: *G, phase: Phase, pos: usize, n: usize) !void {
             const ctl = backend.GraphCtl{ .pos = @intCast(pos), .kv_slot = @intCast(pos), .rope_base_bits = @bitCast(s.e.theta) };
-            try g.put(g.ctl, std.mem.asBytes(&ctl));
+            try g.putAsync(g.ctl, std.mem.asBytes(&ctl));
             s.position = pos;
             try s.runAtCurrentPosition(g, phase, n);
         }
