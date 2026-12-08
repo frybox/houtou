@@ -1722,10 +1722,10 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     store_grouped_tile<Groups>(acc, partial, tile, out, first_row, rows);
 }
 static int expert_tile_width(int count, int experts, int type) {
-    if (count / experts >= 32 && (type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ3_S ||
+    // 32 槽实现会跳过整组空槽；半满的末批也可复用已解包的权重片段。
+    if (count / experts >= 16 && (type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ3_S ||
                                   type == Q35_TT_IQ4_XS || type == Q35_TT_Q4_K)) return 32;
-    return (type == Q35_TT_NVFP4 || type == Q35_TT_IQ3_XXS || type == Q35_TT_IQ2_S ||
-            type == Q35_TT_IQ3_S || type == Q35_TT_IQ4_XS || type == Q35_TT_Q4_K) && count / experts >= 16 ? 16 : 8;
+    return (type == Q35_TT_NVFP4 || type == Q35_TT_IQ2_S) && count / experts >= 16 ? 16 : 8;
 }
 extern "C" int q35_expert_tile_ints(int count, int experts, int type) {
     const int width = expert_tile_width(count, experts, type);

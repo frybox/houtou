@@ -1285,6 +1285,7 @@ test "IQ 专家分组投影与 Zig 标量一致，同一输入可路由到多个
 
 test "三位和四位专家片段按行应用比例，逐块脉冲与标量精确一致" {
     if (!@import("build_options").cuda_linked) return;
+    try checkGroupedIq(29, 2, true);
     try checkGroupedIq(61, 2, true);
     try checkGroupedIq(67, 8, true);
 }
