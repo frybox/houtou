@@ -1546,7 +1546,6 @@ struct GroupedIqScratch {
         struct {
             alignas(16) unsigned char raw[16 * Blocks * IQ::block_bytes];
             uint32_t grid[std::is_same_v<IQ, Q35Iq3Xxs> ? 256 : 512];
-            int packed[4][2][16][9];
         } tile;
         float partial[Groups][4][4][32];
     };
@@ -1562,22 +1561,41 @@ struct GroupedIqScratch<IQ, Groups, 0> {
 // 先按 mma 的寄存器布局读出片段和比例，避免每组激活都重新读共享内存、交换比例。
 template<class IQ, int Groups, bool Packed>
 static __device__ __forceinline__ void accumulate_iq3_tiles(float (&acc)[Groups][4],
-        const int (&packed)[2][16][9], const unsigned char *const (&input)[Groups],
-        int block, int factor, float d, unsigned empty_groups) {
-    const int lane = threadIdx.x % 32, group = lane / 4, col = lane % 4;
-    const int warp = threadIdx.x / 32;
+        const unsigned char *weight_rows, int blocks, const uint32_t *grid,
+        const unsigned char *const (&input)[Groups], int block, unsigned empty_groups) {
+    const int lane = threadIdx.x % 32, group = lane / 4, col = lane % 4, warp = threadIdx.x / 32;
     q35_tile<16,8,int> weight[2];
     int scales[2][2];
     float dw[2];
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
-        const int row = group + 8*r;
-        dw[r] = __shfl_sync(0xffffffff, d, 2*row);
+        const auto *wb = weight_rows + ((group + 8*r) * blocks + block) * IQ::block_bytes;
+        dw[r] = IQ::d_of(wb);
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
-            scales[sub][r] = __shfl_sync(0xffffffff, factor, 2*row + sub);
+            const int g = 2*warp + sub;
+            unsigned aux = 0, high = 0;
+            if constexpr (std::is_same_v<IQ, Q35Iq3Xxs>) {
+                aux = q35_ld_u32(wb + 66 + 4*g);
+                scales[sub][r] = 2 * int(aux >> 28) + 1;
+            } else {
+                aux = q35_ld_u32(wb + 74 + 4*g);
+                high = wb[66 + g];
+                scales[sub][r] = 2 * ((wb[106 + g/2] >> (4*(g%2))) & 15) + 1;
+            }
 #pragma unroll
-            for (int k = 0; k < 2; ++k) weight[sub].x[2*k + r] = packed[sub][row][col + 4*k];
+            for (int k = 0; k < 2; ++k) {
+                const int word = col + 4*k;
+                unsigned index = wb[2 + 8*g + word];
+                unsigned signs;
+                if constexpr (std::is_same_v<IQ, Q35Iq3Xxs>) signs = q35_iq_signs8((aux >> (7*(word/2))) & 127);
+                else {
+                    index |= ((high >> word) & 1) << 8;
+                    signs = ((aux >> (8*(word/2))) & 255) * 0x01010101u;
+                }
+                const int mask = __vcmpne4(signs & ((word & 1) ? 0x80402010u : 0x08040201u), 0u);
+                weight[sub].x[2*k + r] = __vsub4(int(grid[index]) ^ mask, mask);
+            }
         }
     }
 #pragma unroll
@@ -1618,7 +1636,6 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     const int first_row = blockIdx.x * 16, blocks = Blocks ? Blocks : cols / 256;
     const unsigned char *weight = weights + tile.expert * stride + (size_t)first_row * blocks * IQ::block_bytes;
     __shared__ GroupedIqScratch<IQ, Groups, Blocks> scratch;
-    auto &packed = scratch.tile.packed;
     auto &partial = scratch.partial;
     if constexpr (Blocks != 0) {
         const uint32_t *grid = std::is_same_v<IQ, Q35Iq3Xxs> ? iq3xxs_grid : iq3s_grid;
@@ -1650,18 +1667,18 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     }
     float acc[Groups][4] = {};
     for (int b = 0; b < blocks; ++b) {
-        const int wr = lane / 2, wg = 2 * warp + lane % 2;
-        const unsigned char *wb = weight + ((size_t)wr * blocks + b) * IQ::block_bytes;
-        int words[8], factors[2];
-        if constexpr (Blocks != 0) IQ::group(wb, wg, words, factors, scratch.tile.grid);
-        else IQ::group(wb, wg, words, factors);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) packed[warp][lane%2][wr][k] = words[k];
-        const float d = IQ::d_of(wb);
-        __syncwarp();
         if constexpr (Blocks != 0) {
-            accumulate_iq3_tiles<IQ, Groups, Packed>(acc, packed[warp], input, b, factors[0], d, empty_groups);
+            accumulate_iq3_tiles<IQ, Groups, Packed>(acc, weight, blocks, scratch.tile.grid, input, b, empty_groups);
         } else {
+            auto &packed = scratch.tile.packed;
+            const int wr = lane / 2, wg = 2 * warp + lane % 2;
+            const unsigned char *wb = weight + ((size_t)wr * blocks + b) * IQ::block_bytes;
+            int words[8], factors[2];
+            IQ::group(wb, wg, words, factors);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) packed[warp][lane%2][wr][k] = words[k];
+            const float d = IQ::d_of(wb);
+            __syncwarp();
             // 通用布局按类型选择 16 或 32 元素片段。
 #pragma unroll
             for (int t = 0; t < Groups; ++t) {
