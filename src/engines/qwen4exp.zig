@@ -855,8 +855,13 @@ const CudaGraph = struct {
             } else if (e.hd % 32 != 0) try g.indexedAttention(q, gate, c.k, c.v, &.{}, e.heads, e.kv, e.hd, 1, s.cap, kind) else try g.causalAttention(q, gate, c.k, c.v, e.heads, e.kv, e.hd, kind);
             return g.proj(w.out, y, w.out.rows);
         }
-        fn ffn(s: *Session, g: *G, w: Layer, x: V) !V {
+        fn ffn(s: *Session, g: *G, w: Layer, x: V, res: V, gates: V) !void {
             const e = s.e;
+            const sg, const su = try g.projections(2, .{ w.sg, w.su }, .{ x, x });
+            try g.swiglu(sg, su);
+            const shared = try g.proj(w.sd, sg, w.sd.rows);
+            const m = backend.Matrix{ .cols = e.d, .rows = 1, .planes = 1, .bytes = &.{}, .kind = .f32, .device = @ptrCast(@constCast(w.shared_gate.ptr)) };
+            const shared_gate = try g.proj(m, x, 1);
             const logits = try g.proj(w.router, x, w.router.rows);
             const ids = g.tmp(s.rows * e.top);
             const weights = g.tmp(ids.len);
@@ -868,14 +873,7 @@ const CudaGraph = struct {
                 try g.swiglu(gate, up);
                 break :blk try g.indexed(w.down, gate, ids, 1);
             };
-            const mixed = g.tmp(x.len);
-            try g.weighted(mixed, value, weights, s.rows);
-            const sg, const su = try g.projections(2, .{ w.sg, w.su }, .{ x, x });
-            try g.swiglu(sg, su);
-            const shared = try g.proj(w.sd, sg, w.sd.rows);
-            const m = backend.Matrix{ .cols = e.d, .rows = 1, .planes = 1, .bytes = &.{}, .kind = .f32, .device = @ptrCast(@constCast(w.shared_gate.ptr)) };
-            try g.gatedAdd(mixed, shared, try g.proj(m, x, 1), e.d, 1, 1, 1);
-            return mixed;
+            try g.weightedGatedAdd(res, value, weights, shared, shared_gate, gates, e.d);
         }
         fn layer(s: *Session, g: *G, w: Layer, c: Cache, res: V, kv_only: bool) !void {
             const mark = g.cursor;
@@ -888,7 +886,7 @@ const CudaGraph = struct {
             try s.inject(g, res, y, pre[1]);
             g.cursor = mark;
             const post = try s.mix(g, w.post, res);
-            try s.inject(g, res, try s.ffn(g, w, post[0]), post[1]);
+            try s.ffn(g, w, post[0], res, post[1]);
         }
         fn build(s: *Session, g: *G) !void {
             const e = s.e;
