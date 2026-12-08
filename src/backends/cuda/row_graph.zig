@@ -48,6 +48,7 @@ extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_
 extern fn q35_expert_tile_ints(c_int, c_int, c_int) c_int;
 extern fn q35_grouped_swiglu([*]const u8, [*]const u8, [*]const u8, usize, usize, F, F, c_int, c_int, c_int, F, c_int, c_int, c_int, c_int, c_int, F, F, F, F, P) c_int;
 extern fn q35_grouped_experts([*]const u8, usize, F, F, c_int, c_int, F, c_int, c_int, c_int, c_int, F, F, P) c_int;
+extern fn q35_selected_swiglu([*]const u8, [*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
 extern fn q35_graph_indexed([*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
 extern fn q35_graph_gather_prompt(c_int, [*]const u8, F, c_int, c_int, F, F, F, c_int, F, P) c_int;
 extern fn q35_graph_gather(c_int, [*]const u8, F, c_int, c_int, F, F, P) c_int;
@@ -467,10 +468,19 @@ pub const Graph = struct {
             .iq3_xxs, .iq3_s, .iq4_xs, .q4_k => {},
             else => return null,
         };
-        if (gate.planes == 0 or ids.len < 64 or ids.len / gate.planes < 4) return null;
+        if (gate.planes == 0) return null;
         if (gate.kind != up.kind or gate.planes != up.planes or gate.planes != down.planes) return null;
         if (gate.bytes.len != up.bytes.len or gate.rows != up.rows or gate.cols != up.cols) return null;
         if (gate.rows != down.cols or gate.cols % 256 != 0 or down.cols % 256 != 0 or down.rows % 64 != 0) return null;
+        if (ids.len <= 32) {
+            const gated = g.tmp(ids.len * gate.rows);
+            const mark = g.cursor;
+            const q = g.tmp(x.len / 256 * 73);
+            if (g.recording) try check(q35_selected_swiglu(gate.device.?, up.device.?, gate.bytes.len / gate.planes, x.ptr, q.ptr, gated.ptr, ci(gate.cols), ci(gate.rows), @intCast(@backingInt(gate.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
+            g.cursor = mark;
+            return try g.indexed(down, gated, ids, 1);
+        }
+        if (ids.len < 64 or ids.len / gate.planes < 4) return null;
         const out = g.tmp(ids.len * down.rows);
         const mark = g.cursor;
         defer g.cursor = mark;
@@ -3087,11 +3097,14 @@ test "短批四流的归一化与逐行双精度参照一致" {
 
 test "分组门控投影与独立投影逐槽一致，SwiGLU 量化结果含半组和" {
     if (!@import("build_options").cuda_linked) return;
-    try checkGroupedProjection(256, .q4_k);
-    try checkGroupedProjection(512, .iq3_s);
+    try checkGroupedProjection(256, .iq3_xxs, .q4_k);
+    try checkGroupedProjection(256, .q4_k, .iq3_s);
+    try checkGroupedProjection(256, .iq4_xs, .q4_k);
+    try checkGroupedProjection(256, .iq3_s, .iq3_s);
+    try checkGroupedProjection(512, .iq3_xxs, .iq3_s);
 }
 
-fn checkGroupedProjection(comptime dim: usize, comptime down: @import("../../gguf.zig").TensorType) !void {
+fn checkGroupedProjection(comptime dim: usize, comptime gate_kind: @import("../../gguf.zig").TensorType, comptime down: @import("../../gguf.zig").TensorType) !void {
     const a = std.testing.allocator;
     var graph = try Graph.init(a);
     defer graph.deinit();
@@ -3099,21 +3112,22 @@ fn checkGroupedProjection(comptime dim: usize, comptime down: @import("../../ggu
     defer q35_launch_deinit_tables();
     const experts = 8;
     const repeat = 2;
-    const strides = [_]usize{ 98, 98, if (down == .q4_k) 144 else 110 };
+    const kinds = [_]@TypeOf(down){ gate_kind, gate_kind, down };
     var matrices: [3]b.Matrix = undefined;
-    for (&matrices, strides, 0..) |*m, block_size, j| {
+    for (&matrices, kinds, 0..) |*m, kind, j| {
+        const block_size = @import("../../gguf.zig").blockBytes(kind);
         const bytes = try a.alloc(u8, experts * dim * (dim / 256) * block_size);
         defer a.free(bytes);
         for (0..bytes.len / block_size) |r| {
             const w = bytes[r * block_size ..][0..block_size];
             for (w, 0..) |*byte, i| byte.* = @truncate(i * 31 + r * 17 + j * 7 + (r / 13));
             std.mem.writeInt(u16, w[0..2], @bitCast(@as(f16, 0.0009765625)), .little);
-            if (j == 2 and down == .q4_k) std.mem.writeInt(u16, w[2..4], @bitCast(@as(f16, 0.00048828125)), .little);
+            if (kind == .q4_k) std.mem.writeInt(u16, w[2..4], @bitCast(@as(f16, 0.00048828125)), .little);
         }
         const device = try graph.upload(bytes);
-        m.* = .{ .kind = if (j == 2) down else .iq3_xxs, .rows = dim, .cols = dim, .planes = experts, .device = @ptrCast(device.ptr), .bytes = @as([*]const u8, @ptrCast(device.ptr))[0..bytes.len] };
+        m.* = .{ .kind = kind, .rows = dim, .cols = dim, .planes = experts, .device = @ptrCast(device.ptr), .bytes = @as([*]const u8, @ptrCast(device.ptr))[0..bytes.len] };
     }
-    for ([_]usize{ 66, 158, 286 }) |count| {
+    for ([_]usize{ 8, 16, 66, 158, 286 }) |count| {
         const ids = try a.alloc(i32, count);
         defer a.free(ids);
         for (ids, 0..) |*id, i| id.* = @intCast((3 * i + i / 5) % experts);

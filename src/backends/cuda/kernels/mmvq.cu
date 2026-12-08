@@ -1534,9 +1534,17 @@ __global__ static void selected_nvfp4(const uint8_t *weights, size_t stride, con
     if (!lane) out[(size_t)slot * rows + row] = sum;
 }
 // 每行的多个 lane 合算同一量化块；分片数取自块布局，以完整覆盖每个子块。
-template<int TYPE, class Indices>
+template<int TYPE>
+static __device__ __forceinline__ float selected_part(const uint8_t *wb, const uint8_t *ab, int part) {
+    if constexpr (TYPE == Q35_TT_IQ3_XXS)
+        return q35_vec_dot_iq3_xxs_q8_k_part<true>(wb, ab, part, part + 1);
+    else if constexpr (TYPE == Q35_TT_IQ2_S)
+        return q35_vec_dot_iq2_s_q8_k_part<true>(wb, ab, part, part + 1);
+    else return q35_dot_blk_part(TYPE, wb, ab, part, q35_split_units(TYPE));
+}
+template<int TYPE, bool Fuse = false, class Indices>
 __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, const uint8_t *q,
-                                       float *out, int cols, int rows, Indices ids, int repeat) {
+                                       float *out, int cols, int rows, Indices ids, int repeat, const uint8_t *up = nullptr) {
     const int slot = blockIdx.y, row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     const int lane = threadIdx.x % 32, blocks = cols / 256;
@@ -1544,18 +1552,23 @@ __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, co
     const uint8_t *w = weights + stride * ids.id[slot] + (size_t)row * blocks * info.block_bytes;
     const uint8_t *a = q + (size_t)(slot / repeat) * blocks * info.act_bytes;
     const int split = q35_split_units(TYPE);
-    float sum = 0;
+    float sum = 0, up_sum = 0;
+    if constexpr (Fuse) up += w - weights;
     for (int b = lane / split; b < blocks; b += 32 / split) {
         const uint8_t *wb = w + b * info.block_bytes, *ab = a + b * info.act_bytes;
         const int part = lane % split;
-        if constexpr (TYPE == Q35_TT_IQ3_XXS)
-            sum += q35_vec_dot_iq3_xxs_q8_k_part<true>(wb, ab, part, part + 1);
-        else if constexpr (TYPE == Q35_TT_IQ2_S)
-            sum += q35_vec_dot_iq2_s_q8_k_part<true>(wb, ab, part, part + 1);
-        else sum += q35_dot_blk_part(TYPE, wb, ab, part, split);
+        sum += selected_part<TYPE>(wb, ab, part);
+        if constexpr (Fuse) up_sum += selected_part<TYPE>(up + b * info.block_bytes, ab, part);
     }
-    for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffff, sum, d);
-    if (!lane) out[slot * rows + row] = sum;
+    for (int d = 16; d; d /= 2) {
+        sum += __shfl_down_sync(0xffffffff, sum, d);
+        if constexpr (Fuse) up_sum += __shfl_down_sync(0xffffffff, up_sum, d);
+    }
+    if (!lane) {
+        // 与 act.cu 的 k_swiglu 相同，先做 FP32 除法再乘上第二个点积。
+        if constexpr (Fuse) sum = __fmul_rn(__fdiv_rn(sum, __fadd_rn(1.f, expf(-sum))), up_sum);
+        out[slot * rows + row] = sum;
+    }
 }
 static int quant_rows(const float *x, uint8_t *q, int cols, int tokens, int type, cudaStream_t stream = nullptr) {
     int unit = q35_quant_act_block_elems(type);
@@ -1639,6 +1652,24 @@ struct DeviceIndices { const int *id; };
 extern "C" int q35_graph_indexed(const uint8_t *w, size_t stride, const float *x, uint8_t *q,
         float *out, int cols, int rows, int type, const int *ids, int count, int repeat, cudaStream_t stream) {
     return indexed_rows(w, stride, x, q, out, cols, rows, type, DeviceIndices{ids}, count, repeat, stream);
+}
+// 短批的两个专家投影使用同一输入与路由；量化一次，在行内完成 SwiGLU。
+extern "C" int q35_selected_swiglu(const uint8_t *gate, const uint8_t *up, size_t stride, const float *x,
+        uint8_t *q, float *out, int cols, int rows, int type, const int *ids, int count, int repeat, cudaStream_t stream) {
+    const int rc = quant_rows(x, q, cols, count / repeat, type, stream);
+    if (rc) return rc;
+    const dim3 grid((rows + 3) / 4, count);
+    const DeviceIndices index{ids};
+    switch (type) {
+#define Q35_GATE(T) case T: selected_dot_iq<T, true><<<grid, 128, 0, stream>>>(gate, stride, q, out, cols, rows, index, repeat, up); break
+        Q35_GATE(Q35_TT_IQ3_XXS);
+        Q35_GATE(Q35_TT_IQ3_S);
+        Q35_GATE(Q35_TT_IQ4_XS);
+        Q35_GATE(Q35_TT_Q4_K);
+#undef Q35_GATE
+        default: return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
 }
 // 批次沿 token 维复用权重。量化布局与 Qwen 的 matvecBatchK 分派一致。
 // FP32 批量点积。每次装入 32×32 的权重和激活，各线程交叉计算 4×4 个输出。
