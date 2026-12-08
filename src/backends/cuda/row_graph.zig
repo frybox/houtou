@@ -81,6 +81,7 @@ fn check(rc: c_int) !void {
     }
 }
 extern fn ht_pool_keys(F, F, C, c_int, c_int, c_int, f32, f32, F, c_int, P) c_int;
+extern fn q35_launch_dequantize_row(c_int, F, F, c_int, P) c_int;
 extern fn q35_launch_init_tables(P) c_int;
 extern fn q35_launch_deinit_tables() void;
 extern fn ht_pool_workspace(c_int, c_int, c_int) usize;
@@ -182,6 +183,12 @@ pub const Graph = struct {
     pub fn put(g: *Graph, dst: Vec, bytes: []const u8) !void {
         try check(cudaMemcpyAsync(@ptrCast(dst.ptr), bytes.ptr, bytes.len, 1, g.stream));
         try g.sync();
+    }
+    pub fn unpackIq4Nl(g: *Graph, dst: Vec, src: Vec) !void {
+        const kind = @import("../../gguf.zig").TensorType.iq4_nl;
+        std.debug.assert(dst.len % 32 == 0 and src.len * 4 >= dst.len / 32 * 18);
+        try check(q35_launch_init_tables(g.stream));
+        try check(q35_launch_dequantize_row(@intCast(@backingInt(kind)), src.ptr, dst.ptr, ci(dst.len), g.stream));
     }
     pub fn get(g: *Graph, dst: []u8, src: Vec) !void {
         try check(cudaMemcpyAsync(dst.ptr, @ptrCast(src.ptr), dst.len, 2, g.stream));

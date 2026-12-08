@@ -686,6 +686,7 @@ const CudaGraph = struct {
         nextn: @FieldType(Engine, "nextn"),
         draft_cache: Cache,
         embeddings: V,
+        packed_inputs: V = &.{},
         ple_rows: V,
         ple_hist: V,
         ple_before: V,
@@ -951,6 +952,32 @@ const CudaGraph = struct {
         }
         fn inputs(s: *Session, g: *G, tokens: []const u32, pos: usize, n: usize, dst_row: usize, emb: []f32, ple: []f32, indices: []usize) !void {
             const e = s.e;
+            // 两张只读表均按 IQ4_NL 存储时，先在主机拼好命中行，合为一次传输。
+            // 主嵌入与各哈希头的行宽都按 GGUF 的 32 元素物理块计数。
+            if (s.ple) |p| {
+                if (n >= 128 and e.embed.kind == .iq4_nl and p.table.kind == .iq4_nl and p.scale == 1) {
+                    const rb = e.d / 32 * gguf.blockBytes(.iq4_nl);
+                    const hb = p.table.cols / 32 * gguf.blockBytes(.iq4_nl);
+                    const bytes = n * rb;
+                    const split = std.mem.alignForward(usize, bytes, 4);
+                    const packed_rows = std.mem.sliceAsBytes(emb)[0 .. split + bytes];
+                    @memset(packed_rows[bytes..split], 0);
+                    for (tokens[pos..][0..n], 0..) |id, r| {
+                        if (id >= e.embed.rows) return error.InvalidToken;
+                        @memcpy(packed_rows[r * rb ..][0..rb], e.embed.bytes[@as(usize, id) * rb ..][0..rb]);
+                        hashRows(indices, tokens[0 .. pos + r + 1], p.eos, p.mul, p.sizes, p.offsets, p.per);
+                        for (indices, 0..) |idx, h| {
+                            @memcpy(packed_rows[split + r * rb + h * hb ..][0..hb], p.table.bytes[idx * hb ..][0..hb]);
+                        }
+                    }
+                    const words = (packed_rows.len + 3) / 4;
+                    if (s.packed_inputs.len < words) s.packed_inputs = try g.alloc(words);
+                    try g.put(s.packed_inputs, packed_rows);
+                    try g.unpackIq4Nl(s.embeddings[dst_row * e.d ..][0 .. n * e.d], s.packed_inputs[0 .. split / 4]);
+                    try g.unpackIq4Nl(s.ple_rows[dst_row * e.d ..][0 .. n * e.d], s.packed_inputs[split / 4 ..]);
+                    return;
+                }
+            }
             for (0..n) |r| {
                 const id = tokens[pos + r];
                 if (id >= e.embed.rows) return error.InvalidToken;
@@ -1269,4 +1296,50 @@ test "CUDA 预填充一千零二十四行及尾行与 CPU 逐行前向一致" {
     defer gpu.deinit();
     try CudaGraph.checkFixture(&gpu, mem, &tokens, gold, &.{ 1024, 1 }, 0);
     try CudaGraph.checkFixture(&gpu, mem, &tokens, gold, &.{ 1024, 1 }, 1);
+}
+
+test "量化嵌入按词元与哈希头选行，长批上传和主机展开逐元素一致" {
+    if (!backend.cuda_built) return;
+    const rows = 129;
+    const width = 96;
+    var data: [7 * width / 32 * 18]u8 = undefined;
+    for (0..data.len / 18) |b| {
+        const block = data[b * 18 ..][0..18];
+        std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, @floatFromInt(b + 1))), .little);
+        for (block[2..], 0..) |*v, i| v.* = @truncate(b * 11 + i * 17);
+    }
+    var e: Engine = undefined;
+    e.d = width;
+    e.embed = .{ .cols = width, .rows = 7, .planes = 1, .kind = .iq4_nl, .bytes = &data };
+    var p: Ple = undefined;
+    p.table = .{ .cols = 32, .rows = 21, .planes = 1, .kind = .iq4_nl, .bytes = &data };
+    p.eos = 6;
+    p.mul = &.{ 7, 13 };
+    p.sizes = &.{ 7, 7, 7 };
+    p.offsets = &.{ 0, 7, 14 };
+    p.per = 3;
+    p.scale = 1;
+    var g = try CudaGraph.G.init(std.testing.allocator);
+    defer g.deinit();
+    var s: CudaGraph.Session = undefined;
+    s.e = &e;
+    s.ple = p;
+    s.packed_inputs = &.{};
+    s.embeddings = try g.alloc((rows + 1) * width);
+    s.ple_rows = try g.alloc(s.embeddings.len);
+    var tokens: [rows + 1]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i % 7);
+    var emb: [rows * width]f32 = undefined;
+    var ple: [emb.len]f32 = undefined;
+    var indices: [3]usize = undefined;
+    try s.inputs(&g, &tokens, 1, rows, 1, &emb, &ple, &indices);
+    try g.get(std.mem.asBytes(&emb), s.embeddings[width..]);
+    try g.get(std.mem.asBytes(&ple), s.ple_rows[width..]);
+    var expected: [width]f32 = undefined;
+    for (tokens[1..], 0..) |id, r| {
+        e.embed.row(&expected, id);
+        try std.testing.expectEqualSlices(f32, &expected, emb[r * width ..][0..width]);
+        readPleRow(p, &expected, &indices, tokens[0 .. r + 2]);
+        try std.testing.expectEqualSlices(f32, &expected, ple[r * width ..][0..width]);
+    }
 }
