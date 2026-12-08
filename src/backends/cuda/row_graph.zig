@@ -2906,6 +2906,7 @@ test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满�
     // 16 头 × 2 KV 走 tensor-core 内核：Q 与 P 舍入到 fp16（实测最大偏差 5.7e-5），容差取 fp16 舍入量级；
     // 池索引、分片边界或 softmax 的结构性错误偏差在 1e-2 以上，仍会被抓到。
     try checkIndexedHalf(16, 2, 2, 132, 3, 2e-4);
+    try checkIndexedHalf(16, 2, 129, 32, 2, 2e-4);
     try checkIndexedHalf(8, 2, 2, 2048, 5, 2e-5);
     try checkIndexedHalf(16, 2, 1, 132, 33, 2e-4);
 }
@@ -2924,20 +2925,22 @@ fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: us
         k.* = @floatCast(@sin(@as(f32, @floatFromInt(i % 8191)) * 0.013));
         v.* = @floatCast(@cos(@as(f32, @floatFromInt(i % 8179)) * 0.017));
     }
-    var queries: [rows * heads * hd]f32 = undefined;
-    for (&queries, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.019);
+    const queries = try std.testing.allocator.alloc(f32, rows * heads * hd);
+    defer std.testing.allocator.free(queries);
+    for (queries, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.019);
     var selected: [rows * (budget / ratio)]i32 = undefined;
     for (&selected, 0..) |*id, i| id.* = @intCast((i * 5) % (start / ratio));
     const k = try g.upload(std.mem.sliceAsBytes(keys));
     const v = try g.upload(std.mem.sliceAsBytes(values));
-    const q = try g.upload(std.mem.asBytes(&queries));
+    const q = try g.upload(std.mem.sliceAsBytes(queries));
     const ids = try g.upload(std.mem.asBytes(&selected));
     const position = try g.upload(std.mem.asBytes(&start));
     const out = try g.alloc(queries.len);
     const part = try g.alloc(rows * heads * splits * (hd + 2));
     try check(ht_indexed_causal(q.ptr, q.ptr, k.ptr, v.ptr, out.ptr, ids.ptr, position.ptr, heads, kv, hd, ratio, budget, 0, rows, part.ptr, splits, g.stream));
-    var got: [queries.len]f32 = undefined;
-    try g.get(std.mem.asBytes(&got), out);
+    const got = try std.testing.allocator.alloc(f32, queries.len);
+    defer std.testing.allocator.free(got);
+    try g.get(std.mem.sliceAsBytes(got), out);
     for (0..rows) |r| for (0..heads) |h| {
         var sum: [hd]f64 = @splat(0);
         var mass: f64 = 0;

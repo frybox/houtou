@@ -2089,6 +2089,100 @@ __device__ __forceinline__ void attn_ldsm4(const half *p, unsigned int &r0, unsi
 __device__ __forceinline__ void attn_ldsm2(const half *p, unsigned int &r0, unsigned int &r1) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0,%1}, [%2];" : "=r"(r0), "=r"(r1) : "l"(p) : "memory");
 }
+// 一个 warp 完成一个 KV 头及其八个查询头的整片 QK、在线 softmax 和 PV。
+// 大批次的查询行本身即可提供并行度，峰值、质量与输出片段均可留在寄存器中。
+static __device__ __forceinline__ void stage_indexed_rows(half *tile, const half2 *src,
+                                                          int physical, int kv_head, int lane) {
+#pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        const int row = __shfl_sync(~0u, physical, p);
+        const auto *in = reinterpret_cast<const uint4 *>(src + ((size_t)row * 2 + kv_head) * 128);
+        reinterpret_cast<uint4 *>(tile + p * 256)[lane ^ (p % 8)] = in[lane];
+    }
+    __syncwarp();
+}
+
+static __global__ void indexed_mma_warp(const float *q, const half2 *k, const half2 *v, float *out,
+                                        const int *ids, const int *pos, int budget) {
+    const int t = blockIdx.z, kh = blockIdx.x, n = *pos + t + 1;
+    const int pools = n / 4, keep = min(budget / 4, pools), visible = 4 * keep + n % 4;
+    const int first = visible * blockIdx.y / gridDim.y, end = visible * (blockIdx.y + 1) / gridDim.y;
+    const int lane = threadIdx.x, group = lane / 4, col = lane % 4;
+    __shared__ __align__(16) half tile[16 * 256], prob[8][16];
+    ids += (size_t)t * (budget / 4);
+    q += ((size_t)t * 16 + kh * 8 + group) * 256;
+    unsigned query[16][2];
+#pragma unroll
+    for (int z = 0; z < 16; ++z) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float2 pair = *reinterpret_cast<const float2 *>(q + z * 16 + i * 8 + col * 2);
+            const half2 packed = __floats2half2_rn(pair.x, pair.y);
+            query[z][i] = *reinterpret_cast<const unsigned *>(&packed);
+        }
+    }
+    float acc[16][4] = {}, peak[2] = {-CUDART_INF_F, -CUDART_INF_F}, mass[2] = {};
+    for (int j = first; j < end; j += 16) {
+        const int count = min(16, end - j);
+        const int physical = lane < count ? pool_row(j + lane, ids, pools, keep, 4) : 0;
+        stage_indexed_rows(tile, k, physical, kh, lane);
+        float score[4] = {};
+        const int p = lane % 16;
+#pragma unroll
+        for (int z = 0; z < 16; ++z) {
+            unsigned a[4];
+            const int chunk = (2 * z + lane / 16) ^ (p % 8);
+            attn_ldsm4<false>(tile + p * 256 + chunk * 8, a[0], a[1], a[2], a[3]);
+            attn_mma16816(score, a, query[z][0], query[z][1]);
+        }
+        __syncwarp();
+        stage_indexed_rows(tile, v, physical, kh, lane);
+        float alpha[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float lo = group < count ? score[h] * 0.0625f : -CUDART_INF_F;
+            const float hi = group + 8 < count ? score[h + 2] * 0.0625f : -CUDART_INF_F;
+            float pk = fmaxf(peak[h], fmaxf(lo, hi));
+#pragma unroll
+            for (int d = 4; d < 32; d *= 2) pk = fmaxf(pk, __shfl_xor_sync(~0u, pk, d));
+            alpha[h] = pk == -CUDART_INF_F ? 0.f : __expf(peak[h] - pk);
+            const float a = pk == -CUDART_INF_F ? 0.f : __expf(lo - pk);
+            const float b = pk == -CUDART_INF_F ? 0.f : __expf(hi - pk);
+            float sum = a + b;
+#pragma unroll
+            for (int d = 4; d < 32; d *= 2) sum += __shfl_xor_sync(~0u, sum, d);
+            mass[h] = mass[h] * alpha[h] + sum;
+            peak[h] = pk;
+            // QK 的片段按位置排，PV 的右操作数需要按头排。
+            prob[2 * col + h][group] = __float2half_rn(a);
+            prob[2 * col + h][group + 8] = __float2half_rn(b);
+        }
+        __syncwarp();
+        const auto *b = reinterpret_cast<const unsigned *>(prob[group]);
+        const unsigned b0 = b[col], b1 = b[col + 4];
+#pragma unroll
+        for (int z = 0; z < 16; ++z) {
+            unsigned a[4];
+            const int chunk = (2 * z + lane / 16) ^ (p % 8);
+            attn_ldsm4<true>(tile + p * 256 + chunk * 8, a[0], a[2], a[1], a[3]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[z][i] *= alpha[i % 2];
+            attn_mma16816(acc[z], a, b0, b1);
+        }
+        __syncwarp();
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float *dst = out + ((((size_t)t * 2 + kh) * 8 + 2 * col + h) * gridDim.y + blockIdx.y) * 258;
+#pragma unroll
+        for (int z = 0; z < 16; ++z) {
+            dst[z * 16 + group] = acc[z][h];
+            dst[z * 16 + group + 8] = acc[z][h + 2];
+        }
+        if (group == 0) { dst[256] = peak[h]; dst[257] = mass[h]; }
+    }
+}
+
 template <int PT>
 static __global__ void __launch_bounds__(256) indexed_mma(const float *q, const half2 *k, const half2 *v, float *out,
                                                           const int *ids, const int *pos, int h, int kv, int budget) {
@@ -2256,7 +2350,9 @@ extern "C" int ht_indexed_causal(const float *q, const float *gate, const float 
         const bool half256 = kind == 0 && dim == 256 && ratio == 4 && ids;
         const bool grouped = rows > 1 && h % kv == 0 && (h / kv) % 4 == 0;
         // 16 个查询头 × 2 个 KV 头：走 tensor-core 内核（分片数由 Zig 侧按行数选定，与这里无关）。
-        if (half256 && h == 16 && kv == 2) {
+        if (half256 && h == 16 && kv == 2 && rows >= 128) {
+            indexed_mma_warp<<<dim3(kv, splits, rows), 32, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, budget);
+        } else if (half256 && h == 16 && kv == 2) {
             int rc = launch_indexed_mma<16>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget, splits, rows, st);
             if (rc) return rc;
         } else if (half256 && grouped && slice > 64 && slice <= 512) {
