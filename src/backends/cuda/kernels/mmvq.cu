@@ -1779,6 +1779,55 @@ static __device__ __forceinline__ void quantize_q8_plane(const float *x, unsigne
     out[(size_t)b * 32 + lane] = (unsigned char)max(-128, min(127, (int)(z + (z >= 0 ? 0.5f : -0.5f))));
     if (!lane) q35_store_scale(out + (size_t)blocks * 32 + 2 * b, scale);
 }
+// 八个量化块恰好铺满一个 warp；每条流使用相邻两个 warp，分别计算两个通道的门。
+template<int Tokens>
+static __global__ void q8_gate_mean(const unsigned char *weights, const float *input,
+                                    const float *x, float *out, int width) {
+    constexpr int Channels = 2;
+    __shared__ __align__(8) unsigned char q[272 * Tokens];
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t)
+        quantize_q8_plane(input + 256 * t, q + 272 * t, 8, threadIdx.x / 32);
+    __syncthreads();
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int s = warp / Channels, c = warp % Channels, j = blockIdx.x * Channels + c;
+    const bool live = j < width;
+    const int b = lane / 4, part = lane % 4;
+    const unsigned char *w = weights + ((size_t)s * width + (live ? j : 0)) * 272 + 34 * b;
+    const unsigned lo = q35_ld_u32(w + 2 + part * 8), hi = q35_ld_u32(w + 6 + part * 8);
+    const float dw = q35_f16_at(w, 0);
+    __shared__ float gates[Tokens][4][Channels];
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        const unsigned char *a = q + 272 * t;
+        const uint2 v = reinterpret_cast<const uint2 *>(a)[lane];
+        int dot = q35_dp4a(hi, v.y, q35_dp4a(lo, v.x, 0));
+        dot += __shfl_down_sync(~0u, dot, 2, 4);
+        dot += __shfl_down_sync(~0u, dot, 1, 4);
+        float sum = dw * q35_f16_at(a + 256, 2 * b) * dot;
+        for (int d = 16; d >= 4; d >>= 1) sum += __shfl_down_sync(~0u, sum, d);
+        if (!lane) gates[t][s][c] = 1.f / (1.f + expf(-sum));
+    }
+    __syncthreads();
+    if (threadIdx.x < Channels && blockIdx.x * Channels + threadIdx.x < width) {
+        const int channel = blockIdx.x * Channels + threadIdx.x;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            float sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sum = fmaf(x[((size_t)t * 4 + i) * width + channel], gates[t][i][threadIdx.x], sum);
+            out[t * width + channel] = sum * .25f;
+        }
+    }
+}
+extern "C" int q35_project_q8_gate_mean(const unsigned char *w, const float *input, const float *x,
+                                       float *out, int width, int tokens, cudaStream_t stream) {
+    const int blocks = (width + 1) / 2;
+    if (tokens == 1) q8_gate_mean<1><<<blocks, 256, 0, stream>>>(w, input, x, out, width);
+    else if (tokens == 2) q8_gate_mean<2><<<blocks, 256, 0, stream>>>(w, input, x, out, width);
+    else return cudaErrorInvalidValue;
+    return cudaGetLastError();
+}
 static __global__ void quantize_q8_planes(const float *x, unsigned char *out, int blocks) {
     quantize_q8_plane(x, out, blocks, blockIdx.x * 4 + threadIdx.x / 32);
 }

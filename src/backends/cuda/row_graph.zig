@@ -20,6 +20,7 @@ extern fn q35_dense_destroy(P) void;
 extern fn q35_dense_expand([*]const u8, F, usize, usize, c_int, P) c_int;
 extern fn q35_pack_gate_weights(F, F, c_int, P) c_int;
 extern fn q35_norm_to_bf16(F, C, F, F, c_int, f32, P) c_int;
+extern fn q35_project_q8_gate_mean([*]const u8, F, F, F, c_int, c_int, P) c_int;
 extern fn q35_projected_sigmoid_mean(F, F, F, F, c_int, c_int, F, C, ?F, P) c_int;
 extern fn q35_dense_split_project(P, [*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn q35_dense_project_f32(P, [*]const u8, F, F, c_int, c_int, c_int) c_int;
@@ -666,7 +667,13 @@ pub const Graph = struct {
         if (g.recording) try check(ht_stream_norm(out.ptr, x.ptr, w.ptr, ci(d), ci(w.len / d), ci(x.len / d), eps, g.stream));
     }
     pub fn projectedSigmoidMean(g: *Graph, m: b.Matrix, input: Vec, x: Vec, width: usize, streams: usize) !Vec {
-        if (!g.canFuseGate(m, input.len / m.cols, width, streams))
+        const rows = input.len / m.cols;
+        if (rows >= 1 and rows <= 2 and m.kind == .q8_0 and m.cols == 256 and streams == 4 and m.rows == streams * width) {
+            const out = g.tmp(rows * width);
+            if (g.recording) try check(q35_project_q8_gate_mean(m.device.?, input.ptr, x.ptr, out.ptr, ci(width), ci(rows), g.stream));
+            return out;
+        }
+        if (!g.canFuseGate(m, rows, width, streams))
             return g.sigmoidMean(x, try g.proj(m, input, m.rows), width, streams);
         return g.fusedGate(m, input, x, width, null, null);
     }
@@ -3162,6 +3169,52 @@ fn checkGroupedProjection(comptime dim: usize, comptime gate_kind: @import("../.
         try graph.get(std.mem.sliceAsBytes(got), actual);
         try std.testing.expect(@abs(ref[3 * dim]) > 0);
         try std.testing.expectEqualSlices(f32, ref, got);
+    }
+}
+
+test "短批 Q8 门控同时量化及投影与标量一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const width = 67;
+    const cols = 256;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const bytes = try std.testing.allocator.alloc(u8, 4 * width * 272);
+    defer std.testing.allocator.free(bytes);
+    var inputs: [2 * cols]f32 = undefined;
+    var residual: [2 * 4 * width]f32 = undefined;
+    for (&inputs, 0..) |*v, i| {
+        const block = i / 32;
+        const q: i16 = if (i % 32 == 0) -127 else @as(i16, @intCast(i % 83)) - 41;
+        v.* = @as(f32, @floatFromInt(q)) * (if (block % 7 == 0) @as(f32, 0) else if (block % 2 == 0) @as(f32, 0x1p-7) else @as(f32, 0x1p-6));
+    }
+    for (0..4 * width * 8) |bidx| {
+        const block = bytes[bidx * 34 ..][0..34];
+        std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, 0x1p-6)), .little);
+        for (block[2..], 0..) |*v, j| v.* = @bitCast(@as(i8, @intCast((j + bidx) % 13)) - 6);
+    }
+    for (&residual, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 29)) / 16 - 1;
+    const w = try g.upload(bytes);
+    const x = try g.upload(std.mem.asBytes(&inputs));
+    const res = try g.upload(std.mem.asBytes(&residual));
+    const out = try g.alloc(2 * width);
+    for (1..3) |rows| {
+        try check(q35_project_q8_gate_mean(@ptrCast(w.ptr), x.ptr, res.ptr, out.ptr, width, ci(rows), g.stream));
+        var actual: [2 * width]f32 = undefined;
+        try g.get(std.mem.sliceAsBytes(actual[0 .. rows * width]), out);
+        for (actual[0 .. rows * width], 0..) |y, i| {
+            const row = i / width;
+            var sum: f64 = 0;
+            for (0..4) |stream| {
+                const channel = stream * width + i % width;
+                var dot: f64 = 0;
+                for (inputs[row * cols ..][0..cols], 0..) |v, j| {
+                    const q: i8 = @bitCast(bytes[(channel * 8 + j / 32) * 34 + 2 + j % 32]);
+                    dot += @as(f64, v) * @as(f64, @floatFromInt(q)) / 64;
+                }
+                sum += residual[row * 4 * width + channel] / (1 + @exp(-dot));
+            }
+            try std.testing.expectApproxEqAbs(sum / 4, @as(f64, y), 2e-6);
+        }
     }
 }
 
