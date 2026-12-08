@@ -27,6 +27,15 @@ static __global__ void dense_input(const float *x, __nv_bfloat16 *dst, size_t n)
     if (i < n) dst[i] = __float2bfloat16_rn(x[i]);
 }
 
+// 每线程读取四个 FP32 通道，以两对 BF16 一次写回；舍入方式与标量路径相同。
+struct alignas(8) DenseInput4 { __nv_bfloat162 lo, hi; };
+static __global__ void dense_input4(const float4 *x, DenseInput4 *dst, size_t vectors) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vectors) return;
+    const float4 v = x[i];
+    dst[i] = {__floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w)};
+}
+
 template<int Kind>
 static __global__ void dense_weights(const unsigned char *w, __nv_bfloat162 *dst, size_t count, size_t capacity) {
     const size_t pair = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -124,7 +133,10 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
                                  int cols, int rows, int tokens, int kind, int tile, int split, __nv_bfloat16 *input,
                                  __nv_bfloat16 *weights, cudaStream_t stream) {
     const size_t n = (size_t)tokens * cols;
-    dense_input<<<(n + 255) / 256, 256, 0, stream>>>(x, input, n);
+    if (n % 4 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0 && reinterpret_cast<uintptr_t>(input) % 8 == 0) {
+        dense_input4<<<(n + 1023) / 1024, 256, 0, stream>>>(reinterpret_cast<const float4 *>(x),
+                                                            reinterpret_cast<DenseInput4 *>(input), n / 4);
+    } else dense_input<<<(n + 255) / 256, 256, 0, stream>>>(x, input, n);
     if (cudaGetLastError() != cudaSuccess) return -1;
     const float alpha = 1, beta = 0;
     for (int r = 0; r < rows;) {
