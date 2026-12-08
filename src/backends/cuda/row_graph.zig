@@ -1418,6 +1418,49 @@ test "BF16 稠密投影录图与重放逐元素对拍，覆盖原生 BF16、三�
     try checkDenseGemm(.bf16);
 }
 
+test "宽 BF16 投影按输出通道分组时保留词元跨距、分段和尾块" {
+    if (!@import("build_options").cuda_linked) return;
+    const cols = 256;
+    const rows = 8200;
+    const split = 4104;
+    const tokens = 513;
+    const a = std.testing.allocator;
+    const weights = try a.alloc(u16, rows * cols);
+    defer a.free(weights);
+    @memset(weights, 0);
+    for (0..rows) |r| {
+        const first: u32 = @bitCast(@as(f32, @floatFromInt(r % 127)));
+        const last: u32 = @bitCast(@as(f32, @floatFromInt(r / 127)));
+        weights[r * cols] = @intCast(first >> 16);
+        weights[r * cols + cols - 1] = @intCast(last >> 16);
+    }
+    const x = try a.alloc(f32, tokens * cols);
+    defer a.free(x);
+    @memset(x, 0);
+    for (0..tokens) |t| {
+        x[t * cols] = @floatFromInt(t % 43);
+        x[t * cols + cols - 1] = @floatFromInt(t / 43 + 1);
+    }
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const workspace = try g.alloc(1024 * 1024);
+    try check(q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4));
+    const matrix = try g.upload(std.mem.sliceAsBytes(weights));
+    const src = try g.upload(std.mem.sliceAsBytes(x));
+    const bf_input = try g.alloc(x.len / 2);
+    const out = try g.alloc(rows * tokens);
+    // 第一段包含一个 4096 行分组块和八行尾块，第二段从非零权重偏移重新分组。
+    try check(q35_dense_project(g.dense, @ptrCast(matrix.ptr), src.ptr, out.ptr, cols, rows, tokens, @backingInt(@import("../../gguf.zig").TensorType.bf16), 4096, split, bf_input.ptr, null, g.stream));
+    const got = try a.alloc(f32, out.len);
+    defer a.free(got);
+    try g.get(std.mem.sliceAsBytes(got), out);
+    for (0..tokens) |t| for (0..rows) |r| {
+        const want: f32 = @floatFromInt((t % 43) * (r % 127) + (t / 43 + 1) * (r / 127));
+        const offset = if (r < split) t * split + r else tokens * split + t * (rows - split) + r - split;
+        try std.testing.expectEqual(want, got[offset]);
+    };
+}
+
 fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
     const rows = 259;
     const tokens = 1025;
