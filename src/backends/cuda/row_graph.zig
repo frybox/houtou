@@ -3000,27 +3000,31 @@ fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: us
 
 test "分组门控投影与独立投影逐槽一致，SwiGLU 量化结果含半组和" {
     if (!@import("build_options").cuda_linked) return;
+    try checkGroupedProjection(256, .q4_k);
+    try checkGroupedProjection(512, .iq3_s);
+}
+
+fn checkGroupedProjection(comptime dim: usize, comptime down: @import("../../gguf.zig").TensorType) !void {
     const a = std.testing.allocator;
     var graph = try Graph.init(a);
     defer graph.deinit();
     try check(q35_launch_init_tables(graph.stream));
     defer q35_launch_deinit_tables();
     const experts = 8;
-    const dim = 256;
     const repeat = 2;
-    const strides = [_]usize{ 98, 98, 144 };
+    const strides = [_]usize{ 98, 98, if (down == .q4_k) 144 else 110 };
     var matrices: [3]b.Matrix = undefined;
     for (&matrices, strides, 0..) |*m, block_size, j| {
-        const bytes = try a.alloc(u8, experts * dim * block_size);
+        const bytes = try a.alloc(u8, experts * dim * (dim / 256) * block_size);
         defer a.free(bytes);
-        for (0..experts * dim) |r| {
+        for (0..bytes.len / block_size) |r| {
             const w = bytes[r * block_size ..][0..block_size];
             for (w, 0..) |*byte, i| byte.* = @truncate(i * 31 + r * 17 + j * 7 + (r / 13));
             std.mem.writeInt(u16, w[0..2], @bitCast(@as(f16, 0.0009765625)), .little);
-            if (j == 2) std.mem.writeInt(u16, w[2..4], @bitCast(@as(f16, 0.00048828125)), .little);
+            if (j == 2 and down == .q4_k) std.mem.writeInt(u16, w[2..4], @bitCast(@as(f16, 0.00048828125)), .little);
         }
         const device = try graph.upload(bytes);
-        m.* = .{ .kind = if (j == 2) .q4_k else .iq3_xxs, .rows = dim, .cols = dim, .planes = experts, .device = @ptrCast(device.ptr), .bytes = @as([*]const u8, @ptrCast(device.ptr))[0..bytes.len] };
+        m.* = .{ .kind = if (j == 2) down else .iq3_xxs, .rows = dim, .cols = dim, .planes = experts, .device = @ptrCast(device.ptr), .bytes = @as([*]const u8, @ptrCast(device.ptr))[0..bytes.len] };
     }
     for ([_]usize{ 66, 158, 286 }) |count| {
         const ids = try a.alloc(i32, count);

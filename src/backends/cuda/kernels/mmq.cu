@@ -1560,7 +1560,7 @@ struct GroupedIqScratch<IQ, Groups, 0> {
 
 // IQ3 每 32 个权重共用一个整数比例。一个 warp 的两段权重由所有八槽小块复用，
 // 先按 mma 的寄存器布局读出片段和比例，避免每组激活都重新读共享内存、交换比例。
-template<class IQ, int Groups>
+template<class IQ, int Groups, bool Packed>
 static __device__ __forceinline__ void accumulate_iq3_tiles(float (&acc)[Groups][4],
         const int (&packed)[2][16][9], const unsigned char *const (&input)[Groups],
         int block, int factor, float d, unsigned empty_groups) {
@@ -1583,9 +1583,9 @@ static __device__ __forceinline__ void accumulate_iq3_tiles(float (&acc)[Groups]
 #pragma unroll
     for (int t = 0; t < Groups; ++t) {
         if (empty_groups & (1u << t)) continue;
-        const unsigned char *yb = input[t] + block * 292;
-        const int *activation = reinterpret_cast<const int *>(yb + 4);
-        const float dy = *reinterpret_cast<const float *>(yb);
+        const unsigned char *yb = input[t] + block * (Packed ? 2080 * sizeof(int) : 292);
+        const int *activation = reinterpret_cast<const int *>(yb + (Packed ? 32 * sizeof(int) : 4));
+        const float dy = reinterpret_cast<const float *>(yb)[Packed ? 8*t + group : 0];
         float dx[2];
 #pragma unroll
         for (int j = 0; j < 2; ++j) dx[j] = __shfl_sync(0xffffffff, dy, 4*(2*col + j));
@@ -1595,7 +1595,7 @@ static __device__ __forceinline__ void accumulate_iq3_tiles(float (&acc)[Groups]
             q35_tile<8,8,int> y;
             q35_tile<16,8,int> dot;
 #pragma unroll
-            for (int k = 0; k < 2; ++k) y.x[k] = activation[(2*warp + sub)*8 + col + 4*k];
+            for (int k = 0; k < 2; ++k) y.x[k] = activation[Packed ? (((2*warp + sub)*2 + k)*Groups + t)*32 + lane : (2*warp + sub)*8 + col + 4*k];
             q35_mma::mma(dot, weight[sub], y);
 #pragma unroll
             for (int i = 0; i < 4; ++i) sum[i] += dot.x[i] * scales[sub][i/2];
@@ -1607,7 +1607,7 @@ static __device__ __forceinline__ void accumulate_iq3_tiles(float (&acc)[Groups]
 
 // 每个 warp 处理同一专家的 16×8 小块。保持原 IQ 解包与 Q8_K 比例，
 // IQ2_S 每 16 列应用一次子比例，IQ3_XXS 每 32 列应用一次。
-template<class IQ, int Groups = 1, int Blocks = 0>
+template<class IQ, int Groups = 1, int Blocks = 0, bool Packed = false>
 static __global__ void grouped_iq(const unsigned char *weights, size_t stride, const unsigned char *q,
                                   float *out, int rows, int cols, int repeat,
                                   const int *tile_count, const ExpertSlots<8 * Groups> *tiles) {
@@ -1639,7 +1639,8 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     const unsigned char *input[Groups];
 #pragma unroll
     for (int t = 0; t < Groups; ++t)
-        input[t] = q + (size_t)(max(tile.slots[8*t + group], 0) / repeat) * blocks * 292;
+        input[t] = Packed ? q + (size_t)blockIdx.y * blocks * 2080 * sizeof(int) :
+                         q + (size_t)(max(tile.slots[8*t + group], 0) / repeat) * blocks * 292;
     // 每个 warp 解包 16 行的两个子组，也消费这两个子组。共享区按 warp
     // 划分，各 K 块之间只需 warp 内同步；比例和 d 通过 shuffle 传递。
     if constexpr (Blocks != 0) {
@@ -1659,7 +1660,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
         const float d = IQ::d_of(wb);
         __syncwarp();
         if constexpr (Blocks != 0) {
-            accumulate_iq3_tiles<IQ>(acc, packed[warp], input, b, factors[0], d, empty_groups);
+            accumulate_iq3_tiles<IQ, Groups, Packed>(acc, packed[warp], input, b, factors[0], d, empty_groups);
         } else {
             // 通用布局按类型选择 16 或 32 元素片段。
 #pragma unroll
@@ -1791,6 +1792,26 @@ static int launch_grouped_iq(const unsigned char *w, size_t stride, const unsign
 
 extern "C" int q35_quantize_swiglu_q8k(const float *, const float *, void *, int, void *);
 
+// 同一专家的八个激活行原先分散在不同词元。按 MMA 的 lane 顺序连续放置它们，
+// 每个 256 元素块先放 32 个比例，再放八组、每组两半的整数片段。
+static __global__ void pack_iq3_activation(const unsigned char *q, int *out, const int *count,
+                                           const ExpertSlots<32> *tiles) {
+    const int tile = blockIdx.x, b = blockIdx.y;
+    if (tile >= *count) return;
+    out += ((size_t)tile * 2 + b) * 2080;
+    const auto &slots = tiles[tile].slots;
+    if (threadIdx.x < 32) {
+        const int slot = max(0, slots[threadIdx.x]);
+        out[threadIdx.x] = *reinterpret_cast<const int *>(q + ((size_t)slot * 2 + b) * 292);
+    }
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+        const int lane = i % 32, t = (i / 32) % 4, half = (i / 128) % 2, sub = i / 256;
+        const int slot = max(0, slots[8*t + lane/4]);
+        const int *words = reinterpret_cast<const int *>(q + ((size_t)slot * 2 + b) * 292 + 4);
+        out[32 + i] = words[8*sub + 4*half + lane%4];
+    }
+}
+
 // 三个投影共享路由槽；gate/up 共享同一份量化输入。down 的输入在 SwiGLU 收尾时量化。
 extern "C" int q35_grouped_swiglu(const unsigned char *gate_w, const unsigned char *up_w,
                                   const unsigned char *down_w, size_t gu_stride, size_t down_stride,
@@ -1808,6 +1829,18 @@ extern "C" int q35_grouped_swiglu(const unsigned char *gate_w, const unsigned ch
     if (rc) return rc;
     rc = q35_quantize_swiglu_q8k(gate, up, q, count * (hidden / 256), stream);
     if (rc) return rc;
+    const int tiles_max = min(count, count / width + experts);
+    // SwiGLU 量化已读完 gate；只有整块能放进原缓冲时才复用它。
+    if (down_type == Q35_TT_IQ3_S && hidden == 512 && width == 32 &&
+        ((reinterpret_cast<uintptr_t>(down_w) | down_stride) % 16) == 0 &&
+        (size_t)tiles_max * 2 * 2080 <= (size_t)count * hidden) {
+        const auto *tiles = reinterpret_cast<const ExpertSlots<32> *>(scratch + 1);
+        pack_iq3_activation<<<dim3(tiles_max, 2), 256, 0, stream>>>(q, reinterpret_cast<int *>(gate), scratch, tiles);
+        if ((rc = cudaGetLastError())) return rc;
+        grouped_iq<Q35Iq3S, 4, 2, true><<<dim3(rows / 16, tiles_max), 128, 0, stream>>>(down_w, down_stride,
+            reinterpret_cast<const unsigned char *>(gate), out, rows, hidden, 1, scratch, tiles);
+        return cudaGetLastError();
+    }
     return launch_grouped_iq(down_w, down_stride, q, out, hidden, rows, count, 1, experts, down_type, width, scratch, stream);
 }
 
