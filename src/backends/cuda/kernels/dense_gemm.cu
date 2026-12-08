@@ -129,7 +129,11 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
     const float alpha = 1, beta = 0;
     for (int r = 0; r < rows;) {
         const int stride = r < split ? split : rows - split;
-        const int nr = min(tile, (r < split ? split : rows) - r);
+        const int remaining = (r < split ? split : rows) - r;
+        // BF16 矩阵已经完整可读，宽分段无需沿用临时反量化缓冲的大小限制。
+        const bool group_wide = handle && kind == Q35_TT_BF16 && cols == 2048 && tokens == 1024 &&
+                                remaining >= 8192 && remaining % 512 == 0 && stride % 8 == 0 && q35_gpu_cc() == 809;
+        const int nr = group_wide ? remaining : min(tile, remaining);
         float *dst = r < split ? out + r : out + (size_t)tokens * split + (r - split);
         const size_t count = (size_t)nr * cols;
         const __nv_bfloat16 *matrix = weights;
@@ -149,11 +153,12 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
             r += nr;
             continue;
         }
-        // sm_89 上短 K 的宽输出按 512 个通道分组，每组共用激活并写回原行跨距。
-        // 8192×256、1024 词元时实测 56 → 40 µs，组间没有部分和需要合并。
-        constexpr int channels = 512;
+        // 分组复用整批激活，结果直接写入分段的行跨距。512 列投影的小组可提高并行度。
+        const int channels = cols == 512 ? 64 : 512;
         cublasStatus_t rc;
-        if (cols == 256 && tokens >= 512 && nr >= 4096 && nr % channels == 0 && stride % 8 == 0 && q35_gpu_cc() == 809) {
+        const bool group_short = (cols == 256 && tokens >= 512 && nr >= 4096) ||
+                                 (cols == 512 && tokens == 1024 && nr == 2048);
+        if (group_wide || (group_short && nr % channels == 0 && stride % 8 == 0 && q35_gpu_cc() == 809)) {
             rc = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, channels, tokens, cols,
                                             &alpha, matrix, CUDA_R_16BF, cols, channels * cols,
                                             input, CUDA_R_16BF, cols, 0, &beta, dst, CUDA_R_32F,

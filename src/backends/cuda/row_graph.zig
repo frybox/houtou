@@ -1420,10 +1420,12 @@ test "BF16 稠密投影录图与重放逐元素对拍，覆盖原生 BF16、三�
 
 test "宽 BF16 投影按输出通道分组时保留词元跨距、分段和尾块" {
     if (!@import("build_options").cuda_linked) return;
-    const cols = 256;
-    const rows = 8200;
-    const split = 4104;
-    const tokens = 513;
+    try checkGroupedBf16(256, 8200, 4104, 513);
+    try checkGroupedBf16(2048, 8200, 8192, 1024);
+    try checkGroupedBf16(512, 2048, 2048, 1024);
+}
+
+fn checkGroupedBf16(cols: usize, rows: usize, split: usize, tokens: usize) !void {
     const a = std.testing.allocator;
     const weights = try a.alloc(u16, rows * cols);
     defer a.free(weights);
@@ -1449,8 +1451,8 @@ test "宽 BF16 投影按输出通道分组时保留词元跨距、分段和尾�
     const src = try g.upload(std.mem.sliceAsBytes(x));
     const bf_input = try g.alloc(x.len / 2);
     const out = try g.alloc(rows * tokens);
-    // 第一段包含一个 4096 行分组块和八行尾块，第二段从非零权重偏移重新分组。
-    try check(q35_dense_project(g.dense, @ptrCast(matrix.ptr), src.ptr, out.ptr, cols, rows, tokens, @backingInt(@import("../../gguf.zig").TensorType.bf16), 4096, split, bf_input.ptr, null, g.stream));
+    // 每行仅首尾两个系数非零，可逐元素检查整段、分组与短尾段的权重和输出地址。
+    try check(q35_dense_project(g.dense, @ptrCast(matrix.ptr), src.ptr, out.ptr, ci(cols), ci(rows), ci(tokens), @backingInt(@import("../../gguf.zig").TensorType.bf16), 4096, ci(split), bf_input.ptr, null, g.stream));
     const got = try a.alloc(f32, out.len);
     defer a.free(got);
     try g.get(std.mem.sliceAsBytes(got), out);
