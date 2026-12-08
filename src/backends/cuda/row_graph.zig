@@ -9,11 +9,21 @@ pub const Slot = struct { exec: P = null, loop: bool = false };
 extern fn q35_graph_begin_loop(P, *P, *u64) c_int;
 extern fn q35_graph_verify_end(u64, F, F, c_int, F, F, c_int, P) c_int;
 extern fn q35_gpu_cc() c_int;
+extern fn q35_gpu_sm_count() c_int;
+
+pub fn preferredLongBatch() usize {
+    // 4090 D 的 114 个 SM 在 896 行批宽下能更快完成四流投影。
+    return if (q35_gpu_cc() == 809 and q35_gpu_sm_count() == 114) 896 else 1024;
+}
 extern fn q35_dense_create(*P, P, F, usize) c_int;
 extern fn q35_dense_destroy(P) void;
 extern fn q35_dense_expand([*]const u8, F, usize, usize, c_int, P) c_int;
+extern fn q35_pack_gate_weights(F, F, c_int, P) c_int;
+extern fn q35_norm_to_bf16(F, C, F, F, c_int, f32, P) c_int;
+extern fn q35_projected_sigmoid_mean(F, F, F, F, c_int, c_int, F, C, ?F, P) c_int;
+extern fn q35_dense_split_project(P, [*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn q35_dense_project_f32(P, [*]const u8, F, F, c_int, c_int, c_int) c_int;
-extern fn q35_dense_project(P, [*]const u8, F, F, c_int, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
+extern fn q35_dense_project(P, [*]const u8, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
 extern fn cudaStreamCreateWithFlags(*P, c_uint) c_int;
 extern fn cudaStreamDestroy(P) c_int;
 extern fn cudaStreamSynchronize(P) c_int;
@@ -104,7 +114,7 @@ extern fn q35_launch_l2norm(F, c_int, c_int, f32, P) c_int;
 extern fn q35_launch_mul_sigmoid(F, F, c_int, P) c_int;
 extern fn q35_launch_gdn_gamma_rows(F, F, C, C, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn q35_launch_attn_chunk_dyn(F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, f32, c_int, P) c_int;
-const DenseKey = struct { address: usize, rows: usize, cols: usize, kind: @FieldType(b.Matrix, "kind") };
+const DenseKey = struct { gate_layout: bool = false, address: usize, rows: usize, cols: usize, kind: @FieldType(b.Matrix, "kind") };
 const DenseCache = struct {
     enabled: bool = false,
     requested: usize = 0,
@@ -245,7 +255,7 @@ pub const Graph = struct {
     fn denseStorageRows(rows: usize) usize {
         return if (rows >= 256 and rows <= 512) std.mem.alignForward(usize, rows, 8) else rows;
     }
-    fn cachedProjection(g: *Graph, m: b.Matrix, rows: usize) !?F {
+    fn cachedProjection(g: *Graph, m: b.Matrix, rows: usize, pack_source: ?F) !?F {
         const cache = &g.dense_cache;
         const capacity = denseStorageRows(rows) * m.cols;
         const slots = std.mem.alignForward(usize, capacity / 2, 32);
@@ -254,11 +264,12 @@ pub const Graph = struct {
             return null;
         }
         const storage = cache.storage orelse return null;
-        const key = DenseKey{ .address = @intFromPtr(m.device.?), .rows = rows, .cols = m.cols, .kind = m.kind };
+        const key = DenseKey{ .gate_layout = pack_source != null, .address = @intFromPtr(m.device.?), .rows = rows, .cols = m.cols, .kind = m.kind };
         if (cache.entries.get(key)) |ptr| return ptr;
         if (slots > storage.len - cache.used) return null;
         const dst = storage[cache.used..].ptr;
-        try check(q35_dense_expand(m.device.?, dst, rows * m.cols, capacity, @intCast(@backingInt(m.kind)), g.stream));
+        try check(q35_dense_expand(m.device.?, pack_source orelse dst, rows * m.cols, capacity, @intCast(@backingInt(m.kind)), g.stream));
+        if (pack_source) |src| try check(q35_pack_gate_weights(src, dst, ci(rows / 4), g.stream));
         try cache.entries.put(g.a, key, dst);
         cache.used += slots;
         return dst;
@@ -332,6 +343,9 @@ pub const Graph = struct {
         return (try g.projSegments(m, x, rows, rows))[0];
     }
     pub fn projSegments(g: *Graph, m: b.Matrix, x: Vec, rows: usize, split: usize) ![2]Vec {
+        return g.projSegmentsWithInput(m, x, rows, split, null);
+    }
+    fn projSegmentsWithInput(g: *Graph, m: b.Matrix, x: Vec, rows: usize, split: usize, ready_input: ?Vec) ![2]Vec {
         std.debug.assert(split > 0 and split <= rows);
         const tokens = x.len / m.cols;
         std.debug.assert(x.len == tokens * m.cols and tokens > 0);
@@ -340,7 +354,8 @@ pub const Graph = struct {
         const mark = g.cursor;
         // 首次初始化 cuBLAS 的成本由长批次摊销，同一会话的短尾批次可复用句柄。
         // 多流输入会将同一词元展开为多行，冷启动门槛按实际词元数判断。
-        const dense_batch = @min(tokens, g.batch_tokens) >= 1024 or (g.dense != null and tokens >= 128);
+        const batch = @min(tokens, g.batch_tokens);
+        const dense_batch = batch >= 1024 or (batch == 896 and q35_gpu_cc() == 809) or (g.dense != null and tokens >= 128);
         // 长批窄投影直接输出 FP32，复用会话句柄可省去 K 切片的写回和归约。
         if (m.kind == .f32 and g.dense != null and tokens >= 128 and rows >= 128 and rows <= 512 and m.cols >= 1024 and split == rows) {
             if (g.recording and q35_dense_project_f32(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens)) != 0)
@@ -369,15 +384,19 @@ pub const Graph = struct {
             const padded = if (dense_batch and m.kind != .bf16 and split == rows and tile == rows) denseStorageRows(rows) else rows;
             const tile_rows = if (padded == rows) tile else padded;
             const output = if (padded == rows) out else g.tmp(tokens * padded);
-            const input = g.tmp(x.len / 2);
+            const input = ready_input orelse g.tmp(x.len / 2);
             const weights = if (m.kind == .bf16) null else g.tmp(tile_rows * m.cols / 2).ptr;
             const cached = if (g.dense_cache.enabled and g.batch_tokens != std.math.maxInt(usize) and dense_batch and weights != null)
-                try g.cachedProjection(m, rows)
+                try g.cachedProjection(m, rows, null)
             else
                 null;
             // cuBLAS 可直接用每段的宽度作为输出行跨距；短批的 WMMA 使用原来的对齐行。
             // 后续算子可按临时区的 128 字节对齐做向量读取。
             const direct_split = dense_batch and split < rows and tokens > 1 and split * tokens % 32 == 0;
+            const partials = if (ready_input != null and dense_batch and padded == 264 and m.cols == 8192 and (tokens == 896 or tokens == 1024) and split == rows and padded != rows)
+                g.tmp(8 * padded * tokens).ptr
+            else
+                null;
             if (g.recording) {
                 var expanded = cached;
                 if (padded != rows and expanded == null) {
@@ -386,7 +405,10 @@ pub const Graph = struct {
                 }
                 const kind = if (expanded != null) .bf16 else m.kind;
                 const src: [*]const u8 = if (expanded) |ptr| @ptrCast(ptr) else m.device.?;
-                const rc = q35_dense_project(g.dense, src, x.ptr, output.ptr, ci(m.cols), ci(padded), ci(tokens), @intCast(@backingInt(kind)), ci(tile_rows), ci(if (direct_split) split else padded), input.ptr, weights, g.stream);
+                const rc = if (partials) |partial|
+                    q35_dense_split_project(g.dense, src, input.ptr, output.ptr, partial, ci(m.cols), ci(padded), ci(tokens), g.stream)
+                else
+                    q35_dense_project(g.dense, src, if (ready_input != null) null else x.ptr, output.ptr, ci(m.cols), ci(padded), ci(tokens), @intCast(@backingInt(kind)), ci(tile_rows), ci(if (direct_split) split else padded), input.ptr, weights, g.stream);
                 if (rc != 0) {
                     std.log.err("稠密投影失败，状态码 {d}", .{rc});
                     return error.CublasGemmFailed;
@@ -632,6 +654,44 @@ pub const Graph = struct {
     }
     pub fn streamNorm(g: *Graph, out: Vec, x: Vec, w: []const f32, d: usize, eps: f32) !void {
         if (g.recording) try check(ht_stream_norm(out.ptr, x.ptr, w.ptr, ci(d), ci(w.len / d), ci(x.len / d), eps, g.stream));
+    }
+    pub fn projectedSigmoidMean(g: *Graph, m: b.Matrix, input: Vec, x: Vec, width: usize, streams: usize) !Vec {
+        if (!g.canFuseGate(m, input.len / m.cols, width, streams))
+            return g.sigmoidMean(x, try g.proj(m, input, m.rows), width, streams);
+        return g.fusedGate(m, input, x, width, null, null);
+    }
+    fn canFuseGate(g: *Graph, m: b.Matrix, rows: usize, width: usize, streams: usize) bool {
+        return g.batch_tokens != std.math.maxInt(usize) and rows >= 512 and rows % 64 == 0 and streams == 4 and width % 32 == 0 and m.rows == 4 * width and
+            m.cols == 256 and (m.kind == .q8_0 or m.kind == .q4_k or m.kind == .q6_k) and q35_gpu_cc() == 809;
+    }
+    pub fn canProjectNorm(g: *Graph, down: b.Matrix, up: b.Matrix, rows: usize, width: usize, streams: usize) bool {
+        return g.canFuseGate(up, rows, width, streams) and width == 2048 and down.cols == 4 * width and
+            down.rows >= 256 and down.rows <= 512 and (down.kind == .q8_0 or down.kind == .q4_k or down.kind == .q6_k) and
+            (@min(g.batch_tokens, rows) == 896 or @min(g.batch_tokens, rows) >= 1024);
+    }
+    pub fn projectNorm(g: *Graph, down: b.Matrix, x: Vec, w: []const f32, inv: Vec, eps: f32) !Vec {
+        const input = g.tmp(x.len / 2);
+        if (g.recording) try check(q35_norm_to_bf16(x.ptr, w.ptr, inv.ptr, input.ptr, ci(inv.len / 4), eps, g.stream));
+        return (try g.projSegmentsWithInput(down, x, down.rows, down.rows, input))[0];
+    }
+    pub fn fusedGate(g: *Graph, m: b.Matrix, input: Vec, x: Vec, width: usize, norm_weights: ?[]const f32, inverse: ?Vec) !Vec {
+        const rows = input.len / m.cols;
+        std.debug.assert(x.len == rows * width * 4 and m.rows == width * 4);
+        const out = g.tmp(rows * width);
+        const mark = g.cursor;
+        defer g.cursor = mark;
+        const expanded = g.tmp(m.rows * m.cols / 2);
+        const cache = if (g.dense_cache.enabled) try g.cachedProjection(m, m.rows, expanded.ptr) else null;
+        const fragments = cache orelse g.tmp(expanded.len).ptr;
+        const activation = g.tmp(input.len / 2);
+        if (g.recording) {
+            if (cache == null) {
+                try check(q35_dense_expand(m.device.?, expanded.ptr, expanded.len * 2, expanded.len * 2, @intCast(@backingInt(m.kind)), g.stream));
+                try check(q35_pack_gate_weights(expanded.ptr, fragments, ci(width), g.stream));
+            }
+            try check(q35_projected_sigmoid_mean(input.ptr, fragments, x.ptr, out.ptr, ci(rows), ci(width), activation.ptr, weight(norm_weights), if (inverse) |inv| inv.ptr else null, g.stream));
+        }
+        return out;
     }
     pub fn sigmoidMean(g: *Graph, x: Vec, gates: Vec, width: usize, streams: usize) !Vec {
         const rows = x.len / (width * streams);
@@ -3061,5 +3121,130 @@ fn checkGroupedProjection(comptime dim: usize, comptime down: @import("../../ggu
         try graph.get(std.mem.sliceAsBytes(got), actual);
         try std.testing.expect(@abs(ref[3 * dim]) > 0);
         try std.testing.expectEqualSlices(f32, ref, got);
+    }
+}
+
+test "四流投影加权平均的缓存和直接展开均与逐通道标量一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const rows = 512;
+    const width = 64;
+    const rank = 256;
+    const a = std.testing.allocator;
+    const weights = try a.alloc(u8, 4 * width * (rank / 32) * 34);
+    defer a.free(weights);
+    @memset(weights, 0);
+    // 各行的八个量化块各取一个不同位置，同时覆盖两个半片和全部 K 块。
+    for (0..4 * width) |c| for (0..8) |k| {
+        const block = weights[(c * 8 + k) * 34 ..][0..34];
+        std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, 0.25)), .little);
+        block[2 + (c + 7 * k) % 32] = @intCast(1 + c % 5);
+    };
+    const input = try a.alloc(f32, rows * rank);
+    defer a.free(input);
+    for (input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i + i / rank) % 31)) - 15)) / 16;
+    const residual = try a.alloc(f32, rows * 4 * width);
+    defer a.free(residual);
+    for (residual, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 101)) / 32;
+    const Case = struct {
+        m: b.Matrix,
+        input: Vec,
+        residual: Vec,
+        y: Vec,
+        norm: ?Vec = null,
+        inv: ?Vec = null,
+        fn run(c: *@This(), g: *Graph) !void {
+            const result = if (c.inv != null) try g.fusedGate(c.m, c.input, c.residual, width, c.norm, c.inv) else try g.projectedSigmoidMean(c.m, c.input, c.residual, width, 4);
+            try g.copy(c.y, result);
+        }
+    };
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const device = try g.upload(weights);
+    var c = Case{ .m = .{ .bytes = weights, .device = @ptrCast(device.ptr), .rows = 4 * width, .cols = rank, .planes = 1, .kind = .q8_0 }, .input = try g.upload(std.mem.sliceAsBytes(input)), .residual = try g.upload(std.mem.sliceAsBytes(residual)), .y = try g.alloc(rows * width) };
+    const result = try a.alloc(f32, rows * width);
+    defer a.free(result);
+    for (0..4) |pass| {
+        if (pass == 3) {
+            if (q35_gpu_cc() != 809) break;
+            c.norm = try g.upload(std.mem.sliceAsBytes(residual[0 .. 4 * width]));
+            c.inv = try g.upload(std.mem.sliceAsBytes(input[0 .. 4 * rows]));
+        }
+        if (pass == 1) g.beginReadOnlyProjections();
+        try g.runDirect(rows, &c, Case.run);
+        try g.get(std.mem.sliceAsBytes(result), c.y);
+        for (result, 0..) |v, i| {
+            const t = i / width;
+            var sum: f32 = 0;
+            for (0..4) |s| {
+                const cidx = s * width + i % width;
+                var dot: f32 = 0;
+                for (0..8) |k| dot += input[t * rank + 32 * k + (cidx + 7 * k) % 32] * @as(f32, @floatFromInt(1 + cidx % 5)) * 0.25;
+                const value = residual[t * 4 * width + cidx];
+                sum += (if (pass == 3) value * input[t * 4 + s] * residual[cidx] else value) / (1 + @exp(-dot));
+            }
+            try std.testing.expectApproxEqAbs(sum / 4, v, 2e-6);
+        }
+    }
+}
+
+test "四流归一化投影保留行比例且八份 K 切片与标量相符" {
+    if (!@import("build_options").cuda_linked or q35_gpu_cc() != 809) return;
+    const tokens = 896;
+    const width = 2048;
+    const cols = width * 4;
+    const channels = 260;
+    const a = std.testing.allocator;
+    const x = try a.alloc(f32, tokens * cols);
+    defer a.free(x);
+    const w = try a.alloc(f32, cols);
+    defer a.free(w);
+    const bytes = try a.alloc(u8, channels * (cols / 32) * 34);
+    defer a.free(bytes);
+    @memset(bytes, 0);
+    for (w, 0..) |*v, i| v.* = @as(f32, @floatFromInt(1 + i % 17)) / 16;
+    for (x, 0..) |*v, i| {
+        const amplitude: f32 = @floatFromInt(1 + (i / width) % 5);
+        v.* = if (i % 3 == 0) -amplitude else amplitude;
+    }
+    // 每份 K 切片贡献不同输出列；浮点输入保留各词元及各流自己的平方和。
+    for (0..channels) |r| for (0..8) |k| {
+        const j = k * 1024 + (r + 17 * k) % 1024;
+        const at = (r * (cols / 32) + j / 32) * 34;
+        std.mem.writeInt(u16, bytes[at..][0..2], @bitCast(@as(f16, 0.25)), .little);
+        bytes[at + 2 + j % 32] = @intCast(1 + r % 7);
+    };
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const gpu_w = try g.upload(bytes);
+    const Case = struct {
+        matrix: b.Matrix,
+        x: Vec,
+        norm: Vec,
+        inv: Vec,
+        y: Vec,
+        fn run(c: *@This(), graph: *Graph) !void {
+            try graph.copy(c.y, try graph.projectNorm(c.matrix, c.x, c.norm, c.inv, 0.125));
+        }
+    };
+    var c = Case{ .matrix = .{ .bytes = bytes, .device = @ptrCast(gpu_w.ptr), .rows = channels, .cols = cols, .planes = 1, .kind = .q8_0 }, .x = try g.upload(std.mem.sliceAsBytes(x)), .norm = try g.upload(std.mem.sliceAsBytes(w)), .inv = try g.alloc(tokens * 4), .y = try g.alloc(tokens * channels) };
+    try g.runDirect(tokens, &c, Case.run);
+    const y = try a.alloc(f32, c.y.len);
+    defer a.free(y);
+    const inv = try a.alloc(f32, c.inv.len);
+    defer a.free(inv);
+    try g.get(std.mem.sliceAsBytes(y), c.y);
+    try g.get(std.mem.sliceAsBytes(inv), c.inv);
+    for (inv, 0..) |v, i| try std.testing.expectApproxEqAbs(1 / @sqrt(x[i * width] * x[i * width] + 0.125), v, 2e-7);
+    for (y, 0..) |got, i| {
+        const r = i % channels;
+        const t = i / channels;
+        var expected: f32 = 0;
+        for (0..8) |k| {
+            const j = k * 1024 + (r + 17 * k) % 1024;
+            const bits: u32 = @bitCast(x[t * cols + j] * inv[t * 4 + j / width] * w[j]);
+            const rounded: f32 = @bitCast((bits +% (0x7fff + ((bits >> 16) & 1))) & 0xffff0000);
+            expected += rounded * 0.25 * @as(f32, @floatFromInt(1 + r % 7));
+        }
+        try std.testing.expectApproxEqAbs(expected, got, 1e-6);
     }
 }

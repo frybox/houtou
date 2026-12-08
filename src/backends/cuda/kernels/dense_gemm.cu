@@ -133,17 +133,17 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
                                  int cols, int rows, int tokens, int kind, int tile, int split, __nv_bfloat16 *input,
                                  __nv_bfloat16 *weights, cudaStream_t stream) {
     const size_t n = (size_t)tokens * cols;
-    if (n % 4 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0 && reinterpret_cast<uintptr_t>(input) % 8 == 0) {
+    if (x && n % 4 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0 && reinterpret_cast<uintptr_t>(input) % 8 == 0) {
         dense_input4<<<(n + 1023) / 1024, 256, 0, stream>>>(reinterpret_cast<const float4 *>(x),
                                                             reinterpret_cast<DenseInput4 *>(input), n / 4);
-    } else dense_input<<<(n + 255) / 256, 256, 0, stream>>>(x, input, n);
+    } else if (x) dense_input<<<(n + 255) / 256, 256, 0, stream>>>(x, input, n);
     if (cudaGetLastError() != cudaSuccess) return -1;
     const float alpha = 1, beta = 0;
     for (int r = 0; r < rows;) {
         const int stride = r < split ? split : rows - split;
         const int remaining = (r < split ? split : rows) - r;
         // BF16 矩阵已经完整可读，宽分段无需沿用临时反量化缓冲的大小限制。
-        const bool group_wide = handle && kind == Q35_TT_BF16 && cols == 2048 && tokens == 1024 &&
+        const bool group_wide = handle && kind == Q35_TT_BF16 && cols == 2048 && (tokens == 896 || tokens == 1024) &&
                                 remaining >= 8192 && remaining % 512 == 0 && stride % 8 == 0 && q35_gpu_cc() == 809;
         const int nr = group_wide ? remaining : min(tile, remaining);
         float *dst = r < split ? out + r : out + (size_t)tokens * split + (r - split);
@@ -169,7 +169,7 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
         const int channels = cols == 512 ? 64 : 512;
         cublasStatus_t rc;
         const bool group_short = (cols == 256 && tokens >= 512 && nr >= 4096) ||
-                                 (cols == 512 && tokens == 1024 && nr == 2048);
+                                 (cols == 512 && (tokens == 896 || tokens == 1024) && nr == 2048);
         if (group_wide || (group_short && nr % channels == 0 && stride % 8 == 0 && q35_gpu_cc() == 809)) {
             rc = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, channels, tokens, cols,
                                             &alpha, matrix, CUDA_R_16BF, cols, channels * cols,
@@ -184,4 +184,143 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
         r += nr;
     }
     return 0;
+}
+
+// 按 mma.m16n8k16 的片段布局存储只读权重；四个流的同一组通道相邻。
+static __global__ void pack_gate_weights(const uint32_t *src, uint2 *dst, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width * 256) return;
+    const int lane = i % 32, stream = i / 32 % 4, k = i / 128 % 16;
+    const int row = stream * width + i / 2048 * 8 + lane / 4;
+    src += row * 128 + k * 8 + lane % 4;
+    dst[i] = make_uint2(src[0], src[4]);
+}
+extern "C" int q35_pack_gate_weights(const void *src, void *dst, int width, cudaStream_t stream) {
+    pack_gate_weights<<<width, 256, 0, stream>>>(static_cast<const uint32_t *>(src), static_cast<uint2 *>(dst), width);
+    return cudaGetLastError();
+}
+
+static __device__ __forceinline__ unsigned gate_pair(const float *src) {
+    const float2 x = *reinterpret_cast<const float2 *>(src);
+    const __nv_bfloat162 v = __floats2bfloat162_rn(x.x, x.y);
+    return reinterpret_cast<const unsigned *>(&v)[0];
+}
+static __global__ void pack_gate_input(const float *src, uint4 *dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, lane = i % 32;
+    const int row = i / 512 * 16 + lane / 4, col = (i / 32 % 16) * 16 + (lane % 4) * 2;
+    src += row * 256 + col;
+    dst[i] = make_uint4(gate_pair(src), gate_pair(src + 8*256), gate_pair(src + 8), gate_pair(src + 8*256 + 8));
+}
+
+// 每个 warp 计算 64 行、8 个通道的四组门。每次加载的权重用于四个行片段，
+// 最终按原顺序乘以各流输入并求和，省去四组 FP32 门的整批写回与重读。
+template<bool Normalize>
+static __global__ void projected_sigmoid_mean(const uint4 *input, const uint2 *weights, const float *x,
+                                               float *out, int width, const float *norm, const float *inverse) {
+    const int lane = threadIdx.x % 32, tile = blockIdx.x * 4 + threadIdx.x / 32;
+    float acc[4][4][4] = {};
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        uint4 a[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) a[m] = input[(((blockIdx.y * 4 + m)*16 + k)*32) + lane];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint2 b = weights[(((tile*16 + k)*4 + s)*32) + lane];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                float *v = acc[m][s];
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
+                    : "r"(a[m].x), "r"(a[m].y), "r"(a[m].z), "r"(a[m].w), "r"(b.x), "r"(b.y));
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int row = blockIdx.y * 64 + m * 16 + lane / 4 + half * 8;
+            const int col = tile * 8 + lane % 4 * 2;
+            float2 sum = {};
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                float2 v = *reinterpret_cast<const float2 *>(x + ((size_t)row*4 + s)*width + col);
+                if constexpr (Normalize) {
+                    const float2 w = *reinterpret_cast<const float2 *>(norm + s*width + col);
+                    const float inv = inverse[row*4 + s];
+                    v.x = v.x * inv * w.x;
+                    v.y = v.y * inv * w.y;
+                }
+                sum.x += v.x * (1.f / (1.f + expf(-acc[m][s][2*half])));
+                sum.y += v.y * (1.f / (1.f + expf(-acc[m][s][2*half + 1])));
+            }
+            *reinterpret_cast<float2 *>(out + (size_t)row*width + col) = make_float2(sum.x*.25f, sum.y*.25f);
+        }
+    }
+}
+extern "C" int q35_projected_sigmoid_mean(const float *input, const void *weights, const float *x, float *out,
+                                         int rows, int width, void *tmp, const float *norm, const float *inverse, cudaStream_t stream) {
+    auto *a = static_cast<uint4 *>(tmp);
+    pack_gate_input<<<rows/8, 256, 0, stream>>>(input, a);
+    const auto rc = cudaGetLastError();
+    if (rc) return rc;
+    const dim3 grid(width / 32, rows / 64);
+    const auto *w = static_cast<const uint2 *>(weights);
+    if (norm) projected_sigmoid_mean<true><<<grid, 128, 0, stream>>>(a, w, x, out, width, norm, inverse);
+    else projected_sigmoid_mean<false><<<grid, 128, 0, stream>>>(a, w, x, out, width, nullptr, nullptr);
+    return cudaGetLastError();
+}
+
+// 每行 128 个线程的平方和顺序与 stream_norm 相同。保留倒均方根供后续门控使用，
+// 同时直接写投影所需的 BF16，避免将宽行的 FP32 归一化结果写回再转换。
+static __global__ void norm_to_bf16(const float *x, const float *weight, float *inverse,
+                                    __nv_bfloat16 *out, float eps) {
+    const int tid = threadIdx.x, row = blockIdx.x;
+    x += (size_t)row * 2048;
+    out += (size_t)row * 2048;
+    weight += (row % 4) * 2048;
+    float values[16], sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        values[i] = x[i*128 + tid];
+        sum += values[i] * values[i];
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(~0u, sum, d);
+    __shared__ float partial[4];
+    if (tid % 32 == 0) partial[tid / 32] = sum;
+    __syncthreads();
+    const float inv = rsqrtf((partial[0] + partial[1] + partial[2] + partial[3]) / 2048.f + eps);
+    if (tid == 0) inverse[row] = inv;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) out[i*128 + tid] = __float2bfloat16_rn(values[i] * inv * weight[i*128 + tid]);
+}
+extern "C" int q35_norm_to_bf16(const float *x, const float *weight, float *inverse, void *out,
+                                int rows, float eps, cudaStream_t stream) {
+    norm_to_bf16<<<4 * rows, 128, 0, stream>>>(x, weight, inverse, static_cast<__nv_bfloat16 *>(out), eps);
+    return cudaGetLastError();
+}
+
+// 窄输出沿 K 切为八份，每份占一段连续 FP32 输出。按切片顺序求和，
+// 避免原子累加导致同一输入在不同调度下得到不同的结果。
+static __global__ void sum_projection_slices(const float *parts, float *out, int elements) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sum += parts[(size_t)j * elements + i];
+    out[i] = sum;
+}
+extern "C" int q35_dense_split_project(cublasHandle_t handle, const void *w, const void *x, float *out,
+                                      float *parts, int cols, int rows, int tokens, cudaStream_t stream) {
+    const int slice = cols / 8, elements = rows * tokens;
+    const float one = 1.f, zero = 0.f;
+    const auto rc = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, slice,
+        &one, w, CUDA_R_16BF, cols, slice, x, CUDA_R_16BF, cols, slice, &zero, parts, CUDA_R_32F,
+        rows, elements, 8, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (rc != CUBLAS_STATUS_SUCCESS) return rc;
+    sum_projection_slices<<<(elements + 255) / 256, 256, 0, stream>>>(parts, out, elements);
+    return cudaGetLastError();
 }
