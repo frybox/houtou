@@ -598,9 +598,11 @@ const CudaGraph = struct {
     const V = rg.Vec;
     const max_batch = 4096;
 
-    fn prefillBatch(prompt_len: usize) !usize {
+    fn prefillBatch(e: *Engine, prompt_len: usize) !usize {
         const limit = if (@import("../process_env.zig").get("WUKONG_QWEN4_BATCH_K")) |value|
             std.fmt.parseInt(usize, value, 10) catch return error.InvalidBatchSize
+        else if (prompt_len >= 8192 and e.hc == 4 and e.d == 2048)
+            rg.preferredLongBatch()
         else
             1024;
         if (limit == 0 or limit > max_batch) return error.InvalidBatchSize;
@@ -765,14 +767,21 @@ const CudaGraph = struct {
         }
         fn mix(s: *Session, g: *G, h: HC, res: V) ![2]V {
             const e = s.e;
-            const xn = try s.norm(g, res, h.norm, e.d);
             const scale = 1 / @as(f32, @floatFromInt(e.hc));
+            const rows = res.len / (e.hc * e.d);
+            if (h.down.b == null and g.canProjectNorm(h.down.a, h.up, rows, e.d, e.hc)) {
+                const inverse = g.tmp(rows * e.hc);
+                const projection = try g.projectNorm(h.down.a, res, h.norm, inverse, e.eps);
+                const parts = try g.scaledSiluSplit(projection, h.down.a.rows, h.down.split, scale);
+                return .{ try g.fusedGate(h.up, parts[0], res, e.d, h.norm, inverse), parts[1] };
+            }
+            const xn = try s.norm(g, res, h.norm, e.d);
             const p = if (h.down.b != null) blk: {
                 const parts = try pair(g, h.down, xn);
                 _ = try g.scaledSiluSplit(parts[0], h.down.split, h.down.split, scale);
                 break :blk parts;
             } else try g.scaledSiluSplit(try g.proj(h.down.a, xn, h.down.a.rows), h.down.a.rows, h.down.split, scale);
-            return .{ try g.sigmoidMean(xn, try g.proj(h.up, p[0], h.up.rows), e.d, e.hc), p[1] };
+            return .{ try g.projectedSigmoidMean(h.up, p[0], xn, e.d, e.hc), p[1] };
         }
         fn inject(s: *Session, g: *G, res: V, x: V, gate: V) !void {
             try g.gatedAdd(res, x, gate, s.e.d, s.e.hc, 1 / @as(f32, @floatFromInt(s.e.hc)), 2);
@@ -1006,7 +1015,7 @@ const CudaGraph = struct {
         var g = try G.init(mem);
         defer g.deinit();
         const cap = prompt.len + count;
-        const batch = try prefillBatch(prompt.len);
+        const batch = try prefillBatch(e, prompt.len);
         var s = try Session.init(e, mem, &g, cap, batch);
         const tokens = try mem.alloc(u32, cap);
         @memcpy(tokens[0..prompt.len], prompt);
