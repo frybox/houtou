@@ -77,6 +77,54 @@ extern "C" int ht_gated_add(float *dst, const float *x, const float *gate, int w
                                                                         gain);
     return cudaGetLastError();
 }
+// 连续通道共用八个槽位的权重。按原顺序做 FMA 后直接更新四条残差流。
+template<int Channels>
+struct alignas(Channels * sizeof(float)) ChannelGroup { float v[Channels]; };
+
+template<int Channels>
+static __global__ void weighted_gated_add_four(ChannelGroup<Channels> *dst, const ChannelGroup<Channels> *values,
+                                               const float *weights, const ChannelGroup<Channels> *shared,
+                                               const float *shared_gate, const float *gates, int width) {
+    const int row = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= width) return;
+    ChannelGroup<Channels> mixed = {};
+#pragma unroll
+    for (int slot = 0; slot < 8; ++slot) {
+        const size_t i = (size_t)row * 8 + slot;
+        const auto x = values[i * width + j];
+#pragma unroll
+        for (int c = 0; c < Channels; ++c) mixed.v[c] = fmaf(weights[i], x.v[c], mixed.v[c]);
+    }
+    const float a = sigmoid(shared_gate[row]);
+    const auto x = shared[(size_t)row * width + j];
+#pragma unroll
+    for (int c = 0; c < Channels; ++c) mixed.v[c] = fmaf(a, x.v[c], mixed.v[c]);
+#pragma unroll
+    for (int stream = 0; stream < 4; ++stream) {
+        const size_t s = (size_t)row * 4 + stream;
+        const float gain = 2.f * sigmoid(0.25f * gates[s]);
+        auto v = dst[s * width + j];
+#pragma unroll
+        for (int c = 0; c < Channels; ++c) v.v[c] = fmaf(gain, mixed.v[c], v.v[c]);
+        dst[s * width + j] = v;
+    }
+}
+extern "C" int ht_weighted_gated_add_four(float *dst, const float *values, const float *weights,
+                                         const float *shared, const float *shared_gate, const float *gates,
+                                         int width, int rows, cudaStream_t st) {
+    if (rows >= 128 && width % 4 == 0 && ((uintptr_t(dst) | uintptr_t(values) | uintptr_t(shared)) % 16 == 0)) {
+        using V = ChannelGroup<4>;
+        weighted_gated_add_four<<<dim3((width + 255) / 256, rows), 64, 0, st>>>(
+            reinterpret_cast<V *>(dst), reinterpret_cast<const V *>(values), weights,
+            reinterpret_cast<const V *>(shared), shared_gate, gates, width / 4);
+    } else {
+        using V = ChannelGroup<1>;
+        weighted_gated_add_four<<<dim3((width + 127) / 128, rows), 128, 0, st>>>(
+            reinterpret_cast<V *>(dst), reinterpret_cast<const V *>(values), weights,
+            reinterpret_cast<const V *>(shared), shared_gate, gates, width);
+    }
+    return cudaGetLastError();
+}
 // 升序扫描使相同分数的专家优先选择较小编号。每行只对选中的元素归一化。
 static __global__ void topk(const float *x, int *ids, float *w, int width, int count, float scale) {
     int t = blockIdx.x, lane = threadIdx.x;

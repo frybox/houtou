@@ -102,6 +102,7 @@ extern fn ht_indexed_causal(F, F, F, F, F, ?F, F, c_int, c_int, c_int, c_int, c_
 extern fn ht_stream_norm(F, F, C, c_int, c_int, c_int, f32, P) c_int;
 extern fn ht_broadcast_rows(F, F, ?F, c_int, c_int, c_int, P) c_int;
 extern fn ht_sigmoid_mean(F, F, F, c_int, c_int, c_int, P) c_int;
+extern fn ht_weighted_gated_add_four(F, F, F, F, F, F, c_int, c_int, P) c_int;
 extern fn ht_gated_add(F, F, F, c_int, c_int, c_int, f32, f32, P) c_int;
 extern fn ht_topk_softmax(F, F, F, c_int, c_int, c_int, f32, P) c_int;
 extern fn ht_signed_dot_gate(F, F, F, F, c_int, c_int, c_int, P) c_int;
@@ -715,6 +716,18 @@ pub const Graph = struct {
         const out = g.tmp(rows * width);
         if (g.recording) try check(ht_sigmoid_mean(x.ptr, gates.ptr, out.ptr, ci(width), ci(streams), ci(rows), g.stream));
         return out;
+    }
+    pub fn weightedGatedAdd(g: *Graph, dst: Vec, values: Vec, weights: Vec, shared: Vec, shared_gate: Vec, gates: Vec, width: usize) !void {
+        const rows = shared_gate.len;
+        const streams = gates.len / rows;
+        if (streams == 4 and weights.len == rows * 8) {
+            if (g.recording) try check(ht_weighted_gated_add_four(dst.ptr, values.ptr, weights.ptr, shared.ptr, shared_gate.ptr, gates.ptr, ci(width), ci(rows), g.stream));
+            return;
+        }
+        const mixed = g.tmp(shared.len);
+        try g.weighted(mixed, values, weights, rows);
+        try g.gatedAdd(mixed, shared, shared_gate, width, 1, 1, 1);
+        try g.gatedAdd(dst, mixed, gates, width, streams, 1 / @as(f32, @floatFromInt(streams)), 2);
     }
     pub fn gatedAdd(g: *Graph, dst: Vec, x: Vec, gates: Vec, width: usize, streams: usize, factor: f32, gain: f32) !void {
         if (g.recording) try check(ht_gated_add(dst.ptr, x.ptr, gates.ptr, ci(width), ci(streams), ci(x.len / width), factor, gain, g.stream));
@@ -3013,6 +3026,43 @@ test "四流门控残差按词元共享输入，各流保留各自的门和原�
         const gain = 2 / (1 + @exp(-0.25 * gates[i / width]));
         const x = input[i / (4 * width) * width + i % width];
         try std.testing.expectApproxEqAbs(old + gain * x, result, 1e-6);
+    }
+}
+
+test "加权行与双门残差融合覆盖八槽、各流独立门和尾列" {
+    if (!@import("build_options").cuda_linked) return;
+    try checkWeightedGatedAdd(3, 131);
+    try checkWeightedGatedAdd(128, 36);
+}
+
+fn checkWeightedGatedAdd(comptime rows: usize, comptime width: usize) !void {
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var values: [rows * 8 * width]f32 = undefined;
+    var weights: [rows * 8]f32 = undefined;
+    var shared: [rows * width]f32 = undefined;
+    var gates: [rows * 4]f32 = undefined;
+    var dst: [rows * 4 * width]f32 = undefined;
+    var shared_gate: [rows]f32 = undefined;
+    for (&shared_gate, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) - 2;
+    for (&values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 53)) / 16 - 1;
+    for (&weights, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 11)) / 16;
+    for (&shared, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 37)) / 8 - 2;
+    for (&gates, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 23)) - 5;
+    for (&dst, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 19)) / 8;
+    const out = try g.upload(std.mem.asBytes(&dst));
+    g.recording = true;
+    try g.weightedGatedAdd(out, try g.upload(std.mem.asBytes(&values)), try g.upload(std.mem.asBytes(&weights)), try g.upload(std.mem.asBytes(&shared)), try g.upload(std.mem.asBytes(&shared_gate)), try g.upload(std.mem.asBytes(&gates)), width);
+    var result: [dst.len]f32 = undefined;
+    try g.get(std.mem.asBytes(&result), out);
+    for (result, 0..) |y, i| {
+        const row = i / (4 * width);
+        const col = i % width;
+        var sum: f64 = 0;
+        for (0..8) |slot| sum += @as(f64, weights[row * 8 + slot]) * values[(row * 8 + slot) * width + col];
+        sum += shared[row * width + col] / (1 + @exp(-@as(f64, shared_gate[row])));
+        const expected = dst[i] + 2 * sum / (1 + @exp(-0.25 * @as(f64, gates[i / width])));
+        try std.testing.expectApproxEqAbs(expected, @as(f64, y), 2e-6);
     }
 }
 
