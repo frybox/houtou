@@ -17,6 +17,7 @@ pub fn preferredLongBatch() usize {
 }
 extern fn q35_dense_create(*P, P, F, usize) c_int;
 extern fn q35_dense_destroy(P) void;
+extern fn cublasSetWorkspace_v2(P, P, usize) c_int;
 extern fn q35_dense_expand([*]const u8, F, usize, usize, c_int, P) c_int;
 extern fn q35_pack_gate_weights(F, F, c_int, P) c_int;
 extern fn q35_norm_to_bf16(F, C, F, F, c_int, f32, P) c_int;
@@ -122,6 +123,7 @@ const DenseCache = struct {
     enabled: bool = false,
     requested: usize = 0,
     storage: ?Vec = null,
+    expanded_workspace: bool = false,
     used: usize = 0,
     entries: std.AutoHashMapUnmanaged(DenseKey, F) = .empty,
 };
@@ -140,6 +142,7 @@ pub const Graph = struct {
     history_trace: ?struct { history: Vec, rows: Vec } = null,
     sample_work: P = null,
     dense: P = null,
+    dense_workspace: Vec = &.{},
     dense_cache: DenseCache = .{},
     batch_tokens: usize = std.math.maxInt(usize),
     pub fn init(a: std.mem.Allocator) !Graph {
@@ -231,7 +234,16 @@ pub const Graph = struct {
     pub fn beginReadOnlyProjections(g: *Graph) void {
         g.dense_cache.enabled = true;
     }
+    fn restoreDenseWorkspace(g: *Graph) void {
+        if (!g.dense_cache.expanded_workspace) return;
+        if (cublasSetWorkspace_v2(g.dense, g.dense_workspace.ptr, g.dense_workspace.len * 4) != 0) {
+            q35_dense_destroy(g.dense);
+            g.dense = null;
+        }
+        g.dense_cache.expanded_workspace = false;
+    }
     pub fn endReadOnlyProjections(g: *Graph) void {
+        g.restoreDenseWorkspace();
         if (g.dense_cache.storage) |v| _ = cudaFree(@ptrCast(v.ptr));
         g.dense_cache.entries.deinit(g.a);
         g.dense_cache = .{};
@@ -243,16 +255,30 @@ pub const Graph = struct {
         var total: usize = 0;
         try check(cudaMemGetInfo(&free, &total));
         // 先分配必需的临时区，再从剩余显存中取最多一半；后续扩容优先于权重缓存。
-        const bytes = @min(cache.requested, free / 2);
+        const budget = free / 2;
+        const bytes = @min(cache.requested, budget);
+        // 896 行的稠密投影可用更大的 cuBLAS 工作区。只用缓存预算的余量，权重优先。
+        const workspace_bytes = 32 * 1024 * 1024;
+        const expand = g.dense != null and g.batch_tokens == 896 and preferredLongBatch() == 896 and budget - bytes >= workspace_bytes;
         var ptr: P = null;
-        const rc = if (bytes >= 256) cudaMalloc(&ptr, bytes) else 2;
+        var extra: usize = if (expand) workspace_bytes else 0;
+        var rc = if (bytes >= 256) cudaMalloc(&ptr, bytes + extra) else @as(c_int, 2);
+        if (rc == 2 and extra != 0) {
+            _ = cudaGetLastError();
+            extra = 0;
+            rc = cudaMalloc(&ptr, bytes);
+        }
         if (rc == 2) {
             if (bytes >= 256) _ = cudaGetLastError();
             cache.enabled = false;
             return;
         }
         try check(rc);
-        cache.storage = @as(F, @ptrCast(@alignCast(ptr.?)))[0 .. bytes / 4];
+        cache.storage = @as(F, @ptrCast(@alignCast(ptr.?)))[0 .. (bytes + extra) / 4];
+        if (extra != 0 and cublasSetWorkspace_v2(g.dense, ptr, extra) == 0) {
+            cache.expanded_workspace = true;
+            cache.used = extra / 4;
+        }
     }
     // 窄投影的 BF16 权重补到八行后，cuBLAS 可使用对齐的张量核路径。
     fn denseStorageRows(rows: usize) usize {
@@ -289,6 +315,8 @@ pub const Graph = struct {
     }
     pub fn run(g: *Graph, slot: *Slot, ctx: anytype, comptime build: anytype) !void {
         if (slot.exec == null) {
+            // 捕获的 cuBLAS 节点会保留工作区指针，录制前切回会话常驻缓冲。
+            g.restoreDenseWorkspace();
             try g.prepare(ctx, build);
             var parent: P = null;
             defer if (parent != null) {
@@ -375,6 +403,7 @@ pub const Graph = struct {
         if ((dense_batch or short_tile) and dense_shape and q35_gpu_cc() >= 800) {
             if (dense_batch and g.dense == null) {
                 const workspace = try g.alloc(1024 * 1024);
+                g.dense_workspace = workspace;
                 const rc = q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4);
                 if (rc != 0) {
                     std.log.err("cuBLAS 初始化失败，状态码 {d}", .{rc});
@@ -1510,10 +1539,11 @@ fn checkLargeKRows(comptime kind: @import("../../gguf.zig").TensorType) !void {
 
 test "BF16 稠密投影录图与重放逐元素对拍，覆盖原生 BF16、三种量化、多行块和非零尾行" {
     if (!@import("build_options").cuda_linked or q35_gpu_cc() < 800) return;
-    try checkDenseGemm(.q8_0);
-    try checkDenseGemm(.q6_k);
-    try checkDenseGemm(.q4_k);
-    try checkDenseGemm(.bf16);
+    try checkDenseGemm(.q8_0, 1025);
+    try checkDenseGemm(.q6_k, 1025);
+    try checkDenseGemm(.q4_k, 1025);
+    try checkDenseGemm(.bf16, 1025);
+    if (preferredLongBatch() == 896) try checkDenseGemm(.q8_0, 896);
 }
 
 test "宽 BF16 投影按输出通道分组时保留词元跨距、分段和尾块" {
@@ -1561,9 +1591,8 @@ fn checkGroupedBf16(cols: usize, rows: usize, split: usize, tokens: usize) !void
     };
 }
 
-fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
+fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType, comptime tokens: usize) !void {
     const rows = 259;
-    const tokens = 1025;
     const cols = 512;
     const elems = comptime @import("../../gguf.zig").blockElems(kind);
     const bytes = comptime @import("../../gguf.zig").blockBytes(kind);
@@ -1653,9 +1682,10 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType) !void {
                 try g.runDirect(tokens, &c, Case.record);
                 if (kind != .bf16) {
                     try std.testing.expectEqual(@as(usize, 1), g.dense_cache.entries.count());
-                    try std.testing.expectEqual(@as(usize, 264 * cols / 2), g.dense_cache.used);
+                    const offset: usize = if (g.dense_cache.expanded_workspace) 32 * 1024 * 1024 / 4 else 0;
+                    try std.testing.expectEqual(offset + 264 * cols / 2, g.dense_cache.used);
                     var padding: [(264 - rows) * cols / 2]u32 = undefined;
-                    const cached_weights = g.dense_cache.storage.?;
+                    const cached_weights = g.dense_cache.storage.?[offset..];
                     try g.get(std.mem.asBytes(&padding), cached_weights[rows * cols / 2 ..][0..padding.len]);
                     for (padding) |pair| try std.testing.expectEqual(@as(u32, 0), pair);
                 }
