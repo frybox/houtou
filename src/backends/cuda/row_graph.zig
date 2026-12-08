@@ -204,6 +204,12 @@ pub const Graph = struct {
     pub fn putAsync(g: *Graph, dst: Vec, bytes: []const u8) !void {
         try check(cudaMemcpyAsync(@ptrCast(dst.ptr), bytes.ptr, bytes.len, 1, g.stream));
     }
+    /// 更新常驻控制块中的 token id，后续同一 stream 的 gather 会读取新值。
+    pub fn setToken(g: *Graph, row: usize, token: u32) !void {
+        const offset = @offsetOf(b.GraphCtl, "tok") + row * @sizeOf(u32);
+        const dst = @as([*]u8, @ptrCast(g.ctl.ptr)) + offset;
+        try check(cudaMemcpyAsync(dst, @ptrCast(&token), @sizeOf(u32), 1, g.stream));
+    }
     pub fn unpackIq4Nl(g: *Graph, dst: Vec, src: Vec) !void {
         const kind = @import("../../gguf.zig").TensorType.iq4_nl;
         std.debug.assert(dst.len % 32 == 0 and src.len * 4 >= dst.len / 32 * 18);

@@ -269,7 +269,8 @@ pub const Engine = struct {
         errdefer e.o.deinit();
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");
-        e.embed = try Matrix.load(&e.o, em.g, em.t, e.d, vocab, 1, false);
+        const upload_embed = kind == .cuda and backend.cuda_built;
+        e.embed = try Matrix.load(&e.o, em.g, em.t, e.d, vocab, 1, upload_embed);
         if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
         e.head = try l.matrix(if (try l.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, vocab, 1);
         e.final = try HC.load(l, "output_hc", e.d, e.hc, rank, true);
@@ -701,6 +702,8 @@ const CudaGraph = struct {
         rows: usize = 1,
         phase: Phase = .prompt,
         position: usize = 0,
+        pending_token: ?u32 = null,
+        pending_token_row: usize = 0,
         pool_end: ?usize = null,
         slots: [][std.enums.values(Phase).len]rg.Slot,
         fn init(e: *Engine, a: A, g: *G, cap: usize, batch: usize) !Session {
@@ -904,6 +907,10 @@ const CudaGraph = struct {
             // 接受后的补算使用验证行一的嵌入与行零的主干隐藏状态，单独录图以固定这两个行地址。
             const accepted_draft = s.phase == .accepted_draft;
             const emb = if (accepted_draft) s.embeddings[d..][0..d] else s.embeddings[0 .. n * d];
+            if (e.embed.device != null and (s.phase == .decode or s.phase == .draft or accepted_draft)) {
+                const gathered = try g.gather(e.embed, g.ctl);
+                try g.copy(emb, gathered);
+            }
             const cache_only = accepted_draft or s.phase == .catch_up;
             const drafting = s.phase == .draft or cache_only;
             var res: V = undefined;
@@ -942,6 +949,10 @@ const CudaGraph = struct {
         fn run(s: *Session, g: *G, phase: Phase, pos: usize, n: usize) !void {
             const ctl = backend.GraphCtl{ .pos = @intCast(pos), .kv_slot = @intCast(pos), .rope_base_bits = @bitCast(s.e.theta) };
             try g.putAsync(g.ctl, std.mem.asBytes(&ctl));
+            if (s.pending_token) |pending| {
+                try g.setToken(s.pending_token_row, pending);
+                s.pending_token = null;
+            }
             s.position = pos;
             try s.runAtCurrentPosition(g, phase, n);
         }
@@ -959,6 +970,11 @@ const CudaGraph = struct {
         }
         fn inputs(s: *Session, g: *G, tokens: []const u32, pos: usize, n: usize, dst_row: usize, emb: []f32, ple: []f32, indices: []usize) !void {
             const e = s.e;
+            if (e.embed.device != null and n == 1) {
+                if (tokens[pos] >= e.embed.rows) return error.InvalidToken;
+                s.pending_token = tokens[pos];
+                s.pending_token_row = dst_row;
+            }
             // 两张只读表均按 IQ4_NL 存储时，先在主机拼好命中行，合为一次传输。
             // 主嵌入与各哈希头的行宽都按 GGUF 的 32 元素物理块计数。
             if (s.ple) |p| {
