@@ -767,7 +767,7 @@ const GraphSession = struct {
             if (s.phase == .last or s.phase == .decode) {
                 const logits = try g.proj(e.head, hidden[hidden.len - d ..], e.vocab);
                 try g.softcap(logits, e.cap);
-                try g.sample(logits, e.sampler.temperature <= 0);
+                try g.sample(logits, e.sampler.temperature <= 0, false);
                 if (e.sampler.temperature > 0) {
                     try g.copy(g.field("rng_lo"), g.field("rng_out_lo"));
                     try g.copy(g.field("rng_hi"), g.field("rng_out_hi"));

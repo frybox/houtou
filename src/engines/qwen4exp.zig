@@ -945,7 +945,8 @@ const CudaGraph = struct {
             // 普通单词元 decode 直接在设备上采样，避免把整行词表 logits 搬回主机。
             // verify 的多行结果仍保留完整 logits，供 Host 拒绝采样逐行处理。
             if (!drafting and e.sampler.temperature > 0 and n == 1) {
-                try g.sample(logits[0..e.head.rows], false);
+                const plain_temperature = e.sampler.top_k == 0 and (e.sampler.top_p <= 0 or e.sampler.top_p >= 1);
+                try g.sample(logits[0..e.head.rows], false, plain_temperature);
             } else if (!drafting and e.sampler.temperature > 0) {
                 try g.copy(s.outputs[0..logits.len], logits);
             } else {

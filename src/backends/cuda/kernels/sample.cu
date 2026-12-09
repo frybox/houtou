@@ -127,6 +127,9 @@ enum : int {
 };
 
 constexpr int kThreads = 256;
+// 普通 temperature 采样用满一个 block 的线程：15 万词表按区间并行 expf，
+// 单 block 1024 线程已能把这一步从毫秒级压到微秒级。
+constexpr int kPlainThreads = 1024;
 // Histogram blocks.  FIXED (not derived from `n`) so the scratch size is a
 // compile-time constant the Zig side can query, and so `k_radix_pick`'s merge
 // loop is bounded: 64 blocks x 256 buckets = 16384 ints to fold, which one
@@ -769,6 +772,93 @@ int q35_launch_sample_with_weights(const float *d_logits, int n, int *d_ctl, voi
         k_mass_sum<<<1, 1, 0, stream>>>(d_logits, n, d_max, d_ctl, d_sum);
         k_draw<<<1, 1, 0, stream>>>(d_logits, n, d_max, d_ctl, d_sum, d_coin, d_tok);
     }
+    return (int)cudaGetLastError();
+}
+
+// 普通 temperature 采样：单次 launch 完成 max → 质量 → 抽取。
+// 15 万词表若由单线程串行 expf（旧实现），一个 token 就要数毫秒，
+// 所以按连续区间切给整个 block：每线程先算自己区间的质量，再由线程 0
+// 对 blockDim.x 个区间做前缀和，只在命中的那个区间里按原顺序走一遍。
+// 区间内仍按索引递增、f64 累加，因此与 CPU 参照的抽样语义一致。
+__global__ void k_sample_plain(const float *__restrict__ x, int n, int *__restrict__ ctl) {
+    __shared__ float maxima[kPlainThreads];
+    __shared__ double chunk[kPlainThreads];
+    __shared__ double prefix[kPlainThreads];
+    __shared__ double total_s;
+    const int tid = threadIdx.x;
+    const int chunk_n = (n + blockDim.x - 1) / blockDim.x;
+    const int lo = tid * chunk_n;
+    const int hi = min(n, lo + chunk_n);
+
+    float best = -CUDART_INF_F;
+    for (int i = lo; i < hi; ++i) {
+        const float v = x[i];
+        if (v > best) best = v;
+    }
+    maxima[tid] = best;
+    __syncthreads();
+    for (int width = blockDim.x / 2; width > 0; width >>= 1) {
+        if (tid < width) maxima[tid] = fmaxf(maxima[tid], maxima[tid + width]);
+        __syncthreads();
+    }
+    const float maxv = maxima[0];
+    const float temperature = ctlF(ctl, CTL_TEMPERATURE);
+
+    double mass = 0.0;
+    for (int i = lo; i < hi; ++i)
+        mass += (double)expf((x[i] - maxv) / temperature);
+    chunk[tid] = mass;
+    __syncthreads();
+
+    if (tid == 0) {
+        double acc = 0.0;
+        for (int t = 0; t < blockDim.x; ++t) {
+            prefix[t] = acc;
+            acc += chunk[t];
+        }
+        total_s = acc;
+    }
+    __syncthreads();
+    if (tid != 0) return;
+
+    const double total = total_s;
+    uint64_t state = ((uint64_t)(uint32_t)ctl[CTL_RNG_HI] << 32) |
+                     (uint64_t)(uint32_t)ctl[CTL_RNG_LO];
+    if (state == 0) state = 0x9E3779B97F4A7C15ULL;
+    const uint64_t word = xs64star(&state);
+    const float coin = (float)(word >> 40) / 16777216.0f;
+
+    int pick = n - 1;
+    if (total > 0.0) {
+        const double target = (double)coin * total;
+        int c = blockDim.x;
+        for (int t = 0; t < blockDim.x; ++t) {
+            if (target < prefix[t] + chunk[t]) {
+                c = t;
+                break;
+            }
+        }
+        if (c < blockDim.x) {
+            const int clo = c * chunk_n;
+            const int chi = min(n, clo + chunk_n);
+            double acc = prefix[c];
+            for (int i = clo; i < chi; ++i) {
+                acc += (double)expf((x[i] - maxv) / temperature);
+                if ((double)coin < acc / total) {
+                    pick = i;
+                    break;
+                }
+            }
+        }
+    }
+    ctl[CTL_TOKEN_OUT] = pick;
+    ctl[CTL_RNG_OUT_LO] = (int)(uint32_t)(state & 0xFFFFFFFFu);
+    ctl[CTL_RNG_OUT_HI] = (int)(uint32_t)(state >> 32);
+}
+
+extern "C" int q35_launch_sample_plain(const float *logits, int n, int *ctl, void *stream) {
+    if (logits == nullptr || ctl == nullptr || n <= 0) return (int)cudaErrorInvalidValue;
+    k_sample_plain<<<1, kPlainThreads, 0, (cudaStream_t)stream>>>(logits, n, ctl);
     return (int)cudaGetLastError();
 }
 

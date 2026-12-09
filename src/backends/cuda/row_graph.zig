@@ -79,6 +79,7 @@ extern fn q35_launch_argmax_buffered(F, c_int, F, F, c_int, P) c_int;
 extern fn q35_launch_argmax_batch(F, c_int, c_int, F, P) c_int;
 extern fn q35_launch_sample_init(*P, *P) c_int;
 extern fn q35_launch_sample(F, c_int, F, P, P) c_int;
+extern fn q35_launch_sample_plain(F, c_int, F, P) c_int;
 extern fn q35_launch_swiglu(F, F, c_int, P) c_int;
 extern fn q35_graph_rope(F, C, c_int, c_int, c_int, F, c_int, f32, f32, P) c_int;
 extern fn q35_graph_block_attn(F, F, F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
@@ -390,6 +391,12 @@ pub const Graph = struct {
         std.debug.assert(split > 0 and split <= rows);
         const tokens = x.len / m.cols;
         std.debug.assert(x.len == tokens * m.cols and tokens > 0);
+        // $WUKONG_MVLIST：只在实际录制的那一轮打印，重放不执行主机代码，
+        // 所以每个节点恰好一行，用来统计每 token 的权重流量与重复读取。
+        if (g.recording) {
+            if (@import("../../process_env.zig").get("WUKONG_MVLIST")) |_|
+                std.debug.print("[mvl] {s} rows={d} cols={d} tokens={d}\n", .{ @tagName(m.kind), rows, m.cols, tokens });
+        }
         const out = g.tmp(rows * tokens);
         const segments = [2]Vec{ out[0 .. split * tokens], out[split * tokens ..] };
         const mark = g.cursor;
@@ -536,6 +543,10 @@ pub const Graph = struct {
     pub fn indexed(g: *Graph, m: b.Matrix, x: Vec, ids: Vec, repeat: usize) !Vec {
         const out = g.tmp(ids.len * m.rows);
         const mark = g.cursor;
+        if (g.recording) {
+            if (@import("../../process_env.zig").get("WUKONG_MVLIST")) |_|
+                std.debug.print("[mvl] {s} rows={d} cols={d} planes={d} ids={d} repeat={d}\n", .{ @tagName(m.kind), m.rows, m.cols, m.planes, ids.len / m.planes, repeat });
+        }
         const grouped_iq = switch (m.kind) {
             .iq3_xxs, .iq2_s, .iq2_xxs, .iq2_xs => m.cols % 256 == 0,
             .iq3_s, .iq4_xs, .q4_k => m.cols % 256 == 0 and ids.len / m.planes >= 4,
@@ -885,9 +896,15 @@ pub const Graph = struct {
         if (g.recording) try check(q35_graph_relative(k.ptr, v.ptr, q.ptr, rel.ptr, sink.ptr, gate.ptr, w, out.ptr, p.ptr, g.ctl.ptr, ci(cap), ci(h), ci(kv), ci(hd), ci(rd), ci(bias.len / rd), kind, ci(slots), ci(tokens), g.stream));
         return out;
     }
-    pub fn sample(g: *Graph, x: Vec, greedy: bool) !void {
+    pub fn sample(g: *Graph, x: Vec, greedy: bool, plain_temperature: bool) !void {
         if (g.recording) {
-            if (greedy) try g.argmax(x, g.field("token_out")) else try check(q35_launch_sample(x.ptr, ci(x.len), g.ctl.ptr, g.sample_work, g.stream));
+            if (greedy) {
+                try g.argmax(x, g.field("token_out"));
+            } else if (plain_temperature) {
+                try check(q35_launch_sample_plain(x.ptr, ci(x.len), g.ctl.ptr, g.stream));
+            } else {
+                try check(q35_launch_sample(x.ptr, ci(x.len), g.ctl.ptr, g.sample_work, g.stream));
+            }
         }
     }
     pub fn selectRow(g: *Graph, out: Vec, rows: Vec, index: Vec) !void {
@@ -901,7 +918,7 @@ pub const Graph = struct {
         const rng = g.field("rng_lo").ptr[0..2];
         if (states) |saved| {
             for (0..tokens) |t| {
-                try g.sample(logits[t * vocab ..][0..vocab], false);
+                try g.sample(logits[t * vocab ..][0..vocab], false, false);
                 try g.copy(samples[t..][0..1], g.field("token_out"));
                 try g.copy(rng, g.field("rng_out_lo").ptr[0..2]);
                 try g.copy(saved[t * 2 ..][0..2], rng);
