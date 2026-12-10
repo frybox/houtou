@@ -1226,6 +1226,15 @@ pub const MatvecContext = union(Kind) {
         cpu_ops.weightedSumRows(x, y, scales, top);
     }
 };
+/// 初始化一个 CPU MatvecContext；用于“稠密在设备、专家在主机”的混合路径。
+pub fn initCpuMatvec(a: std.mem.Allocator, io: std.Io, threads: usize, cols: usize) !MatvecContext {
+    return .{ .cpu = try cpu_ops.MatvecContext.init(a, io, threads, cols) };
+}
+/// 设备空闲字节；CPU 构建或查询失败返回 0。
+pub fn freeDeviceBytes() usize {
+    if (comptime !cuda_built) return 0;
+    return cuda_ops.freeDeviceBytes();
+}
 pub const Matrix = struct {
     bytes: []const u8,
     device: ?[*]u8 = null,

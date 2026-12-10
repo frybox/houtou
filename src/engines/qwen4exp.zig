@@ -71,6 +71,33 @@ fn arr(a: A, g: *const gguf.File, comptime key: Bytes) ![]u64 {
     for (x) |*z| z.* = try gguf.arrayElemU64(&r, v.array.element_type);
     return x;
 }
+/// 递推层标记。Flash-Next 的 GGUF 省略了 `attention.recurrent_layers`，
+/// 此时由 `compress_ratios` 推导：0 是 GDN 递推层，非零是 full attention。
+/// 35B 文件同时带两种表示，逐层完全一致（含末层 MTP 块）。
+fn recurrentLayers(a: A, g: *const gguf.File, ratios: []const u64, all: usize) ![]u64 {
+    if (g.findKey("qwen4exp.attention.recurrent_layers") != null) return arr(a, g, "attention.recurrent_layers");
+    const out = try a.alloc(u64, all);
+    fillRecurrent(ratios, out);
+    return out;
+}
+/// 把 `compress_ratios` 翻译成递推层标记：0 → GDN(1)，非零 → full attention(0)。
+fn fillRecurrent(ratios: []const u64, out: []u64) void {
+    std.debug.assert(out.len == ratios.len);
+    for (out, ratios) |*v, ratio| v.* = @intFromBool(ratio == 0);
+}
+/// 专家张量（gate/up 可能合并成一个 fused 张量）。
+fn isExpertTensor(name: Bytes) bool {
+    return std.mem.endsWith(u8, name, ".ffn_gate_exps.weight") or
+        std.mem.endsWith(u8, name, ".ffn_up_exps.weight") or
+        std.mem.endsWith(u8, name, ".ffn_gate_up_exps.weight") or
+        std.mem.endsWith(u8, name, ".ffn_down_exps.weight");
+}
+/// 显存是否放得下“全部稠密权重 + 全部路由专家”。放不下时专家留在主机。
+fn hostExpertsFor(free: usize, all_bytes: usize, expert_bytes: usize, ple_bytes: usize) bool {
+    const dense = all_bytes -| expert_bytes -| ple_bytes;
+    const reserve: usize = 1536 << 20;
+    return free < dense + expert_bytes + reserve;
+}
 fn zeros(a: A, n: usize) ![]f32 {
     const x = try a.alloc(f32, n);
     @memset(x, 0);
@@ -103,6 +130,11 @@ const Loader = struct {
         const s = try l.src(name);
         return Matrix.load(l.o, s.g, s.t, n, m, planes, true);
     }
+    /// 与 `matrix` 相同，但只保留 mmap 主机视图，不申请显存。
+    fn matrixHost(l: Loader, name: Bytes, n: usize, m: usize, planes: usize) !Matrix {
+        const s = try l.src(name);
+        return Matrix.load(l.o, s.g, s.t, n, m, planes, false);
+    }
     fn vec(l: Loader, name: Bytes, n: usize) ![]const f32 {
         const s = try l.src(name);
         if (s.t.nElems() != n) return error.InvalidVectorShape;
@@ -111,6 +143,11 @@ const Loader = struct {
     fn pair(l: Loader, comptime fused: Bytes, comptime first: Bytes, comptime second: Bytes, n: usize, p: usize, q: usize, planes: usize) !Pair {
         if (try l.find(fused ++ ".weight") != null) return .{ .a = try l.matrix(fused ++ ".weight", n, p + q, planes), .split = p };
         return .{ .a = try l.matrix(first ++ ".weight", n, p, planes), .b = try l.matrix(second ++ ".weight", n, q, planes), .split = p };
+    }
+    /// 专家对留在主机：两个投影都不上传显存。
+    fn pairHost(l: Loader, comptime fused: Bytes, comptime first: Bytes, comptime second: Bytes, n: usize, p: usize, q: usize, planes: usize) !Pair {
+        if (try l.find(fused ++ ".weight") != null) return .{ .a = try l.matrixHost(fused ++ ".weight", n, p + q, planes), .split = p };
+        return .{ .a = try l.matrixHost(first ++ ".weight", n, p, planes), .b = try l.matrixHost(second ++ ".weight", n, q, planes), .split = p };
     }
 };
 pub const Pair = struct {
@@ -169,6 +206,9 @@ pub const Engine = struct {
     maps: []std.Io.File.MemoryMap,
     g: gguf.File,
     o: backend.MatvecContext,
+    /// 专家留在主机时使用；稠密权重仍由 `o`（CUDA）计算。
+    host_o: ?backend.MatvecContext = null,
+    host_experts: bool = false,
     sampler: Sampler,
     limit: usize,
     eos: u32,
@@ -198,6 +238,8 @@ pub const Engine = struct {
     nextn: ?struct { layer: Layer, proj: Matrix, enorm: []const f32, hnorm: []const f32, final: HC } = null,
     pub fn load(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool) !void {
         e.nextn = null;
+        e.host_o = null;
+        e.host_experts = false;
         e.arena = .init(parent);
         errdefer e.arena.deinit();
         const a = e.arena.allocator();
@@ -257,8 +299,8 @@ pub const Engine = struct {
         e.limit = try uint(g, "context_length");
         const all = try uint(g, "block_count");
         const mtp = g.getUint("qwen4exp.nextn_predict_layers") orelse 0;
-        const recur = try arr(a, g, "attention.recurrent_layers");
         const ratios = try arr(a, g, "attention.compress_ratios");
+        const recur = try recurrentLayers(a, g, ratios, all);
         if (mtp >= all or recur.len != all or ratios.len != all or e.hc < 2 or e.top > ne or e.rd % 2 != 0 or e.rd > @min(e.idim, e.hd) or e.heads % e.kv != 0 or e.nv % e.nk != 0 or !backend.kvTypeFits(e.hd * e.kv, kt)) return error.InvalidConfig;
         const tokens = g.findKey("tokenizer.ggml.tokens") orelse return error.MissingConfig;
         if (tokens.* != .array or tokens.array.count <= e.eos) return error.InvalidConfig;
@@ -267,6 +309,29 @@ pub const Engine = struct {
         const conv = (2 * e.nk + e.nv) * e.dim;
         e.o = try backend.MatvecContext.init(a, io, kind, threads, @max(wide, conv, ff, sf, e.nv * e.dim, e.heads * e.hd), @max(vocab, conv + e.nv * e.dim, wide, ne, 2 * ff));
         errdefer e.o.deinit();
+        // 专家大于显存余量时留在主机，由 CPU 计算；稠密权重仍上设备。
+        // 显式开关 `WUKONG_QWEN4_EXPERT_HOST=0|1` 覆盖自动判断。
+        var all_bytes: usize = 0;
+        var expert_bytes: usize = 0;
+        var ple_bytes: usize = 0;
+        for (files) |*f| for (f.tensors) |t| {
+            all_bytes += t.nbytes;
+            if (isExpertTensor(t.name)) expert_bytes += t.nbytes else if (std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) ple_bytes += t.nbytes;
+        };
+        const expert_mode = @import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_HOST") orelse "auto";
+        e.host_experts = if (std.mem.eql(u8, expert_mode, "1"))
+            true
+        else if (std.mem.eql(u8, expert_mode, "0"))
+            false
+        else if (kind == .cuda and backend.cuda_built)
+            hostExpertsFor(backend.freeDeviceBytes(), all_bytes, expert_bytes, ple_bytes)
+        else
+            false;
+        if (e.host_experts) {
+            e.host_o = try backend.initCpuMatvec(a, io, threads, wide);
+            errdefer if (e.host_o) |*h| h.deinit();
+            std.debug.print("[qwen4exp] 专家留在主机（显存不足），由 CPU 计算；稠密权重仍在设备\n", .{});
+        }
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");
         const upload_embed = kind == .cuda and backend.cuda_built;
@@ -275,7 +340,7 @@ pub const Engine = struct {
         e.head = try l.matrix(if (try l.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, vocab, 1);
         e.final = try HC.load(l, "output_hc", e.d, e.hc, rank, true);
         const trunk = all - mtp;
-        const use_mtp = want_mtp and kind == .cuda and mtp == 1;
+        const use_mtp = want_mtp and kind == .cuda and mtp == 1 and !e.host_experts;
         const layers = try a.alloc(Layer, trunk + @intFromBool(use_mtp));
         e.layers = layers[0..trunk];
         for (layers, 0..) |*w, i| {
@@ -284,8 +349,11 @@ pub const Engine = struct {
             w.pre = try HC.load(l, "hc_attn", e.d, e.hc, rank, false);
             w.post = try HC.load(l, "hc_ffn", e.d, e.hc, rank, false);
             w.router = try l.matrix("ffn_gate_inp.weight", e.d, ne, 1);
-            w.experts = try l.pair("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne);
-            w.down = try l.matrix("ffn_down_exps.weight", ff, e.d, ne);
+            w.experts = if (e.host_experts)
+                try l.pairHost("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne)
+            else
+                try l.pair("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne);
+            w.down = if (e.host_experts) try l.matrixHost("ffn_down_exps.weight", ff, e.d, ne) else try l.matrix("ffn_down_exps.weight", ff, e.d, ne);
             w.shared_gate = try l.vec("ffn_gate_inp_shexp.weight", e.d);
             w.sg = try l.matrix("ffn_gate_shexp.weight", e.d, sf, 1);
             w.su = try l.matrix("ffn_up_shexp.weight", e.d, sf, 1);
@@ -367,6 +435,7 @@ pub const Engine = struct {
         }
     }
     pub fn deinit(e: *Engine) void {
+        if (e.host_o) |*h| h.deinit();
         e.o.deinit();
         for (e.maps) |*m| m.destroy(e.io);
         e.arena.deinit();
@@ -477,12 +546,14 @@ pub const Engine = struct {
             const shared_weight = 1 / (1 + @exp(-g));
             const mixed = try zeros(a, e.d);
             ops.q35_host_axpy(mixed.ptr, sum.ptr, ci(e.d), shared_weight);
+            // 主机专家走 CPU 上下文，其余（及全部驻留显存时）仍走设备。
+            const expert_ctx = if (e.host_experts) &e.host_o.? else &e.o;
             for (ids, weights) |id, weight| {
                 const plane: usize = @intCast(id);
-                const pair = try w.experts.apply(a, &e.o, x, plane);
+                const pair = try w.experts.apply(a, expert_ctx, x, plane);
                 const f = w.experts.split;
                 ops.q35_host_swiglu(pair.ptr, pair[f..].ptr, ci(f));
-                const y = try projected(a, &e.o, w.down, pair[0..f], plane);
+                const y = try projected(a, expert_ctx, w.down, pair[0..f], plane);
                 ops.q35_host_axpy(mixed.ptr, y.ptr, ci(e.d), weight * e.expert_scale);
             }
             inject(res.ptr, mixed.ptr, post.inject.ptr, e.d, e.hc);
@@ -524,7 +595,7 @@ pub const Engine = struct {
         const count = @min(n, e.limit - prompt.len);
         const cap = prompt.len + count;
         // 预算内走全因果注意力，超过预算时按查询选择已完成的池。
-        if (backend.cuda_built and e.o == .cuda and e.budget <= 8192 and e.layers[0].router.rows <= 8192 and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_NO_BATCH") orelse "0", "1"))
+        if (backend.cuda_built and e.o == .cuda and !e.host_experts and e.budget <= 8192 and e.layers[0].router.rows <= 8192 and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_NO_BATCH") orelse "0", "1"))
             return CudaGraph.generate(e, a, prompt, count, n, progress, ctx, halt);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
@@ -1313,6 +1384,47 @@ test "GDN 输出使用 sigmoid 门并按值头独立推进状态" {
             try std.testing.expectApproxEqAbs(raw / @sqrt(raw * raw + eps) / (1 + @exp(-z[h])), y[h], 1e-6);
         }
     }
+}
+
+test "压缩比例推导递推层与显式数组一致" {
+    // 35B：40 个主干层 + 末层 MTP，每 4 层一个 full attention；显式数组与推导应逐层相同。
+    var ratios: [41]u64 = undefined;
+    for (&ratios, 0..) |*r, i| r.* = if (i % 4 == 3) 4 else 0;
+    ratios[40] = 4;
+    var derived: [41]u64 = undefined;
+    fillRecurrent(&ratios, &derived);
+    for (derived, 0..) |v, i| {
+        const expect: u64 = @intFromBool(!(i % 4 == 3 or i == 40));
+        try std.testing.expectEqual(expect, v);
+    }
+    // Flash-Next：48 层、无 MTP，同样每 4 层一个 full attention。
+    var wide: [48]u64 = undefined;
+    for (&wide, 0..) |*r, i| r.* = if (i % 4 == 3) 4 else 0;
+    var out: [48]u64 = undefined;
+    fillRecurrent(&wide, &out);
+    var attention_layers: usize = 0;
+    for (out) |v| attention_layers += @intFromBool(v == 0);
+    try std.testing.expectEqual(@as(usize, 12), attention_layers);
+    try std.testing.expectEqual(@as(u64, 0), out[3]);
+    try std.testing.expectEqual(@as(u64, 1), out[2]);
+}
+
+test "专家张量名判定覆盖融合与分离布局" {
+    try std.testing.expect(isExpertTensor("blk.0.ffn_gate_exps.weight"));
+    try std.testing.expect(isExpertTensor("blk.0.ffn_up_exps.weight"));
+    try std.testing.expect(isExpertTensor("blk.0.ffn_gate_up_exps.weight"));
+    try std.testing.expect(isExpertTensor("blk.0.ffn_down_exps.weight"));
+    try std.testing.expect(!isExpertTensor("blk.0.ffn_gate_shexp.weight"));
+    try std.testing.expect(!isExpertTensor("blk.0.ffn_gate_inp.weight"));
+}
+
+test "24GB 卡上 35B 专家驻留设备，Flash-Next 专家留在主机" {
+    const gib = 1 << 30;
+    const free_24gb = 22 * gib;
+    // 35B：28.7GB 文件，专家约 12.7GB，PLE 11.5GB，稠密约 4.5GB。
+    try std.testing.expect(!hostExpertsFor(free_24gb, 28_700_000_000, 12_700_000_000, 11_500_000_000));
+    // Flash-Next：83.6GB 文件，专家约 51GB，PLE 28.8GB，稠密约 3.8GB。
+    try std.testing.expect(hostExpertsFor(free_24gb, 83_600_000_000, 51_000_000_000, 28_800_000_000));
 }
 
 test "双分片主干逐位置对拍 llama.cpp 的全词表 logits，覆盖 QSA 预算和 PLE 历史" {

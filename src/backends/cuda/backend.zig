@@ -7991,6 +7991,15 @@ extern fn cudaStreamSynchronize(?*anyopaque) c_int;
 extern fn cudaMalloc(*?[*]u8, usize) c_int;
 extern fn cudaFree(?[*]u8) c_int;
 extern fn cudaMemcpy([*]u8, [*]const u8, usize, c_int) c_int;
+extern fn cudaMemGetInfo(*usize, *usize) c_int;
+
+/// 设备当前空闲字节；查询失败返回 0，调用方按“没有余量”处理。
+pub fn freeDeviceBytes() usize {
+    var free: usize = 0;
+    var total: usize = 0;
+    if (cudaMemGetInfo(&free, &total) != 0) return 0;
+    return free;
+}
 const RowIndices = extern struct { values: [backend.max_indexed_rows]c_int };
 const RowScales = extern struct { values: [backend.max_indexed_rows]f32 };
 pub const MatvecContext = struct {
