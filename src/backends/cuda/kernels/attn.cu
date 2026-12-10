@@ -2105,11 +2105,11 @@ static __device__ __forceinline__ void stage_indexed_rows(half *tile, const half
 static __global__ void indexed_mma_warp(const float *q, const half2 *k, const half2 *v, float *out,
                                         const int *ids, const int *pos, int budget) {
     const int t = blockIdx.z, kh = blockIdx.x, n = *pos + t + 1;
-    const int pools = n / 4, keep = min(budget / 4, pools), visible = 4 * keep + n % 4;
+    const int pools = n / 4, keep = min(budget / 4, pools), visible = ids ? 4 * keep + n % 4 : n;
     const int first = visible * blockIdx.y / gridDim.y, end = visible * (blockIdx.y + 1) / gridDim.y;
     const int lane = threadIdx.x, group = lane / 4, col = lane % 4;
     __shared__ __align__(16) half tile[16 * 256], prob[8][16];
-    ids += (size_t)t * (budget / 4);
+    if (ids) ids += (size_t)t * (budget / 4);
     q += ((size_t)t * 16 + kh * 8 + group) * 256;
     unsigned query[16][2];
 #pragma unroll
@@ -2124,7 +2124,7 @@ static __global__ void indexed_mma_warp(const float *q, const half2 *k, const ha
     float acc[16][4] = {}, peak[2] = {-CUDART_INF_F, -CUDART_INF_F}, mass[2] = {};
     for (int j = first; j < end; j += 16) {
         const int count = min(16, end - j);
-        const int physical = lane < count ? pool_row(j + lane, ids, pools, keep, 4) : 0;
+        const int physical = lane < count ? (ids ? pool_row(j + lane, ids, pools, keep, 4) : j + lane) : 0;
         stage_indexed_rows(tile, k, physical, kh, lane);
         float score[4] = {};
         const int p = lane % 16;
@@ -2350,7 +2350,9 @@ extern "C" int ht_indexed_causal(const float *q, const float *gate, const float 
         const bool half256 = kind == 0 && dim == 256 && ratio == 4 && ids;
         const bool grouped = rows > 1 && h % kv == 0 && (h / kv) % 4 == 0;
         // 16 个查询头 × 2 个 KV 头：走 tensor-core 内核（分片数由 Zig 侧按行数选定，与这里无关）。
-        if (half256 && h == 16 && kv == 2 && rows >= 128) {
+        // 完整因果前缀按物理行读取，可复用同一组 Tensor Core 分片和归并。
+        const bool dense256 = kind == 0 && dim == 256 && ratio == 1 && !ids;
+        if ((dense256 || (half256 && rows >= 128)) && h == 16 && kv == 2) {
             indexed_mma_warp<<<dim3(kv, splits, rows), 32, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, budget);
         } else if (half256 && h == 16 && kv == 2) {
             int rc = launch_indexed_mma<16>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget, splits, rows, st);

@@ -79,7 +79,7 @@ extern fn q35_launch_argmax_buffered(F, c_int, F, F, c_int, P) c_int;
 extern fn q35_launch_argmax_batch(F, c_int, c_int, F, P) c_int;
 extern fn q35_launch_sample_init(*P, *P) c_int;
 extern fn q35_launch_sample(F, c_int, F, P, P) c_int;
-extern fn q35_launch_sample_plain(F, c_int, F, P) c_int;
+extern fn q35_launch_sample_plain(F, c_int, F, P, P) c_int;
 extern fn q35_launch_swiglu(F, F, c_int, P) c_int;
 extern fn q35_graph_rope(F, C, c_int, c_int, c_int, F, c_int, f32, f32, P) c_int;
 extern fn q35_graph_block_attn(F, F, F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
@@ -867,7 +867,13 @@ pub const Graph = struct {
         const slice: usize = if (rows >= 128 and kind == 0 and hd == 256 and ratio == 4 and h % kv == 0 and (h / kv) % 4 == 0) 512 else 64;
         // tensor-core 内核（16 头 × 2 KV）一个块只处理 1 行，分片数按行数取：总块数落在 150~700 之间最快
         // （每 SM 驻留 2 块，约 1~3 波；再多的分片只会多写 partial 与多跑归并）。
-        const splits: usize = if (ids.len == 0) 1 else if (kind == 0 and hd == 256 and ratio == 4 and h == 16 and kv == 2) @min(@as(usize, 33), @max(@as(usize, 2), 768 / rows)) else @max(2, std.math.divCeil(usize, budget + ratio - 1, slice) catch unreachable);
+        const mma = kind == 0 and hd == 256 and h == 16 and kv == 2;
+        const splits: usize = if (ids.len == 0)
+            if (mma and ratio == 1) @min(@as(usize, 24), @max(@as(usize, 2), 768 / rows)) else 1
+        else if (mma and ratio == 4)
+            @min(@as(usize, 33), @max(@as(usize, 2), 768 / rows))
+        else
+            @max(2, std.math.divCeil(usize, budget + ratio - 1, slice) catch unreachable);
         const partial = if (splits > 1) g.tmp(rows * h * splits * (hd + 2)).ptr else null;
         if (g.recording) try check(ht_indexed_causal(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, if (ids.len != 0) ids.ptr else null, g.ctl.ptr, ci(h), ci(kv), ci(hd), ci(ratio), ci(budget), kind, ci(rows), partial, ci(splits), g.stream));
         return out;
@@ -901,7 +907,7 @@ pub const Graph = struct {
             if (greedy) {
                 try g.argmax(x, g.field("token_out"));
             } else if (plain_temperature) {
-                try check(q35_launch_sample_plain(x.ptr, ci(x.len), g.ctl.ptr, g.stream));
+                try check(q35_launch_sample_plain(x.ptr, ci(x.len), g.ctl.ptr, g.sample_work, g.stream));
             } else {
                 try check(q35_launch_sample(x.ptr, ci(x.len), g.ctl.ptr, g.sample_work, g.stream));
             }
@@ -3132,12 +3138,15 @@ test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满�
     try checkIndexedHalf(16, 2, 129, 32, 2, 2e-4);
     try checkIndexedHalf(8, 2, 2, 2048, 5, 2e-5);
     try checkIndexedHalf(16, 2, 1, 132, 33, 2e-4);
+    // 空索引表示完整因果前缀，包含末尾不足 16 行的分片。
+    try checkIndexedHalf(16, 2, 2, 0, 24, 2e-4);
 }
 
 fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: usize, comptime budget: usize, comptime splits: usize, comptime tol: f64) !void {
     const hd = 256;
     const ratio = 4;
-    const start: i32 = budget + 13;
+    const dense = budget == 0;
+    const start: i32 = if (dense) 527 else budget + 13;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
     const keys = try std.testing.allocator.alloc(f16, (start + rows) * kv * hd);
@@ -3156,11 +3165,11 @@ fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: us
     const k = try g.upload(std.mem.sliceAsBytes(keys));
     const v = try g.upload(std.mem.sliceAsBytes(values));
     const q = try g.upload(std.mem.sliceAsBytes(queries));
-    const ids = try g.upload(std.mem.asBytes(&selected));
+    const ids = if (dense) null else (try g.upload(std.mem.asBytes(&selected))).ptr;
     const position = try g.upload(std.mem.asBytes(&start));
     const out = try g.alloc(queries.len);
     const part = try g.alloc(rows * heads * splits * (hd + 2));
-    try check(ht_indexed_causal(q.ptr, q.ptr, k.ptr, v.ptr, out.ptr, ids.ptr, position.ptr, heads, kv, hd, ratio, budget, 0, rows, part.ptr, splits, g.stream));
+    try check(ht_indexed_causal(q.ptr, q.ptr, k.ptr, v.ptr, out.ptr, ids, position.ptr, heads, kv, hd, if (dense) 1 else ratio, if (dense) start + rows else budget, 0, rows, part.ptr, splits, g.stream));
     const got = try std.testing.allocator.alloc(f32, queries.len);
     defer std.testing.allocator.free(got);
     try g.get(std.mem.sliceAsBytes(got), out);
@@ -3169,8 +3178,8 @@ fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: us
         var mass: f64 = 0;
         const n = start + r + 1;
         const off = (r * heads + h) * hd;
-        for (0..budget + n % ratio) |j| {
-            const row = if (j < budget) @as(usize, @intCast(selected[r * (budget / ratio) + j / ratio])) * ratio + j % ratio else n / ratio * ratio + j - budget;
+        for (0..if (dense) n else budget + n % ratio) |j| {
+            const row = if (dense) j else if (j < budget) @as(usize, @intCast(selected[r * (budget / ratio) + j / ratio])) * ratio + j % ratio else n / ratio * ratio + j - budget;
             const kv_off = (row * kv + h / (heads / kv)) * hd;
             var dot: f64 = 0;
             for (0..hd) |i| dot += @as(f64, queries[off + i]) * @as(f64, keys[kv_off + i]);
@@ -3447,5 +3456,33 @@ test "四流归一化投影保留行比例且八份 K 切片与标量相符" {
             expected += rounded * 0.25 * @as(f32, @floatFromInt(1 + r % 7));
         }
         try std.testing.expectApproxEqAbs(expected, got, 1e-6);
+    }
+}
+
+test "大词表分片温度采样与主机参照一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const a = std.testing.allocator;
+    const logits = try a.alloc(f32, 32769);
+    defer a.free(logits);
+    var prng = std.Random.DefaultPrng.init(49);
+    for (logits) |*value| value.* = prng.random().float(f32) * 12 - 6;
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const device_logits = try g.upload(std.mem.sliceAsBytes(logits));
+    g.recording = true;
+    for ([_]u64{ 1, 12345, 0xa9123ff09e }) |seed| {
+        var sampler = @import("../../sampler.zig").Sampler.init(.{ .temperature = 0.8, .seed = seed });
+        const ctl = b.GraphCtl{
+            .vocab = @intCast(logits.len),
+            .temperature_bits = @bitCast(sampler.temperature),
+            .rng_lo = @bitCast(@as(u32, @truncate(sampler.state))),
+            .rng_hi = @bitCast(@as(u32, @truncate(sampler.state >> 32))),
+        };
+        try g.put(g.ctl, std.mem.asBytes(&ctl));
+        try g.sample(device_logits, false, true);
+        var got: [3]u32 = undefined;
+        try g.get(std.mem.asBytes(&got), g.field("token_out").ptr[0..3]);
+        try std.testing.expectEqual(sampler.sample(logits, &.{}), got[0]);
+        try std.testing.expectEqual(sampler.state, (@as(u64, got[2]) << 32) | got[1]);
     }
 }

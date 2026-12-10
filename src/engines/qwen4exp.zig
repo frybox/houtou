@@ -696,9 +696,10 @@ const CudaGraph = struct {
         hidden: V,
         shifted_hidden: V,
         outputs: V,
-        cap: usize,
+        fixture_logits: V = &.{},
         host_logits: []f32,
         sample_work: []f32,
+        cap: usize,
         rows: usize = 1,
         phase: Phase = .prompt,
         position: usize = 0,
@@ -706,6 +707,10 @@ const CudaGraph = struct {
         pending_token_row: usize = 0,
         pool_end: ?usize = null,
         slots: [][std.enums.values(Phase).len]rg.Slot,
+        fn plainTemperature(e: *const Engine) bool {
+            return e.sampler.top_k == 0 and (e.sampler.top_p <= 0 or e.sampler.top_p >= 1);
+        }
+
         fn init(e: *Engine, a: A, g: *G, cap: usize, batch: usize) !Session {
             // 验证需要两行，即使提示词只有一行或显式指定单行预填充。
             const capacity = @max(batch, 2);
@@ -741,7 +746,7 @@ const CudaGraph = struct {
             const wide = e.d * e.hc;
             const history: V = if (nextn != null) try g.alloc((capacity + 1) * wide) else &.{};
             if (nextn != null) try g.clear(history[0..wide]);
-            const vocab = if (e.sampler.temperature > 0) e.head.rows else 0;
+            const host_vocab = if (e.sampler.temperature > 0 and !plainTemperature(e)) e.head.rows else 0;
             return .{
                 .e = e,
                 .layers = layers,
@@ -757,9 +762,9 @@ const CudaGraph = struct {
                 .ple_before = backup,
                 .hidden = if (nextn != null) history[wide..] else &.{},
                 .shifted_hidden = if (nextn != null) history[0 .. capacity * wide] else &.{},
-                .outputs = try g.alloc(@max(2, 2 * vocab)),
-                .host_logits = try a.alloc(f32, vocab),
-                .sample_work = try a.alloc(f32, vocab),
+                .outputs = try g.alloc(@max(6, 2 * host_vocab)),
+                .host_logits = try a.alloc(f32, host_vocab),
+                .sample_work = try a.alloc(f32, host_vocab),
                 .cap = cap,
             };
         }
@@ -855,7 +860,7 @@ const CudaGraph = struct {
                 const pools = if (s.pool_end) |end| end / w.ratio else c.pool.len / e.idim;
                 const ids = try g.selectPools(iq, c.pool, e.idim, e.ih, w.ratio, e.budget / w.ratio, pools);
                 break :blk try g.indexedAttention(q, gate, c.k, c.v, ids, e.heads, e.kv, e.hd, w.ratio, e.budget, kind);
-            } else if (e.hd % 32 != 0) try g.indexedAttention(q, gate, c.k, c.v, &.{}, e.heads, e.kv, e.hd, 1, s.cap, kind) else try g.causalAttention(q, gate, c.k, c.v, e.heads, e.kv, e.hd, kind);
+            } else if (e.hd % 32 != 0 or (kind == 0 and e.hd == 256 and e.heads == 16 and e.kv == 2)) try g.indexedAttention(q, gate, c.k, c.v, &.{}, e.heads, e.kv, e.hd, 1, s.cap, kind) else try g.causalAttention(q, gate, c.k, c.v, e.heads, e.kv, e.hd, kind);
             return g.proj(w.out, y, w.out.rows);
         }
         fn ffn(s: *Session, g: *G, w: Layer, x: V, res: V, gates: V) !void {
@@ -942,13 +947,23 @@ const CudaGraph = struct {
             }
             const x = (try s.mix(g, if (drafting) s.nextn.?.final else s.final, if (s.phase == .verify) res else res[(n - 1) * wide ..]))[0];
             const logits = try g.proj(e.head, x, e.head.rows);
-            // 普通单词元 decode 直接在设备上采样，避免把整行词表 logits 搬回主机。
-            // verify 的多行结果仍保留完整 logits，供 Host 拒绝采样逐行处理。
-            if (!drafting and e.sampler.temperature > 0 and n == 1) {
-                const plain_temperature = e.sampler.top_k == 0 and (e.sampler.top_p <= 0 or e.sampler.top_p >= 1);
-                try g.sample(logits[0..e.head.rows], false, plain_temperature);
-            } else if (!drafting and e.sampler.temperature > 0) {
-                try g.copy(s.outputs[0..logits.len], logits);
+            if (@import("builtin").is_test and s.fixture_logits.len != 0) {
+                try g.copy(s.fixture_logits, logits[logits.len - e.head.rows ..]);
+                return;
+            }
+            if (!drafting and e.sampler.temperature > 0) {
+                const plain_temperature = plainTemperature(e);
+                // 带过滤器的多行采样沿用主机路径，避免重复扫描整张词表。
+                if (!plain_temperature and n > 1) {
+                    try g.copy(s.outputs[0..logits.len], logits);
+                    return;
+                }
+                const result = g.field("token_out").ptr[0..3];
+                for (0..logits.len / e.head.rows) |row| {
+                    if (row > 0) try g.copy(g.field("rng_lo").ptr[0..2], result[1..3]);
+                    try g.sample(logits[row * e.head.rows ..][0..e.head.rows], false, plain_temperature);
+                    try g.copy(s.outputs[row * 3 ..][0..3], result);
+                }
             } else {
                 try g.argmaxRows(logits, e.head.rows, s.outputs[0 .. logits.len / e.head.rows]);
             }
@@ -1028,24 +1043,32 @@ const CudaGraph = struct {
             try g.put(s.embeddings[dst_row * e.d ..][0 .. n * e.d], std.mem.sliceAsBytes(emb[0 .. n * e.d]));
             if (s.ple != null) try g.put(s.ple_rows[dst_row * e.d ..][0 .. n * e.d], std.mem.sliceAsBytes(ple[0 .. n * e.d]));
         }
-        fn token(s: *Session, g: *G, row: usize) !u32 {
-            if (s.phase != .draft and s.e.sampler.temperature > 0 and s.rows == 1) {
-                var id: u32 = undefined;
-                var rng: [2]i32 = undefined;
-                try g.get(std.mem.asBytes(&id), g.field("token_out"));
-                try g.get(std.mem.sliceAsBytes(&rng), g.field("rng_out_lo")[0..2]);
-                const lo: u32 = @bitCast(rng[0]);
-                const hi: u32 = @bitCast(rng[1]);
-                s.e.sampler.state = (@as(u64, hi) << 32) | lo;
-                return id;
+        const Sample = extern struct {
+            token: u32,
+            rng_lo: u32,
+            rng_hi: u32,
+
+            fn consume(result: Sample, sampler: *Sampler) u32 {
+                sampler.state = (@as(u64, result.rng_hi) << 32) | result.rng_lo;
+                return result.token;
             }
+        };
+
+        fn sampleHost(s: *Session, g: *G, row: usize) !u32 {
+            const vocab = s.host_logits.len;
+            try g.get(std.mem.sliceAsBytes(s.host_logits), s.outputs[row * vocab ..][0..vocab]);
+            return s.e.sampler.sample(s.host_logits, s.sample_work);
+        }
+
+        fn token(s: *Session, g: *G) !u32 {
             if (s.phase != .draft and s.e.sampler.temperature > 0) {
-                const n = s.host_logits.len;
-                try g.get(std.mem.sliceAsBytes(s.host_logits), s.outputs[row * n ..][0..n]);
-                return s.e.sampler.sample(s.host_logits, s.sample_work);
+                if (s.host_logits.len != 0 and s.rows > 1) return s.sampleHost(g, 0);
+                var result: Sample = undefined;
+                try g.get(std.mem.asBytes(&result), s.outputs[0..3]);
+                return result.consume(&s.e.sampler);
             }
             var id: u32 = undefined;
-            try g.get(std.mem.asBytes(&id), s.outputs[row..][0..1]);
+            try g.get(std.mem.asBytes(&id), s.outputs[0..1]);
             return id;
         }
     };
@@ -1080,7 +1103,7 @@ const CudaGraph = struct {
             pos += n;
         }
         g.endReadOnlyProjections();
-        var next = if (count > 0) try s.token(&g, 0) else blk: {
+        var next = if (count > 0) try s.token(&g) else blk: {
             try g.sync();
             break :blk @as(u32, 0);
         };
@@ -1096,19 +1119,28 @@ const CudaGraph = struct {
             try s.inputs(&g, tokens, pos, 1, 0, emb, ple, indices);
             if (s.nextn == null) {
                 try s.run(&g, .decode, pos, 1);
-                next = try s.token(&g, 0);
+                next = try s.token(&g);
                 pos += 1;
                 continue;
             }
             try s.run(&g, .draft, pos, 1);
-            const proposal = try s.token(&g, 0);
+            const proposal = try s.token(&g);
             tokens[pos + 1] = proposal;
             try s.inputs(&g, tokens, pos + 1, 1, 1, emb, ple, indices);
             try s.runAtCurrentPosition(&g, .verify, 2);
             var greedy_ids: [2]u32 = undefined;
             const sampling = e.sampler.temperature > 0;
-            if (!sampling) try g.get(std.mem.asBytes(&greedy_ids), s.outputs[0..2]);
-            next = if (sampling) try s.token(&g, 0) else greedy_ids[0];
+            var samples: [2]Session.Sample = undefined;
+            const device_sampling = sampling and Session.plainTemperature(e);
+            if (device_sampling) {
+                try g.get(std.mem.asBytes(&samples), s.outputs[0..6]);
+                next = samples[0].consume(&e.sampler);
+            } else if (sampling) {
+                next = try s.sampleHost(&g, 0);
+            } else {
+                try g.get(std.mem.asBytes(&greedy_ids), s.outputs[0..2]);
+                next = greedy_ids[0];
+            }
             rounds += 1;
             pos += 1;
             if (next != proposal) {
@@ -1122,7 +1154,8 @@ const CudaGraph = struct {
             produced += 1;
             if (progress) |cb| cb(ctx, next);
             if (produced == count or (halt != null and halt.?.*)) break;
-            next = if (sampling) try s.token(&g, 1) else greedy_ids[1];
+            // 仅在接受草稿并需要奖励词元时采用第二行的随机状态。
+            next = if (device_sampling) samples[1].consume(&e.sampler) else if (sampling) try s.sampleHost(&g, 1) else greedy_ids[1];
             try s.run(&g, .accepted_draft, pos, 1);
             try g.persist(s.shifted_hidden[0..wide], s.hidden[wide..][0..wide]);
             pos += 1;
@@ -1148,6 +1181,7 @@ const CudaGraph = struct {
         defer g.deinit();
         e.sampler = Sampler.init(.{ .temperature = 1 });
         var s = try Session.init(e, a, &g, tokens.len, tokens.len);
+        s.fixture_logits = try g.alloc(e.head.rows);
         const emb = try a.alloc(f32, tokens.len * e.d);
         const ple = try a.alloc(f32, emb.len);
         const indices = try a.alloc(usize, e.ple.?.sizes.len);
@@ -1176,7 +1210,7 @@ const CudaGraph = struct {
                 try s.inputs(&g, tokens, pos, n, 0, emb, ple, indices);
                 try s.run(&g, .last, pos, n);
             }
-            try g.get(std.mem.sliceAsBytes(logits), s.outputs);
+            try g.get(std.mem.sliceAsBytes(logits), s.fixture_logits);
             pos += n;
             var err: f64 = 0;
             var power: f64 = 0;

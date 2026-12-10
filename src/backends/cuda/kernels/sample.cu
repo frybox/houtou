@@ -856,9 +856,83 @@ __global__ void k_sample_plain(const float *__restrict__ x, int n, int *__restri
     ctl[CTL_RNG_OUT_HI] = (int)(uint32_t)(state >> 32);
 }
 
-extern "C" int q35_launch_sample_plain(const float *logits, int n, int *ctl, void *stream) {
+
+constexpr int kPlainTile = 4 * kThreads;
+
+// 每块累加一段连续词表的质量，分片按 token ID 顺序合并。
+__global__ void k_plain_mass(const float *x, int n, const float *maxv, const int *ctl, double *mass) {
+    __shared__ double sums[kThreads];
+    const int tid = threadIdx.x;
+    const int base = blockIdx.x * kPlainTile;
+    const float temperature = ctlF(ctl, CTL_TEMPERATURE);
+    double sum = 0;
+    for (int i = base + tid; i < min(base + kPlainTile, n); i += kThreads)
+        sum += (double)expf((x[i] - *maxv) / temperature);
+    sums[tid] = sum;
+    __syncthreads();
+    for (int step = kThreads / 2; step > 0; step >>= 1) {
+        if (tid < step) sums[tid] += sums[tid + step];
+        __syncthreads();
+    }
+    if (tid == 0) mass[blockIdx.x] = sums[0];
+}
+
+// 只重新计算命中分片的指数。分片内仍按 token ID 递增扫描。
+__global__ void k_plain_draw(const float *x, int n, const float *maxv, const double *mass, int tiles, int *ctl) {
+    __shared__ double prefix, target;
+    __shared__ int tile;
+    __shared__ float weights[kPlainTile];
+    if (threadIdx.x == 0) {
+        double sum = 0;
+        for (int t = 0; t < tiles; ++t) sum += mass[t];
+        uint64_t state = ((uint64_t)(uint32_t)ctl[CTL_RNG_HI] << 32) | (uint32_t)ctl[CTL_RNG_LO];
+        if (state == 0) state = 0x9E3779B97F4A7C15ULL;
+        const uint64_t word = xs64star(&state);
+        target = ((double)(word >> 40) / 16777216.0) * sum;
+        ctl[CTL_RNG_OUT_LO] = (int)(uint32_t)state;
+        ctl[CTL_RNG_OUT_HI] = (int)(uint32_t)(state >> 32);
+        ctl[CTL_TOKEN_OUT] = n - 1;
+        tile = tiles;
+        double acc = 0;
+        if (sum > 0) for (int t = 0; t < tiles; ++t) {
+            if (target < acc + mass[t]) { tile = t; break; }
+            acc += mass[t];
+        }
+        prefix = acc;
+    }
+    __syncthreads();
+    if (tile == tiles) return;
+    const int base = tile * kPlainTile, count = min(n - base, kPlainTile);
+    const float temperature = ctlF(ctl, CTL_TEMPERATURE);
+    for (int i = threadIdx.x; i < count; i += kThreads)
+        weights[i] = expf((x[base + i] - *maxv) / temperature);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double acc = prefix;
+        for (int i = 0; i < count; ++i) {
+            acc += (double)weights[i];
+            if (target < acc) { ctl[CTL_TOKEN_OUT] = base + i; break; }
+        }
+    }
+}
+
+extern "C" int q35_launch_sample_plain(const float *logits, int n, int *ctl, void *scratch, void *stream_v) {
     if (logits == nullptr || ctl == nullptr || n <= 0) return (int)cudaErrorInvalidValue;
-    k_sample_plain<<<1, kPlainThreads, 0, (cudaStream_t)stream>>>(logits, n, ctl);
+    auto stream = (cudaStream_t)stream_v;
+    const int tiles = (n - 1) / kPlainTile + 1;
+    // 复用过滤采样的暂存区，避免 CUDA Graph 重放时分配内存。
+    if (n >= 32768 && tiles <= kHistBlocks * kRadixBuckets / 2 && scratch) {
+        auto *base = static_cast<int *>(scratch);
+        auto *partial = reinterpret_cast<float *>(base + OFF_PV);
+        auto *maxv = reinterpret_cast<float *>(base + OFF_MAXV);
+        auto *mass = reinterpret_cast<double *>(base + OFF_HIST);
+        k_max_partial<<<kHistBlocks, kThreads, 0, stream>>>(logits, n, partial, kHistBlocks);
+        k_max_final<<<1, kThreads, 0, stream>>>(partial, kHistBlocks, maxv);
+        k_plain_mass<<<tiles, kThreads, 0, stream>>>(logits, n, maxv, ctl, mass);
+        k_plain_draw<<<1, kThreads, 0, stream>>>(logits, n, maxv, mass, tiles, ctl);
+    } else {
+        k_sample_plain<<<1, kPlainThreads, 0, stream>>>(logits, n, ctl);
+    }
     return (int)cudaGetLastError();
 }
 
