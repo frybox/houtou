@@ -13,6 +13,7 @@ extern fn wk_selected_swiglu(gate: [*]const u8, up: [*]const u8, stride: usize, 
 extern fn wk_grouped_experts(w: [*]const u8, stride: usize, x: [*]const f32, out: [*]f32, cols: c_int, rows: c_int, ids: [*]const c_int, count: c_int, repeat: c_int, experts: c_int, kind: c_int, q: [*]u8, scratch: [*]c_int, stream: ?*anyopaque) c_int;
 extern fn wk_expert_tile_ints(count: c_int, experts: c_int, kind: c_int) c_int;
 extern fn wk_launch_gdn_step_rows(state: ?[*]f32, state_stride: c_int, k: ?[*]const f32, k_stride: c_int, v: ?[*]const f32, v_stride: c_int, q: ?[*]const f32, q_stride: c_int, km: ?[*]f32, delta: ?[*]f32, out: ?[*]f32, gamma: ?[*]const f32, beta: ?[*]const f32, heads: c_int, nk: c_int, kd: c_int, vd: c_int, stream: ?*anyopaque) c_int;
+extern fn wk_launch_hc_gate_v2(x: ?[*]const f32, gate: ?[*]const f32, y: ?[*]f32, d: c_int, streams: c_int, stream: ?*anyopaque) c_int;
 fn ci(x: usize) c_int {
     return @intCast(x);
 }
@@ -419,12 +420,21 @@ pub const HC = struct {
         if (prof_on) prof_hc_norm_ns += nowNs() - tn;
         const lo = try h.down.apply(a, &e.o, xn, 0);
         ops.wk_host_silu_div(lo.ptr, ci(h.down.split), @floatFromInt(e.hc));
-        const gates = try projected(a, &e.o, h.up, lo[0..h.down.split], 0);
         const x = try a.alloc(f32, e.d);
         const tg = if (prof_on) nowNs() else 0;
-        var gate_ctx = HcGate{ .y = x.ptr, .x = xn.ptr, .gate = gates.ptr, .n = e.d, .streams = e.hc };
-        const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else &e.o;
-        pool.parallelMap(&gate_ctx, HcGate.run, e.d);
+        if (e.o == .cuda and e.hc_xn_dev != null) {
+            if (comptime backend.cuda_built) {
+                try e.o.copyToDevice(@ptrCast(e.hc_xn_dev.?), std.mem.sliceAsBytes(xn));
+                try e.o.applyToDevice(h.up, lo[0..h.down.split], e.hc_gates_dev.?);
+                if (wk_launch_hc_gate_v2(e.hc_xn_dev.?, e.hc_gates_dev.?, e.hc_y_dev.?, ci(e.d), ci(e.hc), null) != 0) return error.CudaMatvecFailed;
+                try e.o.copyFromDevice(std.mem.sliceAsBytes(x), @ptrCast(e.hc_y_dev.?));
+            } else return error.CudaNotBuilt;
+        } else {
+            const gates = try projected(a, &e.o, h.up, lo[0..h.down.split], 0);
+            var gate_ctx = HcGate{ .y = x.ptr, .x = xn.ptr, .gate = gates.ptr, .n = e.d, .streams = e.hc };
+            const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else &e.o;
+            pool.parallelMap(&gate_ctx, HcGate.run, e.d);
+        }
         if (prof_on) prof_hc_gate_ns += nowNs() - tg;
         return .{ .x = x, .inject = lo[h.down.split..] };
     }
@@ -456,6 +466,9 @@ pub const Engine = struct {
     gdn_km_dev: ?[*]f32 = null,
     gdn_delta_dev: ?[*]f32 = null,
     gdn_gb_dev: ?[*]f32 = null,
+    hc_xn_dev: ?[*]f32 = null,
+    hc_gates_dev: ?[*]f32 = null,
+    hc_y_dev: ?[*]f32 = null,
     sampler: Sampler,
     limit: usize,
     eos: u32,
@@ -493,6 +506,9 @@ pub const Engine = struct {
         e.gdn_km_dev = null;
         e.gdn_delta_dev = null;
         e.gdn_gb_dev = null;
+        e.hc_xn_dev = null;
+        e.hc_gates_dev = null;
+        e.hc_y_dev = null;
         e.arena = .init(parent);
         errdefer e.arena.deinit();
         const a = e.arena.allocator();
@@ -590,6 +606,9 @@ pub const Engine = struct {
             e.gdn_km_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
             e.gdn_delta_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
             e.gdn_gb_dev = @ptrCast(@alignCast(try e.o.allocDevice(2 * e.nv * @sizeOf(f32))));
+            e.hc_xn_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.hc * e.d * @sizeOf(f32))));
+            e.hc_gates_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.hc * e.d * @sizeOf(f32))));
+            e.hc_y_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.d * @sizeOf(f32))));
         }
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");

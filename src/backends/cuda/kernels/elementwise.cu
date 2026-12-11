@@ -782,6 +782,23 @@ static __global__ void verify_rows(const int *chain, const int *samples, int n, 
     *next = samples[r];
     *kept = r + (r < n && samples[r] == chain[r]);
 }
+static __global__ void hc_gate_kernel(const float *__restrict__ x, const float *__restrict__ gate,
+                                     float *__restrict__ y, int d, int streams) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) return;
+    float acc = 0.0f;
+    for (int s = 0; s < streams; ++s) {
+        const float g = gate[(size_t)s * d + i];
+        acc += x[(size_t)s * d + i] * (1.0f / (1.0f + expf(-g)));
+    }
+    y[i] = acc / (float)streams;
+}
+extern "C" int wk_launch_hc_gate_v2(const float *d_x, const float *d_gate, float *d_y,
+                                    int d, int streams, void *stream_v) {
+    if (d <= 0 || streams <= 0) return (int)cudaSuccess;
+    hc_gate_kernel<<<(d + 255) / 256, 256, 0, (cudaStream_t)stream_v>>>(d_x, d_gate, d_y, d, streams);
+    return (int)cudaGetLastError();
+}
 extern "C" int wk_graph_verify_rows(const int *chain, const int *samples, int n, int eos,
                                     int *kept, int *row, int *next, cudaStream_t stream) {
     verify_rows<<<1, 1, 0, stream>>>(chain, samples, n, eos, kept, row, next);

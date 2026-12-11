@@ -229,10 +229,12 @@ int wk_launch_conv_step(float *d_conv, float *d_y, const float *d_wconv,
 int wk_launch_conv_step_rows(float *d_conv, float *d_y, const float *d_wconv,
                               int n, int tokens, int y_stride, void *stream);
 
+// hyper-connection: y[i] = sum_s sigmoid(gate[s*d+i]) * x[s*d+i] / streams
+int wk_launch_hc_gate_v2(const float *d_x, const float *d_gate, float *d_y,
+                      int d, int streams, void *stream);
 // index of the largest logit (first index wins on ties, matching
 // elementwise.argmaxKernel).  Input is device logits, output a single int.
-int wk_launch_argmax(const float *d_x, int n, int *d_out, void *stream);
-// `rows` independent argmaxes over `rows * n` contiguous floats, results in
+int wk_launch_argmax(const float *d_x, int n, int *d_out, void *stream);// `rows` independent argmaxes over `rows * n` contiguous floats, results in
 // `d_out[0..rows)`.  Exists so a speculative verify's per-row picks cost ONE
 // launch and ONE host read-back instead of `rows` of each (measured: 6.5 ms of
 // blocking wait per 9 us kernel at five rows per round).

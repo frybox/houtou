@@ -1270,6 +1270,13 @@ pub const MatvecContext = union(Kind) {
             .cuda => unreachable,
         }
     }
+    /// 投影输出留在设备上；调用方负责同步后再读回。
+    pub fn applyToDevice(o: *MatvecContext, m: Matrix, x: []const f32, out: [*]f32) !void {
+        switch (o.*) {
+            .cpu => unreachable,
+            .cuda => |*c| if (cuda_built) try c.applyToDevice(m.device orelse return error.WeightNotUploaded, x, out, m.cols, m.rows, @intCast(@backingInt(m.kind))) else return error.CudaNotBuilt,
+        }
+    }
     /// 用 CPU 线程池跑 count 个独立回调（GDN 按头并行）。
     pub fn parallelMap(o: *MatvecContext, ctx: *anyopaque, run: *const fn (*anyopaque, usize) void, count: usize) void {
         switch (o.*) {

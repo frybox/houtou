@@ -8044,7 +8044,16 @@ pub const MatvecContext = struct {
         const dev = try o.allocDevice(data.len);
         if (cudaMemcpy(dev, data.ptr, data.len, 1) != 0) return error.CudaUploadFailed;
         return dev;
-    }    pub fn applyRows(o: *MatvecContext, w: [*]const u8, x: []const f32, dst: []f32, cols: usize, rows: usize, kind: c_int) !void {
+    }
+    /// 一次 token 的投影，输出留在设备上（HC/GDN 链式调用用）。
+    pub fn applyToDevice(o: *MatvecContext, w: [*]const u8, x: []const f32, out: [*]f32, cols: usize, rows: usize, kind: c_int) !void {
+        const n = x.len / cols;
+        if (n == 0 or n > 4) return error.InvalidMatrixShape;
+        const in = backend.Buf{ .ptr = @ptrCast(@alignCast(o.x)), .len = n * cols };
+        try put(in, x);
+        if (Launch.matvec_rows(w, in.ptr, out, @intCast(cols), @intCast(rows), @intCast(n), kind, o.q.?) != 0) return error.CudaMatvecFailed;
+    }
+    pub fn applyRows(o: *MatvecContext, w: [*]const u8, x: []const f32, dst: []f32, cols: usize, rows: usize, kind: c_int) !void {
         var at: usize = 0;
         while (at < x.len / cols) {
             const n = @min(@as(usize, 4), x.len / cols - at);
