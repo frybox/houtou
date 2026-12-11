@@ -1245,7 +1245,7 @@ pub const Matrix = struct {
     pub fn load(o: *MatvecContext, g: *const gguf.File, t: *const gguf.Tensor, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
         if (t.dims.len != (if (planes == 1) @as(usize, 2) else 3) or t.dims[0] != cols or t.dims[1] != rows or (planes > 1 and t.dims[2] != planes)) return error.InvalidMatrixShape;
         switch (t.ttype) {
-            .f32, .bf16, .f16, .q8_0, .nvfp4, .q4_0, .q5_0, .iq4_nl, .q4_k, .q5_k, .q6_k, .iq2_s, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_xs, .q2_k, .q3_k => {},
+            .f32, .bf16, .f16, .q8_0, .nvfp4, .q4_0, .q5_0, .iq4_nl, .q4_k, .q5_k, .q6_k, .iq2_s, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_xs, .q2_k, .q3_k, .q2_0 => {},
             else => return error.UnsupportedMatrixType,
         }
         if (cols % gguf.blockElems(t.ttype) != 0) return error.InvalidMatrixShape;
@@ -1302,6 +1302,42 @@ test "NVFP4 专家下投影按 1152 列切行和专家平面" {
         var out: [rows]f32 = undefined;
         try m.apply(&o, &out, &x, 1);
         for (out, reference) |value, expected| try std.testing.expectApproxEqRel(expected, value, 1e-5);
+    }
+}
+
+test "Q2_0 行点积的 CPU 与 CUDA 结果一致" {
+    if (!cuda_built) return;
+    const cols = 640;
+    const rows = 3;
+    const planes = 2;
+    const nb = cols / 64; // Q2_0 原生块 64 元素 / 18 字节
+    var weights: [planes * rows * nb * 18]u8 = undefined;
+    for (&weights, 0..) |*v, i| v.* = @truncate(i * 37 + 11);
+    for (0..planes * rows * nb) |b| {
+        // 每块 d = f16(1.0)，其余字节保留上面的模式。
+        weights[b * 18] = 0x00;
+        weights[b * 18 + 1] = 0x3c;
+    }
+    var x: [cols]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast((i * 13) % 97)) - 48);
+    var cpu = try MatvecContext.init(std.testing.allocator, std.testing.io, .cpu, 1, cols, rows);
+    defer cpu.deinit();
+    var cuda = try MatvecContext.init(std.testing.allocator, std.testing.io, .cuda, 1, cols, rows);
+    defer cuda.deinit();
+    const m = Matrix{
+        .bytes = &weights,
+        .device = try cuda.upload(&weights),
+        .cols = cols,
+        .rows = rows,
+        .planes = planes,
+        .kind = .q2_0,
+    };
+    var out_cpu: [rows]f32 = undefined;
+    var out_cuda: [rows]f32 = undefined;
+    for (0..planes) |p| {
+        try m.apply(&cpu, &out_cpu, &x, p);
+        try m.apply(&cuda, &out_cuda, &x, p);
+        for (out_cpu, out_cuda) |a, b| try std.testing.expectApproxEqRel(a, b, 1e-5);
     }
 }
 

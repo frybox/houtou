@@ -55,6 +55,7 @@
 #define Q35_BYTES_Q5_0    22
 #define Q35_BYTES_Q5_1    24
 #define Q35_BYTES_IQ4_NL  18
+#define Q35_BYTES_Q2_0    18    // f16 d + 16 字节 qs，64 元素
 #define Q35_BYTES_Q2_K    84
 #define Q35_BYTES_Q3_K    110
 #define Q35_BYTES_Q4_K    144
@@ -322,6 +323,32 @@ Q35_DEV float q35_vec_dot_q4_1_q8_0_acc(const unsigned char *w,
     for (int j = 0; j < 32; ++j) sumy += (int)a8[j];
     acc = __fadd_rn(acc, __fmul_rn(__fmul_rn(dx, dy), (float)sumi));
     return __fadd_rn(acc, __fmul_rn(__fmul_rn(mx, dy), (float)sumy));
+}
+
+// kernels32.c: k32_q2_0_q8_0_scalar
+// block_q2_0（64 元素）: f16 d @0，16 字节 qs @2，每元素 2 bit。
+// 一个权重块跨两个 Q8_0 激活块（68 字节），这是 q35_quant_info 里
+// act_bytes=68 的原因。
+Q35_DEV float q35_vec_dot_q2_0_q8_0_acc(const unsigned char *w,
+                                        const unsigned char *a, float acc) {
+    const float dx = q35_f16_at(w, 0);
+    const float dy0 = q35_f16_at(a, 0);
+    const float dy1 = q35_f16_at(a, Q35_BYTES_Q8_0);
+    const signed char *a0 = (const signed char *)(a + 2);
+    const signed char *a1 = (const signed char *)(a + Q35_BYTES_Q8_0 + 2);
+    int sumi0 = 0, sumi1 = 0;
+    for (int j = 0; j < 32; ++j) {
+        const int b0 = (int)w[2 + j / 4];
+        const int b1 = (int)w[2 + 8 + j / 4];
+        const int q0 = ((b0 >> (2 * (j % 4))) & 3) - 1;
+        const int q1 = ((b1 >> (2 * (j % 4))) & 3) - 1;
+        sumi0 += q0 * (int)a0[j];
+        sumi1 += q1 * (int)a1[j];
+    }
+    // 与 CPU 标量一致：先算完一个 64 元素块的两半，再折进 acc。
+    const float block = __fadd_rn(__fmul_rn(__fmul_rn(dx, dy0), (float)sumi0),
+                                  __fmul_rn(__fmul_rn(dx, dy1), (float)sumi1));
+    return __fadd_rn(acc, block);
 }
 
 // kernels32.c:520 k32_q5_0_q8_0_scalar

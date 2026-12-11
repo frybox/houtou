@@ -725,7 +725,15 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (GgufError || std.m
     // --- alignment + self-check ------------------------------------------
     if (alignment == 0 or (alignment & (alignment - 1)) != 0) return error.InvalidAlignment;
     const tensor_info_end: u64 = @intCast(r.pos);
-    const data_offset = std.mem.alignForward(u64, tensor_info_end, alignment);
+    // 零张量分片（GGUF split 的元数据分片）没有数据区，写入方可能不补齐
+    // alignment，文件直接停在 tensor_info_end；此时把 data_offset 记成
+    // 文件末尾，既保留 `data_offset + sum == file_size` 的不变式，也没有
+    // 任何张量会去读数据区。
+    const empty_unpadded = tensors.len == 0 and data.len == tensor_info_end;
+    const data_offset = if (empty_unpadded)
+        tensor_info_end
+    else
+        std.mem.alignForward(u64, tensor_info_end, alignment);
 
     var sum_aligned: u64 = 0;
     for (tensors) |t| sum_aligned += std.mem.alignForward(u64, t.nbytes, alignment);
@@ -916,6 +924,29 @@ test "reject unknown ggml type instead of guessing a width" {
     try b.u64le(0);
     try b.tensor("weird", &.{32}, 143, 0); // 143 is not a valid ggml_type
     try std.testing.expectError(error.UnknownTensorType, parse(a, b.buf.items));
+}
+
+test "零张量分片允许停在元数据末尾，不要求补齐 alignment" {
+    const a = std.testing.allocator;
+    // 真实例子：Qwen3.8-Flash-Next 的分片 1 只带元数据，24 字节头 + 元数据后
+    // 直接结束，没有数据区，也没有补到 32 字节。
+    var b = Builder{};
+    defer b.buf.deinit(a);
+    try b.buf.appendSlice(a, "GGUF");
+    try b.u32le(3);
+    try b.u64le(0); // 0 tensors
+    try b.u64le(1);
+    try b.kvU32("general.alignment", 32);
+    var g = try parse(a, b.buf.items);
+    defer g.deinit();
+    try std.testing.expectEqual(@as(usize, 0), g.tensors.len);
+    try std.testing.expectEqual(@as(u64, b.buf.items.len), g.data_offset);
+
+    // 同一内容补到 alignment 也应当接受。
+    while (b.buf.items.len % 32 != 0) try b.buf.append(a, 0);
+    var padded = try parse(a, b.buf.items);
+    defer padded.deinit();
+    try std.testing.expectEqual(@as(u64, b.buf.items.len), padded.data_offset);
 }
 
 test "reject a file whose tensors do not tile the data section" {

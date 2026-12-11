@@ -764,8 +764,8 @@ float q1_0_q8_0(int n, const void* vx, const void* vy) {
 
 /* ------------------------------------------------------------------ */
 /* q2_0 x q8_0 — 2-bit weight x Q8_0 activation                      */
-/* block_q2_0: f16 d @0, 8 bytes qs @2 (10 bytes for 64 elements)   */
-/* Note: QK2_0 = 64, so each block has 64 elements                  */
+/* block_q2_0: f16 d @0, 16 字节 qs @2（18 字节 / 64 元素）          */
+/* QK2_0 = 64，一个权重块对应两个 Q8_0 激活块（68 字节）              */
 /* ------------------------------------------------------------------ */
 
 #if defined(__AVX2__)
@@ -802,7 +802,7 @@ static float k32_q2_0_q8_0_avx2(int n, const void* vx, const void* vy) {
     __m256 acc0 = _mm256_setzero_ps();
     
     for (int ib = 0; ib < nb; ib++) {
-        const uint8_t* xb = x + ib * 18;  // block_q2_0 = f16 d + uint8 qs[16]
+        const uint8_t* xb = x + ib * 18;  // block_q2_0 = f16 d + 16 字节 qs
         const uint8_t* yb = y + ib * 68;  // 2 Q8_0 blocks (2*34=68)
         const float dx = k32_f16_to_f32((uint16_t)(xb[0] | ((uint32_t)xb[1] << 8)));
         const float dy0 = k32_f16_to_f32((uint16_t)(yb[0] | ((uint32_t)yb[1] << 8)));
@@ -850,16 +850,16 @@ static float k32_q2_0_q8_0_scalar(int n, const void* vx, const void* vy) {
     const int nb = n / 64;  // QK2_0 = 64
     float sumf = 0.0f;
     for (int ib = 0; ib < nb; ib++) {
-        const uint8_t* xb = x + ib * 10;
+        const uint8_t* xb = x + ib * 18;  // block_q2_0 = f16 d + 16 字节 qs
         const uint8_t* yb = y + ib * 68;
         const float dx = k32_f16_to_f32((uint16_t)(xb[0] | ((uint32_t)xb[1] << 8)));
         const float dy0 = k32_f16_to_f32((uint16_t)(yb[0] | ((uint32_t)yb[1] << 8)));
         const float dy1 = k32_f16_to_f32((uint16_t)(yb[34] | ((uint32_t)yb[35] << 8)));
-        
+
         int sumi0 = 0, sumi1 = 0;
         for (int j = 0; j < 32; j++) {
             const uint8_t b0 = xb[2 + j/4];
-            const uint8_t b1 = xb[2 + 4 + j/4];
+            const uint8_t b1 = xb[2 + 8 + j/4];
             const int q0 = ((b0 >> (2 * (j % 4))) & 3) - 1;
             const int q1 = ((b1 >> (2 * (j % 4))) & 3) - 1;
             sumi0 += q0 * (int)(int8_t)yb[2 + j];

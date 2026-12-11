@@ -46,6 +46,8 @@ pub fn actFamily(ttype: gguf.TensorType) ActFamily {
         // 2-byte unquantized weights: no block scale, decoded element-by-element
         // inside the dot, activated with Q8_0.
         .f16, .bf16 => .q8_0,
+        // Q2_0 的 64 元素块跨两个 Q8_0 激活块（18 B 权重块 + 68 B 激活）。
+        .q2_0 => .q8_0,
         else => if (blockElemsOf(ttype) == 32) .q8_0 else .q8_k,
     };
 }
@@ -2175,6 +2177,8 @@ pub fn matvecPlane(o: *MatvecContext, m: backend.Matrix, dst: []f32, x: []const 
         .q4_0 => simd.d32row.q4_0_q8_0,
         .q5_0 => simd.d32row.q5_0_q8_0,
         .iq4_nl => simd.d32row.iq4_nl_q8_0,
+        // Q2_0 的 64 元素块跨两个 Q8_0 激活块；640 列的 down 投影走这里。
+        .q2_0 => simd.d32row.q2_0_q8_0,
         else => unreachable,
     };
     simd.actQ8_0(n, x.ptr, o.act.ptr);

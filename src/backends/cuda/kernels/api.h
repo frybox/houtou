@@ -77,6 +77,8 @@ const char *q35_gpu_name(void);
 #define Q35_TT_BF16     30
 #define Q35_TT_NVFP4    40
 #define Q35_TT_IQ1_M    29
+// Q2_0：64 元素一个原生块（f16 d + 16 字节 qs），一个块配两个 Q8_0 激活块。
+#define Q35_TT_Q2_0     42
 
 // --- activation quantization (src/backends/cuda/kernels/convert.cu, mmvq.cu) --------
 // `nblocks` is a count of 32-ELEMENT blocks, not a count of elements.

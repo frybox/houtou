@@ -54,6 +54,9 @@ __host__ __device__ __forceinline__ Q35QuantInfo q35_quant_info(int ttype) {
         case Q35_TT_Q5_0:    info.block_elems = 32;  info.block_bytes = Q35_BYTES_Q5_0;    break;
         case Q35_TT_Q5_1:    info.block_elems = 32;  info.block_bytes = Q35_BYTES_Q5_1;    break;
         case Q35_TT_IQ4_NL:  info.block_elems = 32;  info.block_bytes = Q35_BYTES_IQ4_NL;  break;
+        // Q2_0 的原生块是 64 元素，配两个连续的 Q8_0 激活块。
+        case Q35_TT_Q2_0:    info.block_elems = 64;  info.block_bytes = Q35_BYTES_Q2_0;
+                             info.act_bytes = 2 * Q35_BYTES_Q8_0; break;
         case Q35_TT_Q2_K:    info.block_elems = 256; info.block_bytes = Q35_BYTES_Q2_K;    info.wants_q8k = 1; break;
         case Q35_TT_Q3_K:    info.block_elems = 256; info.block_bytes = Q35_BYTES_Q3_K;    info.wants_q8k = 1; break;
         case Q35_TT_Q4_K:    info.block_elems = 256; info.block_bytes = Q35_BYTES_Q4_K;    info.wants_q8k = 1; break;
@@ -252,6 +255,7 @@ __device__ __forceinline__ float q35_dot_1blk(int ttype, const unsigned char *w,
         case Q35_TT_Q5_0:    return q35_vec_dot_q5_0_q8_0_acc(w, a, acc);
         case Q35_TT_Q5_1:    return q35_vec_dot_q5_1_q8_0_acc(w, a, acc);
         case Q35_TT_IQ4_NL:  return q35_vec_dot_iq4_nl_q8_0_acc(w, a, acc);
+        case Q35_TT_Q2_0:    return q35_vec_dot_q2_0_q8_0_acc(w, a, acc);
         case Q35_TT_Q2_K:    return q35_vec_dot_q2_k_q8_k_acc(w, a, acc);
         case Q35_TT_Q3_K:    return q35_vec_dot_q3_k_q8_k_acc(w, a, acc);
         case Q35_TT_Q4_K:    return q35_vec_dot_q4_k_q8_k_acc(w, a, acc);
