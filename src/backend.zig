@@ -1209,6 +1209,18 @@ pub const MatvecContext = union(Kind) {
             .cuda => if (cuda_built) try cuda_ops.MatvecContext.copyFromDevice(dst, src) else return error.CudaNotBuilt,
         }
     }
+    pub fn freeDevice(o: *MatvecContext, p: [*]u8) void {
+        switch (o.*) {
+            .cpu => unreachable,
+            .cuda => |*c| if (cuda_built) c.freeDevice(p),
+        }
+    }
+    pub fn zeroDevice(o: *MatvecContext, p: [*]u8, n: usize) !void {
+        switch (o.*) {
+            .cpu => unreachable,
+            .cuda => if (cuda_built) try cuda_ops.MatvecContext.zeroDevice(p, n) else return error.CudaNotBuilt,
+        }
+    }
     pub fn workspace(o: *MatvecContext, a: std.mem.Allocator, n: usize) !Buf {
         return switch (o.*) {
             .cpu => Buf.wrap(try a.alloc(f32, n)),

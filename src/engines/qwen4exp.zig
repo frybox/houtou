@@ -12,6 +12,7 @@ extern fn f32_dot_f32(c_int, [*]const f32, [*]const f32) f32;
 extern fn wk_selected_swiglu(gate: [*]const u8, up: [*]const u8, stride: usize, x: [*]const f32, q: [*]u8, out: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: [*]const c_int, count: c_int, repeat: c_int, stream: ?*anyopaque) c_int;
 extern fn wk_grouped_experts(w: [*]const u8, stride: usize, x: [*]const f32, out: [*]f32, cols: c_int, rows: c_int, ids: [*]const c_int, count: c_int, repeat: c_int, experts: c_int, kind: c_int, q: [*]u8, scratch: [*]c_int, stream: ?*anyopaque) c_int;
 extern fn wk_expert_tile_ints(count: c_int, experts: c_int, kind: c_int) c_int;
+extern fn wk_launch_gdn_step_rows(state: ?[*]f32, state_stride: c_int, k: ?[*]const f32, k_stride: c_int, v: ?[*]const f32, v_stride: c_int, q: ?[*]const f32, q_stride: c_int, km: ?[*]f32, delta: ?[*]f32, out: ?[*]f32, gamma: ?[*]const f32, beta: ?[*]const f32, heads: c_int, nk: c_int, kd: c_int, vd: c_int, stream: ?*anyopaque) c_int;
 fn ci(x: usize) c_int {
     return @intCast(x);
 }
@@ -145,7 +146,17 @@ const GdnHead = struct {
     }
 };
 
-fn applyRecurrent(out: [*]f32, qkv: [*]f32, z: [*]const f32, ba: [*]const f32, dt: [*]const f32, decay: [*]const f32, weights: [*]const f32, norm: [*]const f32, history: [*]f32, state: [*]f32, pos: usize, taps: usize, dim: usize, nk: usize, nv: usize, eps: f32, pool: *backend.MatvecContext) void {
+const GdnDev = struct {
+    o: *backend.MatvecContext,
+    qkv: [*]f32,
+    out: [*]f32,
+    km: [*]f32,
+    delta: [*]f32,
+    gb: [*]f32,
+    state: [*]f32,
+};
+
+fn applyRecurrent(out: [*]f32, qkv: [*]f32, z: [*]const f32, ba: [*]const f32, dt: [*]const f32, decay: [*]const f32, weights: [*]const f32, norm: [*]const f32, history: [*]f32, state: [*]f32, pos: usize, taps: usize, dim: usize, nk: usize, nv: usize, eps: f32, pool: *backend.MatvecContext, dev: ?GdnDev) !void {
     const channels = ci((2 * nk + nv) * dim);
     const tc = if (prof_on) nowNs() else 0;
     var conv_ctx = GdnConv{ .out = qkv, .x = qkv, .history = history, .w = weights, .width = @intCast(channels), .offset = 0, .pos = pos, .taps = taps, .dilation = 1 };
@@ -167,7 +178,24 @@ fn applyRecurrent(out: [*]f32, qkv: [*]f32, z: [*]const f32, ba: [*]const f32, d
     }
     var ctx = GdnHead{ .out = out, .qkv = qkv, .z = z, .ba = ba, .dt = dt, .decay = decay, .norm = norm, .state = state, .gamma = &gamma_buf, .beta = &beta_buf, .dim = dim, .nk = nk, .nv = nv, .eps = eps };
     const th = if (prof_on) nowNs() else 0;
-    pool.parallelMap(&ctx, GdnHead.column, nv * dim);
+    if (dev) |d| {
+        if (comptime !backend.cuda_built) return error.CudaNotBuilt;
+        // GDN state 常驻设备：上传 qkv + gamma/beta，递推在 CUDA 上完成。
+        const ch: usize = @intCast(channels);
+        try d.o.copyToDevice(@ptrCast(d.qkv), std.mem.sliceAsBytes(qkv[0..ch]));
+        var gb: [256]f32 = undefined;
+        @memcpy(gb[0..nv], gamma_buf[0..nv]);
+        @memcpy(gb[nv .. 2 * nv], beta_buf[0..nv]);
+        try d.o.copyToDevice(@ptrCast(d.gb), std.mem.sliceAsBytes(gb[0 .. 2 * nv]));
+        const rc = wk_launch_gdn_step_rows(d.state, @intCast(dim * dim), d.qkv + nk * dim, @intCast(dim), d.qkv + 2 * nk * dim, @intCast(dim), d.qkv, @intCast(dim), d.km, d.delta, d.out, d.gb, d.gb + nv, @intCast(nv), @intCast(nk), @intCast(dim), @intCast(dim), null);
+        if (rc != 0) return error.CudaMatvecFailed;
+        try d.o.copyFromDevice(std.mem.sliceAsBytes(out[0 .. nv * dim]), @ptrCast(d.out));
+        // GDN kernel 输出的是 S^T q 的原始点积；主机路径在这里除以 sqrt(dim)。
+        const inv = 1 / @sqrt(@as(f32, @floatFromInt(dim)));
+        for (out[0 .. nv * dim]) |*v| v.* *= inv;
+    } else {
+        pool.parallelMap(&ctx, GdnHead.column, nv * dim);
+    }
     pool.parallelMap(&ctx, GdnHead.normGate, nv);
     if (prof_on) prof_gdn_head_ns += nowNs() - th;
 }
@@ -405,7 +433,7 @@ pub const Linear = struct { qkvz: Pair, ba: Pair, out: Matrix, conv: []const f32
 pub const Attn = struct { q: Matrix, k: Matrix, v: Matrix, out: Matrix, qn: []const f32, kn: []const f32, iq: Matrix, ik: Matrix, iqn: []const f32, ikn: []const f32, ratio: usize };
 pub const Layer = struct { pre: HC, post: HC, mixer: union(enum) { linear: Linear, attn: Attn }, router: Matrix, experts: Pair, down: Matrix, shared_gate: []const f32, sg: Matrix, su: Matrix, sd: Matrix };
 pub const Ple = struct { layer: usize, table: Matrix, scale: f32, mul: []const u64, sizes: []const u64, offsets: []const u64, per: usize, eos: u32, taps: usize, key: Matrix, value: Matrix, kn: []const f32, qn: []const f32, cn: []const f32, conv: []const f32 };
-const State = struct { hist: []f32 = &.{}, delta: []f32 = &.{}, keys: []u8 = &.{}, values: []u8 = &.{}, pooled: []f32 = &.{}, partial: []f32 = &.{} };
+const State = struct { hist: []f32 = &.{}, delta: []f32 = &.{}, delta_dev: ?[*]f32 = null, keys: []u8 = &.{}, values: []u8 = &.{}, pooled: []f32 = &.{}, partial: []f32 = &.{} };
 fn mapFile(io: std.Io, path: Bytes) !std.Io.File.MemoryMap {
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);
@@ -422,6 +450,12 @@ pub const Engine = struct {
     host_o: ?backend.MatvecContext = null,
     host_experts: bool = false,
     cache: ?ExpertCache = null,
+    /// GDN 设备递推的常驻 scratch（CUDA 时分配）。
+    gdn_qkv_dev: ?[*]f32 = null,
+    gdn_out_dev: ?[*]f32 = null,
+    gdn_km_dev: ?[*]f32 = null,
+    gdn_delta_dev: ?[*]f32 = null,
+    gdn_gb_dev: ?[*]f32 = null,
     sampler: Sampler,
     limit: usize,
     eos: u32,
@@ -454,6 +488,11 @@ pub const Engine = struct {
         e.host_o = null;
         e.host_experts = false;
         e.cache = null;
+        e.gdn_qkv_dev = null;
+        e.gdn_out_dev = null;
+        e.gdn_km_dev = null;
+        e.gdn_delta_dev = null;
+        e.gdn_gb_dev = null;
         e.arena = .init(parent);
         errdefer e.arena.deinit();
         const a = e.arena.allocator();
@@ -546,6 +585,11 @@ pub const Engine = struct {
             e.host_o = try backend.initCpuMatvec(a, io, threads, wide);
             errdefer if (e.host_o) |*h| h.deinit();
             if (e.host_experts) std.debug.print("[qwen4exp] 专家留在主机（显存不足），由 CPU 计算；稠密权重仍在设备\n", .{});
+            e.gdn_qkv_dev = @ptrCast(@alignCast(try e.o.allocDevice(conv * @sizeOf(f32))));
+            e.gdn_out_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
+            e.gdn_km_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
+            e.gdn_delta_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
+            e.gdn_gb_dev = @ptrCast(@alignCast(try e.o.allocDevice(2 * e.nv * @sizeOf(f32))));
         }
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");
@@ -987,7 +1031,16 @@ pub const Engine = struct {
                     const qz = try l.qkvz.apply(a, &e.o, pre.x, 0);
                     const ba = try l.ba.apply(a, &e.o, pre.x, 0);
                     const y = try a.alloc(f32, e.nv * e.dim);
-                    applyRecurrent(y.ptr, qz.ptr, qz[l.qkvz.split..].ptr, ba.ptr, l.dt.ptr, l.decay.ptr, l.conv.ptr, l.norm.ptr, s.hist.ptr, s.delta.ptr, pos, e.taps, e.dim, e.nk, e.nv, e.eps, host_pool);
+                    const gdn_dev: ?GdnDev = if (s.delta_dev) |sd| .{
+                        .o = &e.o,
+                        .qkv = e.gdn_qkv_dev.?,
+                        .out = e.gdn_out_dev.?,
+                        .km = e.gdn_km_dev.?,
+                        .delta = e.gdn_delta_dev.?,
+                        .gb = e.gdn_gb_dev.?,
+                        .state = sd,
+                    } else null;
+                    try applyRecurrent(y.ptr, qz.ptr, qz[l.qkvz.split..].ptr, ba.ptr, l.dt.ptr, l.decay.ptr, l.conv.ptr, l.norm.ptr, s.hist.ptr, s.delta.ptr, pos, e.taps, e.dim, e.nk, e.nv, e.eps, host_pool, gdn_dev);
                     const r = try projected(a, &e.o, l.out, y, 0);
                     if (prof_on) prof_gdn_ns += nowNs() - tg;
                     break :out r;
@@ -1125,6 +1178,11 @@ pub const Engine = struct {
                 .linear => {
                     s.hist = try zeros(mem, (e.taps - 1) * (2 * e.nk + e.nv) * e.dim);
                     s.delta = try zeros(mem, e.nv * e.dim * e.dim);
+                    if (e.o == .cuda and backend.cuda_built and e.dim == 128) {
+                        const bytes = e.nv * e.dim * e.dim * @sizeOf(f32);
+                        s.delta_dev = @ptrCast(@alignCast(try e.o.allocDevice(bytes)));
+                        try e.o.zeroDevice(@ptrCast(s.delta_dev.?), bytes);
+                    }
                 },
                 .attn => |at| {
                     const bytes = cap * backend.kvRowBytes(e.kv * e.hd, e.kt);
@@ -1137,6 +1195,10 @@ pub const Engine = struct {
         }
         const ph = try zeros(mem, if (e.ple) |p| (p.taps - 1) * p.mul.len * e.hc * e.d else 0);
         return .{ .layers = st, .ple_history = ph };
+    }
+    fn deinitState(e: *Engine, st: []State) void {
+        if (e.o != .cuda) return;
+        for (st) |s| if (s.delta_dev) |p| e.o.freeDevice(@ptrCast(p));
     }
     pub fn generate(e: *Engine, a: A, prompt: []const u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque) !common.GenResult {
         return e.generateRows(a, prompt, &.{}, 0, n, progress, ctx, null);
@@ -1163,6 +1225,7 @@ pub const Engine = struct {
         defer arena.deinit();
         const mem = arena.allocator();
         const state = try e.initState(mem, cap);
+        defer e.deinitState(state.layers);
         const tokens = try mem.alloc(u32, cap);
         @memcpy(tokens[0..prompt.len], prompt);
         const logits = try mem.alloc(f32, e.embed.rows);
@@ -1951,7 +2014,7 @@ test "GDN 输出使用 sigmoid 门并按值头独立推进状态" {
         var qkv = [_]f32{ 1, -1, 2, 3 };
         const z = [_]f32{ -2, 1 };
         var y: [2]f32 = undefined;
-        applyRecurrent(&y, &qkv, &z, &.{ 0, 0, 0, 0 }, &.{ 0, 0 }, &.{ -1, -1 }, &.{ 1, 1, 1, 1 }, &.{1}, &hist, &state, t, 1, 1, 1, 2, eps, &pool);
+        try applyRecurrent(&y, &qkv, &z, &.{ 0, 0, 0, 0 }, &.{ 0, 0 }, &.{ -1, -1 }, &.{ 1, 1, 1, 1 }, &.{1}, &hist, &state, t, 1, 1, 1, 2, eps, &pool, null);
         const qr: f32 = 1 / (1 + @exp(@as(f32, -1)));
         const kr: f32 = -1 / (1 + @exp(@as(f32, 1)));
         const q = qr / @sqrt(qr * qr + eps);

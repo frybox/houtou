@@ -8114,6 +8114,19 @@ pub const MatvecContext = struct {
     pub fn copyFromDevice(dst: []u8, src: [*]const u8) !void {
         if (cudaMemcpy(dst.ptr, src, dst.len, 2) != 0) return error.CudaDownloadFailed;
     }
+    /// 释放一个通过 `allocDevice` 申请的区间，并从生命周期表里移除。
+    pub fn freeDevice(o: *MatvecContext, p: [*]u8) void {
+        for (o.device.items, 0..) |q, i| {
+            if (q == p) {
+                _ = o.device.orderedRemove(i);
+                break;
+            }
+        }
+        _ = cudaFree(p);
+    }
+    pub fn zeroDevice(p: [*]u8, n: usize) !void {
+        if (cudaMemset(p, 0, n) != 0) return error.CudaLaunchFailed;
+    }
     pub fn deinit(o: *MatvecContext) void {
         if (o.q) |q| _ = cudaFree(q);
         if (o.work) |ptr| _ = cudaFree(ptr);
