@@ -844,11 +844,15 @@ pub const Engine = struct {
     /// 热专家整层一次算完：gate/up+SwiGLU 一次发射，down 一次发射，
     /// 只在两端各一次 H2D/D2H。当前 down 仅支持 IQ4_NL（其余类型由调用方
     /// 退回逐专家路径）。
-    fn gpuResidentGrouped(e: *Engine, layer: usize, x: []const f32, slots: []const usize, out: []f32) !void {
-        if (comptime backend.cuda_built) return gpuResidentGroupedImpl(e, layer, x, slots, out);
+    /// 异步发射热专家的整层计算；结果在 `gpuResidentWait` 里一次性取回。
+    fn gpuResidentLaunch(e: *Engine, layer: usize, x: []const f32, slots: []const usize) !void {
+        if (comptime backend.cuda_built) return gpuResidentLaunchImpl(e, layer, x, slots);
         return error.CudaNotBuilt;
     }
-    fn gpuResidentGroupedImpl(e: *Engine, layer: usize, x: []const f32, slots: []const usize, out: []f32) !void {
+    fn gpuResidentWait(e: *Engine, out: []f32) !void {
+        try e.o.copyFromDevice(std.mem.sliceAsBytes(out), @ptrCast(e.cache.?.down_out));
+    }
+    fn gpuResidentLaunchImpl(e: *Engine, layer: usize, x: []const f32, slots: []const usize) !void {
         const cache = &e.cache.?;
         const c = &cache.layers[layer];
         const w = e.layers[layer];
@@ -877,7 +881,6 @@ pub const Engine = struct {
             std.debug.print("[qwen4exp] down grouped rc={d} count={d} kind={d}\n", .{ rc, count, dk });
             return error.CudaMatvecFailed;
         }
-        try e.o.copyFromDevice(std.mem.sliceAsBytes(out), @ptrCast(cache.down_out));
     }
 
     pub fn deinit(e: *Engine) void {
@@ -1043,14 +1046,15 @@ pub const Engine = struct {
                 if (w.experts.b) |b| blob += planeBytes(b);
                 blob += planeBytes(w.down);
                 expert_bytes += (ng + nc) * blob;
-                // 热专家：IQ4_NL down 走整层两次发射；Q2_0 只有 3 层，
-                // 退回逐专家路径。
+                // 热专家：IQ4_NL down 异步发射，CPU 算温专家的同时 GPU
+                // 在跑；Q2_0 只有 3 层，退回逐专家同步路径。
+                var gpu_async: ?[]f32 = null;
                 if (ng != 0) {
                     const c = &e.cache.?.layers[i];
                     if (w.down.kind == .iq4_nl) {
                         const gpu_out = try a.alloc(f32, ng * e.d);
-                        try e.gpuResidentGrouped(i, x, gpu_slots[0..ng], gpu_out);
-                        for (gpu_w[0..ng], 0..) |weight, j| ops.wk_host_axpy(mixed.ptr, gpu_out[j * e.d ..].ptr, ci(e.d), weight * e.expert_scale);
+                        try e.gpuResidentLaunch(i, x, gpu_slots[0..ng]);
+                        gpu_async = gpu_out;
                     } else {
                         const gpu_pair = Pair{ .a = c.gate, .b = c.up, .split = f };
                         for (gpu_slots[0..ng], gpu_w[0..ng]) |slot, weight| {
@@ -1087,6 +1091,10 @@ pub const Engine = struct {
                     }
                     host.matvecExperts(w.down, planes, xs, down_out);
                     for (cpu_w[0..nc], 0..) |weight, j| ops.wk_host_axpy(mixed.ptr, down_out[j * e.d ..].ptr, ci(e.d), weight * e.expert_scale);
+                }
+                if (gpu_async) |gpu_out| {
+                    try e.gpuResidentWait(gpu_out);
+                    for (gpu_w[0..ng], 0..) |weight, j| ops.wk_host_axpy(mixed.ptr, gpu_out[j * e.d ..].ptr, ci(e.d), weight * e.expert_scale);
                 }
             } else for (ids, weights) |id, weight| {
                 const plane: usize = @intCast(id);
