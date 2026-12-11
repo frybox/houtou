@@ -21,10 +21,10 @@
 // stream, not a tolerance -- so the one-thread-per-row mapping stays, and the
 // per-type functions in vecdotq.cuh are written to fold one block at a time.
 //
-// The "type table" is a compile-time switch (`q35_dot_row`) rather than an
+// The "type table" is a compile-time switch (`wk_dot_row`) rather than an
 // array of device function pointers: nvcc resolves the switch to a branch, and
 // keeping it as code lets every type's block loop be unrolled.  The type list,
-// block sizes and activation choice come from ONE table (q35_quant_info below)
+// block sizes and activation choice come from ONE table (wk_quant_info below)
 // so a new type cannot be half-wired.
 //
 // ---------------------------------------------------------------------------
@@ -34,7 +34,7 @@
 //   34 B per 32 elements, one quantized copy per (token, column range).
 // 256-element family (q2_k..q6_k, iq1_s..iq4_xs) uses Q8_K activations:
 //   292 B per 256 elements, d(f32) @0, qs[256] @4, bsums[16] @260.
-// Both are produced ON THE GPU (q35_launch_quantize_q8_0 / _q8_K); nothing
+// Both are produced ON THE GPU (wk_launch_quantize_q8_0 / _q8_K); nothing
 // falls back to the CPU.
 #include "common.cuh"
 #include "vecdotq.cuh"
@@ -65,20 +65,20 @@
 // decoding lives in (verify blocks are 2..max_draft+1 rows).
 //
 // The value is the largest `tokens` that still goes to warp-per-row, so it is
-// `flip - 1`.  Types not listed use `Q35_COOP_MAX_DEFAULT`; that default is the
+// `flip - 1`.  Types not listed use `WK_COOP_MAX_DEFAULT`; that default is the
 // most conservative measured crossover, so an unmeasured type never pays the
 // tile's fixed cost on a batch too small to amortise it.
 //
 // `$WUKONG_COOP_MAX_TOKENS` overrides every type for A/B; `$WUKONG_COOP_MAX_TOKENS_<TT>`
-// (TT = the `Q35_TT_*` numeric tag) overrides one.  1 reproduces the old
+// (TT = the `WK_TT_*` numeric tag) overrides one.  1 reproduces the old
 // single-token-only dispatch.
-#define Q35_COOP_MAX_DEFAULT 4
+#define WK_COOP_MAX_DEFAULT 4
 
-static int q35_coop_max_tokens(int ttype) {
+static int wk_coop_max_tokens(int ttype) {
     static const struct { int ttype; int max_tokens; } table[] = {
         // Measured crossovers minus one (see the comment above).
-        { Q35_TT_IQ3_XXS, 5 },
-        { Q35_TT_IQ4_XS,  6 },
+        { WK_TT_IQ3_XXS, 5 },
+        { WK_TT_IQ4_XS,  6 },
     };
     // `$WUKONG_COOPDBG`: print the decision the FIRST time each type is seen, so
     // "which kernel ran for this type" is a fact rather than an inference.
@@ -119,22 +119,22 @@ static int q35_coop_max_tokens(int ttype) {
             return table[i].max_tokens;
         }
     }
-    if (dbg) fprintf(stderr, "[coop] ttype=%d max_tokens=%d (default)\n", ttype, Q35_COOP_MAX_DEFAULT);
-    return Q35_COOP_MAX_DEFAULT;
+    if (dbg) fprintf(stderr, "[coop] ttype=%d max_tokens=%d (default)\n", ttype, WK_COOP_MAX_DEFAULT);
+    return WK_COOP_MAX_DEFAULT;
 }
 
 
 // ---------------------------------------------------------------------------
 // matvec kernel: out[t*rows + r] = W[r] . x[t]
 // ---------------------------------------------------------------------------
-__global__ void q35_k_mul_mat_vec_q(const unsigned char *__restrict__ w,
+__global__ void wk_k_mul_mat_vec_q(const unsigned char *__restrict__ w,
                                     const unsigned char *__restrict__ xq,
                                     float *__restrict__ out,
                                     int rows, int cols, int tokens, int ttype) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = rows * tokens;
     if (idx >= total) return;
-    const Q35QuantInfo info = q35_quant_info(ttype);
+    const WKQuantInfo info = wk_quant_info(ttype);
     const int nblk = cols / info.block_elems;
     const int t = idx / rows;
     const int r = idx - t * rows;
@@ -142,7 +142,7 @@ __global__ void q35_k_mul_mat_vec_q(const unsigned char *__restrict__ w,
     const unsigned char *wrow = w + (size_t)r * (size_t)nblk * (size_t)info.block_bytes;
     const unsigned char *arow = xq + (size_t)t * (size_t)nblk * (size_t)info.act_bytes;
     out[(size_t)t * rows + r] =
-        q35_dot_row(ttype, wrow, arow, info.block_bytes, info.act_bytes, nblk);
+        wk_dot_row(ttype, wrow, arow, info.block_bytes, info.act_bytes, nblk);
 }
 
 // ---------------------------------------------------------------------------
@@ -157,20 +157,20 @@ __global__ void q35_k_mul_mat_vec_q(const unsigned char *__restrict__ w,
 // the warp read a contiguous 32 x block_bytes stretch -> fully coalesced.
 //
 // Reduced precision concern: the reduction order is NOT changed.  Each lane
-// computes one block's term with `q35_dot_1blk`, the partial sums go to shared
+// computes one block's term with `wk_dot_1blk`, the partial sums go to shared
 // memory, and lane 0 folds them strictly b = 0 .. nblk-1 -- the same left-to-
-// right order `q35_dot_row` uses, so the result is bit-identical (the file
+// right order `wk_dot_row` uses, so the result is bit-identical (the file
 // header forbids reordering; this respects it).
 //
 // Block shape is a template parameter (WARPS = warps per block, one row per
 // warp).  `part` must be exactly WARPS deep: it is indexed by the warp number,
-// which runs 0..WARPS-1, so the launcher's block size (WARPS*Q35_WARP threads)
-// and this dimension are ONE decision -- q35_coop_warps() below picks it and
+// which runs 0..WARPS-1, so the launcher's block size (WARPS*WK_WARP threads)
+// and this dimension are ONE decision -- wk_coop_warps() below picks it and
 // the host-side table instantiates every shape in the 1..8 domain.  WARPS=4
-// (128 threads) is the measured-best shape on sm_89; see q35_coop_warps().
+// (128 threads) is the measured-best shape on sm_89; see wk_coop_warps().
 // ---------------------------------------------------------------------------
 // A warp owns one output row and its lanes sweep the row's `nblk` blocks in
-// strides of Q35_WARP: at every step the 32 lanes read 32 *consecutive*
+// strides of WK_WARP: at every step the 32 lanes read 32 *consecutive*
 // blocks, which is what makes the load coalesced (see the file header).
 //
 // The partials live in DYNAMIC shared (extern __shared__): the launcher sizes
@@ -179,23 +179,23 @@ __global__ void q35_k_mul_mat_vec_q(const unsigned char *__restrict__ w,
 // lane `l` writes block `l, l+32, l+64, ...` into that warp's row, so each
 // block's term lands in its own slot regardless of how many blocks a lane
 // owned.  Lane 0 then folds strictly b = 0..nblk-1 with __fadd_rn -- the
-// same left-to-right order q35_dot_row produces, so the value is
+// same left-to-right order wk_dot_row produces, so the value is
 // bit-identical to the thread-per-row mapping.  Shared-memory writes are
 // conflict-free: within a warp the lane `l` of step `k` writes slot
 // `l + 32k`, bank `(l + 32k) % 32 == l`, one per bank.
 template <int WARPS>
-__global__ void q35_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
+__global__ void wk_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
                                            const unsigned char *__restrict__ xq,
                                            float *__restrict__ out,
                                            int rows, int cols, int tokens, int ttype,
                                            int memonly, int rpb) {
-    const Q35QuantInfo info = q35_quant_info(ttype);
+    const WKQuantInfo info = wk_quant_info(ttype);
     const int nblk = cols / info.block_elems;
-    const int lane = threadIdx.x & (Q35_WARP - 1);
-    const int warp = threadIdx.x / Q35_WARP;
+    const int lane = threadIdx.x & (WK_WARP - 1);
+    const int warp = threadIdx.x / WK_WARP;
 
     // Dynamic shared: the launcher sizes it WARPS * nblk floats (one slot per
-    // (warp, block) -- the exact shape the static part[WARPS][Q35_COOP_MAXNBLK]
+    // (warp, block) -- the exact shape the static part[WARPS][WK_COOP_MAXNBLK]
     // used to have, just with the 256 bound gone) and passes the byte count as
     // the third <<<>>> argument, so nblk is unbounded.  Slot (warp, b) lives at
     // part_dyn[warp*nblk + b]; lane `l` writes block l, l+32, ... and lane 0
@@ -230,8 +230,8 @@ __global__ void q35_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
         // Lane `l` owns blocks l, l+32, l+64, ...; each step the warp reads
         // 32 consecutive blocks, coalesced.  Each term is stored at its own
         // block index so the lane-0 fold below is order-independent of strides.
-        for (int b = lane; b < nblk; b += Q35_WARP) {
-            // All rpb rows in one pass: the rpb q35_dot_1blk chains are
+        for (int b = lane; b < nblk; b += WK_WARP) {
+            // All rpb rows in one pass: the rpb wk_dot_1blk chains are
             // independent (different rows, different weights), so issuing them
             // back to back gives the scheduler rpb-way ILP where the old
             // single-row mapping had one chain per warp.
@@ -250,7 +250,7 @@ __global__ void q35_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
                     for (int i = 0; i < info.block_bytes; ++i) s += pb[i];
                     *slot = (float)s;
                 } else {
-                    *slot = q35_dot_1blk(ttype, pb,
+                    *slot = wk_dot_1blk(ttype, pb,
                                          arow + (size_t)b * (size_t)info.act_bytes, 0.0f);
                 }
             }
@@ -258,7 +258,7 @@ __global__ void q35_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
         __syncwarp();
 
         // Fold `rpb` rows in PARALLEL: lane `k` folds row `k`.  Each row keeps
-        // the strict b = 0..nblk-1 left-to-right fold that q35_dot_row uses, so
+        // the strict b = 0..nblk-1 left-to-right fold that wk_dot_row uses, so
         // every value is bit-identical (the header's reduction-order contract).
         // Folding everything on lane 0 would serialize rpb*nblk FADDs and make
         // the reduction the bottleneck as rpb grows.
@@ -274,7 +274,7 @@ __global__ void q35_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
 // ---------------------------------------------------------------------------
 // K-SPLIT decode kernel: `SPLIT` lanes cooperate on ONE 256-element weight block
 // ---------------------------------------------------------------------------
-// Why this exists.  `q35_k_mul_mat_vec_q_coop_t` above gives each lane an entire
+// Why this exists.  `wk_k_mul_mat_vec_q_coop_t` above gives each lane an entire
 // 256-element block, so a lane's dot is a strict serial chain of eight
 // 32-element sub-blocks (8 x (2 grid lookups + 2 dp4a) into ONE accumulator).
 // Measured on 27B IQ3_XXS decode (5120x10240 qkv), the coop kernel moves the
@@ -288,7 +288,7 @@ __global__ void q35_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
 // Shape here.  Lane `l` of a warp works on block `b` and sub-block slice
 // `l % SPLIT`, and the SPLIT lanes of one block are lane-consecutive so their
 // weight reads for that block are one coalesced region.  Blocks stride by
-// `Q35_WARP / SPLIT`, so the warp still covers 32 blocks per step (unchanged
+// `WK_WARP / SPLIT`, so the warp still covers 32 blocks per step (unchanged
 // coalescing) and every block is covered exactly once.
 //
 // REDUCTION.  Each lane holds a partial sum.  They are folded with a
@@ -312,29 +312,29 @@ __global__ void q35_k_mul_mat_vec_q_coop_t(const unsigned char *__restrict__ w,
 // vs a warp-group per row below.
 //
 // Lane->work mapping: lane `l` handles block `b` and the `l % SPLIT` slice of it,
-// blocks stride by `WARPS*Q35_WARP/SPLIT` so the warp group covers the row in
-// `nblk / (WARPS * Q35_WARP / SPLIT)` rounds and each lane's reads for a block
+// blocks stride by `WARPS*WK_WARP/SPLIT` so the warp group covers the row in
+// `nblk / (WARPS * WK_WARP / SPLIT)` rounds and each lane's reads for a block
 // stay contiguous.
 // Upper bound on `tokens` for the split kernel's per-token register
-// accumulators.  Must match `q35_coop_max_tokens`'s largest value with margin;
+// accumulators.  Must match `wk_coop_max_tokens`'s largest value with margin;
 // the launcher asserts it (a larger batch would index past `acc[]`).
-#define Q35_SPLIT_MAX_TOKENS 16
+#define WK_SPLIT_MAX_TOKENS 16
 
 // `TOK` is a COMPILE-TIME token count, exactly like llama.cpp's `ncols_dst`
 // template parameter, because a runtime trip count makes `float acc[TOK]`
 // un-indexable by the compiler: it placed the array in local memory (ptxas
 // `STACK:80`) and every token's accumulate became a local load/store, which
 // erased the whole point of reusing the weight block.  The launcher switches
-// on `tokens` (1..Q35_SPLIT_MAX_TOKENS) and instantiates each value once.
+// on `tokens` (1..WK_SPLIT_MAX_TOKENS) and instantiates each value once.
 template <int WARPS, int SPLIT, int TOK>
-__global__ void q35_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
+__global__ void wk_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
                                             const unsigned char *__restrict__ xq,
                                             float *__restrict__ out,
                                             int rows, int cols, int ttype) {
-    const Q35QuantInfo info = q35_quant_info(ttype);
+    const WKQuantInfo info = wk_quant_info(ttype);
     const int nblk = cols / info.block_elems;
-    const int lane = threadIdx.x & (Q35_WARP - 1);
-    const int warp = threadIdx.x / Q35_WARP;
+    const int lane = threadIdx.x & (WK_WARP - 1);
+    const int warp = threadIdx.x / WK_WARP;
 
     // One float per (token, block) for the whole warp group: each block's FULL
     // sum lands in its own token row, so the lane-0 fold below keeps the same
@@ -349,7 +349,7 @@ __global__ void q35_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
 
     const int part = lane & (SPLIT - 1);        // which slice of the block
     const int lblock = lane / SPLIT;            // which lane-slot within a block
-    constexpr int kBlocksPerStep = Q35_WARP / SPLIT;
+    constexpr int kBlocksPerStep = WK_WARP / SPLIT;
     // All WARPS warps walk one interleaved block sequence so no block is covered
     // twice: warp `w` starts at `lblock + w*kBlocksPerStep` and every step
     // advances by the full group width.
@@ -385,29 +385,29 @@ __global__ void q35_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
                                   (size_t)(live ? b : 0) * (size_t)info.block_bytes;
         float acc[TOK];
         // WEIGHT DECODE ONCE, NOT TOK TIMES (see dotq.cuh's note on
-        // `q35_dot_blk_part_tok_iq3_xxs`): the grid lookups and the sign
+        // `wk_dot_blk_part_tok_iq3_xxs`): the grid lookups and the sign
         // expansion depend only on `pb`.  Measured on 27B IQ3_XXS ffn down:
         // k=4 149.6 -> 99.9 us, bit-identical.
         constexpr int PER = 8 / SPLIT;
-        const bool reuse = TOK > 1 && SPLIT >= 2 && PER > 0 && q35_has_tok_reuse(ttype);
+        const bool reuse = TOK > 1 && SPLIT >= 2 && PER > 0 && wk_has_tok_reuse(ttype);
         if (reuse) {
-            Q35W32 wd[PER];
+            WKW32 wd[PER];
             const int lo = part * PER;
             #pragma unroll
-            for (int k = 0; k < PER; ++k) wd[k] = q35_decode_iq3_xxs_32(pb, lo + k);
+            for (int k = 0; k < PER; ++k) wd[k] = wk_decode_iq3_xxs_32(pb, lo + k);
             #pragma unroll
             for (int t = 0; t < TOK; ++t) {
                 const unsigned char *ab = xq + ((size_t)t * (size_t)nblk +
                                                 (size_t)(live ? b : 0)) * (size_t)info.act_bytes;
-                acc[t] = live ? q35_dot_blk_part_tok_iq3_xxs<PER>(wd, pb, ab,
-                                                                 (const unsigned char *)q35_q8k_qs(ab) + 32 * lo) : 0.0f;
+                acc[t] = live ? wk_dot_blk_part_tok_iq3_xxs<PER>(wd, pb, ab,
+                                                                 (const unsigned char *)wk_q8k_qs(ab) + 32 * lo) : 0.0f;
             }
         } else {
             #pragma unroll
             for (int t = 0; t < TOK; ++t) {
                 const unsigned char *ab = xq + ((size_t)t * (size_t)nblk +
                                                 (size_t)(live ? b : 0)) * (size_t)info.act_bytes;
-                acc[t] = live ? q35_dot_blk_part(ttype, pb, ab, part, SPLIT) : 0.0f;
+                acc[t] = live ? wk_dot_blk_part(ttype, pb, ab, part, SPLIT) : 0.0f;
             }
         }
         // ONE butterfly for all tokens of this block: the shuffle is warp
@@ -429,7 +429,7 @@ __global__ void q35_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
     // one.  It must be reached by ALL threads unconditionally -- a
     // `__syncthreads()` inside the `warp == 0` branch deadlocks the block.
     __syncthreads();
-    // Strict left-to-right fold per token, matching q35_dot_row's order, on one
+    // Strict left-to-right fold per token, matching wk_dot_row's order, on one
     // lane: b = 0..nblk-1 with __fadd_rn, so the value is bit-identical to the
     // single-token path.
     if (warp == 0 && lane == 0) {
@@ -460,13 +460,13 @@ __global__ void q35_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
 //     path matched the baseline for 42 tokens, then diverged.
 //
 // Accumulation order is one thread per output row, `c = 0..cols-1` left to
-// right -- the same fold `q35_k_mul_mat_vec_f32` below uses, so a bf16 row here
+// right -- the same fold `wk_k_mul_mat_vec_f32` below uses, so a bf16 row here
 // is bit-identical to the same row run as f32, and the CUDA BF16 token stream
 // stays identical to the f32-materialization baseline.  A warp-cooperative
 // reduction would agree only to ~1 ulp; deliberately not used (see the file
 // header's reduction-order contract).
 // ---------------------------------------------------------------------------
-__global__ void q35_k_mul_mat_vec_w16(const unsigned char *__restrict__ w,
+__global__ void wk_k_mul_mat_vec_w16(const unsigned char *__restrict__ w,
                                       const float *__restrict__ x,
                                       float *__restrict__ out,
                                       int rows, int cols, int tokens, int ttype) {
@@ -475,13 +475,13 @@ __global__ void q35_k_mul_mat_vec_w16(const unsigned char *__restrict__ w,
     if (idx >= total) return;
     const int t = idx / rows;
     const int r = idx - t * rows;
-    const unsigned char *wrow = w + (size_t)r * (size_t)cols * (size_t)Q35_BYTES_F16;
+    const unsigned char *wrow = w + (size_t)r * (size_t)cols * (size_t)WK_BYTES_F16;
     const float *xrow = x + (size_t)t * (size_t)cols;
-    out[(size_t)t * rows + r] = q35_dot_row_w16(ttype, wrow, xrow, cols);
+    out[(size_t)t * rows + r] = wk_dot_row_w16(ttype, wrow, xrow, cols);
 }
 
 // f32 weights x f32 activation, same one-thread-per-element mapping.
-__global__ void q35_k_mul_mat_vec_f32(const float *__restrict__ w,
+__global__ void wk_k_mul_mat_vec_f32(const float *__restrict__ w,
                                       const float *__restrict__ x,
                                       float *__restrict__ out,
                                       int rows, int cols, int tokens) {
@@ -513,16 +513,16 @@ __global__ void q35_k_mul_mat_vec_f32(const float *__restrict__ w,
 // One thread per block (a block is 256 elements, so per-thread work is fine).
 // ---------------------------------------------------------------------------
 // block_q8_1_mmq (llama.cpp ggml-cuda/mmq.cuh:27): 4 float scales + 128 int8.
-// Same numbers as mmq-smem.cuh's Q35_QK8_1_MMQ / sizeof(q35_block_q8_1_mmq), but
+// Same numbers as mmq-smem.cuh's WK_QK8_1_MMQ / sizeof(wk_block_q8_1_mmq), but
 // that header is not visible from this translation unit, so the two constants
 // are restated here next to their only use.
-#define Q35_MMQ_BLK_VALS   128
-#define Q35_MMQ_BLK_BYTES  144
+#define WK_MMQ_BLK_VALS   128
+#define WK_MMQ_BLK_BYTES  144
 
 // `out_mmq`, when non-null, receives the SAME int8 values reshaped into
 // llama.cpp's `block_q8_1_mmq` layout (4 float scales + 128 int8, two blocks per
 // super-block).  This exists so the dp4a prefill kernel (mmq.cu
-// q35_k_mmq_dp4a_iq) can read its activations directly instead of
+// wk_k_mmq_dp4a_iq) can read its activations directly instead of
 // re-transposing out of q8_K on every launch -- llama.cpp has no such transpose
 // because quantize_mmq_q8_1 (ggml-cuda/quantize.cu:457) emits that layout
 // straight from f32.  Doing it here costs one extra store per value and NO
@@ -535,7 +535,7 @@ __global__ void q35_k_mul_mat_vec_f32(const float *__restrict__ w,
 //   [0..15]    float d4[4]  -- one scale per 32 int8  (all == q8_K's d)
 //   [16..143]  128 int8     -- qs[half*128 .. half*128+128)
 template<bool Gated = false>
-__global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
+__global__ void wk_k_quantize_q8_K(const float *__restrict__ x,
                                     unsigned char *__restrict__ out,
                                     int nblocks,
                                     unsigned char *__restrict__ out_mmq, const float *up = nullptr) {
@@ -559,8 +559,8 @@ __global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
     const int lane = threadIdx.x & 31;
     const int b = blockIdx.x * nwarp + warp;
     if (b >= nblocks) return;
-    const float *xb = x + (size_t)b * Q35_QK8K;
-    unsigned char *ob = out + (size_t)b * Q35_BYTES_Q8_K;
+    const float *xb = x + (size_t)b * WK_QK8K;
+    unsigned char *ob = out + (size_t)b * WK_BYTES_Q8_K;
 
     // 256 elements = 8 per lane, laid out lane-major so each of the eight
     // passes is a fully coalesced 128 B warp read.
@@ -572,7 +572,7 @@ __global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
         if constexpr (Gated) {
             // 与 act.cu 的 k_swiglu 保持相同舍入顺序，直接送入本 warp 的量化归约。
             const float silu = __fdiv_rn(v[k], __fadd_rn(1.0f, expf(-v[k])));
-            v[k] = __fmul_rn(silu, up[(size_t)b * Q35_QK8K + lane + k * 32]);
+            v[k] = __fmul_rn(silu, up[(size_t)b * WK_QK8K + lane + k * 32]);
         }
         const float a = v[k] < 0.0f ? -v[k] : v[k];
         if (a > amax) amax = a;
@@ -645,10 +645,10 @@ __global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
         // Two mmq blocks per super-block, each 4 float scales + 128 int8.
         // Copied straight from the packed qs bytes the warp just produced, so
         // the mmq tile sees exactly the tail the q8_K dot sees.
-        unsigned char *mb = out_mmq + (size_t)b * (2 * Q35_MMQ_BLK_BYTES);
+        unsigned char *mb = out_mmq + (size_t)b * (2 * WK_MMQ_BLK_BYTES);
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            unsigned char *mh = mb + half * Q35_MMQ_BLK_BYTES;
+            unsigned char *mh = mb + half * WK_MMQ_BLK_BYTES;
             if (lane == 0) {
                 float *d4 = (float *)mh;
 #pragma unroll
@@ -656,7 +656,7 @@ __global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
             }
             // 128 bytes = 4 per lane.
             signed char *dst = (signed char *)(mh + 16);
-            const signed char *srcq = (const signed char *)(ob + 4 + half * Q35_MMQ_BLK_VALS);
+            const signed char *srcq = (const signed char *)(ob + 4 + half * WK_MMQ_BLK_VALS);
 #pragma unroll
             for (int k = 0; k < 4; ++k) dst[lane + k * 32] = srcq[lane + k * 32];
         }
@@ -686,11 +686,11 @@ __global__ void q35_k_quantize_q8_K(const float *__restrict__ x,
 // this is per launch and `getenv` per launch is the kind of syscall this
 // backend exists to avoid.  A launch failure is NOT fatal and is NOT silent
 // either: the message names the kernel and the tile, and the old kernel runs.
-static bool q35_mmq_enabled() {
+static bool wk_mmq_enabled() {
     static int cached = -1;
     if (cached < 0) {
         // Default ON.  This switch now gates the whole mmq.cu tensor-core
-        // prefill path, and `q35_launch_mul_mat_vec_tile` decides per TYPE
+        // prefill path, and `wk_launch_mul_mat_vec_tile` decides per TYPE
         // whether the tensor-core kernel serves it: it returns 0 (handled) for
         // the 32-element family, the K family and IQ3_XXS, and -1 ("use the
         // fallback") for everything still without an mma kernel -- so enabling
@@ -726,7 +726,7 @@ static bool q35_mmq_enabled() {
 // "not my shape, use the fallback"; anything else == a real launch failure.
 // Declared weak so a build without mmq.cu still links; nvcc rejects the GNU
 // attribute on a bare declaration, so it goes through a pointer.
-extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w, const void *d_xq,
+extern "C" int wk_launch_mul_mat_vec_tile(const void *d_w, const void *d_xq,
                                            float *d_out, int rows, int cols,
                                            int tokens, int ttype, void *stream)
     __attribute__((weak));
@@ -735,7 +735,7 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w, const void *d_xq,
 // Warp-per-row block shape: ONE decision, picked once, from the GPU.
 //
 // The decode (tokens == 1) coop kernel is launched with WARPS warps per block
-// (one row per warp, block size WARPS*Q35_WARP threads).  The shared array
+// (one row per warp, block size WARPS*WK_WARP threads).  The shared array
 // `part` inside the kernel is exactly WARPS deep, so the launcher's block
 // size and the kernel's `part` dimension are the SAME number -- this function
 // is the single place that fixes it.
@@ -762,7 +762,7 @@ extern "C" int q35_launch_mul_mat_vec_tile(const void *d_w, const void *d_xq,
 // pointer-to-void conversion only at a function call), so each instantiation
 // is passed as a first-class function pointer (the `auto` parameter) and the
 // `void*` conversion happens right at the occupancy call.
-static int q35_coop_occ_best_warps(int nblk) {
+static int wk_coop_occ_best_warps(int nblk) {
     int best_warps = 0;
     int best_resident = -1;
     auto occ = [&](auto kern, int warps) {
@@ -774,28 +774,28 @@ static int q35_coop_occ_best_warps(int nblk) {
         // large enough that shared, not threads, becomes the limit).
         const size_t shmem = (size_t)warps * (size_t)nblk * sizeof(float);
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &active, (const void *)kern, warps * Q35_WARP, shmem) == cudaSuccess
+                &active, (const void *)kern, warps * WK_WARP, shmem) == cudaSuccess
             && active * warps > best_resident) {
             best_resident = active * warps;
             best_warps = warps;
         }
     };
-    occ(q35_k_mul_mat_vec_q_coop_t<1>, 1);
-    occ(q35_k_mul_mat_vec_q_coop_t<2>, 2);
-    occ(q35_k_mul_mat_vec_q_coop_t<3>, 3);
-    occ(q35_k_mul_mat_vec_q_coop_t<4>, 4);
-    occ(q35_k_mul_mat_vec_q_coop_t<5>, 5);
-    occ(q35_k_mul_mat_vec_q_coop_t<6>, 6);
-    occ(q35_k_mul_mat_vec_q_coop_t<7>, 7);
-    occ(q35_k_mul_mat_vec_q_coop_t<8>, 8);
+    occ(wk_k_mul_mat_vec_q_coop_t<1>, 1);
+    occ(wk_k_mul_mat_vec_q_coop_t<2>, 2);
+    occ(wk_k_mul_mat_vec_q_coop_t<3>, 3);
+    occ(wk_k_mul_mat_vec_q_coop_t<4>, 4);
+    occ(wk_k_mul_mat_vec_q_coop_t<5>, 5);
+    occ(wk_k_mul_mat_vec_q_coop_t<6>, 6);
+    occ(wk_k_mul_mat_vec_q_coop_t<7>, 7);
+    occ(wk_k_mul_mat_vec_q_coop_t<8>, 8);
     return best_warps;
 }
 
 /// `$WUKONG_CUDA_MEMONLY`: load-only decode matvec (see the memonly branch in
-/// q35_k_mul_mat_vec_q_coop_t).  Diagnostic only -- it produces garbage output,
+/// wk_k_mul_mat_vec_q_coop_t).  Diagnostic only -- it produces garbage output,
 /// so it exists to answer "how much of the decode matvec time is the IQ dot
 /// product" and must never be used for a real run.
-static int q35_memonly() {
+static int wk_memonly() {
     static int cached = -1;
     if (cached >= 0) return cached;
     const char *raw = getenv("WUKONG_CUDA_MEMONLY");
@@ -804,21 +804,21 @@ static int q35_memonly() {
     return cached;
 }
 
-/// `$WUKONG_CUDA_RPB`: rows per warp in the decode matvec (see q35_k_mul_mat_vec_q_coop_t).
+/// `$WUKONG_CUDA_RPB`: rows per warp in the decode matvec (see wk_k_mul_mat_vec_q_coop_t).
 /// 1 = the original one-row-per-warp mapping.
 ///
 /// MEASURED, AND IT DOES NOT WORK: on 27B IQ3_XXS (RTX 4090 D, 4 warps, decode
 /// tok/s) rpb = 1/2/4/8/16 gives 17.82 / 17.35 / 16.84 / 15.04 / 12.62 --
 /// strictly WORSE as rpb grows.  The reasoning that motivated it (nblk = 20 < 32,
 /// so a warp's lanes each do one block per row, giving rpb independent
-/// q35_dot_1blk chains) is correct about ILP and wrong about everything else:
+/// wk_dot_1blk chains) is correct about ILP and wrong about everything else:
 /// with rpb = 1 the 1280 blocks already fill all 114 SMs, so there is no
 /// parallelism left to add, and the only thing rpb changes is the shared-memory
 /// footprint (warps * rpb * nblk floats = 20 KiB at rpb = 16), which lowers
 /// occupancy.  Rows-per-warp is NOT the lever; the chain length inside
-/// q35_dot_1blk (256 elements per lane) is.  Keep the knob as an A/B tool, do
+/// wk_dot_1blk (256 elements per lane) is.  Keep the knob as an A/B tool, do
 /// not tune it.
-static int q35_rpb() {
+static int wk_rpb() {
     static int cached = -1;
     if (cached >= 0) return cached;
     int v = 1;
@@ -833,7 +833,7 @@ static int q35_rpb() {
     return cached;
 }
 
-static int q35_coop_warps(int nblk) {
+static int wk_coop_warps(int nblk) {
     static int cached = -1;
     if (cached >= 0) return cached;
     int warps = 0;
@@ -849,7 +849,7 @@ static int q35_coop_warps(int nblk) {
         }
     }
     if (warps == 0) {
-        const int cc = q35_gpu_cc();
+        const int cc = wk_gpu_cc();
         if (cc == 809) {
             // sm_89: 2 warps (64 threads), NOT the 4 the older 124-vs-77 tok/s
             // header measurement picked.  That measurement predates the
@@ -868,9 +868,9 @@ static int q35_coop_warps(int nblk) {
             warps = 2;
         } else if (cc > 0) {
             // The probe can return 3, which the launch switch rounds up to the
-            // 8-warp kernel (see `default:` in Q35_SPLIT_SW) -- a shape the
+            // 8-warp kernel (see `default:` in WK_SPLIT_SW) -- a shape the
             // sm_89 sweep above measured 10% slower.  Snap it down instead.
-            const int best = q35_coop_occ_best_warps(nblk);
+            const int best = wk_coop_occ_best_warps(nblk);
             warps = (best >= 1 && best <= 8) ? best : 2;
             if (warps == 3) warps = 2;
         } else {
@@ -882,23 +882,23 @@ static int q35_coop_warps(int nblk) {
     fprintf(stderr,
             "cuda kernels: decode matvec block = %d warps/block (%d threads); "
             "device cc=%d \"%s\" %d SMs ($WUKONG_CUDA_COOP_WARPS overrides)\n",
-            cached, cached * Q35_WARP, q35_gpu_cc(), q35_gpu_name(), q35_gpu_sm_count());
+            cached, cached * WK_WARP, wk_gpu_cc(), wk_gpu_name(), wk_gpu_sm_count());
     return cached;
 }
 
 // How many lanes cooperate on one 256-element weight block in the decode
 // kernel.  0 (or 1) means "use the whole-block coop kernel".
 // `$WUKONG_CUDA_SPLIT` overrides; accepted values 0/1/2/4/8/16/32.  A value the
-// type cannot support (`q35_split_units(ttype) % split != 0`) is clamped down to
+// type cannot support (`wk_split_units(ttype) % split != 0`) is clamped down to
 // the largest supported divisor at the call site, so the env var can never make
 // the kernel read a slice that does not exist.
 
-/// 诊断开关 `$WUKONG_CUDA_NOSPLIT=<Q35_TT_* 数值>`：让该类型的 decode matvec
+/// 诊断开关 `$WUKONG_CUDA_NOSPLIT=<WK_TT_* 数值>`：让该类型的 decode matvec
 /// 不走 K-split 形态（退回 1-block-per-warp 的 coop 形态）。
 ///
 /// 用途只有一个：量出"某类型在 decode 流量里的份额及其 split 带来的收益"。
 /// host-only，设备侧绝不读环境变量 —— 那样会静默污染结果，是本仓库踩过的坑。
-static int q35_split_disabled_for(int ttype) {
+static int wk_split_disabled_for(int ttype) {
     static int cached = -2;   // -2 = 未初始化, -1 = 关闭
     if (cached == -2) {
         const char *raw = getenv("WUKONG_CUDA_NOSPLIT");
@@ -907,7 +907,7 @@ static int q35_split_disabled_for(int ttype) {
     return cached >= 0 && cached == ttype;
 }
 
-static int q35_split_for(int ttype) {
+static int wk_split_for(int ttype) {
     static int cached_global = -1;
     if (cached_global < 0) {
         int v = 8;   // measured-best on sm_89 for IQ3_XXS (see the kernel header)
@@ -951,7 +951,7 @@ static int q35_split_for(int ttype) {
     return cached_global;
 }
 
-static int q35_split() {
+static int wk_split() {
     static int cached = -1;
     if (cached >= 0) return cached;
     int v = 8;   // measured-best on sm_89 for IQ3_XXS (see the kernel header)
@@ -966,15 +966,15 @@ static int q35_split() {
     return cached;
 }
 
-extern "C" int q35_launch_small_matvec(const unsigned char *, const unsigned char *, float *,
+extern "C" int wk_launch_small_matvec(const unsigned char *, const unsigned char *, float *,
                                       int, int, int, int, cudaStream_t);
 
 // 后端按同一个分派条件选择激活布局：只有真正走 MMQ tile 才能传入重排缓冲。
-extern "C" int q35_uses_mmq_tile(int type, int tokens) {
-    return tokens > q35_coop_max_tokens(type) && q35_mmq_enabled() && q35_launch_mul_mat_vec_tile != nullptr;
+extern "C" int wk_uses_mmq_tile(int type, int tokens) {
+    return tokens > wk_coop_max_tokens(type) && wk_mmq_enabled() && wk_launch_mul_mat_vec_tile != nullptr;
 }
 
-extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
+extern "C" int wk_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                                       float *d_out, int rows, int cols,
                                       int tokens, int ttype, void *stream_v) {
     const unsigned char *d_w = (const unsigned char *)d_w_v;
@@ -983,7 +983,7 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
     if (rows <= 0 || cols <= 0 || tokens <= 0) return (int)cudaSuccess;
     // Host-side validation: a wrong ttype or a cols that is not a multiple of
     // the type's block size would silently read out of bounds in the kernel.
-    const Q35QuantInfo info = q35_quant_info(ttype);
+    const WKQuantInfo info = wk_quant_info(ttype);
     if (info.block_elems == 0) return (int)cudaErrorInvalidValue;
     if (cols % info.block_elems != 0) return (int)cudaErrorInvalidValue;
 
@@ -992,13 +992,13 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
     // drain) that only amortises once the batch fills the slab; the warp-per-row
     // kernel has no such cost but re-reads the weights `tokens` times.  Where the
     // two cross is a measurement and it is NOT the same for every type — see
-    // `q35_coop_max_tokens(ttype)`, which carries the numbers.  Sizes at or below
+    // `wk_coop_max_tokens(ttype)`, which carries the numbers.  Sizes at or below
     // that per-type crossover go to the cooperative warp-per-row kernels below.
-    if (q35_uses_mmq_tile(ttype, tokens)) {
-        const int rc = q35_launch_mul_mat_vec_tile(d_w, d_xq, d_out, rows, cols,
+    if (wk_uses_mmq_tile(ttype, tokens)) {
+        const int rc = wk_launch_mul_mat_vec_tile(d_w, d_xq, d_out, rows, cols,
                                                    tokens, ttype, stream_v);
         if (rc == (int)cudaSuccess) return rc;   // the tile kernel owns the output
-        if (rc != -1 && q35_mmq_dp4a_wants(ttype, tokens)) return rc; // 重排布局不能交给普通 kernel。
+        if (rc != -1 && wk_mmq_dp4a_wants(ttype, tokens)) return rc; // 重排布局不能交给普通 kernel。
         if (rc != -1) {
             // A real launch failure: nothing was written, so report it and run
             // the old kernel below, which is correct for every shape.
@@ -1018,23 +1018,23 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
     // crossover the tile reuses each weight read across `tokens` and wins instead
     // (measured: 27B IQ3_XXS prefill 11.3 -> 10.1 t/s when it was forced to stay
     // on this kernel at k=525).
-    if (tokens <= q35_coop_max_tokens(ttype)) {
+    if (tokens <= wk_coop_max_tokens(ttype)) {
         // 保留显式内核调优开关；新布局仅在实测的 Ada 架构上默认启用。
         static const bool use_small = !getenv("WUKONG_CUDA_NOSPLIT") && !getenv("WUKONG_CUDA_SPLIT_TT") &&
             !getenv("WUKONG_CUDA_SPLIT") && !getenv("WUKONG_CUDA_COOP_WARPS") &&
             !getenv("WUKONG_CUDA_RPB") && !getenv("WUKONG_CUDA_MEMONLY") && !getenv("WUKONG_SPLITDBG");
-        if (tokens <= 4 && use_small && q35_gpu_cc() == 809) {
-            const int rc = q35_launch_small_matvec(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
+        if (tokens <= 4 && use_small && wk_gpu_cc() == 809) {
+            const int rc = wk_launch_small_matvec(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
             if (rc != -1) return rc;
         }
         // K-split kernel first: it needs a type with a `_part` body and a block
-        // whose sub-block count divides `SPLIT` evenly.  `q35_split()` returns
+        // whose sub-block count divides `SPLIT` evenly.  `wk_split()` returns
         // the wanted lane count; clamp to the largest divisor of the type's unit
         // count so an unsupported value degrades to a valid shape instead of
         // reading a slice that does not exist.
         {
-            const int units = q35_split_disabled_for(ttype) ? 0 : q35_split_units(ttype);
-            int split = q35_split_for(ttype);
+            const int units = wk_split_disabled_for(ttype) ? 0 : wk_split_units(ttype);
+            int split = wk_split_for(ttype);
             if (units > 0 && split > 1) {
                 // Clamp to the largest divisor of the unit count, capped at the
                 // unit count itself: `split > units` would give every lane an
@@ -1051,13 +1051,13 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                 // fast and the output looks plausible.  Clamp instead of
                 // trusting the body's own guard, so `split` can never describe
                 // a shape the body cannot compute.
-                const int min_per = q35_split_min_per(ttype);
+                const int min_per = wk_split_min_per(ttype);
                 while (split > 1 && (units / split) < min_per) split >>= 1;
             } else {
                 split = 0;
             }
-            if (split >= 2 && q35_memonly() == 0) {
-                const int warps_s = q35_coop_warps(nblk);
+            if (split >= 2 && wk_memonly() == 0) {
+                const int warps_s = wk_coop_warps(nblk);
                 const size_t shmem_s = (size_t)tokens * (size_t)nblk * sizeof(float);
                 if (shmem_s > 48u * 1024u) {
                     static size_t max_set_s = 0;
@@ -1080,28 +1080,28 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                         // attribute is per template instance, so a missed one
                         // means the launch asking for more dynamic shared than
                         // that instance was granted (immediate crash).
-                        #define Q35_SPLIT_ATTR(W, S) \
-                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 1>); \
-                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 2>); \
-                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 3>); \
-                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 4>); \
-                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 5>); \
-                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 6>); \
-                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 7>); \
-                            opt(q35_k_mul_mat_vec_q_split_t<W, S, 8>);
-                        Q35_SPLIT_ATTR(1, 2)
-                        Q35_SPLIT_ATTR(1, 4)
-                        Q35_SPLIT_ATTR(1, 8)
-                        Q35_SPLIT_ATTR(2, 2)
-                        Q35_SPLIT_ATTR(2, 4)
-                        Q35_SPLIT_ATTR(2, 8)
-                        Q35_SPLIT_ATTR(4, 2)
-                        Q35_SPLIT_ATTR(4, 4)
-                        Q35_SPLIT_ATTR(4, 8)
-                        Q35_SPLIT_ATTR(8, 2)
-                        Q35_SPLIT_ATTR(8, 4)
-                        Q35_SPLIT_ATTR(8, 8)
-                        #undef Q35_SPLIT_ATTR
+                        #define WK_SPLIT_ATTR(W, S) \
+                            opt(wk_k_mul_mat_vec_q_split_t<W, S, 1>); \
+                            opt(wk_k_mul_mat_vec_q_split_t<W, S, 2>); \
+                            opt(wk_k_mul_mat_vec_q_split_t<W, S, 3>); \
+                            opt(wk_k_mul_mat_vec_q_split_t<W, S, 4>); \
+                            opt(wk_k_mul_mat_vec_q_split_t<W, S, 5>); \
+                            opt(wk_k_mul_mat_vec_q_split_t<W, S, 6>); \
+                            opt(wk_k_mul_mat_vec_q_split_t<W, S, 7>); \
+                            opt(wk_k_mul_mat_vec_q_split_t<W, S, 8>);
+                        WK_SPLIT_ATTR(1, 2)
+                        WK_SPLIT_ATTR(1, 4)
+                        WK_SPLIT_ATTR(1, 8)
+                        WK_SPLIT_ATTR(2, 2)
+                        WK_SPLIT_ATTR(2, 4)
+                        WK_SPLIT_ATTR(2, 8)
+                        WK_SPLIT_ATTR(4, 2)
+                        WK_SPLIT_ATTR(4, 4)
+                        WK_SPLIT_ATTR(4, 8)
+                        WK_SPLIT_ATTR(8, 2)
+                        WK_SPLIT_ATTR(8, 4)
+                        WK_SPLIT_ATTR(8, 8)
+                        #undef WK_SPLIT_ATTR
                         max_set_s = shmem_s;
                     }
                 }
@@ -1113,57 +1113,57 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                 // compile-time token count.  A runtime `tokens` would put
                 // `acc[TOK]` in local memory (measured: `STACK:80`) and every
                 // token's accumulate became a local load/store, which cancelled
-                // the weight reuse entirely.  `tokens > Q35_SPLIT_MAX_TOKENS`
+                // the weight reuse entirely.  `tokens > WK_SPLIT_MAX_TOKENS`
                 // cannot reach here: the caller only enters the split path when
-                // `tokens <= q35_coop_max_tokens(ttype)`, whose largest value
+                // `tokens <= wk_coop_max_tokens(ttype)`, whose largest value
                 // is 6.
-                #define Q35_SPLIT_LAUNCH(W, S, T) \
-                    q35_k_mul_mat_vec_q_split_t<W, S, T><<<blocks_s, W * Q35_WARP, shmem_s, stream>>>( \
+                #define WK_SPLIT_LAUNCH(W, S, T) \
+                    wk_k_mul_mat_vec_q_split_t<W, S, T><<<blocks_s, W * WK_WARP, shmem_s, stream>>>( \
                         d_w, d_xq, d_out, rows, cols, ttype)
-                #define Q35_SPLIT_W(W, S) \
+                #define WK_SPLIT_W(W, S) \
                     switch (tokens) { \
-                    case 1:  Q35_SPLIT_LAUNCH(W, S, 1); break; \
-                    case 2:  Q35_SPLIT_LAUNCH(W, S, 2); break; \
-                    case 3:  Q35_SPLIT_LAUNCH(W, S, 3); break; \
-                    case 4:  Q35_SPLIT_LAUNCH(W, S, 4); break; \
-                    case 5:  Q35_SPLIT_LAUNCH(W, S, 5); break; \
-                    case 6:  Q35_SPLIT_LAUNCH(W, S, 6); break; \
-                    case 7:  Q35_SPLIT_LAUNCH(W, S, 7); break; \
-                    case 8:  Q35_SPLIT_LAUNCH(W, S, 8); break; \
+                    case 1:  WK_SPLIT_LAUNCH(W, S, 1); break; \
+                    case 2:  WK_SPLIT_LAUNCH(W, S, 2); break; \
+                    case 3:  WK_SPLIT_LAUNCH(W, S, 3); break; \
+                    case 4:  WK_SPLIT_LAUNCH(W, S, 4); break; \
+                    case 5:  WK_SPLIT_LAUNCH(W, S, 5); break; \
+                    case 6:  WK_SPLIT_LAUNCH(W, S, 6); break; \
+                    case 7:  WK_SPLIT_LAUNCH(W, S, 7); break; \
+                    case 8:  WK_SPLIT_LAUNCH(W, S, 8); break; \
                     default: return (int)cudaErrorInvalidValue; /* > 8 never reaches here */ \
                     }
-                #define Q35_SPLIT_SW(S) \
+                #define WK_SPLIT_SW(S) \
                     switch (warps_s) { \
-                    case 1:  Q35_SPLIT_W(1, S); break; \
-                    case 2:  Q35_SPLIT_W(2, S); break; \
-                    case 4:  Q35_SPLIT_W(4, S); break; \
-                    default: Q35_SPLIT_W(8, S); break; \
+                    case 1:  WK_SPLIT_W(1, S); break; \
+                    case 2:  WK_SPLIT_W(2, S); break; \
+                    case 4:  WK_SPLIT_W(4, S); break; \
+                    default: WK_SPLIT_W(8, S); break; \
                     }
                 if (getenv("WUKONG_SPLITDBG")) {
                     fprintf(stderr, "[split] ttype=%d rows=%d cols=%d nblk=%d split=%d warps=%d shmem=%zu\n",
                             ttype, rows, cols, nblk, split, warps_s, shmem_s);
                 }
                 switch (split) {
-                case 2:  Q35_SPLIT_SW(2); break;
-                case 4:  Q35_SPLIT_SW(4); break;
-                default: Q35_SPLIT_SW(8); break;
+                case 2:  WK_SPLIT_SW(2); break;
+                case 4:  WK_SPLIT_SW(4); break;
+                default: WK_SPLIT_SW(8); break;
                 }
-                #undef Q35_SPLIT_SW
-                #undef Q35_SPLIT_LAUNCH
+                #undef WK_SPLIT_SW
+                #undef WK_SPLIT_LAUNCH
                 return (int)cudaGetLastError();
             }
         }
         // One warp per row: coalesced because the warp's lanes read consecutive
-        // blocks of a single row.  See q35_k_mul_mat_vec_q_coop for why this is
+        // blocks of a single row.  See wk_k_mul_mat_vec_q_coop for why this is
         // numerically identical to the thread-per-row mapping (bit-identical:
         // part[warp][b] holds block b's term, lane 0 folds b = 0..nblk-1 with
-        // __fadd_rn -- the exact order q35_dot_row uses).
+        // __fadd_rn -- the exact order wk_dot_row uses).
         // nblk is unbounded: `part` is dynamic shared, sized WARPS * nblk floats
         // and passed as the third <<<>>> argument (was a static part[WARPS]
-        // [Q35_COOP_MAXNBLK] with nblk<=256; the bound is gone).
-        const int warps = q35_coop_warps(nblk);
-        const int memonly = q35_memonly();
-        const int rpb = q35_rpb();
+        // [WK_COOP_MAXNBLK] with nblk<=256; the bound is gone).
+        const int warps = wk_coop_warps(nblk);
+        const int memonly = wk_memonly();
+        const int rpb = wk_rpb();
         const int rows_per_block = warps * rpb;
         const int blocks = (rows + rows_per_block - 1) / rows_per_block;
         // Spread the TOKEN dimension over grid.y when `blocks` alone cannot fill
@@ -1175,7 +1175,7 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
         int tok_per_block = tokens;
         int tok_blocks = 1;
         {
-            const int sm_count = q35_gpu_sm_count();
+            const int sm_count = wk_gpu_sm_count();
             if (blocks < sm_count && tokens > 1) {
                 const int want = (sm_count + blocks - 1) / blocks;
                 if (want > 1) {
@@ -1201,46 +1201,46 @@ extern "C" int q35_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                         (const void *)kern,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shmem);
                 };
-                opt(q35_k_mul_mat_vec_q_coop_t<1>);
-                opt(q35_k_mul_mat_vec_q_coop_t<2>);
-                opt(q35_k_mul_mat_vec_q_coop_t<3>);
-                opt(q35_k_mul_mat_vec_q_coop_t<4>);
-                opt(q35_k_mul_mat_vec_q_coop_t<5>);
-                opt(q35_k_mul_mat_vec_q_coop_t<6>);
-                opt(q35_k_mul_mat_vec_q_coop_t<7>);
-                opt(q35_k_mul_mat_vec_q_coop_t<8>);
+                opt(wk_k_mul_mat_vec_q_coop_t<1>);
+                opt(wk_k_mul_mat_vec_q_coop_t<2>);
+                opt(wk_k_mul_mat_vec_q_coop_t<3>);
+                opt(wk_k_mul_mat_vec_q_coop_t<4>);
+                opt(wk_k_mul_mat_vec_q_coop_t<5>);
+                opt(wk_k_mul_mat_vec_q_coop_t<6>);
+                opt(wk_k_mul_mat_vec_q_coop_t<7>);
+                opt(wk_k_mul_mat_vec_q_coop_t<8>);
                 max_set = shmem;
             }
         }
         switch (warps) {
-        case 1:  q35_k_mul_mat_vec_q_coop_t<1><<<dim3(blocks, tok_blocks), 1 * Q35_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
-        case 2:  q35_k_mul_mat_vec_q_coop_t<2><<<dim3(blocks, tok_blocks), 2 * Q35_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
-        case 3:  q35_k_mul_mat_vec_q_coop_t<3><<<dim3(blocks, tok_blocks), 3 * Q35_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
-        case 4:  q35_k_mul_mat_vec_q_coop_t<4><<<dim3(blocks, tok_blocks), 4 * Q35_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
-        case 5:  q35_k_mul_mat_vec_q_coop_t<5><<<dim3(blocks, tok_blocks), 5 * Q35_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
-        case 6:  q35_k_mul_mat_vec_q_coop_t<6><<<dim3(blocks, tok_blocks), 6 * Q35_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
-        case 7:  q35_k_mul_mat_vec_q_coop_t<7><<<dim3(blocks, tok_blocks), 7 * Q35_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
-        default: q35_k_mul_mat_vec_q_coop_t<8><<<dim3(blocks, tok_blocks), 8 * Q35_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
+        case 1:  wk_k_mul_mat_vec_q_coop_t<1><<<dim3(blocks, tok_blocks), 1 * WK_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
+        case 2:  wk_k_mul_mat_vec_q_coop_t<2><<<dim3(blocks, tok_blocks), 2 * WK_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
+        case 3:  wk_k_mul_mat_vec_q_coop_t<3><<<dim3(blocks, tok_blocks), 3 * WK_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
+        case 4:  wk_k_mul_mat_vec_q_coop_t<4><<<dim3(blocks, tok_blocks), 4 * WK_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
+        case 5:  wk_k_mul_mat_vec_q_coop_t<5><<<dim3(blocks, tok_blocks), 5 * WK_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
+        case 6:  wk_k_mul_mat_vec_q_coop_t<6><<<dim3(blocks, tok_blocks), 6 * WK_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
+        case 7:  wk_k_mul_mat_vec_q_coop_t<7><<<dim3(blocks, tok_blocks), 7 * WK_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
+        default: wk_k_mul_mat_vec_q_coop_t<8><<<dim3(blocks, tok_blocks), 8 * WK_WARP, shmem, stream>>>(d_w, d_xq, d_out, rows, cols, tokens, ttype, memonly, rpb); break;
         }
         return (int)cudaGetLastError();
     }
     const int threads = 128;
     const int blocks = (total + threads - 1) / threads;
-    q35_k_mul_mat_vec_q<<<blocks, threads, 0, stream>>>(d_w, d_xq, d_out, rows, cols,
+    wk_k_mul_mat_vec_q<<<blocks, threads, 0, stream>>>(d_w, d_xq, d_out, rows, cols,
                                                         tokens, ttype);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_mul_mat_vec_q8_0(const void *d_w, const void *d_xq,
+extern "C" int wk_launch_mul_mat_vec_q8_0(const void *d_w, const void *d_xq,
                                            float *d_out, int rows, int cols,
                                            int tokens, void *stream) {
     // Backwards-compatible entry point: identical to
-    // q35_launch_mul_mat_vec(..., Q35_TT_Q8_0, ...).
-    return q35_launch_mul_mat_vec(d_w, d_xq, d_out, rows, cols, tokens,
-                                  Q35_TT_Q8_0, stream);
+    // wk_launch_mul_mat_vec(..., WK_TT_Q8_0, ...).
+    return wk_launch_mul_mat_vec(d_w, d_xq, d_out, rows, cols, tokens,
+                                  WK_TT_Q8_0, stream);
 }
 
-extern "C" int q35_launch_mul_mat_vec_f32(const float *d_w, const float *d_x,
+extern "C" int wk_launch_mul_mat_vec_f32(const float *d_w, const float *d_x,
                                           float *d_out, int rows, int cols,
                                           int tokens, void *stream_v) {
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -1251,7 +1251,7 @@ extern "C" int q35_launch_mul_mat_vec_f32(const float *d_w, const float *d_x,
     // Scalar order on purpose: the warp-per-row fold (~1 ulp different) changed
     // the BF16 token stream on the 0.8B probe for only +12% throughput, which is
     // not a trade worth making while the quantized path is the hot one.
-    q35_k_mul_mat_vec_f32<<<blocks, threads, 0, stream>>>(d_w, d_x, d_out, rows, cols,
+    wk_k_mul_mat_vec_f32<<<blocks, threads, 0, stream>>>(d_w, d_x, d_out, rows, cols,
                                                           tokens);
     return (int)cudaGetLastError();
 }
@@ -1260,21 +1260,21 @@ extern "C" int q35_launch_mul_mat_vec_f32(const float *d_w, const float *d_x,
 // `d_x` is `tokens*cols` f32.  Same thread mapping as the f32 kernel, so the
 // result is bit-identical to the f32-materialization path (see the w16 header
 // above).  `ttype` picks bf16 (bits << 16) vs f16 (__half2float).
-extern "C" int q35_launch_mul_mat_vec_w16(const void *d_w, const float *d_x,
+extern "C" int wk_launch_mul_mat_vec_w16(const void *d_w, const float *d_x,
                                           float *d_out, int rows, int cols,
                                           int tokens, int ttype, void *stream_v) {
     cudaStream_t stream = (cudaStream_t)stream_v;
     if (rows <= 0 || cols <= 0 || tokens <= 0) return (int)cudaSuccess;
-    if (ttype != Q35_TT_F16 && ttype != Q35_TT_BF16) return (int)cudaErrorInvalidValue;
+    if (ttype != WK_TT_F16 && ttype != WK_TT_BF16) return (int)cudaErrorInvalidValue;
     const int threads = 256;
     const int total = rows * tokens;
     const int blocks = (total + threads - 1) / threads;
-    q35_k_mul_mat_vec_w16<<<blocks, threads, 0, stream>>>(
+    wk_k_mul_mat_vec_w16<<<blocks, threads, 0, stream>>>(
         (const unsigned char *)d_w, d_x, d_out, rows, cols, tokens, ttype);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_quantize_q8_K(const float *d_x, void *d_out_v,
+extern "C" int wk_launch_quantize_q8_K(const float *d_x, void *d_out_v,
                                         int nblocks, void *stream_v) {
     unsigned char *d_out = (unsigned char *)d_out_v;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -1284,20 +1284,20 @@ extern "C" int q35_launch_quantize_q8_K(const float *d_x, void *d_out_v,
     const int threads = 128;
     const int warps_per_block = threads / 32;
     const int blocks = (nblocks + warps_per_block - 1) / warps_per_block;
-    q35_k_quantize_q8_K<><<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, nullptr);
+    wk_k_quantize_q8_K<><<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, nullptr);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_quantize_swiglu_q8k(const float *gate, const float *up, void *q, int blocks, void *stream) {
-    q35_k_quantize_q8_K<true><<<(blocks + 3) / 4, 128, 0, (cudaStream_t)stream>>>(
+extern "C" int wk_quantize_swiglu_q8k(const float *gate, const float *up, void *q, int blocks, void *stream) {
+    wk_k_quantize_q8_K<true><<<(blocks + 3) / 4, 128, 0, (cudaStream_t)stream>>>(
         gate, (unsigned char *)q, blocks, nullptr, up);
     return cudaGetLastError();
 }
 
 // Same as above but also emits the block_q8_1_mmq reshape (see the kernel's
 // comment).  Callers that want the mmq copy use this; `d_mmq` must hold
-// nblocks * 2 * Q35_BYTES_Q8_1_MMQ = nblocks * 288 bytes.
-extern "C" int q35_launch_quantize_q8_K_mmq(const float *d_x, void *d_out_v,
+// nblocks * 2 * WK_BYTES_Q8_1_MMQ = nblocks * 288 bytes.
+extern "C" int wk_launch_quantize_q8_K_mmq(const float *d_x, void *d_out_v,
                                            void *d_mmq, int nblocks, void *stream_v) {
     unsigned char *d_out = (unsigned char *)d_out_v;
     unsigned char *d_mmq_v = (unsigned char *)d_mmq;
@@ -1306,17 +1306,17 @@ extern "C" int q35_launch_quantize_q8_K_mmq(const float *d_x, void *d_out_v,
     const int threads = 128;
     const int warps_per_block = threads / 32;
     const int blocks = (nblocks + warps_per_block - 1) / warps_per_block;
-    q35_k_quantize_q8_K<><<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, d_mmq_v);
+    wk_k_quantize_q8_K<><<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, d_mmq_v);
     return (int)cudaGetLastError();
 }
 
 // Which activation layout a type needs, for the Zig caller's buffer sizing.
 // Returns 256 if the type uses Q8_K activations, 32 if it uses Q8_0 ones, and
 // 0 for an unknown type.
-extern "C" int q35_quant_act_block_elems(int ttype) {
-    const Q35QuantInfo info = q35_quant_info(ttype);
+extern "C" int wk_quant_act_block_elems(int ttype) {
+    const WKQuantInfo info = wk_quant_info(ttype);
     if (info.block_elems == 0) return 0;
-    return info.wants_q8k ? Q35_QK8K : 32;
+    return info.wants_q8k ? WK_QK8K : 32;
 }
 
 // UE4M3 比例和两个 E2M1 半字节共同还原一对相隔八列的权重。
@@ -1340,7 +1340,7 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
     x += (size_t)blockIdx.y * TOK * cols;
     out += (size_t)blockIdx.y * TOK * rows;
     float acc[TOK] = {};
-    if constexpr (TYPE == Q35_TT_NVFP4) {
+    if constexpr (TYPE == WK_TT_NVFP4) {
         for (int b = 0; b < cols / 64; ++b) {
             const uint8_t *block = weight + ((size_t)row * (cols / 64) + b) * 36;
             float2 w = unpack_pair(block, lane);
@@ -1353,11 +1353,11 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
         for (int c = (WARPS == 1 ? lane : threadIdx.x); c < cols; c += 32 * WARPS) {
             size_t i = (size_t)row * cols + c;
             float w;
-            if constexpr (TYPE == Q35_TT_F32)
+            if constexpr (TYPE == WK_TT_F32)
                 w = ((const float *)weight)[i];
             else {
                 uint16_t v = ((const uint16_t *)weight)[i];
-                w = TYPE == Q35_TT_BF16 ? __uint_as_float((unsigned)v << 16)
+                w = TYPE == WK_TT_BF16 ? __uint_as_float((unsigned)v << 16)
                                         : __half2float(__ushort_as_half(v));
             }
 #pragma unroll
@@ -1408,7 +1408,7 @@ static __global__ void dual_project_update(const float *gain, const float *forge
         if (lane == 0) dst[at] = (1 - tanhf(f)) * src[at] + tanhf(g) * msg[at];
     }
 }
-extern "C" int q35_graph_dual_project_update(const float *gain, const float *forget, const float *code,
+extern "C" int wk_graph_dual_project_update(const float *gain, const float *forget, const float *code,
         const float *src, const float *msg, float *dst, int rows, int tokens, cudaStream_t stream) {
     dual_project_update<<<(rows + 3) / 4, 128, 0, stream>>>(gain, forget, code, src, msg, dst, rows, tokens);
     return cudaGetLastError();
@@ -1416,7 +1416,7 @@ extern "C" int q35_graph_dual_project_update(const float *gain, const float *for
 
 template <int TYPE, int TOK>
 static int launch_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, cudaStream_t stream, int groups) {
-    if (TYPE != Q35_TT_NVFP4 && rows <= 512 && cols >= 512)
+    if (TYPE != WK_TT_NVFP4 && rows <= 512 && cols >= 512)
         packed_rows<TYPE, TOK, 8><<<dim3(rows, groups), 256, 0, stream>>>(w, x, out, cols, rows);
     else
         packed_rows<TYPE, TOK, 1><<<dim3((rows + 3) / 4, groups), 128, 0, stream>>>(w, x, out, cols, rows);
@@ -1425,14 +1425,14 @@ static int launch_rows(const uint8_t *w, const float *x, float *out, int cols, i
 template <int TOK>
 static int dense_rows(const uint8_t *w, const float *x, float *out, int cols, int rows, int type, cudaStream_t stream = nullptr, int groups = 1) {
     switch (type) {
-    case Q35_TT_F32:
-        return launch_rows<Q35_TT_F32, TOK>(w, x, out, cols, rows, stream, groups);
-    case Q35_TT_F16:
-        return launch_rows<Q35_TT_F16, TOK>(w, x, out, cols, rows, stream, groups);
-    case Q35_TT_BF16:
-        return launch_rows<Q35_TT_BF16, TOK>(w, x, out, cols, rows, stream, groups);
-    case Q35_TT_NVFP4:
-        return launch_rows<Q35_TT_NVFP4, TOK>(w, x, out, cols, rows, stream, groups);
+    case WK_TT_F32:
+        return launch_rows<WK_TT_F32, TOK>(w, x, out, cols, rows, stream, groups);
+    case WK_TT_F16:
+        return launch_rows<WK_TT_F16, TOK>(w, x, out, cols, rows, stream, groups);
+    case WK_TT_BF16:
+        return launch_rows<WK_TT_BF16, TOK>(w, x, out, cols, rows, stream, groups);
+    case WK_TT_NVFP4:
+        return launch_rows<WK_TT_NVFP4, TOK>(w, x, out, cols, rows, stream, groups);
     default:
         return cudaErrorInvalidValue;
     }
@@ -1440,16 +1440,16 @@ static int dense_rows(const uint8_t *w, const float *x, float *out, int cols, in
 static int matvec(const void *w, const float *x, float *out, int cols, int rows, int type,
                   void *q, cudaStream_t stream = nullptr) {
     int code = 0;
-    if (type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16 || type == Q35_TT_NVFP4)
+    if (type == WK_TT_F32 || type == WK_TT_F16 || type == WK_TT_BF16 || type == WK_TT_NVFP4)
         return dense_rows<1>((const uint8_t *)w, x, out, cols, rows, type, stream);
     {
-        int unit = q35_quant_act_block_elems(type);
+        int unit = wk_quant_act_block_elems(type);
         if (!unit || cols % unit)
             return cudaErrorInvalidValue;
-        code = unit == 32 ? q35_launch_quantize_q8_0(x, q, cols / 32, stream)
-                          : q35_launch_quantize_q8_K(x, q, cols / 256, stream);
+        code = unit == 32 ? wk_launch_quantize_q8_0(x, q, cols / 32, stream)
+                          : wk_launch_quantize_q8_K(x, q, cols / 256, stream);
         if (!code)
-            code = q35_launch_mul_mat_vec(w, q, out, rows, cols, 1, type, stream);
+            code = wk_launch_mul_mat_vec(w, q, out, rows, cols, 1, type, stream);
     }
     return code;
 }
@@ -1464,7 +1464,7 @@ __global__ static void selected_dot(const uint8_t *weights, size_t stride, const
     const uint8_t *w = weights + stride * selection.id[slot];
     int input = slot / inputs_per_row;
     float sum = 0;
-    if (type == Q35_TT_NVFP4) {
+    if (type == WK_TT_NVFP4) {
         const float *v = x + input * cols;
         for (int b = 0; b < cols / 64; ++b) {
             const uint8_t *blk = w + ((size_t)row * (cols / 64) + b) * 36;
@@ -1472,26 +1472,26 @@ __global__ static void selected_dot(const uint8_t *weights, size_t stride, const
             int c = b * 64 + (lane / 8) * 16 + lane % 8;
             sum += pair.x * v[c] + pair.y * v[c + 8];
         }
-    } else if (type == Q35_TT_BF16 || type == Q35_TT_F16 || type == Q35_TT_F32) {
+    } else if (type == WK_TT_BF16 || type == WK_TT_F16 || type == WK_TT_F32) {
         for (int c = lane; c < cols; c += 32) {
             size_t idx = (size_t)row * cols + c;
             float v;
-            if (type == Q35_TT_F32)
+            if (type == WK_TT_F32)
                 v = ((const float *)w)[idx];
             else {
                 unsigned b = ((const uint16_t *)w)[idx];
-                v = type == Q35_TT_BF16 ? __uint_as_float(b << 16)
+                v = type == WK_TT_BF16 ? __uint_as_float(b << 16)
                                         : __half2float(__ushort_as_half(b));
             }
             sum += v * x[input * cols + c];
         }
     } else {
-        Q35QuantInfo info = q35_quant_info(type);
+        WKQuantInfo info = wk_quant_info(type);
         int n = cols / info.block_elems;
         const uint8_t *a = q + (size_t)input * n * info.act_bytes;
         w += (size_t)row * n * info.block_bytes;
         for (int b = lane; b < n; b += 32)
-            sum = q35_dot_1blk(type, w + b * info.block_bytes, a + b * info.act_bytes, sum);
+            sum = wk_dot_1blk(type, w + b * info.block_bytes, a + b * info.act_bytes, sum);
     }
     for (int d = 16; d; d /= 2)
         sum += __shfl_down_sync(0xffffffff, sum, d);
@@ -1514,7 +1514,7 @@ __global__ static void selected_nvfp4(const uint8_t *weights, size_t stride, con
         const uint8_t *block = w + b * 36;
         const unsigned e = block[sub], exp = (e >> 3) & 15;
         const float scale = e == 127 ? 0.f : 0.5f * (exp ? __uint_as_float(((exp + 120) << 23) | ((e & 7) << 20)) : (e & 7) / 512.f);
-        unsigned packed = q35_ld_u32(block + 4 + sub * 8 + offset);
+        unsigned packed = wk_ld_u32(block + 4 + sub * 8 + offset);
         const float *v = x + b * 64 + sub * 16 + offset;
         const float4 lower = *reinterpret_cast<const float4 *>(v);
         const float4 upper = *reinterpret_cast<const float4 *>(v + 8);
@@ -1536,11 +1536,11 @@ __global__ static void selected_nvfp4(const uint8_t *weights, size_t stride, con
 // 每行的多个 lane 合算同一量化块；分片数取自块布局，以完整覆盖每个子块。
 template<int TYPE>
 static __device__ __forceinline__ float selected_part(const uint8_t *wb, const uint8_t *ab, int part) {
-    if constexpr (TYPE == Q35_TT_IQ3_XXS)
-        return q35_vec_dot_iq3_xxs_q8_k_part<true>(wb, ab, part, part + 1);
-    else if constexpr (TYPE == Q35_TT_IQ2_S)
-        return q35_vec_dot_iq2_s_q8_k_part<true>(wb, ab, part, part + 1);
-    else return q35_dot_blk_part(TYPE, wb, ab, part, q35_split_units(TYPE));
+    if constexpr (TYPE == WK_TT_IQ3_XXS)
+        return wk_vec_dot_iq3_xxs_q8_k_part<true>(wb, ab, part, part + 1);
+    else if constexpr (TYPE == WK_TT_IQ2_S)
+        return wk_vec_dot_iq2_s_q8_k_part<true>(wb, ab, part, part + 1);
+    else return wk_dot_blk_part(TYPE, wb, ab, part, wk_split_units(TYPE));
 }
 template<int TYPE, bool Fuse = false, class Indices>
 __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, const uint8_t *q,
@@ -1548,10 +1548,10 @@ __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, co
     const int slot = blockIdx.y, row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     const int lane = threadIdx.x % 32, blocks = cols / 256;
-    const auto info = q35_quant_info(TYPE);
+    const auto info = wk_quant_info(TYPE);
     const uint8_t *w = weights + stride * ids.id[slot] + (size_t)row * blocks * info.block_bytes;
     const uint8_t *a = q + (size_t)(slot / repeat) * blocks * info.act_bytes;
-    const int split = q35_split_units(TYPE);
+    const int split = wk_split_units(TYPE);
     float sum = 0, up_sum = 0;
     if constexpr (Fuse) up += w - weights;
     for (int b = lane / split; b < blocks; b += 32 / split) {
@@ -1571,20 +1571,20 @@ __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, co
     }
 }
 static int quant_rows(const float *x, uint8_t *q, int cols, int tokens, int type, cudaStream_t stream = nullptr) {
-    int unit = q35_quant_act_block_elems(type);
+    int unit = wk_quant_act_block_elems(type);
     if (!unit)
         return 0;
     if (cols % unit)
         return cudaErrorInvalidValue;
     int blocks = cols / unit * tokens;
-    return unit == 32 ? q35_launch_quantize_q8_0(x, q, blocks, stream)
-                      : q35_launch_quantize_q8_K(x, q, blocks, stream);
+    return unit == 32 ? wk_launch_quantize_q8_0(x, q, blocks, stream)
+                      : wk_launch_quantize_q8_K(x, q, blocks, stream);
 }
-extern "C" int q35_launch_matvec_rows(const uint8_t *w, const float *x, float *out, int cols,
+extern "C" int wk_launch_matvec_rows(const uint8_t *w, const float *x, float *out, int cols,
                                        int rows, int tokens, int type, uint8_t *q) {
     int rc = 0;
-    int unit = q35_quant_act_block_elems(type);
-    if (type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16 || type == Q35_TT_NVFP4) {
+    int unit = wk_quant_act_block_elems(type);
+    if (type == WK_TT_F32 || type == WK_TT_F16 || type == WK_TT_BF16 || type == WK_TT_NVFP4) {
         switch (tokens) {
         case 1:
             rc = dense_rows<1>(w, x, out, cols, rows, type);
@@ -1602,14 +1602,14 @@ extern "C" int q35_launch_matvec_rows(const uint8_t *w, const float *x, float *o
             return cudaErrorInvalidValue;
         }
     } else if (unit &&
-               !q35_uses_mmq_tile(type, tokens)) {
+               !wk_uses_mmq_tile(type, tokens)) {
         if (cols % unit)
             return cudaErrorInvalidValue;
         const int blocks = tokens * cols / unit;
-        rc = unit == 32 ? q35_launch_quantize_q8_0(x, q, blocks, nullptr)
-                        : q35_launch_quantize_q8_K(x, q, blocks, nullptr);
+        rc = unit == 32 ? wk_launch_quantize_q8_0(x, q, blocks, nullptr)
+                        : wk_launch_quantize_q8_K(x, q, blocks, nullptr);
         if (!rc)
-            rc = q35_launch_mul_mat_vec(w, q, out, rows, cols, tokens, type, nullptr);
+            rc = wk_launch_mul_mat_vec(w, q, out, rows, cols, tokens, type, nullptr);
     } else {
         for (int t = 0; !rc && t < tokens; ++t)
             rc = matvec(w, x + t * cols, out + t * rows, cols, rows, type, q);
@@ -1624,49 +1624,49 @@ static int indexed_rows(const uint8_t *w, size_t stride, const float *x,
     int rc = quant_rows(x, q, cols, count / repeat, type, stream);
     if (rc) return rc;
     const dim3 grid((rows + 3) / 4, count);
-    if (type == Q35_TT_NVFP4 && count < 64 && cols % 64 == 0 && ((uintptr_t)x & 15) == 0) {
+    if (type == WK_TT_NVFP4 && count < 64 && cols % 64 == 0 && ((uintptr_t)x & 15) == 0) {
         selected_nvfp4<<<grid, 128, 0, stream>>>(w, stride, x, out, cols, rows, ids, repeat);
         return cudaGetLastError();
     }
     switch (type) {
-#define Q35_SELECTED_IQ(T) case T: selected_dot_iq<T><<<grid, 128, 0, stream>>>(w, stride, q, out, cols, rows, ids, repeat); break
-        Q35_SELECTED_IQ(Q35_TT_IQ3_S);
-        Q35_SELECTED_IQ(Q35_TT_IQ4_XS);
-        Q35_SELECTED_IQ(Q35_TT_Q4_K);
-        Q35_SELECTED_IQ(Q35_TT_IQ3_XXS);
-        Q35_SELECTED_IQ(Q35_TT_IQ2_S);
-        Q35_SELECTED_IQ(Q35_TT_IQ2_XXS);
-        Q35_SELECTED_IQ(Q35_TT_IQ2_XS);
-#undef Q35_SELECTED_IQ
+#define WK_SELECTED_IQ(T) case T: selected_dot_iq<T><<<grid, 128, 0, stream>>>(w, stride, q, out, cols, rows, ids, repeat); break
+        WK_SELECTED_IQ(WK_TT_IQ3_S);
+        WK_SELECTED_IQ(WK_TT_IQ4_XS);
+        WK_SELECTED_IQ(WK_TT_Q4_K);
+        WK_SELECTED_IQ(WK_TT_IQ3_XXS);
+        WK_SELECTED_IQ(WK_TT_IQ2_S);
+        WK_SELECTED_IQ(WK_TT_IQ2_XXS);
+        WK_SELECTED_IQ(WK_TT_IQ2_XS);
+#undef WK_SELECTED_IQ
         default: selected_dot<<<grid, 128, 0, stream>>>(w, stride, x, q, out, cols, rows, type, ids, repeat);
     }
     return cudaGetLastError();
 }
 
-extern "C" int q35_launch_mul_mat_vec_id(const uint8_t *w, size_t stride, const float *x,
-        uint8_t *q, float *out, int cols, int rows, int type, Q35Indices ids, int count, int repeat) {
+extern "C" int wk_launch_mul_mat_vec_id(const uint8_t *w, size_t stride, const float *x,
+        uint8_t *q, float *out, int cols, int rows, int type, WKIndices ids, int count, int repeat) {
     return indexed_rows(w, stride, x, q, out, cols, rows, type, ids, count, repeat, nullptr);
 }
 // 专家编号由本次重放的路由节点产生，设备指针在整张图中保持稳定。
 struct DeviceIndices { const int *id; };
-extern "C" int q35_graph_indexed(const uint8_t *w, size_t stride, const float *x, uint8_t *q,
+extern "C" int wk_graph_indexed(const uint8_t *w, size_t stride, const float *x, uint8_t *q,
         float *out, int cols, int rows, int type, const int *ids, int count, int repeat, cudaStream_t stream) {
     return indexed_rows(w, stride, x, q, out, cols, rows, type, DeviceIndices{ids}, count, repeat, stream);
 }
 // 短批的两个专家投影使用同一输入与路由；量化一次，在行内完成 SwiGLU。
-extern "C" int q35_selected_swiglu(const uint8_t *gate, const uint8_t *up, size_t stride, const float *x,
+extern "C" int wk_selected_swiglu(const uint8_t *gate, const uint8_t *up, size_t stride, const float *x,
         uint8_t *q, float *out, int cols, int rows, int type, const int *ids, int count, int repeat, cudaStream_t stream) {
     const int rc = quant_rows(x, q, cols, count / repeat, type, stream);
     if (rc) return rc;
     const dim3 grid((rows + 3) / 4, count);
     const DeviceIndices index{ids};
     switch (type) {
-#define Q35_GATE(T) case T: selected_dot_iq<T, true><<<grid, 128, 0, stream>>>(gate, stride, q, out, cols, rows, index, repeat, up); break
-        Q35_GATE(Q35_TT_IQ3_XXS);
-        Q35_GATE(Q35_TT_IQ3_S);
-        Q35_GATE(Q35_TT_IQ4_XS);
-        Q35_GATE(Q35_TT_Q4_K);
-#undef Q35_GATE
+#define WK_GATE(T) case T: selected_dot_iq<T, true><<<grid, 128, 0, stream>>>(gate, stride, q, out, cols, rows, index, repeat, up); break
+        WK_GATE(WK_TT_IQ3_XXS);
+        WK_GATE(WK_TT_IQ3_S);
+        WK_GATE(WK_TT_IQ4_XS);
+        WK_GATE(WK_TT_Q4_K);
+#undef WK_GATE
         default: return cudaErrorInvalidValue;
     }
     return cudaGetLastError();
@@ -1722,9 +1722,9 @@ static __global__ void dense_f32_sum(const float *partial, float *out, size_t n,
     out[i] = sum;
 }
 
-extern "C" int q35_graph_matvec_rows(const uint8_t *w, const float *x, float *out, int cols,
+extern "C" int wk_graph_matvec_rows(const uint8_t *w, const float *x, float *out, int cols,
         int rows, int type, uint8_t *q, int tokens, cudaStream_t stream) {
-    if (type == Q35_TT_F32 && rows % 32 == 0 && cols % 32 == 0 && tokens >= 16 && tokens <= 65535) {
+    if (type == WK_TT_F32 && rows % 32 == 0 && cols % 32 == 0 && tokens >= 16 && tokens <= 65535) {
         // 临时区有 tokens*cols 个 float，所有部分和合计必须容纳在其中。
         const int parts = rows <= 512 ? max(1, min(32, min(cols/256, cols/rows))) : 1;
         float *partial = parts == 1 ? out : (float *)q;
@@ -1736,7 +1736,7 @@ extern "C" int q35_graph_matvec_rows(const uint8_t *w, const float *x, float *ou
         dense_f32_sum<<<(n+255)/256,256,0,stream>>>(partial, out, n, parts);
         return cudaGetLastError();
     }
-    if (type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16 || type == Q35_TT_NVFP4) {
+    if (type == WK_TT_F32 || type == WK_TT_F16 || type == WK_TT_BF16 || type == WK_TT_NVFP4) {
         int groups = tokens / 4;
         // CUDA 网格 y 维最多 65535 个块。
         while (groups > 0) {
@@ -1755,16 +1755,16 @@ extern "C" int q35_graph_matvec_rows(const uint8_t *w, const float *x, float *ou
         }
     }
     int rc;
-    if (q35_mmq_dp4a_wants(type, tokens)) {
+    if (wk_mmq_dp4a_wants(type, tokens)) {
         const int blocks = (cols / 256) * tokens;
-        uint8_t *reordered = q + ((size_t)blocks * q35_quant_info(type).act_bytes + 15) / 16 * 16;
-        rc = q35_launch_quantize_q8_K_mmq(x, q, reordered, blocks, stream);
+        uint8_t *reordered = q + ((size_t)blocks * wk_quant_info(type).act_bytes + 15) / 16 * 16;
+        rc = wk_launch_quantize_q8_K_mmq(x, q, reordered, blocks, stream);
         q = reordered;
     } else {
         rc = quant_rows(x, q, cols, tokens, type, stream);
     }
     if (rc) return rc;
-    return q35_launch_mul_mat_vec(w,q,out,rows,cols,tokens,type,stream);
+    return wk_launch_mul_mat_vec(w,q,out,rows,cols,tokens,type,stream);
 }
 // 图内这份激活只供紧接着的点积使用。量化字节和半精度比例分开存放，
 // 让每个 lane 能按八字节对齐一次读取自己的两个 dp4a 操作数。
@@ -1777,7 +1777,7 @@ static __device__ __forceinline__ void quantize_q8_plane(const float *x, unsigne
     const float scale = peak > 0 ? peak / 127.f : 1.f;
     const float z = v * (peak > 0 ? 1.f / scale : 0.f);
     out[(size_t)b * 32 + lane] = (unsigned char)max(-128, min(127, (int)(z + (z >= 0 ? 0.5f : -0.5f))));
-    if (!lane) q35_store_scale(out + (size_t)blocks * 32 + 2 * b, scale);
+    if (!lane) wk_store_scale(out + (size_t)blocks * 32 + 2 * b, scale);
 }
 // 八个量化块恰好铺满一个 warp；每条流使用相邻两个 warp，分别计算两个通道的门。
 template<int Tokens>
@@ -1794,17 +1794,17 @@ static __global__ void q8_gate_mean(const unsigned char *weights, const float *i
     const bool live = j < width;
     const int b = lane / 4, part = lane % 4;
     const unsigned char *w = weights + ((size_t)s * width + (live ? j : 0)) * 272 + 34 * b;
-    const unsigned lo = q35_ld_u32(w + 2 + part * 8), hi = q35_ld_u32(w + 6 + part * 8);
-    const float dw = q35_f16_at(w, 0);
+    const unsigned lo = wk_ld_u32(w + 2 + part * 8), hi = wk_ld_u32(w + 6 + part * 8);
+    const float dw = wk_f16_at(w, 0);
     __shared__ float gates[Tokens][4][Channels];
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
         const unsigned char *a = q + 272 * t;
         const uint2 v = reinterpret_cast<const uint2 *>(a)[lane];
-        int dot = q35_dp4a(hi, v.y, q35_dp4a(lo, v.x, 0));
+        int dot = wk_dp4a(hi, v.y, wk_dp4a(lo, v.x, 0));
         dot += __shfl_down_sync(~0u, dot, 2, 4);
         dot += __shfl_down_sync(~0u, dot, 1, 4);
-        float sum = dw * q35_f16_at(a + 256, 2 * b) * dot;
+        float sum = dw * wk_f16_at(a + 256, 2 * b) * dot;
         for (int d = 16; d >= 4; d >>= 1) sum += __shfl_down_sync(~0u, sum, d);
         if (!lane) gates[t][s][c] = 1.f / (1.f + expf(-sum));
     }
@@ -1820,7 +1820,7 @@ static __global__ void q8_gate_mean(const unsigned char *weights, const float *i
         }
     }
 }
-extern "C" int q35_project_q8_gate_mean(const unsigned char *w, const float *input, const float *x,
+extern "C" int wk_project_q8_gate_mean(const unsigned char *w, const float *input, const float *x,
                                        float *out, int width, int tokens, cudaStream_t stream) {
     const int blocks = (width + 1) / 2;
     if (tokens == 1) q8_gate_mean<1><<<blocks, 256, 0, stream>>>(w, input, x, out, width);
@@ -1846,9 +1846,9 @@ static __device__ __forceinline__ void q8_dot_row(const unsigned char *weights, 
         float dw = 0;
         if (b < blocks) {
             const unsigned char *w = weights + 34 * b;
-            dw = q35_f16_at(w, 0);
-            lo = q35_ld_u32(w + 2 + 8 * part);
-            hi = q35_ld_u32(w + 6 + 8 * part);
+            dw = wk_f16_at(w, 0);
+            lo = wk_ld_u32(w + 2 + 8 * part);
+            hi = wk_ld_u32(w + 6 + 8 * part);
         }
         // 同行权重供整组词元复用，各行激活仍按单词元的块顺序归约。
 #pragma unroll
@@ -1857,10 +1857,10 @@ static __device__ __forceinline__ void q8_dot_row(const unsigned char *weights, 
             float scale = 0;
             if (b < blocks) {
                 const unsigned char *a = x + (size_t)t * stride;
-                scale = dw * q35_f16_at(a + (size_t)blocks * 32, 2 * b);
+                scale = dw * wk_f16_at(a + (size_t)blocks * 32, 2 * b);
                 const uint2 v = reinterpret_cast<const uint2 *>(a)[4 * b + part];
-                dot = q35_dp4a(lo, v.x, dot);
-                dot = q35_dp4a(hi, v.y, dot);
+                dot = wk_dp4a(lo, v.x, dot);
+                dot = wk_dp4a(hi, v.y, dot);
             }
             dot += __shfl_down_sync(0xffffffff, dot, 2, 4);
             dot += __shfl_down_sync(0xffffffff, dot, 1, 4);
@@ -1935,7 +1935,7 @@ static void launch_q8_group(const Q8Group &group, const unsigned char *q, int st
     else if (warps == 4) q8_group_dot<Tokens, 4><<<shape, 128, 0, stream>>>(group, q, stride, blocks, count);
     else q8_group_dot<Tokens><<<shape, 128, 0, stream>>>(group, q, stride, blocks, count);
 }
-extern "C" int q35_graph_q8_group(const Q8Projection *matrices, int count, int cols, unsigned char *q, int tokens,
+extern "C" int wk_graph_q8_group(const Q8Projection *matrices, int count, int cols, unsigned char *q, int tokens,
                                     cudaStream_t stream) {
     if (count < 1 || count > max_q8_projections || cols < 32 || cols % 32) return cudaErrorInvalidValue;
     Q8Group group{};
@@ -1963,9 +1963,9 @@ extern "C" int q35_graph_q8_group(const Q8Projection *matrices, int count, int c
     else launch_q8_group<1>(group, q, stride, blocks, count, grid, tokens, warps, stream);
     return cudaGetLastError();
 }
-extern "C" int q35_graph_matvec(const void *w, const float *x, float *out, int cols, int rows,
+extern "C" int wk_graph_matvec(const void *w, const float *x, float *out, int cols, int rows,
         int type, void *q, cudaStream_t stream) {
-    if (type == Q35_TT_Q8_0 && cols >= 256 && cols % 32 == 0 && rows > 0) {
+    if (type == WK_TT_Q8_0 && cols >= 256 && cols % 32 == 0 && rows > 0) {
         const int blocks = cols / 32;
         quantize_q8_planes<<<(blocks + 3) / 4, 128, 0, stream>>>(x, (unsigned char *)q, blocks);
         int rc = cudaGetLastError();

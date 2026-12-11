@@ -19,15 +19,15 @@
 //   Q2_K (100 w): half2 dm[32]         <- 2 scale bytes per 16 elements
 //   Q3_K (84 w):  float df[32] + 8-bit scales packed in the tail
 //   Q6_K (76 w):  half2 dm[16] + 8-bit int8 scales in the tail (+7 pad)
-#ifndef Q35_MMQ_LOAD_TILES_K_CUH
-#define Q35_MMQ_LOAD_TILES_K_CUH
+#ifndef WK_MMQ_LOAD_TILES_K_CUH
+#define WK_MMQ_LOAD_TILES_K_CUH
 
 #include "common.cuh"
-#include "vecdotq.cuh"   // Q35_BYTES_Q*_K block sizes
+#include "vecdotq.cuh"   // WK_BYTES_Q*_K block sizes
 #include "mmq-config.cuh"
 #include "mmq-smem.cuh"
 
-namespace q35_mmq {
+namespace wk_mmq {
 
 // Physical warp is always 32 here (no AMD wave64 target).
 static constexpr int WARP = 32;
@@ -49,11 +49,11 @@ template <int nthreads, int I, bool fallback>
 __device__ __forceinline__ void load_tiles_q2_K(const char *__restrict__ x,
                                                 int *__restrict__ x_tile,
                                                 int kbx0, int i_max, int stride) {
-    constexpr int sram_stride = q35_sram_stride(Q35_SRAM_Q2_K);
+    constexpr int sram_stride = wk_sram_stride(WK_SRAM_Q2_K);
     int   *x_qs = (int *)x_tile;
-    half2 *x_dm = (half2 *)(x_qs + 2 * Q35_MMQ_TILE_NE_K);
+    half2 *x_dm = (half2 *)(x_qs + 2 * WK_MMQ_TILE_NE_K);
 
-    constexpr int threads_per_row = Q35_MMQ_ITER_K / (4 * Q35_QR2_K);   // 256/16 = 16
+    constexpr int threads_per_row = WK_MMQ_ITER_K / (4 * WK_QR2_K);   // 256/16 = 16
     constexpr int nrows = WARP / threads_per_row;                        // 2
     constexpr int nwarps = nthreads / WARP;
     const int kqsx = threadIdx.x % threads_per_row;
@@ -63,11 +63,11 @@ __device__ __forceinline__ void load_tiles_q2_K(const char *__restrict__ x,
         int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
         if (fallback) i = min(i, i_max);
 
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q2_K;
-        const int x_ql_0 = q35_get_int_b2_u(bxi + 16);   // qs[] at offset 16
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q2_K;
+        const int x_ql_0 = wk_get_int_b2_u(bxi + 16);   // qs[] at offset 16
 
 #pragma unroll
-        for (int l = 0; l < Q35_QR2_K; ++l) {
+        for (int l = 0; l < WK_QR2_K; ++l) {
             const int k = (kqsx / 8) * 32 + l * 8 + kqsx % 8;
             const int x_qs_k = (x_ql_0 >> (2 * l)) & 0x03030303;
             x_qs[i * sram_stride + k] = x_qs_k;
@@ -89,9 +89,9 @@ template <int nthreads, int I, bool fallback>
 __device__ __forceinline__ void load_tiles_q3_K(const char *__restrict__ x,
                                                 int *__restrict__ x_tile,
                                                 int kbx0, int i_max, int stride) {
-    constexpr int sram_stride = q35_sram_stride(Q35_SRAM_Q3_K);
+    constexpr int sram_stride = wk_sram_stride(WK_SRAM_Q3_K);
     int   *x_qs = (int *)x_tile;
-    float *x_df = (float *)(x_qs + 2 * Q35_MMQ_TILE_NE_K);
+    float *x_df = (float *)(x_qs + 2 * WK_MMQ_TILE_NE_K);
     // NOTE: the MMA branch of q3_K writes ONLY x_df (2*NE_K floats); there is
     // no x_sc store.  Upstream's x_sc store lives in the dp4a #else branch
     // (mmq-load-tiles.cuh:677) and its separate d-only loop is guarded by
@@ -99,7 +99,7 @@ __device__ __forceinline__ void load_tiles_q3_K(const char *__restrict__ x,
     // df + 4 pad has nothing left over for packed scales, which is the
     // structural reason the two are not interchangeable.
 
-    constexpr int threads_per_row = Q35_MMQ_ITER_K / (4 * Q35_QR3_K);   // 16
+    constexpr int threads_per_row = WK_MMQ_ITER_K / (4 * WK_QR3_K);   // 16
     constexpr int nrows = WARP / threads_per_row;                        // 2
     constexpr int nwarps = nthreads / WARP;
     const int kqsx = threadIdx.x % threads_per_row;
@@ -111,13 +111,13 @@ __device__ __forceinline__ void load_tiles_q3_K(const char *__restrict__ x,
 
         // block_q3_K layout: hmask[32] qs[64] scales[12] d(fp16) -> 110 B,
         // but the struct is padded to 110.   qs at 32, hmask at 0.
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q3_K;
-        const int x_ql_0 = q35_get_int_b2_u(bxi + 32 + 2 * kqsx);              // qs[kqsx]
-        const int x_qh_0 = q35_get_int_b2_u(bxi + 2 * (kqsx % (Q35_QI3_K / 2)))
-                           >> (4 * (kqsx / (Q35_QI3_K / 2)));                   // hmask
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q3_K;
+        const int x_ql_0 = wk_get_int_b2_u(bxi + 32 + 2 * kqsx);              // qs[kqsx]
+        const int x_qh_0 = wk_get_int_b2_u(bxi + 2 * (kqsx % (WK_QI3_K / 2)))
+                           >> (4 * (kqsx / (WK_QI3_K / 2)));                   // hmask
 
 #pragma unroll
-        for (int l = 0; l < Q35_QR3_K; ++l) {
+        for (int l = 0; l < WK_QR3_K; ++l) {
             const int k = (kqsx / 8) * 32 + l * 8 + kqsx % 8;
             const int x_ql_k =  (x_ql_0 >> (2 * l))       & 0x03030303;
             const int x_qh_k = ((x_qh_0 >>    l)  << 2) & 0x04040404;
@@ -133,16 +133,16 @@ __device__ __forceinline__ void load_tiles_q3_K(const char *__restrict__ x,
         int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / 4;
         if (fallback) i = min(i, i_max);
 
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q3_K;
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q3_K;
         const int ksc = threadIdx.x % 4;
 
-        const int ksc_low  = ksc % (Q35_QI3_K / 8);
-        const int shift_low = 4 * (ksc / (Q35_QI3_K / 8));
-        const int sc_low = (q35_get_int_b2_u(bxi + 96 + 2 * ksc_low) >> shift_low) & 0x0F0F0F0F;
+        const int ksc_low  = ksc % (WK_QI3_K / 8);
+        const int shift_low = 4 * (ksc / (WK_QI3_K / 8));
+        const int sc_low = (wk_get_int_b2_u(bxi + 96 + 2 * ksc_low) >> shift_low) & 0x0F0F0F0F;
 
-        const int ksc_high = Q35_QI3_K / 8;
+        const int ksc_high = WK_QI3_K / 8;
         const int shift_high = 2 * ksc;
-        const int sc_high = ((q35_get_int_b2_u(bxi + 96 + 2 * ksc_high) >> shift_high) << 4) & 0x30303030;
+        const int sc_high = ((wk_get_int_b2_u(bxi + 96 + 2 * ksc_high) >> shift_high) << 4) & 0x30303030;
 
         const int sc = __vsub4(sc_low | sc_high, 0x20202020);
 
@@ -161,7 +161,7 @@ __device__ __forceinline__ void load_tiles_q3_K(const char *__restrict__ x,
 // ---------------------------------------------------------------------------
 // unpack_scales_q45_K: pull the 6-bit (scale, min) of sub-block `k` out of the
 // interleaved 12-byte scales array.  Verbatim from common.cuh.
-__device__ __forceinline__ int q35_unpack_scales_q45_K(const int *scales, int ksc) {
+__device__ __forceinline__ int wk_unpack_scales_q45_K(const int *scales, int ksc) {
     // Verbatim from mmq-load-tiles.cuh:703, including its index tricks:
     //   ksc == 0: sc0..sc3   ksc == 1: sc4..sc7
     //   ksc == 2:  m0..m3    ksc == 3:  m4..m7
@@ -173,11 +173,11 @@ template <int nthreads, int I, bool fallback>
 __device__ __forceinline__ void load_tiles_q4_K(const char *__restrict__ x,
                                                 int *__restrict__ x_tile,
                                                 int kbx0, int i_max, int stride) {
-    constexpr int sram_stride = q35_sram_stride(Q35_SRAM_Q8_1);
+    constexpr int sram_stride = wk_sram_stride(WK_SRAM_Q8_1);
     int   *x_qs = (int *)x_tile;
-    half2 *x_dm = (half2 *)(x_qs + 2 * Q35_MMQ_TILE_NE_K);
+    half2 *x_dm = (half2 *)(x_qs + 2 * WK_MMQ_TILE_NE_K);
 
-    constexpr int threads_per_row = Q35_MMQ_ITER_K / (4 * Q35_QR4_K);   // 256/8 = 32
+    constexpr int threads_per_row = WK_MMQ_ITER_K / (4 * WK_QR4_K);   // 256/8 = 32
     constexpr int nrows = WARP / threads_per_row;                        // 1
     constexpr int nwarps = nthreads / WARP;
     const int txi = WARP > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
@@ -188,8 +188,8 @@ __device__ __forceinline__ void load_tiles_q4_K(const char *__restrict__ x,
         if (fallback) i = min(i, i_max);
 
         // block_q4_K: dm(half2) scales[12] qs[128] = 144 B
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q4_K;
-        const int qs0 = q35_get_int_b4((const signed char *)(bxi + 16 + 4 * txi));
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q4_K;
+        const int qs0 = wk_get_int_b4((const signed char *)(bxi + 16 + 4 * txi));
 
         x_qs[i * sram_stride + 16 * (txi / 8) + txi % 8 + 0] = (qs0 >> 0) & 0x0F0F0F0F;
         x_qs[i * sram_stride + 16 * (txi / 8) + txi % 8 + 8] = (qs0 >> 4) & 0x0F0F0F0F;
@@ -202,13 +202,13 @@ __device__ __forceinline__ void load_tiles_q4_K(const char *__restrict__ x,
         int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / 2;
         if (fallback) i = min(i, i_max);
 
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q4_K;
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q4_K;
 
         const int *scales = (const int *)(bxi + 4);
         const int ksc = threadIdx.x % 2;
 
-        const int sc32 = q35_unpack_scales_q45_K(scales, ksc + 0);
-        const int  m32 = q35_unpack_scales_q45_K(scales, ksc + 2);
+        const int sc32 = wk_unpack_scales_q45_K(scales, ksc + 0);
+        const int  m32 = wk_unpack_scales_q45_K(scales, ksc + 2);
 
         const uint8_t *sc8 = (const uint8_t *)&sc32;
         const uint8_t *m8  = (const uint8_t *)&m32;
@@ -231,11 +231,11 @@ template <int nthreads, int I, bool fallback>
 __device__ __forceinline__ void load_tiles_q5_K(const char *__restrict__ x,
                                                 int *__restrict__ x_tile,
                                                 int kbx0, int i_max, int stride) {
-    constexpr int sram_stride = q35_sram_stride(Q35_SRAM_Q8_1);
+    constexpr int sram_stride = wk_sram_stride(WK_SRAM_Q8_1);
     int   *x_qs = (int *)x_tile;
-    half2 *x_dm = (half2 *)(x_qs + 2 * Q35_MMQ_TILE_NE_K);
+    half2 *x_dm = (half2 *)(x_qs + 2 * WK_MMQ_TILE_NE_K);
 
-    constexpr int threads_per_row = Q35_MMQ_ITER_K / (4 * Q35_QR5_K);   // 32
+    constexpr int threads_per_row = WK_MMQ_ITER_K / (4 * WK_QR5_K);   // 32
     constexpr int nrows = WARP / threads_per_row;                        // 1
     constexpr int nwarps = nthreads / WARP;
     const int txi = WARP > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
@@ -246,9 +246,9 @@ __device__ __forceinline__ void load_tiles_q5_K(const char *__restrict__ x,
         if (fallback) i = min(i, i_max);
 
         // block_q5_K: dm(half2) scales[12] qh[32] qs[128] = 176 B
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q5_K;
-        const int qs0 = q35_get_int_b4((const signed char *)(bxi + 48 + 4 * txi));
-        const int qh = q35_get_int_b4((const signed char *)(bxi + 16 + txi % 8 * 4));
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q5_K;
+        const int qs0 = wk_get_int_b4((const signed char *)(bxi + 48 + 4 * txi));
+        const int qh = wk_get_int_b4((const signed char *)(bxi + 16 + txi % 8 * 4));
         const int qh0 = ((qh >> (txi / 8)) << 4) & 0x10101010;
         const int qh1 = qh0 >> 4;
 
@@ -262,12 +262,12 @@ __device__ __forceinline__ void load_tiles_q5_K(const char *__restrict__ x,
         int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / 2;
         if (fallback) i = min(i, i_max);
 
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q5_K;
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q5_K;
         const int *scales = (const int *)(bxi + 4);
         const int ksc = threadIdx.x % 2;
 
-        const int sc32 = q35_unpack_scales_q45_K(scales, ksc + 0);
-        const int  m32 = q35_unpack_scales_q45_K(scales, ksc + 2);
+        const int sc32 = wk_unpack_scales_q45_K(scales, ksc + 0);
+        const int  m32 = wk_unpack_scales_q45_K(scales, ksc + 2);
 
         const uint8_t *sc8 = (const uint8_t *)&sc32;
         const uint8_t *m8  = (const uint8_t *)&m32;
@@ -288,12 +288,12 @@ template <int nthreads, int I, bool fallback>
 __device__ __forceinline__ void load_tiles_q6_K(const char *__restrict__ x,
                                                 int *__restrict__ x_tile,
                                                 int kbx0, int i_max, int stride) {
-    constexpr int sram_stride = q35_sram_stride(Q35_SRAM_Q6_K);
+    constexpr int sram_stride = wk_sram_stride(WK_SRAM_Q6_K);
     int   *x_qs = (int *)x_tile;
-    float *x_df = (float *)(x_qs + 2 * Q35_MMQ_TILE_NE_K);
-    int   *x_sc = (int *)(x_df + 2 * Q35_MMQ_TILE_NE_K);   // int8 sub-block scales, packed
+    float *x_df = (float *)(x_qs + 2 * WK_MMQ_TILE_NE_K);
+    int   *x_sc = (int *)(x_df + 2 * WK_MMQ_TILE_NE_K);   // int8 sub-block scales, packed
 
-    constexpr int threads_per_row = Q35_MMQ_ITER_K / (4 * Q35_QR6_K);   // 32
+    constexpr int threads_per_row = WK_MMQ_ITER_K / (4 * WK_QR6_K);   // 32
     constexpr int nrows = WARP / threads_per_row;                       // 1
     constexpr int nwarps = nthreads / WARP;
     const int txi = WARP > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
@@ -304,9 +304,9 @@ __device__ __forceinline__ void load_tiles_q6_K(const char *__restrict__ x,
         if (fallback) i = min(i, i_max);
 
         // block_q6_K: ql[128] qh[64] scales[16] d(fp16) = 210 B
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q6_K;
-        const int ql = q35_get_int_b4((const signed char *)(bxi + 4 * txi));
-        const int qh = q35_get_int_b4((const signed char *)(bxi + 128 + 2 * (txi % 16)));
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q6_K;
+        const int ql = wk_get_int_b4((const signed char *)(bxi + 4 * txi));
+        const int qh = wk_get_int_b4((const signed char *)(bxi + 128 + 2 * (txi % 16)));
 
         const int is = txi / 16;
         const int qh0 = ((qh >> (4 * is)) << 4) & 0x30303030;
@@ -316,8 +316,8 @@ __device__ __forceinline__ void load_tiles_q6_K(const char *__restrict__ x,
 
         // Upstream kq0/kq1 (mmq-load-tiles.cuh:986): the two halves of a
         // thread's 8-value group land QI6_K/2 apart, not 8 apart.
-        const int kq0 = 2 * txi - txi % (Q35_QI6_K / 2) + 0;
-        const int kq1 = 2 * txi - txi % (Q35_QI6_K / 2) + Q35_QI6_K / 2;
+        const int kq0 = 2 * txi - txi % (WK_QI6_K / 2) + 0;
+        const int kq1 = 2 * txi - txi % (WK_QI6_K / 2) + WK_QI6_K / 2;
 
         x_qs[i * sram_stride + kq0] = __vsub4(ql0 | qh0, 0x20202020);
         x_qs[i * sram_stride + kq1] = __vsub4(ql1 | qh1, 0x20202020);
@@ -329,7 +329,7 @@ __device__ __forceinline__ void load_tiles_q6_K(const char *__restrict__ x,
         int i = (i0 + threadIdx.y * WARP + threadIdx.x) % I;
         if (fallback) i = min(i, i_max);
 
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q6_K;
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q6_K;
         x_df[i * sram_stride] = *(const half *)(bxi + 208);
     }
 
@@ -337,18 +337,18 @@ __device__ __forceinline__ void load_tiles_q6_K(const char *__restrict__ x,
     constexpr int rows_per_warp = WARP / 4;   // 8
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
-        int i = (i0 + threadIdx.y * rows_per_warp + threadIdx.x / (Q35_MMQ_TILE_NE_K / 8)) % I;
+        int i = (i0 + threadIdx.y * rows_per_warp + threadIdx.x / (WK_MMQ_TILE_NE_K / 8)) % I;
         if (fallback) i = min(i, i_max);
 
         // Upstream advances the block pointer by (threadIdx.x % 4)/4 == 0 when
         // the remainder is over 4 -- i.e. it never advances; every thread of
         // the group reads the SAME block and picks a different 2-byte window.
-        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * Q35_BYTES_Q6_K;
+        const unsigned char *bxi = (const unsigned char *)x + (size_t)(kbx0 + i * stride) * WK_BYTES_Q6_K;
         x_sc[i * sram_stride + threadIdx.x % 4] =
-            q35_get_int_b2_u(bxi + 192 + (threadIdx.x % (Q35_QI6_K / 8)));
+            wk_get_int_b2_u(bxi + 192 + (threadIdx.x % (WK_QI6_K / 8)));
     }
 }
 
-}  // namespace q35_mmq
+}  // namespace wk_mmq
 
-#endif  // Q35_MMQ_LOAD_TILES_K_CUH
+#endif  // WK_MMQ_LOAD_TILES_K_CUH

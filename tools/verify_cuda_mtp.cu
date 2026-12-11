@@ -70,9 +70,9 @@ static void prefillState(int rows, std::mt19937 &rng) {
     check(cudaMemcpy(gamma.p, gates.data(), gates.size() * sizeof(float), cudaMemcpyHostToDevice));
     for (auto &x : gates) x = 0.10f + (rng() % 100) * 0.001f;
     check(cudaMemcpy(beta.p, gates.data(), gates.size() * sizeof(float), cudaMemcpyHostToDevice));
-    check(q35_launch_gdn_step_wy(state.p, kd * vd, k.p, nk * kd, v.p, stride, q.p, nk * kd,
+    check(wk_launch_gdn_step_wy(state.p, kd * vd, k.p, nk * kd, v.p, stride, q.p, nk * kd,
         km.p, stride, delta.p, stride, out.p, stride, gamma.p, h, beta.p, h, h, nk, kd, vd, rows, nullptr));
-    check(q35_launch_gdn_step_rows_chunk(ref.p, kd * vd, k.p, nk * kd, v.p, stride, q.p, nk * kd,
+    check(wk_launch_gdn_step_rows_chunk(ref.p, kd * vd, k.p, nk * kd, v.p, stride, q.p, nk * kd,
         refKm.p, stride, refDelta.p, stride, refOut.p, stride, gamma.p, h, beta.p, h, h, nk, kd, vd, rows, nullptr));
     compareRelative("prefill state", state.p, ref.p, size);
     compareRelative("prefill memory", km.p, refKm.p, rows * stride);
@@ -92,13 +92,13 @@ static void draftConfidence(std::mt19937 &rng) {
             for (float &x : host) x = float(int(rng() % 2001) - 1000) / 16.f;
             if (ties) host.front() = host.back() = 75.f;
             check(cudaMemcpy(logits.p, host.data(), vocab * sizeof(float), cudaMemcpyHostToDevice));
-            check(q35_launch_argmax_conf(logits.p, vocab, reference, nullptr));
+            check(wk_launch_argmax_conf(logits.p, vocab, reference, nullptr));
             int expected[3];
             check(cudaMemcpy(expected, reference, sizeof(expected), cudaMemcpyDeviceToHost));
             for (int words : {3, 8, 35, max_words}) {
                 int guard = 0x13579, actual[3], tail;
                 check(cudaMemcpy(buffer + words, &guard, sizeof(int), cudaMemcpyHostToDevice));
-                check(q35_launch_argmax_conf_buffered(logits.p, vocab, buffer, words, nullptr));
+                check(wk_launch_argmax_conf_buffered(logits.p, vocab, buffer, words, nullptr));
                 check(cudaMemcpy(actual, buffer, sizeof(actual), cudaMemcpyDeviceToHost));
                 check(cudaMemcpy(&tail, buffer + words, sizeof(int), cudaMemcpyDeviceToHost));
                 if (tail != guard || std::memcmp(actual, expected, sizeof(actual))) {
@@ -127,11 +127,11 @@ static void recurrent(int rows, std::mt19937 &rng) {
     fill(v.p, rows * v_stride, rng);
     fill(gamma.p, rows * h, rng);
     fill(beta.p, rows * h, rng);
-    check(q35_launch_gdn_step_rows_snap(state.p, state_stride, k.p, k_stride, v.p, v_stride,
+    check(wk_launch_gdn_step_rows_snap(state.p, state_stride, k.p, k_stride, v.p, v_stride,
         q.p, k_stride, km.p, v_stride, delta.p, v_stride, out.p, v_stride, gamma.p, h,
         beta.p, h, snap.p, rows, h, nk, dim, dim, rows, nullptr));
     for (int i = 0; i < rows; ++i) {
-        check(q35_launch_gdn_step_rows_chunk(single.p, state_stride, k.p + i * k_stride, k_stride,
+        check(wk_launch_gdn_step_rows_chunk(single.p, state_stride, k.p + i * k_stride, k_stride,
             v.p + i * v_stride, v_stride, q.p + i * k_stride, k_stride, ref_km.p, v_stride,
             ref_delta.p, v_stride, ref_out.p, v_stride, gamma.p + i * h, h, beta.p + i * h, h,
             h, nk, dim, dim, 1, nullptr));
@@ -170,22 +170,22 @@ static void attention(int kind, int rows, int pos, std::mt19937 &rng) {
     check(cudaMalloc(&slot, sizeof(int)));
     check(cudaMemcpy(slot, &pos, sizeof(int), cudaMemcpyHostToDevice));
     if (rows >= 32) {
-        check(q35_launch_attn_chunk(q.p, gate.p, key.p, value.p, out.p,
+        check(wk_launch_attn_chunk(q.p, gate.p, key.p, value.p, out.p,
             pos, rows, heads, gqa, hd, kv_dim, 0.08838835f, kind, nullptr));
         for (int i = 0; i < rows; ++i) {
-            check(q35_launch_attn_chunk(q.p + i * width, gate.p + i * width, key.p, value.p,
+            check(wk_launch_attn_chunk(q.p + i * width, gate.p + i * width, key.p, value.p,
                 ref.p, pos + i, 1, heads, gqa, hd, kv_dim, 0.08838835f, kind, nullptr));
             compareRelative("prefill attention", out.p + i * width, ref.p, width);
         }
         check(cudaFree(slot));
         return;
     }
-    check(q35_launch_attn_rows_split_dyn(q.p, gate.p, key.p, value.p, prob.p, out.p, part.p,
+    check(wk_launch_attn_rows_split_dyn(q.p, gate.p, key.p, value.p, prob.p, out.p, part.p,
         slot, heads, gqa, hd, kv_dim, 0.08838835f, splits, kind, rows, nullptr));
     for (int i = 0; i < rows; ++i) {
         int at = pos + i;
         check(cudaMemcpy(slot, &at, sizeof(int), cudaMemcpyHostToDevice));
-        check(q35_launch_attn_decode_split_dyn(q.p + i * width, gate.p + i * width, key.p, value.p,
+        check(wk_launch_attn_decode_split_dyn(q.p + i * width, gate.p + i * width, key.p, value.p,
             prob.p, ref.p, part.p, slot, heads, gqa, hd, kv_dim, 0.08838835f, splits, kind, nullptr));
         compare("attention output", out.p + i * width, ref.p, width);
     }

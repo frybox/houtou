@@ -26,11 +26,11 @@
  *          kernels unchanged.
  *
  * Public API (exactly these — NOT static, no prefix):
- *   void q35_kv_quant_f16(int n, const float* x, uint8_t* out);
- *   void q35_kv_quant_q4_0(int n, const float* x, uint8_t* out);
- *   void q35_kv_dequant_f16(int n, const uint8_t* data, float* out);
- *   void q35_kv_dequant_q8_0(int n, const uint8_t* data, float* out);
- *   void q35_kv_dequant_q4_0(int n, const uint8_t* data, float* out);
+ *   void wk_kv_quant_f16(int n, const float* x, uint8_t* out);
+ *   void wk_kv_quant_q4_0(int n, const float* x, uint8_t* out);
+ *   void wk_kv_dequant_f16(int n, const uint8_t* data, float* out);
+ *   void wk_kv_dequant_q8_0(int n, const uint8_t* data, float* out);
+ *   void wk_kv_dequant_q4_0(int n, const uint8_t* data, float* out);
  *
  * `n` is a multiple of 32 for the block formats, anything for f16.  The
  * q8_0 quantize is `quantize_q8_0` (kernels32.c); there is no q8_0 copy
@@ -104,7 +104,7 @@ static inline uint16_t kv_f32_to_f16bits(float x) {
 
 /* ------------------------------------------------------------------ */
 
-void q35_kv_quant_f16(int n, const float* x, uint8_t* out) {
+void wk_kv_quant_f16(int n, const float* x, uint8_t* out) {
     for (int i = 0; i < n; i++) {
         const uint16_t h = kv_f32_to_f16bits(x[i]);
         out[2 * i] = (uint8_t)(h & 0xFF);
@@ -112,7 +112,7 @@ void q35_kv_quant_f16(int n, const float* x, uint8_t* out) {
     }
 }
 
-void q35_kv_quant_q4_0(int n, const float* x, uint8_t* out) {
+void wk_kv_quant_q4_0(int n, const float* x, uint8_t* out) {
     const int nb = n / 32;
     for (int ib = 0; ib < nb; ib++) {
         const float* xb = x + ib * 32;
@@ -144,14 +144,14 @@ void q35_kv_quant_q4_0(int n, const float* x, uint8_t* out) {
     }
 }
 
-void q35_kv_dequant_f16(int n, const uint8_t* data, float* out) {
+void wk_kv_dequant_f16(int n, const uint8_t* data, float* out) {
     for (int i = 0; i < n; i++) {
         const uint16_t h = (uint16_t)(data[2 * i] | ((uint32_t)data[2 * i + 1] << 8));
         out[i] = kv_f16_to_f32(h);
     }
 }
 
-void q35_kv_dequant_q8_0(int n, const uint8_t* data, float* out) {
+void wk_kv_dequant_q8_0(int n, const uint8_t* data, float* out) {
     const int nb = n / 32;
     for (int ib = 0; ib < nb; ib++) {
         const uint8_t* yb = data + ib * 34;
@@ -163,7 +163,7 @@ void q35_kv_dequant_q8_0(int n, const uint8_t* data, float* out) {
     }
 }
 
-void q35_kv_dequant_q4_0(int n, const uint8_t* data, float* out) {
+void wk_kv_dequant_q4_0(int n, const uint8_t* data, float* out) {
     const int nb = n / 32;
     for (int ib = 0; ib < nb; ib++) {
         const uint8_t* yb = data + ib * 18;

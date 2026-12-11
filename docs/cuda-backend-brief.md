@@ -100,7 +100,7 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 
 | 文件 | 内容 | 来源锚点 |
 |---|---|---|
-| `common.cuh` | `block_q4_0/q8_0/q8_1/q4_K/q6_K/iq*` 的设备侧结构体、`__dp4a`/`__hfma2` 帮助宏；网格帮助 `q35_grid`（现 `kernel.cu:1035`）、f16 存取 `q35_st_scale`（`kernel.cu:146`） | `ggml-common.h:192-270, 370-375` |
+| `common.cuh` | `block_q4_0/q8_0/q8_1/q4_K/q6_K/iq*` 的设备侧结构体、`__dp4a`/`__hfma2` 帮助宏；网格帮助 `wk_grid`（现 `kernel.cu:1035`）、f16 存取 `wk_st_scale`（`kernel.cu:146`） | `ggml-common.h:192-270, 370-375` |
 | `vecdotq.cuh` | `vec_dot_q8_0_q8_0`、`vec_dot_q4_0_q8_0`、`vec_dot_q4_K_q8_1`、`vec_dot_q6_K_q8_1`、IQ 系列 | `vecdotq.cuh:246, 774, 118, 142, 175, 206, 367-676` |
 | `convert.cu` | `dequantize_block_*`（`dequantRow` 用）；**需新增** `quantize_row_q8_1`（旧 `k_quantize_q8` 只写 34 B 的 `d`，缺 `s`，`kernel.cu:170-197`） | `convert.cu` |
 | `mmvq.cu` | 单 token / 小 batch matvec（每行一 warp 或一 block，量化权重 × q8 激活） | `mmvq.cu`, `mmvq.cuh` |
@@ -191,7 +191,7 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 `k_beta_gamma:500`、`k_beta_gamma_batch:1190`、`k_gdn_state:526`、`k_gdn_state_batch:1271`、
 `k_gated_rmsnorm:594`、`k_attn:626`、`k_attn_batch:1461`、`k_gqa_partial:704`、`k_gqa_reduce:790`、
 `k_kvstore:1419`、`k_kvstore_batch:1436`、`k_kvstore2:1578`。
-（上面行号是各函数的签名行，共 25 个；此外 `q35_grid:1035`、`q35_st_scale:146` 这类小工具直接进 `common.cuh`。）
+（上面行号是各函数的签名行，共 25 个；此外 `wk_grid:1035`、`wk_st_scale:146` 这类小工具直接进 `common.cuh`。）
 
 **必须废弃**：`k_matvec_f32:297`、`k_embed_row:314` / `k_embed_rows:1597`（f32 权重路径）、
 `k_gemm_q8:819`（被 mmq 取代）、`k_quantize_q8:170` / `k_quantize_q8_batch:201`（只写 34 B 的 `d`，缺 `block_q8_1` 的 `s`，mmvq 需要）。
@@ -207,7 +207,7 @@ GPU 侧的归约顺序与超越函数本来就不可能逐位复现 host（`docs
 | # | 步骤 | 判据 | 依赖 |
 |---|---|---|---|
 | S1 | `backend.zig` 加 `Kind.cuda`；`src/backends/cuda/backend.zig` 骨架（`loadLinear/freeLinear/scratch/matvec` 全走 CPU 转发） | `--backend cuda` 能跑通 0.8B Q8_0，与 CPU 逐字相同 | — |
-| S2 | `build.zig` 接 nvcc（方案 B），`api.cpp` 空实现 + `q35_cuda_init` | `make` 一条命令出带 CUDA 的 exe | S1 |
+| S2 | `build.zig` 接 nvcc（方案 B），`api.cpp` 空实现 + `wk_cuda_init` | `make` 一条命令出带 CUDA 的 exe | S1 |
 | S3 | 权重上传：`.quant` 原样字节 h2d，`freeLinear` cudaFree；显存统计日志 | 0.8B 全权重驻留，打印 MB 数与预期一致 | S2 |
 | S4 | `k_quantize_q8_1` + `mmvq` Q8_0 路径（改 `k_matvec_q8:239`） | Q8_0 端到端 tok id 一致，top-5 logits 一致 | S3 |
 | S5 | `--selftest`：Q8_0 GPU dot vs CPU dot 抽 32 行全等 | 全等（bit-exact i32 累加） | S4 |

@@ -8,11 +8,11 @@
 #include <random>
 #include <vector>
 
-extern "C" int q35_launch_small_matvec(const unsigned char *, const unsigned char *, float *, int, int, int,
+extern "C" int wk_launch_small_matvec(const unsigned char *, const unsigned char *, float *, int, int, int,
                                        int, cudaStream_t);
 
-#ifdef Q35_TEST_PREFILL
-extern "C" int q35_launch_mul_mat_vec_tile(const void *, const void *, float *, int, int, int, int, void *);
+#ifdef WK_TEST_PREFILL
+extern "C" int wk_launch_mul_mat_vec_tile(const void *, const void *, float *, int, int, int, int, void *);
 #endif
 
 static void check(int code) {
@@ -22,11 +22,11 @@ static void check(int code) {
     }
 }
 
-extern "C" double q35_ref_block(unsigned type, const unsigned char *weight, const unsigned char *activation);
+extern "C" double wk_ref_block(unsigned type, const unsigned char *weight, const unsigned char *activation);
 
 static double compare(int type, int blocks, int rows, std::mt19937 &rng) {
-    const auto info = q35_quant_info(type);
-#ifdef Q35_TEST_PREFILL
+    const auto info = wk_quant_info(type);
+#ifdef WK_TEST_PREFILL
     constexpr int max_tokens = 129;
     const int widths[] = {7, 32, 33, 128, 129};
 #else
@@ -39,14 +39,14 @@ static double compare(int type, int blocks, int rows, std::mt19937 &rng) {
         v = static_cast<unsigned char>(rng());
     for (int b = 0; b < rows * blocks; ++b) {
         auto w = weights.data() + b * info.block_bytes;
-        int offset = type == Q35_TT_Q2_K ? 80 : type == Q35_TT_Q3_K ? 108 : type == Q35_TT_Q6_K ? 208 : 0;
+        int offset = type == WK_TT_Q2_K ? 80 : type == WK_TT_Q3_K ? 108 : type == WK_TT_Q6_K ? 208 : 0;
         // 随机有限半精度缩放值，保留尾数，覆盖不同行和块之间的舍入差。
         uint16_t scale = 0x2800 + (rng() & 0x7ff);
-        if (type == Q35_TT_IQ1_M) {
+        if (type == WK_TT_IQ1_M) {
             for (int j = 0; j < 4; ++j)
                 w[49 + 2 * j] = (w[49 + 2 * j] & 15) | (((scale >> (4 * j)) & 15) << 4);
         } else std::memcpy(w + offset, &scale, 2);
-        if (type == Q35_TT_Q2_K || type == Q35_TT_Q4_K || type == Q35_TT_Q5_K) {
+        if (type == WK_TT_Q2_K || type == WK_TT_Q4_K || type == WK_TT_Q5_K) {
             scale = 0x2800 + (rng() & 0x7ff);
             std::memcpy(w + offset + 2, &scale, 2);
         }
@@ -78,7 +78,7 @@ static double compare(int type, int blocks, int rows, std::mt19937 &rng) {
     for (int t = 0; t < max_tokens; ++t) {
         for (int r = 0; r < rows; ++r) {
             for (int b = 0; b < blocks; ++b) {
-                ref[t * rows + r] += q35_ref_block(type, weights.data() + (r * blocks + b) * info.block_bytes,
+                ref[t * rows + r] += wk_ref_block(type, weights.data() + (r * blocks + b) * info.block_bytes,
                                                    acts.data() + (t * blocks + b) * info.act_bytes);
             }
         }
@@ -86,10 +86,10 @@ static double compare(int type, int blocks, int rows, std::mt19937 &rng) {
     double worst = 0;
     for (int k : widths) {
         check(cudaMemset(dst, 0xff, bytes));
-#ifdef Q35_TEST_PREFILL
-        check(q35_launch_mul_mat_vec_tile(w, a, dst, rows, blocks * 256, k, type, nullptr));
+#ifdef WK_TEST_PREFILL
+        check(wk_launch_mul_mat_vec_tile(w, a, dst, rows, blocks * 256, k, type, nullptr));
 #else
-        check(q35_launch_small_matvec(w, a, dst, rows, blocks * 256, k, type, nullptr));
+        check(wk_launch_small_matvec(w, a, dst, rows, blocks * 256, k, type, nullptr));
 #endif
         check(cudaMemcpy(got.data(), dst, k * rows * sizeof(float), cudaMemcpyDeviceToHost));
         double err = 0, energy = 0;
@@ -109,18 +109,18 @@ static double compare(int type, int blocks, int rows, std::mt19937 &rng) {
 }
 
 int main() {
-    check(q35_launch_init_tables(nullptr));
+    check(wk_launch_init_tables(nullptr));
     std::mt19937 rng(1701);
     bool ok = true;
     const int types[] = {
-#ifdef Q35_TEST_PREFILL
-        Q35_TT_IQ1_M,
+#ifdef WK_TEST_PREFILL
+        WK_TT_IQ1_M,
 #endif
-        Q35_TT_Q2_K, Q35_TT_Q3_K, Q35_TT_Q4_K, Q35_TT_Q5_K, Q35_TT_Q6_K, Q35_TT_IQ1_S, Q35_TT_IQ2_XXS,
-          Q35_TT_IQ2_XS, Q35_TT_IQ2_S, Q35_TT_IQ3_XXS, Q35_TT_IQ3_S, Q35_TT_IQ4_XS};
+        WK_TT_Q2_K, WK_TT_Q3_K, WK_TT_Q4_K, WK_TT_Q5_K, WK_TT_Q6_K, WK_TT_IQ1_S, WK_TT_IQ2_XXS,
+          WK_TT_IQ2_XS, WK_TT_IQ2_S, WK_TT_IQ3_XXS, WK_TT_IQ3_S, WK_TT_IQ4_XS};
     for (int type : types) {
         double worst = 0;
-#ifdef Q35_TEST_PREFILL
+#ifdef WK_TEST_PREFILL
         for (int rows : {127, 128})
             worst = std::max(worst, compare(type, 3, rows, rng));
 #else

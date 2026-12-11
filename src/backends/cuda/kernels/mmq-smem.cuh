@@ -30,46 +30,46 @@
 
 #include <cstdint>
 
-#include "api.h"   // Q35_TT_* ttype ids (q35_mmq_xfam_of below)
+#include "api.h"   // WK_TT_* ttype ids (wk_mmq_xfam_of below)
 
 // The QK* values above are the same numbers common.cuh defines for its own
 // quantizer; both are fixed by the ggml block layouts, so a second definition
 // here is safe as long as they agree (checked at compile time when common.cuh
 // is also included).
-#ifdef Q35_QK8_0
-static_assert(Q35_QK8_0 == 32, "QK8_0 disagrees with common.cuh");
+#ifdef WK_QK8_0
+static_assert(WK_QK8_0 == 32, "QK8_0 disagrees with common.cuh");
 #endif
 
 // ---------------------------------------------------------------------------
 // Quantization granularities (ggml-common.h:89-140, 194, 251, 258)
 // ---------------------------------------------------------------------------
-#define Q35_QK_K   256
-#define Q35_QK4_0  32
-#define Q35_QK8_0  32
-#define Q35_QK8_1  32
-#define Q35_QR4_0  2
-#define Q35_QR4_1  2
-#define Q35_QR8_0  1
-#define Q35_QR8_1  1
-#define Q35_QR2_K  4
-#define Q35_QR3_K  4
-#define Q35_QR4_K  2
-#define Q35_QR5_K  2
-#define Q35_QR6_K  2
+#define WK_QK_K   256
+#define WK_QK4_0  32
+#define WK_QK8_0  32
+#define WK_QK8_1  32
+#define WK_QR4_0  2
+#define WK_QR4_1  2
+#define WK_QR8_0  1
+#define WK_QR8_1  1
+#define WK_QR2_K  4
+#define WK_QR3_K  4
+#define WK_QR4_K  2
+#define WK_QR5_K  2
+#define WK_QR6_K  2
 // QIx = "how many ints" the quants of one 32-value tile row occupy.
-#define Q35_QI4_0  (Q35_QK4_0 / (4 * Q35_QR4_0))          // 4
-#define Q35_QI4_1  (Q35_QK4_0 / (4 * Q35_QR4_1))          // 4
-#define Q35_QI8_0  (Q35_QK8_0 / (4 * Q35_QR8_0))          // 8
-#define Q35_QI8_1  (Q35_QK8_1 / (4 * Q35_QR8_1))          // 8
-#define Q35_QI2_K  (Q35_QK_K / (4 * Q35_QR2_K))           // 16
-#define Q35_QI3_K  (Q35_QK_K / (4 * Q35_QR3_K))           // 16
-#define Q35_QI4_K  (Q35_QK_K / (4 * Q35_QR4_K))           // 32
-#define Q35_QI5_K  (Q35_QK_K / (4 * Q35_QR5_K))           // 32
-#define Q35_QI6_K  (Q35_QK_K / (4 * Q35_QR6_K))           // 32
+#define WK_QI4_0  (WK_QK4_0 / (4 * WK_QR4_0))          // 4
+#define WK_QI4_1  (WK_QK4_0 / (4 * WK_QR4_1))          // 4
+#define WK_QI8_0  (WK_QK8_0 / (4 * WK_QR8_0))          // 8
+#define WK_QI8_1  (WK_QK8_1 / (4 * WK_QR8_1))          // 8
+#define WK_QI2_K  (WK_QK_K / (4 * WK_QR2_K))           // 16
+#define WK_QI3_K  (WK_QK_K / (4 * WK_QR3_K))           // 16
+#define WK_QI4_K  (WK_QK_K / (4 * WK_QR4_K))           // 32
+#define WK_QI5_K  (WK_QK_K / (4 * WK_QR5_K))           // 32
+#define WK_QI6_K  (WK_QK_K / (4 * WK_QR6_K))           // 32
 
 // Activation tile granularity (mmq.cuh:24-25).
-static constexpr int Q35_QK8_1_MMQ = 4 * Q35_QK8_1;   // 128 values per block
-static constexpr int Q35_QI8_1_MMQ = 4 * Q35_QI8_1;   // 32 ints per block
+static constexpr int WK_QK8_1_MMQ = 4 * WK_QK8_1;   // 128 values per block
+static constexpr int WK_QI8_1_MMQ = 4 * WK_QI8_1;   // 32 ints per block
 
 // ---------------------------------------------------------------------------
 // block_q8_1_mmq (mmq.cuh:27-53, verbatim field order)
@@ -88,17 +88,17 @@ static constexpr int Q35_QI8_1_MMQ = 4 * Q35_QI8_1;   // 32 ints per block
 // per 32 values, D2S6 = d per 64 values + s per 16.  qwen35's int8 mma
 // (m16n8k32 s8.s8.s32) carries no per-block scale, so the integer dot is exact
 // and the scale is applied outside it: that is D4.
-struct q35_block_q8_1_mmq {
+struct wk_block_q8_1_mmq {
     union {
         float d4[4];      // 1 f32 scale per 32 values
         uint32_t ds4[8];  // 4 x (half d, half s)
         uint32_t d2s6[8]; // d per 64 values + s per 16 values
     };
-    int8_t qs[Q35_QK8_1_MMQ];
+    int8_t qs[WK_QK8_1_MMQ];
 };
 // Upstream pins this against 4*sizeof(block_q8_1) = 4*40 = 160 B: 128 B of
 // quants + 4 half2 pairs (8 B each) of scale/partial-sum.
-static_assert(sizeof(q35_block_q8_1_mmq) == Q35_QK8_1_MMQ + 4 * 8,
+static_assert(sizeof(wk_block_q8_1_mmq) == WK_QK8_1_MMQ + 4 * 8,
               "q8_1_mmq must be 160 B per 128 values (cf. upstream static_assert)");
 
 // ---------------------------------------------------------------------------
@@ -107,10 +107,10 @@ static_assert(sizeof(q35_block_q8_1_mmq) == Q35_QK8_1_MMQ + 4 * 8,
 // MMQ_TILE_NE_K: elements of one row covered by a single smem x-tile.  Always
 // 32 upstream: every format's block is a multiple of 32, which is also the
 // q8_1_mmq granularity, so x and y tiles share one index space.
-static constexpr int Q35_MMQ_TILE_NE_K = 32;
+static constexpr int WK_MMQ_TILE_NE_K = 32;
 
 // MMQ_ITER_K: elements of a row processed per inner pass.
-static constexpr int Q35_MMQ_ITER_K = 256;
+static constexpr int WK_MMQ_ITER_K = 256;
 
 // MMQ_TILE_Y_K is measured in 32-BIT WORDS, not elements (mma.cuh:118):
 //   "block_q8_1_mmq has (128 8-bit ints == 32 32-bit ints + 4 32-bit scales)"
@@ -122,14 +122,14 @@ static constexpr int Q35_MMQ_ITER_K = 256;
 // number of ints that the *tile* spends per row (the last 16 B of the 160 B
 // struct are the ds region, counted as 4 ints), while sizeof is the stride of
 // the *global* array written by quantize_mmq_q8_1.  Keep both.
-static constexpr int Q35_MMQ_TILE_Y_K = Q35_MMQ_TILE_NE_K + Q35_MMQ_TILE_NE_K / Q35_QI8_1;  // 36
+static constexpr int WK_MMQ_TILE_Y_K = WK_MMQ_TILE_NE_K + WK_MMQ_TILE_NE_K / WK_QI8_1;  // 36
 
 // Bytes of activation tile per token row, for a J-token tile (mmq.cuh):
 //   nbs_y = J * sizeof(block_q8_1_mmq)
 // One row of the tile is J blocks of 128 values... i.e. the J tokens ARE the
 // row dimension here, each contributing one 160 B block per 128 K values.
 // MMA_ITER_K = 256 therefore means 2 blocks per token row.
-#define Q35_MMQ_Y_BYTES_PER_ROW(J) ((J) * (int)sizeof(q35_block_q8_1_mmq) * (Q35_MMQ_ITER_K / Q35_QK8_1_MMQ))
+#define WK_MMQ_Y_BYTES_PER_ROW(J) ((J) * (int)sizeof(wk_block_q8_1_mmq) * (WK_MMQ_ITER_K / WK_QK8_1_MMQ))
 
 // ---------------------------------------------------------------------------
 // x-side tile sizes (mmq.cuh:379-388, verbatim formulas)
@@ -141,23 +141,23 @@ static constexpr int Q35_MMQ_TILE_Y_K = Q35_MMQ_TILE_NE_K + Q35_MMQ_TILE_NE_K / 
 //   sc -- per-sub-block scales of the K-quant family
 // All three are expressed in BYTES for `I` rows, and the trailing "+ I",
 // "+ I/8" terms are the per-row padding that avoids smem bank conflicts.
-struct q35_tile_x_sizes {
+struct wk_tile_x_sizes {
     int qs, dm, sc;
     constexpr int total() const { return qs + dm + sc; }
 };
 
 // QK4_0 / QK8_0 payloads are 16 B / 32 B per 32 values; the byte count for I
 // rows is therefore I*NE_K*(bytes per value) with the +I row padding.
-#define Q35_MMQ_TXS_Q4_0(I)    q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K       + (I), (I)*Q35_MMQ_TILE_NE_K/Q35_QI4_0       + (I)/Q35_QI4_0,      0}
-#define Q35_MMQ_TXS_Q4_1(I)    q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K       + (I), (I)*Q35_MMQ_TILE_NE_K/Q35_QI4_1       + (I)/Q35_QI4_1,      0}
-#define Q35_MMQ_TXS_Q8_0(I)    q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K*2     + (I), (I)*Q35_MMQ_TILE_NE_K*2/Q35_QI8_0     + (I)/(Q35_QI8_0/2),  0}
-#define Q35_MMQ_TXS_Q8_0_16(I) q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K*2     + (I), (I)*Q35_MMQ_TILE_NE_K*4/Q35_QI8_0     + (I)/(Q35_QI8_0/4),  0}
-#define Q35_MMQ_TXS_Q8_1(I)    q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K*2     + (I), (I)*Q35_MMQ_TILE_NE_K*2/Q35_QI8_1     + (I)/(Q35_QI8_1/2),  0}
-#define Q35_MMQ_TXS_Q2_K(I)    q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K*2     + (I), (I)*Q35_MMQ_TILE_NE_K                 + (I),                0}
-#define Q35_MMQ_TXS_Q3_K(I)    q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K*2     + (I), (I),                                                (I)*Q35_MMQ_TILE_NE_K/8 + (I)/8}
-#define Q35_MMQ_TXS_Q4_K(I)    q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K       + (I), (I)*Q35_MMQ_TILE_NE_K/Q35_QI4_K,                   (I)*Q35_MMQ_TILE_NE_K/8 + (I)/8}
-#define Q35_MMQ_TXS_Q5_K(I)    q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K*2     + (I), (I)*Q35_MMQ_TILE_NE_K/Q35_QI5_K     + (I)/Q35_QI5_K,     (I)*Q35_MMQ_TILE_NE_K/8 + (I)/8}
-#define Q35_MMQ_TXS_Q6_K(I)    q35_tile_x_sizes{(I)*Q35_MMQ_TILE_NE_K*2     + (I), (I)*Q35_MMQ_TILE_NE_K/Q35_QI6_K     + (I)/Q35_QI6_K,     (I)*Q35_MMQ_TILE_NE_K/8 + (I)/8}
+#define WK_MMQ_TXS_Q4_0(I)    wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K       + (I), (I)*WK_MMQ_TILE_NE_K/WK_QI4_0       + (I)/WK_QI4_0,      0}
+#define WK_MMQ_TXS_Q4_1(I)    wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K       + (I), (I)*WK_MMQ_TILE_NE_K/WK_QI4_1       + (I)/WK_QI4_1,      0}
+#define WK_MMQ_TXS_Q8_0(I)    wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K*2     + (I), (I)*WK_MMQ_TILE_NE_K*2/WK_QI8_0     + (I)/(WK_QI8_0/2),  0}
+#define WK_MMQ_TXS_Q8_0_16(I) wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K*2     + (I), (I)*WK_MMQ_TILE_NE_K*4/WK_QI8_0     + (I)/(WK_QI8_0/4),  0}
+#define WK_MMQ_TXS_Q8_1(I)    wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K*2     + (I), (I)*WK_MMQ_TILE_NE_K*2/WK_QI8_1     + (I)/(WK_QI8_1/2),  0}
+#define WK_MMQ_TXS_Q2_K(I)    wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K*2     + (I), (I)*WK_MMQ_TILE_NE_K                 + (I),                0}
+#define WK_MMQ_TXS_Q3_K(I)    wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K*2     + (I), (I),                                                (I)*WK_MMQ_TILE_NE_K/8 + (I)/8}
+#define WK_MMQ_TXS_Q4_K(I)    wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K       + (I), (I)*WK_MMQ_TILE_NE_K/WK_QI4_K,                   (I)*WK_MMQ_TILE_NE_K/8 + (I)/8}
+#define WK_MMQ_TXS_Q5_K(I)    wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K*2     + (I), (I)*WK_MMQ_TILE_NE_K/WK_QI5_K     + (I)/WK_QI5_K,     (I)*WK_MMQ_TILE_NE_K/8 + (I)/8}
+#define WK_MMQ_TXS_Q6_K(I)    wk_tile_x_sizes{(I)*WK_MMQ_TILE_NE_K*2     + (I), (I)*WK_MMQ_TILE_NE_K/WK_QI6_K     + (I)/WK_QI6_K,     (I)*WK_MMQ_TILE_NE_K/8 + (I)/8}
 
 // Which family a weight type routes to (mmq.cuh:390-414).  IQ1_S..IQ4_NL all
 // reuse the Q8_0 sizes upstream: those formats' block bytes are staged as a
@@ -165,53 +165,53 @@ struct q35_tile_x_sizes {
 // the byte count is driven by q8_0's 32 B per 32 values, not by the block's
 // nominal packing.  Keeping the upstream mapping (rather than inventing
 // per-type counts) is what makes nbs_x match for a given (type, I).
-enum class q35_mmq_xfam {
+enum class wk_mmq_xfam {
     q4_0, q4_1, q8_0, q8_0_16, q8_1, q2_k, q3_k, q4_k, q5_k, q6_k, none
 };
 
-inline constexpr q35_mmq_xfam q35_mmq_xfam_of(int ttype) {
+inline constexpr wk_mmq_xfam wk_mmq_xfam_of(int ttype) {
     // Mirrors mmq_get_dp4a_tile_x_sizes (mmq.cuh:390-414) using qwen35's ttype
     // ids from api.h.  Note Q5_0 -> q8_0 and Q5_1 -> q8_1: the 5th-bit plane
     // is what decides the split, not the nominal bit width (upstream maps them
     // exactly this way).  Types with no tile kernel stay `none`.
     switch (ttype) {
-        case Q35_TT_Q4_0:    return q35_mmq_xfam::q4_0;
-        case Q35_TT_Q4_1:    return q35_mmq_xfam::q4_1;
-        case Q35_TT_Q5_0:    return q35_mmq_xfam::q8_0;
-        case Q35_TT_Q5_1:    return q35_mmq_xfam::q8_1;
-        case Q35_TT_Q8_0:    return q35_mmq_xfam::q8_0;
-        case Q35_TT_IQ4_NL:  return q35_mmq_xfam::q8_0;
-        case Q35_TT_Q2_K:    return q35_mmq_xfam::q2_k;
-        case Q35_TT_Q3_K:    return q35_mmq_xfam::q3_k;
-        case Q35_TT_Q4_K:    return q35_mmq_xfam::q4_k;
-        case Q35_TT_Q5_K:    return q35_mmq_xfam::q5_k;
-        case Q35_TT_Q6_K:    return q35_mmq_xfam::q6_k;
-        case Q35_TT_IQ1_S:   return q35_mmq_xfam::q8_0;
-        case Q35_TT_IQ1_M:   return q35_mmq_xfam::q8_0;
-        case Q35_TT_IQ2_XXS: return q35_mmq_xfam::q8_0;
-        case Q35_TT_IQ2_XS:  return q35_mmq_xfam::q8_0_16;
-        case Q35_TT_IQ2_S:   return q35_mmq_xfam::q8_0_16;
-        case Q35_TT_IQ3_XXS: return q35_mmq_xfam::q8_0;
-        case Q35_TT_IQ3_S:   return q35_mmq_xfam::q8_0;
-        case Q35_TT_IQ4_XS:  return q35_mmq_xfam::q8_0;
-        default:             return q35_mmq_xfam::none;
+        case WK_TT_Q4_0:    return wk_mmq_xfam::q4_0;
+        case WK_TT_Q4_1:    return wk_mmq_xfam::q4_1;
+        case WK_TT_Q5_0:    return wk_mmq_xfam::q8_0;
+        case WK_TT_Q5_1:    return wk_mmq_xfam::q8_1;
+        case WK_TT_Q8_0:    return wk_mmq_xfam::q8_0;
+        case WK_TT_IQ4_NL:  return wk_mmq_xfam::q8_0;
+        case WK_TT_Q2_K:    return wk_mmq_xfam::q2_k;
+        case WK_TT_Q3_K:    return wk_mmq_xfam::q3_k;
+        case WK_TT_Q4_K:    return wk_mmq_xfam::q4_k;
+        case WK_TT_Q5_K:    return wk_mmq_xfam::q5_k;
+        case WK_TT_Q6_K:    return wk_mmq_xfam::q6_k;
+        case WK_TT_IQ1_S:   return wk_mmq_xfam::q8_0;
+        case WK_TT_IQ1_M:   return wk_mmq_xfam::q8_0;
+        case WK_TT_IQ2_XXS: return wk_mmq_xfam::q8_0;
+        case WK_TT_IQ2_XS:  return wk_mmq_xfam::q8_0_16;
+        case WK_TT_IQ2_S:   return wk_mmq_xfam::q8_0_16;
+        case WK_TT_IQ3_XXS: return wk_mmq_xfam::q8_0;
+        case WK_TT_IQ3_S:   return wk_mmq_xfam::q8_0;
+        case WK_TT_IQ4_XS:  return wk_mmq_xfam::q8_0;
+        default:             return wk_mmq_xfam::none;
     }
 }
 
 // The sizes for one tile of `I` rows of `fam`.
-inline q35_tile_x_sizes q35_mmq_tile_x_sizes(q35_mmq_xfam fam, int I) {
+inline wk_tile_x_sizes wk_mmq_tile_x_sizes(wk_mmq_xfam fam, int I) {
     switch (fam) {
-        case q35_mmq_xfam::q4_0:    return Q35_MMQ_TXS_Q4_0(I);
-        case q35_mmq_xfam::q4_1:    return Q35_MMQ_TXS_Q4_1(I);
-        case q35_mmq_xfam::q8_0:    return Q35_MMQ_TXS_Q8_0(I);
-        case q35_mmq_xfam::q8_0_16: return Q35_MMQ_TXS_Q8_0_16(I);
-        case q35_mmq_xfam::q8_1:    return Q35_MMQ_TXS_Q8_1(I);
-        case q35_mmq_xfam::q2_k:    return Q35_MMQ_TXS_Q2_K(I);
-        case q35_mmq_xfam::q3_k:    return Q35_MMQ_TXS_Q3_K(I);
-        case q35_mmq_xfam::q4_k:    return Q35_MMQ_TXS_Q4_K(I);
-        case q35_mmq_xfam::q5_k:    return Q35_MMQ_TXS_Q5_K(I);
-        case q35_mmq_xfam::q6_k:    return Q35_MMQ_TXS_Q6_K(I);
-        default:                    return q35_tile_x_sizes{0, 0, 0};
+        case wk_mmq_xfam::q4_0:    return WK_MMQ_TXS_Q4_0(I);
+        case wk_mmq_xfam::q4_1:    return WK_MMQ_TXS_Q4_1(I);
+        case wk_mmq_xfam::q8_0:    return WK_MMQ_TXS_Q8_0(I);
+        case wk_mmq_xfam::q8_0_16: return WK_MMQ_TXS_Q8_0_16(I);
+        case wk_mmq_xfam::q8_1:    return WK_MMQ_TXS_Q8_1(I);
+        case wk_mmq_xfam::q2_k:    return WK_MMQ_TXS_Q2_K(I);
+        case wk_mmq_xfam::q3_k:    return WK_MMQ_TXS_Q3_K(I);
+        case wk_mmq_xfam::q4_k:    return WK_MMQ_TXS_Q4_K(I);
+        case wk_mmq_xfam::q5_k:    return WK_MMQ_TXS_Q5_K(I);
+        case wk_mmq_xfam::q6_k:    return WK_MMQ_TXS_Q6_K(I);
+        default:                    return wk_tile_x_sizes{0, 0, 0};
     }
 }
 
@@ -223,76 +223,76 @@ inline q35_tile_x_sizes q35_mmq_tile_x_sizes(q35_mmq_xfam fam, int I) {
 // decides where the quants and the scales land inside it.  The stride must be
 // 4 mod 8 so that consecutive rows stay on different smem banks (upstream
 // static_asserts this for every layout).
-enum q35_mmq_sram_layout {
-    Q35_SRAM_Q8_0,
-    Q35_SRAM_Q8_1,
-    Q35_SRAM_Q2_K,
-    Q35_SRAM_Q3_K,
-    Q35_SRAM_Q6_K,
+enum wk_mmq_sram_layout {
+    WK_SRAM_Q8_0,
+    WK_SRAM_Q8_1,
+    WK_SRAM_Q2_K,
+    WK_SRAM_Q3_K,
+    WK_SRAM_Q6_K,
 };
 
 // Words per row of the x tile.  Note Q4_K and Q5_K use the Q6_K stride: the
 // 4/5-bit K formats split their scales the same way the 6-bit one does.
-__host__ __device__ constexpr int q35_sram_stride(q35_mmq_sram_layout l) {
+__host__ __device__ constexpr int wk_sram_stride(wk_mmq_sram_layout l) {
     switch (l) {
-        case Q35_SRAM_Q8_0: return 2 * Q35_MMQ_TILE_NE_K + 2 * Q35_MMQ_TILE_NE_K / Q35_QI8_0 + 4;  // 76
-        case Q35_SRAM_Q8_1: return 2 * Q35_MMQ_TILE_NE_K + 2 * Q35_MMQ_TILE_NE_K / Q35_QI8_1 + 4;  // 76
-        case Q35_SRAM_Q2_K: return 2 * Q35_MMQ_TILE_NE_K +     Q35_MMQ_TILE_NE_K         + 4;      // 100
-        case Q35_SRAM_Q3_K: return 2 * Q35_MMQ_TILE_NE_K +     Q35_MMQ_TILE_NE_K / 2     + 4;      // 84
-        case Q35_SRAM_Q6_K: return 2 * Q35_MMQ_TILE_NE_K +     Q35_MMQ_TILE_NE_K / Q35_QI6_K
-                                                                  + Q35_MMQ_TILE_NE_K / 8 + 7;    // 76
+        case WK_SRAM_Q8_0: return 2 * WK_MMQ_TILE_NE_K + 2 * WK_MMQ_TILE_NE_K / WK_QI8_0 + 4;  // 76
+        case WK_SRAM_Q8_1: return 2 * WK_MMQ_TILE_NE_K + 2 * WK_MMQ_TILE_NE_K / WK_QI8_1 + 4;  // 76
+        case WK_SRAM_Q2_K: return 2 * WK_MMQ_TILE_NE_K +     WK_MMQ_TILE_NE_K         + 4;      // 100
+        case WK_SRAM_Q3_K: return 2 * WK_MMQ_TILE_NE_K +     WK_MMQ_TILE_NE_K / 2     + 4;      // 84
+        case WK_SRAM_Q6_K: return 2 * WK_MMQ_TILE_NE_K +     WK_MMQ_TILE_NE_K / WK_QI6_K
+                                                                  + WK_MMQ_TILE_NE_K / 8 + 7;    // 76
     }
     return -1;
 }
-static_assert(q35_sram_stride(Q35_SRAM_Q8_0) % 8 == 4, "Wrong padding (upstream static_assert)");
-static_assert(q35_sram_stride(Q35_SRAM_Q8_1) % 8 == 4, "Wrong padding (upstream static_assert)");
-static_assert(q35_sram_stride(Q35_SRAM_Q2_K) % 8 == 4, "Wrong padding (upstream static_assert)");
-static_assert(q35_sram_stride(Q35_SRAM_Q3_K) % 8 == 4, "Wrong padding (upstream static_assert)");
-static_assert(q35_sram_stride(Q35_SRAM_Q6_K) % 8 == 4, "Wrong padding (upstream static_assert)");
+static_assert(wk_sram_stride(WK_SRAM_Q8_0) % 8 == 4, "Wrong padding (upstream static_assert)");
+static_assert(wk_sram_stride(WK_SRAM_Q8_1) % 8 == 4, "Wrong padding (upstream static_assert)");
+static_assert(wk_sram_stride(WK_SRAM_Q2_K) % 8 == 4, "Wrong padding (upstream static_assert)");
+static_assert(wk_sram_stride(WK_SRAM_Q3_K) % 8 == 4, "Wrong padding (upstream static_assert)");
+static_assert(wk_sram_stride(WK_SRAM_Q6_K) % 8 == 4, "Wrong padding (upstream static_assert)");
 
 // Which layout each weight type uses.  This is EXACTLY the sram_layout column
 // of every row in mmq-config-ampere.cuh (verified by parsing all 352 CASE rows:
 // each type has a single (nthreads=256, occupancy=1, I=128, layout, K_vram=
 // MMQ_ITER_K, stream_k=true) tuple, so the layout is a pure function of type).
-__host__ __device__ constexpr q35_mmq_sram_layout q35_sram_layout_of(int ttype) {
+__host__ __device__ constexpr wk_mmq_sram_layout wk_sram_layout_of(int ttype) {
     switch (ttype) {
         // Q8_0 layout: 32 ints of quants + 4 ints of scale/half2 per 128 values.
-        case Q35_TT_Q4_0: case Q35_TT_Q8_0: case Q35_TT_IQ4_NL:
-        case Q35_TT_IQ1_S: case Q35_TT_IQ1_M: case Q35_TT_IQ2_XXS:
-        case Q35_TT_IQ3_XXS: case Q35_TT_IQ3_S: case Q35_TT_IQ4_XS:
-            return Q35_SRAM_Q8_0;
+        case WK_TT_Q4_0: case WK_TT_Q8_0: case WK_TT_IQ4_NL:
+        case WK_TT_IQ1_S: case WK_TT_IQ1_M: case WK_TT_IQ2_XXS:
+        case WK_TT_IQ3_XXS: case WK_TT_IQ3_S: case WK_TT_IQ4_XS:
+            return WK_SRAM_Q8_0;
         // Q8_1 layout: identical shape to Q8_0 (both 76 words) but the scale
         // region holds the (d, s) pair of formats with a nonzero min.
-        case Q35_TT_Q4_1: case Q35_TT_Q5_1: case Q35_TT_Q4_K: case Q35_TT_Q5_K:
-            return Q35_SRAM_Q8_1;
-        case Q35_TT_Q2_K: return Q35_SRAM_Q2_K;
+        case WK_TT_Q4_1: case WK_TT_Q5_1: case WK_TT_Q4_K: case WK_TT_Q5_K:
+            return WK_SRAM_Q8_1;
+        case WK_TT_Q2_K: return WK_SRAM_Q2_K;
         // IQ2_S and IQ2_XS share Q3_K's stride: both carry 8-bit per-group
         // scales in a separate int array.  (Their load_tiles differ; only the
         // tile LENGTH is shared, which is all this function decides.)
-        case Q35_TT_Q3_K: case Q35_TT_IQ2_S: case Q35_TT_IQ2_XS:
-            return Q35_SRAM_Q3_K;
-        case Q35_TT_Q6_K: return Q35_SRAM_Q6_K;
-        default: return Q35_SRAM_Q8_0;
+        case WK_TT_Q3_K: case WK_TT_IQ2_S: case WK_TT_IQ2_XS:
+            return WK_SRAM_Q3_K;
+        case WK_TT_Q6_K: return WK_SRAM_Q6_K;
+        default: return WK_SRAM_Q8_0;
     }
 }
 
 // I == 128 for EVERY type in the Ampere table (mmq-config-ampere.cuh), across
 // all J.  So the tile is 128 rows wide in the K direction... no: I is the tile
 // extent along src0->ne[1] (the output-feature axis), J along the token axis.
-// Q35_MMQ_I is fixed here because qwen35 only ever needs the J-batching that
+// WK_MMQ_I is fixed here because qwen35 only ever needs the J-batching that
 // the prefill path uses; if a future type needs a different I, add it to
-// q35_mmq_i_of() rather than editing the constant in place.
-static constexpr int Q35_MMQ_I = 128;
+// wk_mmq_i_of() rather than editing the constant in place.
+static constexpr int WK_MMQ_I = 128;
 
 // rows_per_warp (mmq.cuh:179): 32 when J is a multiple of 16 and >= 48, else
 // 16.  This is what the load_tiles functions use to decide how many rows one
 // warp stages per pass.
-__host__ __device__ constexpr int q35_mmq_rows_per_warp(int J) {
+__host__ __device__ constexpr int wk_mmq_rows_per_warp(int J) {
     return (J >= 48 && J % 16 == 0) ? 32 : 16;
 }
 
-static constexpr __host__ __device__ int q35_mmq_nbs_x(int ttype) {
-    return Q35_MMQ_I * q35_sram_stride(q35_sram_layout_of(ttype)) * (int)sizeof(int);
+static constexpr __host__ __device__ int wk_mmq_nbs_x(int ttype) {
+    return WK_MMQ_I * wk_sram_stride(wk_sram_layout_of(ttype)) * (int)sizeof(int);
 }
 
 // ---------------------------------------------------------------------------
@@ -304,7 +304,7 @@ static constexpr __host__ __device__ int q35_mmq_nbs_x(int ttype) {
 // always 0, but the term is kept so this formula can be diffed against
 // upstream.  nbs_y is padded to a per-thread int boundary so a partial warp
 // still lands on an aligned slot.
-#define Q35_MMQ_PAD(n, m) (((n) + (m) - 1) / (m) * (m))
+#define WK_MMQ_PAD(n, m) (((n) + (m) - 1) / (m) * (m))
 
 // MEASURED BUDGET (I=128, 256 threads, worst type = Q2_K at stride 100):
 //   J=  8 -> 54272 B      J= 32 -> 61440 B      J= 64 -> 71680 B
@@ -316,12 +316,12 @@ static constexpr __host__ __device__ int q35_mmq_nbs_x(int ttype) {
 //   2. RTX 4090 caps at 99 KB/block, so J=128 only fits for the cheaper types
 //      and there is exactly 1 block/SM at that point -- J must be chosen from
 //      the occupancy target, not fixed.  That is what the upstream config table
-//      is for.  Small J is not automatically better: see Q35_MMQ_J_BEST below.
-static constexpr int Q35_MMQ_SMEM_STATIC_LIMIT = 48 * 1024;
-static constexpr int Q35_MMQ_SMEM_HW_MAX_4090  = 99 * 1024;
+//      is for.  Small J is not automatically better: see WK_MMQ_J_BEST below.
+static constexpr int WK_MMQ_SMEM_STATIC_LIMIT = 48 * 1024;
+static constexpr int WK_MMQ_SMEM_HW_MAX_4090  = 99 * 1024;
 
-static inline int q35_mmq_nbytes_shared(int J, int nbs_x, int nthreads, bool use_ids = false) {
+static inline int wk_mmq_nbytes_shared(int J, int nbs_x, int nthreads, bool use_ids = false) {
     const int nbs_ids = use_ids ? J * (int)sizeof(int) : 0;
-    const int nbs_y   = Q35_MMQ_Y_BYTES_PER_ROW(J);
-    return nbs_ids + nbs_x + (int)Q35_MMQ_PAD(nbs_y, nthreads * (int)sizeof(int));
+    const int nbs_y   = WK_MMQ_Y_BYTES_PER_ROW(J);
+    return nbs_ids + nbs_x + (int)WK_MMQ_PAD(nbs_y, nthreads * (int)sizeof(int));
 }

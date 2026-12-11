@@ -6,7 +6,7 @@
 //!
 //!   * **kernel 是链接进来的。** `src/backends/cuda/kernels/*.cu` 由
 //!     `zig build -Dcuda=true` 编成目标文件，链接进可执行文件；下面每个入口
-//!     都是一个顶层的 `extern fn q35_launch_*`，由链接器在构建期解析。这里
+//!     都是一个顶层的 `extern fn wk_launch_*`，由链接器在构建期解析。这里
 //!     没有 kernel 的 `.so`、没有 `dlopen`、也没有运行期符号查找。纯 CPU 构建
 //!     根本不会引用它们（没有东西调用这个后端，见 `main.zig` 的 `--backend`
 //!     解析），那些目标文件也不在链接命令行上。
@@ -70,66 +70,66 @@ const Io = std.Io;
 // 调用点统一走下面的 `Kernels` 命名空间（`const kern = Launch;`），纯粹是为了
 // 让发射点读起来仍是 `kern.mul_mat_vec(...)`；它不持有状态，编译成直接调用。
 const Kernels = struct {
-    extern fn q35_launch_weighted_sum_rows(x: [*]const f32, y: [*]f32, width: c_int, top: c_int, tokens: c_int, scales: RowScales) c_int;
-    extern fn q35_launch_situ_rows(pair: [*]const f32, y: [*]f32, width: c_int, count: c_int, scales: RowScales, beta: f32, limit: f32) c_int;
-    extern fn q35_launch_mul_mat_vec_id(w: [*]const u8, stride: usize, x: [*]const f32, q: [*]u8, y: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: RowIndices, count: c_int, repeat: c_int) c_int;
-    extern fn q35_launch_matvec_rows(w: [*]const u8, x: [*]const f32, y: [*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, q: [*]u8) c_int;
-    /// `nblocks` 以 **32 元素**块为单位计数（api.h 的 Q35_API_QK8_0）。
-    extern fn q35_launch_quantize_q8_0(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_weighted_sum_rows(x: [*]const f32, y: [*]f32, width: c_int, top: c_int, tokens: c_int, scales: RowScales) c_int;
+    extern fn wk_launch_situ_rows(pair: [*]const f32, y: [*]f32, width: c_int, count: c_int, scales: RowScales, beta: f32, limit: f32) c_int;
+    extern fn wk_launch_mul_mat_vec_id(w: [*]const u8, stride: usize, x: [*]const f32, q: [*]u8, y: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: RowIndices, count: c_int, repeat: c_int) c_int;
+    extern fn wk_launch_matvec_rows(w: [*]const u8, x: [*]const f32, y: [*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, q: [*]u8) c_int;
+    /// `nblocks` 以 **32 元素**块为单位计数（api.h 的 WK_API_QK8_0）。
+    extern fn wk_launch_quantize_q8_0(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// `nblocks` 以 **256 元素**块为单位计数。
-    extern fn q35_launch_quantize_q8_K(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_quantize_q8_K(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 同上，另外还写出 dp4a prefill kernel 读取的 `block_q8_1_mmq` 重排
-    /// （每 256 元素块 288 B）。见 mmvq.cu 的 `q35_k_quantize_q8_K`。
-    extern fn q35_launch_quantize_q8_K_mmq(d_x: ?[*]const f32, d_out: ?*anyopaque, d_mmq: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    /// （每 256 元素块 288 B）。见 mmvq.cu 的 `wk_k_quantize_q8_K`。
+    extern fn wk_launch_quantize_q8_K_mmq(d_x: ?[*]const f32, d_out: ?*anyopaque, d_mmq: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 该类型在 prefill 下的 matvec 走 dp4a kernel 时返回 1 —— 那条路需要 mmq
     /// 激活布局，而不是 q8_K。
-    extern fn q35_mmq_dp4a_wants(ttype: c_int, tokens: c_int) c_int;
+    extern fn wk_mmq_dp4a_wants(ttype: c_int, tokens: c_int) c_int;
     /// mmq 激活布局下每个 256 元素块的字节数（288）。
-    extern fn q35_mmq_act_block_bytes() c_int;
+    extern fn wk_mmq_act_block_bytes() c_int;
 
     /// 整张量反量化；`nblocks` 按该类型**原生**块计数。
-    extern fn q35_launch_dequantize(ttype: c_int, d_src: ?*const anyopaque, d_dst: ?[*]f32, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_dequantize(ttype: c_int, d_src: ?*const anyopaque, d_dst: ?[*]f32, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 一行，共 `cols` 个元素。行偏移由调用方在设备侧做指针算术完成（见
     /// `vDequantRow`），所以这里只需要 `cols`。
-    extern fn q35_launch_dequantize_row(ttype: c_int, d_src_row: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_dequantize_row(ttype: c_int, d_src_row: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 多行行反量化，行号从每步控制块读（第 r 行是 `ctl[XD_CTL_TOK + r]`）。
     /// 需要把 embedding 放进图里时用：行号每步都变，不能作为 kernel 实参。
     /// `scratch` 是调用方常驻的设备缓冲，用来放展开出来的块偏移表。
-    extern fn q35_launch_dequantize_rows_ctl(ttype: c_int, d_src_base: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, row_bytes: c_int, d_ctl: ?*const anyopaque, rows: c_int, scratch: ?[*]c_int, scratch_ints: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_dequantize_rows_ctl(ttype: c_int, d_src_base: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, row_bytes: c_int, d_ctl: ?*const anyopaque, rows: c_int, scratch: ?[*]c_int, scratch_ints: c_int, stream: ?*anyopaque) callconv(.c) c_int;
 
     /// 表驱动的量化 matvec：`d_out[t*rows + r] = W[r] . act_t`。
     /// 实参顺序照 api.h：rows、cols、tokens，**然后**才是 ttype。
-    extern fn q35_launch_mul_mat_vec(d_w: ?*const anyopaque, d_xq: ?*const anyopaque, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_mul_mat_vec(d_w: ?*const anyopaque, d_xq: ?*const anyopaque, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// f32 权重矩阵（embedding / norm）的同形状版本。
-    extern fn q35_launch_mul_mat_vec_f32(d_w: ?[*]const f32, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_mul_mat_vec_f32(d_w: ?[*]const f32, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// f16/bf16 权重保持原生 2 字节形态，乘 f32 激活。
     /// `d_w` 是 rows*cols 个 u16（每元素 2 B）—— 设备上**没有** f32 副本，反量化
     /// 在 kernel 内部完成（mmvq.cu 的 w16 头部）。
-    extern fn q35_launch_mul_mat_vec_w16(d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_mul_mat_vec_w16(d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) callconv(.c) c_int;
 
     /// 把十二张 IQ 码本上传到设备（src/backends/cuda/kernels/iq_tables.cu）。在任何触及
     /// IQ 类型的 kernel 之前**必须**成功：那些 kernel 通过只有本调用才会填的
     /// `__device__` 指针读表，所以漏掉或失败的上传会让 IQ matvec 索引到垃圾
     /// （输出静默错误，而不是崩溃）。幂等；返回 cudaError_t。
-    extern fn q35_launch_init_tables(stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_init_tables(stream: ?*anyopaque) callconv(.c) c_int;
     /// 释放码本的设备副本（进程级，寿命与后端相同）。
-    extern fn q35_launch_deinit_tables() callconv(.c) void;
+    extern fn wk_launch_deinit_tables() callconv(.c) void;
     /// 驻留在设备上的码本字节数（成功上传之前为 0）。
-    extern fn q35_iq_tables_bytes() callconv(.c) c_ulonglong;
+    extern fn wk_iq_tables_bytes() callconv(.c) c_ulonglong;
 
     /// 纯 elementwise 激活（src/backends/cuda/kernels/elementwise.cu）。`n` 是 f32 的
     /// **元素**个数，缓冲区连续，这四个都与 CPU 实现逐位相同 —— 为什么必须保持
     /// 这一点见该文件的注释。
-    extern fn q35_launch_scale_vec(d_x: ?[*]f32, s: f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_l2norm_qk_scale(d_x: ?[*]f32, nk: c_int, kd: c_int, k_offset: c_int, eps: f32, qscale: f32, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_add_resid(d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_copy_range(d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_scale_vec(d_x: ?[*]f32, s: f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_l2norm_qk_scale(d_x: ?[*]f32, nk: c_int, kd: c_int, k_offset: c_int, eps: f32, qscale: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_add_resid(d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_copy_range(d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 行数从每步控制块读的拷贝（见 `api.h`）。
-    extern fn q35_launch_copy_range_rows_ctl(d_dst: ?[*]f32, d_src: ?[*]const f32, row_elems: c_int, d_ctl: ?*const anyopaque, cap_elems: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_deinterleave_qg(d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_deinterleave_qg_strided(d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, tokens: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_zero_buf(d_buf: ?[*]f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_probe_record(d_table: ?[*]f32, slot: c_int, d_src: ?[*]const f32, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_copy_range_rows_ctl(d_dst: ?[*]f32, d_src: ?[*]const f32, row_elems: c_int, d_ctl: ?*const anyopaque, cap_elems: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_deinterleave_qg(d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_deinterleave_qg_strided(d_q: ?[*]f32, d_gate: ?[*]f32, d_src: ?[*]const f32, heads: c_int, hd: c_int, tokens: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_zero_buf(d_buf: ?[*]f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_probe_record(d_table: ?[*]f32, slot: c_int, d_src: ?[*]const f32, stream: ?*anyopaque) callconv(.c) c_int;
 
     /// Norm（src/backends/cuda/kernels/norm.cu）、激活 + conv（src/backends/cuda/kernels/act.cu）
     /// 以及 rotary（src/backends/cuda/kernels/rope.cu）。
@@ -137,95 +137,95 @@ const Kernels = struct {
     /// `rows` 个 `n` 元素的 f32 块；`d_w`/`d_wconv` 是长度 `n` 的逐层权重，每一行
     /// 复用同一份。这些**都不是**与 CPU 逐位相同的：归约用块树，超越函数来自
     /// 设备运行时而非 glibc。逐 kernel 的实测误差见 api.h 与各文件头部。
-    extern fn q35_launch_rmsnorm(d_out: ?[*]f32, d_x: ?[*]const f32, d_w: ?[*]const f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_l2norm(d_x: ?[*]f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_silu(d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_mul_silu(d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_mul_sigmoid(d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_swiglu(d_gate: ?[*]f32, d_up: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_softmax(d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_conv_step(d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_rmsnorm(d_out: ?[*]f32, d_x: ?[*]const f32, d_w: ?[*]const f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_l2norm(d_x: ?[*]f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_silu(d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_mul_silu(d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_mul_sigmoid(d_out: ?[*]f32, d_gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_swiglu(d_gate: ?[*]f32, d_up: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_softmax(d_x: ?[*]f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_conv_step(d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 最大 logit 的下标；并列时取第一个下标。
-    extern fn q35_launch_argmax(d_x: ?[*]const f32, n: c_int, d_out: ?*c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_argmax_batch(d_x: ?[*]const f32, n: c_int, rows: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_argmax(d_x: ?[*]const f32, n: c_int, d_out: ?*c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_argmax_batch(d_x: ?[*]const f32, n: c_int, rows: c_int, d_out: ?[*]c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// `argmax` 之外还给出胜出者的 logit 与该行的 `sum(exp(x - max))`，供 MTP
     /// 草稿头的置信度提前停止使用（见 api.h）。
-    extern fn q35_launch_argmax_conf_buffered(d_x: ?[*]const f32, n: c_int, d_out: ?[*]c_int, words: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_argmax_conf_buffered(d_x: ?[*]const f32, n: c_int, d_out: ?[*]c_int, words: c_int, stream: ?*anyopaque) callconv(.c) c_int;
 
     // 设备采样器（sample.cu）。逐 token 的参数 —— temperature、top_k、top_p、
     // PRNG 状态 —— 经 `d_ctl` 传递：一块**常驻**设备控制块，每次重放之前由一个
     // 64 字节 H2D 重写，所以捕获下来的图节点永远不需要重定向它的参数。
     // `n`（vocab）是发射实参，因为它决定网格形状且从不改变。
-    extern fn q35_launch_sample_with_weights(d_logits: ?[*]const f32, n: c_int, d_ctl: ?*c_int, d_scratch: ?*anyopaque, weights: ?[*]f32, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_sample_init(d_ctl: ?*?*anyopaque, d_scratch: ?*?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_sample_deinit(d_ctl: ?*?*anyopaque, d_scratch: ?*?*anyopaque) callconv(.c) void;
-    extern fn q35_sample_scratch_ints() callconv(.c) c_int;
-    extern fn q35_sample_ctl_ints() callconv(.c) c_int;
+    extern fn wk_launch_sample_with_weights(d_logits: ?[*]const f32, n: c_int, d_ctl: ?*c_int, d_scratch: ?*anyopaque, weights: ?[*]f32, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_sample_init(d_ctl: ?*?*anyopaque, d_scratch: ?*?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_sample_deinit(d_ctl: ?*?*anyopaque, d_scratch: ?*?*anyopaque) callconv(.c) void;
+    extern fn wk_sample_scratch_ints() callconv(.c) c_int;
+    extern fn wk_sample_ctl_ints() callconv(.c) c_int;
 
     // P2c：两个状态机。gdn_step 每个 value head 一次发射，attn_decode 一次发射
     // （每 head 一个 block）；见各自的 kernel 头部。
-    extern fn q35_launch_gdn_step(d_state: ?[*]f32, d_k: ?[*]const f32, d_v: ?[*]const f32, d_q: ?[*]const f32, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, gamma: f32, beta: f32, vd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_gdn_step_rows(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, d_gamma: ?[*]const f32, d_beta: ?[*]const f32, heads: c_int, nk: c_int, kd: c_int, vd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_gdn_step_rows_chunk(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_gdn_step_wy(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_gdn_step_rows_snap(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, d_snap: ?[*]f32, nsnap: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_gdn_gamma(d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_gdn_step(d_state: ?[*]f32, d_k: ?[*]const f32, d_v: ?[*]const f32, d_q: ?[*]const f32, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, gamma: f32, beta: f32, vd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_gdn_step_rows(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, d_delta: ?[*]f32, d_out: ?[*]f32, d_gamma: ?[*]const f32, d_beta: ?[*]const f32, heads: c_int, nk: c_int, kd: c_int, vd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_gdn_step_rows_chunk(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_gdn_step_wy(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_gdn_step_rows_snap(d_state: ?[*]f32, state_stride: c_int, d_k: ?[*]const f32, k_stride: c_int, d_v: ?[*]const f32, v_stride: c_int, d_q: ?[*]const f32, q_stride: c_int, d_km: ?[*]f32, km_stride: c_int, d_delta: ?[*]f32, delta_stride: c_int, d_out: ?[*]f32, out_stride: c_int, d_gamma: ?[*]const f32, gamma_stride: c_int, d_beta: ?[*]const f32, beta_stride: c_int, d_snap: ?[*]f32, nsnap: c_int, heads: c_int, nk: c_int, kd: c_int, vd: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_gdn_gamma(d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, stream: ?*anyopaque) callconv(.c) c_int;
 
     // conv_step / gdn_gamma / l2norm / scale_vec 的 prefill（批量）孪生版本。
     // 它们存在只为把逐 token 的 GDN 前奏压缩成每块少数几次发射 —— 它们**不属于**
     // decode 图（prefill 从不捕获），所以是直接调用、刻意不放进 `Launch`。
     // 每一个都与它所替代的逐 token kernel 逐位相同。
-    extern fn q35_launch_conv_step_rows(d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, tokens: c_int, y_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_gdn_gamma_rows(d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, tokens: c_int, a_stride: c_int, b_stride: c_int, gamma_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_l2norm_strided(d_x: ?[*]f32, row_offset: c_int, rows: c_int, n: c_int, eps: f32, tokens: c_int, row_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_scale_vec_strided(d_x: ?[*]f32, offset: c_int, s: f32, n: c_int, tokens: c_int, stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_attn_decode(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_attn_chunk(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_attn_chunk_max_rows(slot0: c_int, hd: c_int, kv_kind: c_int) callconv(.c) c_int;
+    extern fn wk_launch_conv_step_rows(d_conv: ?[*]f32, d_y: ?[*]f32, d_wconv: ?[*]const f32, n: c_int, tokens: c_int, y_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_gdn_gamma_rows(d_a_raw: ?[*]const f32, d_b_raw: ?[*]f32, d_ssm_a: ?[*]const f32, d_dt_bias: ?[*]const f32, d_gamma: ?[*]f32, nv: c_int, tokens: c_int, a_stride: c_int, b_stride: c_int, gamma_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_l2norm_strided(d_x: ?[*]f32, row_offset: c_int, rows: c_int, n: c_int, eps: f32, tokens: c_int, row_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_scale_vec_strided(d_x: ?[*]f32, offset: c_int, s: f32, n: c_int, tokens: c_int, stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_attn_decode(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_attn_chunk(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_attn_chunk_max_rows(slot0: c_int, hd: c_int, kv_kind: c_int) callconv(.c) c_int;
     /// warp 分块 / 切分的 decode attention（实测数字见 api.h）。
-    extern fn q35_launch_attn_decode_coal(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_attn_decode_split_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_attn_rows_split_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_func_attn_score_split_dyn() callconv(.c) ?*anyopaque;
-    extern fn q35_func_attn_pv_split_dyn() callconv(.c) ?*anyopaque;
-    extern fn q35_func_attn_softmax_dyn() callconv(.c) ?*anyopaque;
-    extern fn q35_func_attn_reduce() callconv(.c) ?*anyopaque;
-    extern fn q35_launch_attn_decode_split2(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_attn_decode_coal(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_attn_decode_split_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_attn_rows_split_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_func_attn_score_split_dyn() callconv(.c) ?*anyopaque;
+    extern fn wk_func_attn_pv_split_dyn() callconv(.c) ?*anyopaque;
+    extern fn wk_func_attn_softmax_dyn() callconv(.c) ?*anyopaque;
+    extern fn wk_func_attn_reduce() callconv(.c) ?*anyopaque;
+    extern fn wk_launch_attn_decode_split2(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_part: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, split: c_int, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 同一 kernel 的"设备 `slot`"形态；见 `dAttnDecode_body`。
-    extern fn q35_launch_attn_decode_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_attn_decode_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, d_slot: ?[*]const c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 用单线程 kernel 写一个 int32（图安全的逐 token 标量）。
-    extern fn q35_launch_set_int1(d: ?[*]c_int, v: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_copy_range_dslot(dst_base: ?[*]f32, stride: c_int, src: ?[*]const f32, rows: c_int, n: c_int, ctl: ?[*]const c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_xd_ctl_publish(d_ctl: ?*anyopaque, pos: c_int, base_bits: c_int, kv_slot: c_int, attn_slot: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_set_int1(d: ?[*]c_int, v: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_copy_range_dslot(dst_base: ?[*]f32, stride: c_int, src: ?[*]const f32, rows: c_int, n: c_int, ctl: ?[*]const c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_xd_ctl_publish(d_ctl: ?*anyopaque, pos: c_int, base_bits: c_int, kv_slot: c_int, attn_slot: c_int, rows: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 对 `heads` 个长度为 `hd` 的头做 rope64（只有前 64 个分量旋转）。
-    extern fn q35_launch_rope64(d_x: ?[*]f32, heads: c_int, hd: c_int, pos: c_int, base: f32, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_rope64_dpos(d_x: ?[*]f32, heads: c_int, hd: c_int, d_dyn: ?*const anyopaque, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_rope64_setenv(d_dyn: ?*anyopaque, pos: c_int, base: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_rope64(d_x: ?[*]f32, heads: c_int, hd: c_int, pos: c_int, base: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_rope64_dpos(d_x: ?[*]f32, heads: c_int, hd: c_int, d_dyn: ?*const anyopaque, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_rope64_setenv(d_dyn: ?*anyopaque, pos: c_int, base: f32, stream: ?*anyopaque) callconv(.c) c_int;
     /// 按行批量的 rope64：`rows` 个 token（`pos0..pos0+rows-1`），每个宽
     /// `heads * hd` 个 float。**仅 prefill 使用**（见 `VTable.rope64Rows` 的说明）。
-    extern fn q35_launch_mrope64(x: [*]f32, heads: c_int, hd: c_int, t: c_int, y: c_int, col: c_int, base: f32, stream: ?*anyopaque) c_int;
-    extern fn q35_launch_rope64_rows(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_mrope64(x: [*]f32, heads: c_int, hd: c_int, t: c_int, y: c_int, col: c_int, base: f32, stream: ?*anyopaque) c_int;
+    extern fn wk_launch_rope64_rows(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, stream: ?*anyopaque) callconv(.c) c_int;
     /// 转子嵌入，旋转宽度运行期可设（Qwen3 旋转整个头；Qwen3.5/3.8 旋 256 中的
     /// 64 个）。见 `api.h`。
-    extern fn q35_launch_rope_rows_dim(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_launch_rope64_rows_dpos(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, d_dyn: ?*const anyopaque, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_func_rope64_rows_dpos() callconv(.c) ?*anyopaque;
-    /// `q35_launch_rope64` 所发射的那个设备 kernel 的 host-stub 地址。捕获下来
+    extern fn wk_launch_rope_rows_dim(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_rope64_rows_dpos(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, d_dyn: ?*const anyopaque, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_func_rope64_rows_dpos() callconv(.c) ?*anyopaque;
+    /// `wk_launch_rope64` 所发射的那个设备 kernel 的 host-stub 地址。捕获下来
     /// 的图节点会把这个值原样报在 `KernelNodeParams.func` 里，所以拿它做比较
     /// 就是 decode 图路径"找出每 token 需要更新 `pos` 的那个节点"的办法。
     /// 改读实参值并不等价：节点的 `kernelParams` 数组没有长度，探测它会读过
     /// 实参较少的 kernel 的末尾并触发段错误（实测）。
-    extern fn q35_func_rope64() callconv(.c) ?*anyopaque;
-    extern fn q35_func_rope64_dpos() callconv(.c) ?*anyopaque;
-    extern fn q35_func_attn_decode() callconv(.c) ?*anyopaque;
-    extern fn q35_func_attn_decode_dyn() callconv(.c) ?*anyopaque;
-    extern fn q35_func_copy_range() callconv(.c) ?*anyopaque;
-    extern fn q35_launch_kv_quant(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_func_kv_quant() callconv(.c) ?*anyopaque;
-    extern fn q35_launch_attn_chunk_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_slot0: ?[*]const c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_attn_chunk_dyn_smem(hd: c_int, kv_kind: c_int) callconv(.c) c_ulonglong;
-    extern fn q35_launch_kv_quant_dslot(d_x: ?[*]const f32, d_out_base: ?*anyopaque, d_slot: ?*const c_int, nblocks_per_row: c_int, rows_this: c_int, row_bytes: c_int, kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    extern fn q35_func_kv_quant_dslot() callconv(.c) ?*anyopaque;
+    extern fn wk_func_rope64() callconv(.c) ?*anyopaque;
+    extern fn wk_func_rope64_dpos() callconv(.c) ?*anyopaque;
+    extern fn wk_func_attn_decode() callconv(.c) ?*anyopaque;
+    extern fn wk_func_attn_decode_dyn() callconv(.c) ?*anyopaque;
+    extern fn wk_func_copy_range() callconv(.c) ?*anyopaque;
+    extern fn wk_launch_kv_quant(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_func_kv_quant() callconv(.c) ?*anyopaque;
+    extern fn wk_launch_attn_chunk_dyn(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_slot0: ?[*]const c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_attn_chunk_dyn_smem(hd: c_int, kv_kind: c_int) callconv(.c) c_ulonglong;
+    extern fn wk_launch_kv_quant_dslot(d_x: ?[*]const f32, d_out_base: ?*anyopaque, d_slot: ?*const c_int, nblocks_per_row: c_int, rows_this: c_int, row_bytes: c_int, kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_func_kv_quant_dslot() callconv(.c) ?*anyopaque;
 };
 
 /// decode attention 的行区间切分因子。`0` 关闭（每 head 一个 block，2026-11 之前
@@ -262,12 +262,12 @@ fn attnSplitFromEnv() usize {
 // 的，所以纯 CPU 二进制里也不会留下对 launcher 的悬空调用。
 //
 // 符号存在性探测在这里**不管用**，也不得再引入。
-// `@hasDecl(Kernels, "q35_launch_mul_mat_vec")` 看起来能回答"这个链接进来了吗"，
+// `@hasDecl(Kernels, "wk_launch_mul_mat_vec")` 看起来能回答"这个链接进来了吗"，
 // 其实不能：上面的 `fn` 是 **`Kernels` 结构体内部的声明**，而 `@hasDecl` 只报告
 // 那个结构体有没有这个成员。实测（2026-10）：即使 C 定义已经链接进同一个可执行
 // 文件，它依然是 `false`，于是 `Launch` 在所有构建里（**包括** `-Dcuda=true`）
 // 都塌到 stub 分支 —— `--backend cuda` 打印"这个可执行文件没带 CUDA kernel"，
-// 而 `nm` 明明列着九个 `T q35_launch_*`。真正的链接期检查必须去问链接器
+// 而 `nm` 明明列着九个 `T wk_launch_*`。真正的链接期检查必须去问链接器
 // （例如弱引用），而 Zig 在 comptime 不暴露这个能力；构建标志精确、便宜，且与
 // 链接本身同源。
 const cuda_linked = build_options.cuda_linked;
@@ -308,90 +308,90 @@ var g_bk_stat: struct { calls: u64 = 0, launches: u64 = 0 } = .{};
 /// 塌成 extern 或 stub 之一 —— 运行期没有间接跳转
 /// run time.
 const Launch = if (cuda_linked) struct {
-    const quantize_q8_0 = Kernels.q35_launch_quantize_q8_0;
-    const quantize_q8_k = Kernels.q35_launch_quantize_q8_K;
-    const quantize_q8_k_mmq = Kernels.q35_launch_quantize_q8_K_mmq;
-    const mmq_dp4a_wants = Kernels.q35_mmq_dp4a_wants;
-    const mmq_act_block_bytes = Kernels.q35_mmq_act_block_bytes;
-    const dequantize = Kernels.q35_launch_dequantize;
-    const dequantize_row = Kernels.q35_launch_dequantize_row;
+    const quantize_q8_0 = Kernels.wk_launch_quantize_q8_0;
+    const quantize_q8_k = Kernels.wk_launch_quantize_q8_K;
+    const quantize_q8_k_mmq = Kernels.wk_launch_quantize_q8_K_mmq;
+    const mmq_dp4a_wants = Kernels.wk_mmq_dp4a_wants;
+    const mmq_act_block_bytes = Kernels.wk_mmq_act_block_bytes;
+    const dequantize = Kernels.wk_launch_dequantize;
+    const dequantize_row = Kernels.wk_launch_dequantize_row;
     /// 多行行反量化，行号从每步控制块读。见 `api.h`。
-    const dequantize_rows_ctl = Kernels.q35_launch_dequantize_rows_ctl;
-    const mul_mat_vec = Kernels.q35_launch_mul_mat_vec;
-    const mul_mat_vec_f32 = Kernels.q35_launch_mul_mat_vec_f32;
-    const mul_mat_vec_w16 = Kernels.q35_launch_mul_mat_vec_w16;
-    const matvec_rows = Kernels.q35_launch_matvec_rows;
-    const mul_mat_vec_id = Kernels.q35_launch_mul_mat_vec_id;
-    const situ_rows = Kernels.q35_launch_situ_rows;
-    const weighted_sum_rows = Kernels.q35_launch_weighted_sum_rows;
-    const init_tables = Kernels.q35_launch_init_tables;
-    const deinit_tables = Kernels.q35_launch_deinit_tables;
-    const tables_bytes = Kernels.q35_iq_tables_bytes;
-    const scale_vec = Kernels.q35_launch_scale_vec;
-    const l2norm_qk_scale = Kernels.q35_launch_l2norm_qk_scale;
+    const dequantize_rows_ctl = Kernels.wk_launch_dequantize_rows_ctl;
+    const mul_mat_vec = Kernels.wk_launch_mul_mat_vec;
+    const mul_mat_vec_f32 = Kernels.wk_launch_mul_mat_vec_f32;
+    const mul_mat_vec_w16 = Kernels.wk_launch_mul_mat_vec_w16;
+    const matvec_rows = Kernels.wk_launch_matvec_rows;
+    const mul_mat_vec_id = Kernels.wk_launch_mul_mat_vec_id;
+    const situ_rows = Kernels.wk_launch_situ_rows;
+    const weighted_sum_rows = Kernels.wk_launch_weighted_sum_rows;
+    const init_tables = Kernels.wk_launch_init_tables;
+    const deinit_tables = Kernels.wk_launch_deinit_tables;
+    const tables_bytes = Kernels.wk_iq_tables_bytes;
+    const scale_vec = Kernels.wk_launch_scale_vec;
+    const l2norm_qk_scale = Kernels.wk_launch_l2norm_qk_scale;
     /// 是转发器，不是别名。`g` 决定这次发射是被录制、被重放还是直接执行（见
     /// `graphDispatch`）；其余参数就是 kernel 自己的参数，所以调用点上的
     /// `Launch.x(a, b, c)` 读起来和它包装的 launcher 一模一样。
-    const add_resid = Kernels.q35_launch_add_resid;
-    const copy_range = Kernels.q35_launch_copy_range;
-    const copy_range_rows_ctl = Kernels.q35_launch_copy_range_rows_ctl;
-    const kv_quant = Kernels.q35_launch_kv_quant;
-    const kv_quant_dslot = Kernels.q35_launch_kv_quant_dslot;
-    const attn_chunk_dyn = Kernels.q35_launch_attn_chunk_dyn;
-    const attn_chunk_dyn_smem = Kernels.q35_attn_chunk_dyn_smem;
-    const func_kv_quant_dslot = Kernels.q35_func_kv_quant_dslot;
-    const deinterleave_qg = Kernels.q35_launch_deinterleave_qg;
-    const deinterleave_qg_strided = Kernels.q35_launch_deinterleave_qg_strided;
-    const zero_buf = Kernels.q35_launch_zero_buf;
-    const probe_record = Kernels.q35_launch_probe_record;
-    const rmsnorm = Kernels.q35_launch_rmsnorm;
-    const l2norm = Kernels.q35_launch_l2norm;
-    const silu = Kernels.q35_launch_silu;
-    const mul_silu = Kernels.q35_launch_mul_silu;
-    const mul_sigmoid = Kernels.q35_launch_mul_sigmoid;
-    const swiglu = Kernels.q35_launch_swiglu;
-    const softmax = Kernels.q35_launch_softmax;
-    const conv_step = Kernels.q35_launch_conv_step;
-    const argmax = Kernels.q35_launch_argmax;
-    const argmax_batch = Kernels.q35_launch_argmax_batch;
-    const argmax_conf = Kernels.q35_launch_argmax_conf_buffered;
-    const sample = Kernels.q35_launch_sample_with_weights;
-    const sample_init = Kernels.q35_launch_sample_init;
-    const sample_deinit = Kernels.q35_launch_sample_deinit;
-    const sample_scratch_ints = Kernels.q35_sample_scratch_ints;
-    const sample_ctl_ints = Kernels.q35_sample_ctl_ints;
-    const attn_decode = Kernels.q35_launch_attn_decode;
-    const attn_chunk = Kernels.q35_launch_attn_chunk;
-    const attn_chunk_max_rows = Kernels.q35_attn_chunk_max_rows;
-    const attn_decode_dyn = Kernels.q35_launch_attn_decode_dyn;
-    const attn_decode_coal = Kernels.q35_launch_attn_decode_coal;
-    const attn_decode_split2 = Kernels.q35_launch_attn_decode_split2;
-    const attn_decode_split_dyn = Kernels.q35_launch_attn_decode_split_dyn;
-    const attn_rows_split_dyn = Kernels.q35_launch_attn_rows_split_dyn;
-    const set_int1 = Kernels.q35_launch_set_int1;
-    const copy_range_dslot = Kernels.q35_launch_copy_range_dslot;
-    const xd_ctl_publish = Kernels.q35_launch_xd_ctl_publish;
-    const gdn_step = Kernels.q35_launch_gdn_step;
-    const gdn_step_rows = Kernels.q35_launch_gdn_step_rows;
-    const gdn_step_rows_chunk = Kernels.q35_launch_gdn_step_rows_chunk;
-    const gdn_step_rows_snap = Kernels.q35_launch_gdn_step_rows_snap;
-    const gdn_step_wy = Kernels.q35_launch_gdn_step_wy;
-    const gdn_gamma = Kernels.q35_launch_gdn_gamma;
+    const add_resid = Kernels.wk_launch_add_resid;
+    const copy_range = Kernels.wk_launch_copy_range;
+    const copy_range_rows_ctl = Kernels.wk_launch_copy_range_rows_ctl;
+    const kv_quant = Kernels.wk_launch_kv_quant;
+    const kv_quant_dslot = Kernels.wk_launch_kv_quant_dslot;
+    const attn_chunk_dyn = Kernels.wk_launch_attn_chunk_dyn;
+    const attn_chunk_dyn_smem = Kernels.wk_attn_chunk_dyn_smem;
+    const func_kv_quant_dslot = Kernels.wk_func_kv_quant_dslot;
+    const deinterleave_qg = Kernels.wk_launch_deinterleave_qg;
+    const deinterleave_qg_strided = Kernels.wk_launch_deinterleave_qg_strided;
+    const zero_buf = Kernels.wk_launch_zero_buf;
+    const probe_record = Kernels.wk_launch_probe_record;
+    const rmsnorm = Kernels.wk_launch_rmsnorm;
+    const l2norm = Kernels.wk_launch_l2norm;
+    const silu = Kernels.wk_launch_silu;
+    const mul_silu = Kernels.wk_launch_mul_silu;
+    const mul_sigmoid = Kernels.wk_launch_mul_sigmoid;
+    const swiglu = Kernels.wk_launch_swiglu;
+    const softmax = Kernels.wk_launch_softmax;
+    const conv_step = Kernels.wk_launch_conv_step;
+    const argmax = Kernels.wk_launch_argmax;
+    const argmax_batch = Kernels.wk_launch_argmax_batch;
+    const argmax_conf = Kernels.wk_launch_argmax_conf_buffered;
+    const sample = Kernels.wk_launch_sample_with_weights;
+    const sample_init = Kernels.wk_launch_sample_init;
+    const sample_deinit = Kernels.wk_launch_sample_deinit;
+    const sample_scratch_ints = Kernels.wk_sample_scratch_ints;
+    const sample_ctl_ints = Kernels.wk_sample_ctl_ints;
+    const attn_decode = Kernels.wk_launch_attn_decode;
+    const attn_chunk = Kernels.wk_launch_attn_chunk;
+    const attn_chunk_max_rows = Kernels.wk_attn_chunk_max_rows;
+    const attn_decode_dyn = Kernels.wk_launch_attn_decode_dyn;
+    const attn_decode_coal = Kernels.wk_launch_attn_decode_coal;
+    const attn_decode_split2 = Kernels.wk_launch_attn_decode_split2;
+    const attn_decode_split_dyn = Kernels.wk_launch_attn_decode_split_dyn;
+    const attn_rows_split_dyn = Kernels.wk_launch_attn_rows_split_dyn;
+    const set_int1 = Kernels.wk_launch_set_int1;
+    const copy_range_dslot = Kernels.wk_launch_copy_range_dslot;
+    const xd_ctl_publish = Kernels.wk_launch_xd_ctl_publish;
+    const gdn_step = Kernels.wk_launch_gdn_step;
+    const gdn_step_rows = Kernels.wk_launch_gdn_step_rows;
+    const gdn_step_rows_chunk = Kernels.wk_launch_gdn_step_rows_chunk;
+    const gdn_step_rows_snap = Kernels.wk_launch_gdn_step_rows_snap;
+    const gdn_step_wy = Kernels.wk_launch_gdn_step_wy;
+    const gdn_gamma = Kernels.wk_launch_gdn_gamma;
     // 仅 prefill 使用的按行/跨步孪生版本。列在这里（并在 stub 分支里以同样顺序
     // 列出），好让 `Launch` 成为 launcher 与它"无 CUDA"回退之间唯一的接缝：
-    // `dGdnPrefillCore` 的调用点曾直接写 `Kernels.q35_launch_*`，那让这 4 个 stub
+    // `dGdnPrefillCore` 的调用点曾直接写 `Kernels.wk_launch_*`，那让这 4 个 stub
     // 变成死代码，并让 `zig build`（不带 -Dcuda）在**链接期**因未定义符号失败
     // —— 这类失败是上面的类型错误抓不到的。
-    const conv_step_rows = Kernels.q35_launch_conv_step_rows;
-    const gdn_gamma_rows = Kernels.q35_launch_gdn_gamma_rows;
-    const l2norm_strided = Kernels.q35_launch_l2norm_strided;
-    const scale_vec_strided = Kernels.q35_launch_scale_vec_strided;
-    const rope64 = Kernels.q35_launch_rope64;
-    const rope64_dpos = Kernels.q35_launch_rope64_dpos;
-    const rope64_setenv = Kernels.q35_launch_rope64_setenv;
-    const rope64_rows = Kernels.q35_launch_rope64_rows;
-    const rope_rows_dim = Kernels.q35_launch_rope_rows_dim;
-    const rope64_rows_dpos = Kernels.q35_launch_rope64_rows_dpos;
+    const conv_step_rows = Kernels.wk_launch_conv_step_rows;
+    const gdn_gamma_rows = Kernels.wk_launch_gdn_gamma_rows;
+    const l2norm_strided = Kernels.wk_launch_l2norm_strided;
+    const scale_vec_strided = Kernels.wk_launch_scale_vec_strided;
+    const rope64 = Kernels.wk_launch_rope64;
+    const rope64_dpos = Kernels.wk_launch_rope64_dpos;
+    const rope64_setenv = Kernels.wk_launch_rope64_setenv;
+    const rope64_rows = Kernels.wk_launch_rope64_rows;
+    const rope_rows_dim = Kernels.wk_launch_rope_rows_dim;
+    const rope64_rows_dpos = Kernels.wk_launch_rope64_rows_dpos;
 } else struct {
     fn quantize_q8_0(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int {
         _ = .{ d_x, d_out, nblocks, stream };
@@ -931,7 +931,7 @@ const Geometry = struct { rows: usize, cols: usize };
 ///
 /// ABI, as landed in `src/backends/cuda/kernels/api.h`:
 ///   ttype   : `@intFromEnum(gguf.TensorType)` -- GGML `u32` tag.  api.h's
-///             `Q35_TT_*` values are copied from that enum, so the numbers agree
+///             `WK_TT_*` values are copied from that enum, so the numbers agree
 ///             without a translation table (they are even in the same order).
 ///   nblocks : count of *type-native* blocks (cols / blockElems), not rows, and
 ///             not elements -- 32 for the q8_0/q4_*/q5_*/iq4_nl family, 256 for
@@ -1421,7 +1421,7 @@ pub const CudaBackend = struct {
     d_row_off_bytes: usize = 0,
     /// Second activation buffer holding the `block_q8_1_mmq` reshape, written by
     /// the same quantization pass.  Only allocated when a dp4a type is launched
-    /// (see `q35_mmq_dp4a_wants`); the mma path never touches it.  Both buffers
+    /// (see `wk_mmq_dp4a_wants`); the mma path never touches it.  Both buffers
     /// are needed because one prefill chunk mixes types -- e.g. iq3_xxs on dp4a
     /// next to iq3_s on mma -- and they share `d_xq` otherwise.
     d_xqm: ?*anyopaque = null,
@@ -1464,7 +1464,7 @@ pub const CudaBackend = struct {
     // 因此删除 —— 拆成两块只让"每步要发的东西"散在两处。
     //
     // `d_sample_scratch` 是 kernel 的工作集（直方图、每块极值、f64 质量），
-    // 由 `q35_sample_scratch_ints()` 定尺寸，`ensureSampleBufs` 在**任何**
+    // 由 `wk_sample_scratch_ints()` 定尺寸，`ensureSampleBufs` 在**任何**
     // capture 打开之前分配（capture 内 `cudaMalloc` 非法）。
     d_sample_scratch: ?*anyopaque = null,
     /// Host row for the `$WUKONG_CUDA_SAMPLE_CPU` A/B, grown on demand.
@@ -1536,7 +1536,7 @@ pub const CudaBackend = struct {
 
     /// 见 `gOpGate`：非 graph 管辖段。
 
-    /// 设备端的一个 int：当前 KV 写入的起始行号。`q35_launch_kv_quant_dslot`
+    /// 设备端的一个 int：当前 KV 写入的起始行号。`wk_launch_kv_quant_dslot`
     /// 从它读行号，所以 graph 捕获下来的指针在重放时仍然有效（每 token 只需
     /// 更新这一个 int）。非 graph 路径不使用它。
     /// The device control block (see `ensureCtl`).  ONE per backend, shared by
@@ -1617,7 +1617,7 @@ pub const CudaBackend = struct {
     /// reference kernel runs one block per head and each block re-derives the
     /// same scores -- but the split path runs the softmax as its OWN kernel, one
     /// block per head, so writing all heads into one shared row would race.
-    /// Sized `heads * Q35_ATTN_MAX_ROWS` so the stride matches the kernel.
+    /// Sized `heads * WK_ATTN_MAX_ROWS` so the stride matches the kernel.
     d_att_prob: ?*anyopaque = null,
     d_att_prob_bytes: usize = 0,
     /// Rows-per-head reduction factor for the split attention path
@@ -1930,7 +1930,7 @@ pub const CudaBackend = struct {
     }
 
     /// `$WUKONG_CUDA_ROPE=host|device`: which implementation `dRope64` uses.
-    /// Default `device` (zero-copy `q35_launch_rope64`); `host` is the escape
+    /// Default `device` (zero-copy `wk_launch_rope64`); `host` is the escape
     /// hatch back to the CPU body, which is bit-exact against the reference but
     /// pays one D2H+H2D pair per head per layer per token.
     ///
@@ -3144,7 +3144,7 @@ pub const CudaBackend = struct {
 
                 // f16/bf16：不做激活量化，也不拷 f32 权重。权重以原生 2 字节
                 // 形态常驻，kernel 拿它们逐元素对齐引擎的 f32 激活做加宽
-                // （mmvq.cu 的 `q35_k_mul_mat_vec_w16`）。
+                // （mmvq.cu 的 `wk_k_mul_mat_vec_w16`）。
                 if (q.ttype == .f16 or q.ttype == .bf16) {
                     const rcw = self.launchW16(g, e.dev, d_x, q.ttype, rows, cols, 1, outBuf);
                     if (rcw != cudart.cudaSuccess) {
@@ -3542,7 +3542,7 @@ pub const CudaBackend = struct {
                 // the whole batch is one run of `k * nb_tok` blocks with the
                 // SAME stride the quantizers already use -- no per-token offset
                 // arithmetic on either side.  Both device quantizers
-                // (q35_k_quantize_q8_K in mmvq.cu, q35_k_quantize_q8_0 in
+                // (wk_k_quantize_q8_K in mmvq.cu, wk_k_quantize_q8_0 in
                 // convert.cu) are one-thread-per-block with `blockIdx`-derived
                 // indices and read nothing outside `[0, nblocks)`, so this is
                 // bit-exact vs. the old one-launch-per-token loop.
@@ -3597,7 +3597,7 @@ pub const CudaBackend = struct {
                 // it out would otherwise redeclare `rc` in this block.
                 // The dp4a kernel takes the mmq layout, everything else q8_K.
                 // `d_xqm` is non-null exactly when `wants_mmq` was set above (it
-                // is `ensureBuf`'d right there), and `q35_mmq_dp4a_wants` is the
+                // is `ensureBuf`'d right there), and `wk_mmq_dp4a_wants` is the
                 // same predicate the kernel uses to pick its branch, so the two
                 // cannot disagree.
                 const rc_mm = kern_mm.mul_mat_vec(                    e.dev,
@@ -3677,7 +3677,7 @@ pub const CudaBackend = struct {
         self.attn_split = attnSplitFromEnv();
         if (self.attn_split > 0) {
             try ensureBuf(&cu.lib, &self.d_att_part, &self.d_att_part_bytes, 64 * self.attn_split * 512 * @sizeOf(f32));
-            // `heads * Q35_ATTN_MAX_ROWS` floats; 64 heads x 8192 = 2 MB.
+            // `heads * WK_ATTN_MAX_ROWS` floats; 64 heads x 8192 = 2 MB.
             try ensureBuf(&cu.lib, &self.d_att_prob, &self.d_att_prob_bytes, 64 * 8192 * @sizeOf(f32));
         }
         // Same reasoning for the device `slot` cell that `attn_decode` reads:
@@ -3714,7 +3714,7 @@ pub const CudaBackend = struct {
     /// Upload the twelve IQ codebooks to the device, at most once per process.
     ///
     /// WHY HERE: the tables are read by name through `__device__` pointers that
-    /// only `q35_launch_init_tables` fills in (src/backends/cuda/kernels/iq_tables.cu).
+    /// only `wk_launch_init_tables` fills in (src/backends/cuda/kernels/iq_tables.cu).
     /// A kernel that runs before the upload indexes address 0 -- wrong numbers,
     /// no crash, and the failure looks like a bad quant kernel -- so the upload
     /// has to be provably earlier than the first matvec/dequantRow.  Both
@@ -3851,7 +3851,7 @@ pub const CudaBackend = struct {
     ///
     /// f32 is the historical `copyRange`/`copyRangeSlot` path, byte-identical
     /// and graph-identical (the same `copy_range` node the decode graph
-    /// retargets).  A quantized format launches `q35_k_kv_quant` (kind
+    /// retargets).  A quantized format launches `wk_k_kv_quant` (kind
     /// 0=f16/1=q8_0/2=q4_0); while a capture is open the destination address is
     /// recorded so the graph retargets it one row per token exactly like the
     /// f32 append.  The CPU path is the correctness net for a broken/missing
@@ -5377,7 +5377,7 @@ pub const CudaBackend = struct {
                                     // `GraphExecKernelNodeSetParams`。
                                     //
                                     // 代价是 dyn 版用固定最大 shared
-                                    // （`Q35_ATTN_SMEM_DYNSLOT` = 32 KB），标量版按
+                                    // （`WK_ATTN_SMEM_DYNSLOT` = 32 KB），标量版按
                                     // 实际 KV 长度分配。**实测为零**（27B IQ3_XXS）：
                                     // decode 51.10-51.23（统一前 51.1）、prefill
                                     // 1554.8 tok/s（统一前 1555）。decode 的 grid 只有
@@ -5475,7 +5475,7 @@ pub const CudaBackend = struct {
     //          construction*, because it IS the CPU backend.  These trips are
     //          counted in `stat_rope_trips` so `CUDA-M` shows the A/B really
     //          switched.
-    //   device -- `q35_launch_rope64` (`src/backends/cuda/kernels/rope.cu`), zero copy,
+    //   device -- `wk_launch_rope64` (`src/backends/cuda/kernels/rope.cu`), zero copy,
     //          `stat_rope_trips` stays 0.  NOT bit-exact; by how much is the
     //          number this section used to guess at.
     //
@@ -5520,7 +5520,7 @@ pub const CudaBackend = struct {
     /// costs one launch per token instead of 448 retargets.
 
     /// Lazily allocate the device int that carries the decode `slot` to
-    /// `q35_attn_decode_kernel_dyn`.  Returns null only if the allocation fails.
+    /// `wk_attn_decode_kernel_dyn`.  Returns null only if the allocation fails.
 
     /// Publish this token's `{pos, base}` into the device channel, but only when
     /// it actually changed (the engine calls `rope64` once per head, so the same
@@ -5622,13 +5622,13 @@ pub const CudaBackend = struct {
     /// single-row call it replaces.
     ///
     /// NEVER used during a decode capture: this slot would add a node the graph
-    /// cannot retarget (it matches `q35_func_rope64` node-by-node), so it bails
+    /// cannot retarget (it matches `wk_func_rope64` node-by-node), so it bails
     /// out to the per-row loop when a capture is live.  Prefill does not capture.
     fn dRope64Rows_body(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, pos: u32, base: f32, rows_in: usize, heads_in: usize, hd_in: usize) void {
         const self = self_(ctx);
         if (g.rope_position) |axes| {
             if (cuda_linked) {
-                const rc = Kernels.q35_launch_mrope64(x.ptr, @intCast(heads_in), @intCast(hd_in), @intCast(axes[0]), @intCast(axes[1]), @intCast(axes[2]), base, self.launchStream());
+                const rc = Kernels.wk_launch_mrope64(x.ptr, @intCast(heads_in), @intCast(hd_in), @intCast(axes[0]), @intCast(axes[1]), @intCast(axes[2]), base, self.launchStream());
                 if (rc != cudart.cudaSuccess) self.ewLaunchFail("mrope64", rc);
                 return;
             }
@@ -5643,8 +5643,8 @@ pub const CudaBackend = struct {
         }
         // Under a capture this must be the DEVICE-position variant: the graph
         // retargets a rope node by its host-stub address, and only the `_dpos`
-        // kernels have one registered (`q35_func_rope64_dpos` /
-        // `q35_func_rope64_rows_dpos`).  This used to bail to the CPU here,
+        // kernels have one registered (`wk_func_rope64_dpos` /
+        // `wk_func_rope64_rows_dpos`).  This used to bail to the CPU here,
         // which is why decode never batched rope at all and paid one launch per
         // head -- see `k_rope64_rows_dpos`'s comment in rope.cu.
         //
@@ -6244,7 +6244,7 @@ pub const CudaBackend = struct {
         self.reportStats("prefill done");
     }
 
-    /// Map a `Q35_TT_*` code (api.h) back to a printable name for `CUDA-BKT`.
+    /// Map a `WK_TT_*` code (api.h) back to a printable name for `CUDA-BKT`.
     /// The CUDA type codes are NOT contiguous and NOT in GGUF order (see the
     /// table in api.h), so a positional table here would mislabel every type --
     /// which is exactly the mistake AGENTS.md warns about for microbenchmarks.
@@ -7675,7 +7675,7 @@ pub const CudaBackend = struct {
         }
 
         // A chunk appended to a long KV cache can need more `s_scores` than the
-        // 48 KB dynamic budget allows; `q35_attn_chunk_max_rows` reports the
+        // 48 KB dynamic budget allows; `wk_attn_chunk_max_rows` reports the
         // slice size, and slicing is safe because row r depends only on earlier
         // rows and the cache prefix it needs.
         var maxrows: usize = 0;
@@ -7698,7 +7698,7 @@ pub const CudaBackend = struct {
             // 都在前进，于是每一轮都读到录制那一行（实测：两行 argmax 完全
             // 相同、anchor 不推进、接受率 0%）。
             // **这一处保留图分支，不统一。** dyn 版用固定最大 shared
-            // （`Q35_ATTN_SMEM_DYNSLOT` = 32 KB），而 prefill 的 `attn_chunk`
+            // （`WK_ATTN_SMEM_DYNSLOT` = 32 KB），而 prefill 的 `attn_chunk`
             // grid 远大于 decode 的 40 个 block —— 统一后每 SM 能驻留的 block
             // 变少。**实测 1555 → 1479.6 tok/s（−5%）**，所以这里只在图里走
             // dyn、直通路径仍按实际 KV 长度分配。

@@ -143,7 +143,7 @@ test "kv q4_0: C quantize/dequant match the weight-side oracles" {
 
 test "kv int dot: q8_0-quantized Q gives the same dot as float Q within int8 error" {
     // The CUDA chunk kernel replaces `sum_j q[j] * kv[j]` with an integer dot
-    // product against a q8_0 copy of Q (`q35_kv_dot32_q8`, attn.cu).  This
+    // product against a q8_0 copy of Q (`wk_kv_dot32_q8`, attn.cu).  This
     // test states that algorithm in Zig -- it is the ONLY executable check of
     // the q4_0 nibble/Q-word mapping and of the `-8 * sum(Q)` correction, since
     // the device code cannot be called from here.

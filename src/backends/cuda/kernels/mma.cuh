@@ -12,7 +12,7 @@
 // port, not a re-derivation.  Any "cleanup" that changes an offset breaks
 // correctness in ways that look like random garbage.
 //
-// Naming: `q35_tile` instead of `tile` to avoid clashing with the C
+// Naming: `wk_tile` instead of `tile` to avoid clashing with the C
 // standard library / other headers; everything else is named as in the
 // source (load_ldmatrix, swizzle, mma) so the port can be diffed line by
 // line against llama.cpp.
@@ -20,27 +20,27 @@
 
 #include <cstdint>
 
-#define Q35_MMA_WARP_SIZE 32
-#define Q35_CC_AMPERE 800
+#define WK_MMA_WARP_SIZE 32
+#define WK_CC_AMPERE 800
 
-enum q35_data_layout {
-    Q35_DATA_LAYOUT_I_MAJOR,
-    Q35_DATA_LAYOUT_J_MAJOR,
+enum wk_data_layout {
+    WK_DATA_LAYOUT_I_MAJOR,
+    WK_DATA_LAYOUT_J_MAJOR,
 };
 
-template <int I_, int J_, typename T = int, q35_data_layout dl = Q35_DATA_LAYOUT_I_MAJOR>
-struct q35_tile;
+template <int I_, int J_, typename T = int, wk_data_layout dl = WK_DATA_LAYOUT_I_MAJOR>
+struct wk_tile;
 
 // I_MAJOR (the common case).  `x` holds `ne` register values; for int tiles
 // each int is FOUR int8 elements, so the tile spans I rows x J*4 int8 in
 // the J direction (that is why A = tile<16,8,int> is a 16 x 32-int8 tile).
-template <int I_, int J_, typename T, q35_data_layout dl>
-struct q35_tile {
+template <int I_, int J_, typename T, wk_data_layout dl>
+struct wk_tile {
     static constexpr int I = I_;
     static constexpr int J = J_;
-    static constexpr q35_data_layout dl_ = dl;
+    static constexpr wk_data_layout dl_ = dl;
 
-    static constexpr int ne = I * J / Q35_MMA_WARP_SIZE;
+    static constexpr int ne = I * J / WK_MMA_WARP_SIZE;
     T x[ne] = {0};
 
     static constexpr __device__ bool supported() {
@@ -65,7 +65,7 @@ struct q35_tile {
         } else if constexpr (I == 16 && J == 16) {
             return (((l / 2) % 2) * 8) + ((threadIdx.x & 31) / 4);
         } else if constexpr (I == 32 && J == 8) {
-            return q35_tile<16, 8, T>::get_i(l); // repeated pattern in i direction
+            return wk_tile<16, 8, T>::get_i(l); // repeated pattern in i direction
         } else {
             return -1;
         }
@@ -81,7 +81,7 @@ struct q35_tile {
         } else if constexpr (I == 16 && J == 16) {
             return ((l / 4) * 8) + (((threadIdx.x & 31) % 4) * 2) + (l % 2);
         } else if constexpr (I == 32 && J == 8) {
-            return q35_tile<16, 8, T>::get_j(l); // repeated pattern in i direction
+            return wk_tile<16, 8, T>::get_j(l); // repeated pattern in i direction
         } else {
             return -1;
         }
@@ -91,34 +91,34 @@ struct q35_tile {
 // J_MAJOR: same ne, get_i/get_j swapped (used when the same physical tile is
 // addressed transposed).
 template <int I_, int J_, typename T>
-struct q35_tile<I_, J_, T, Q35_DATA_LAYOUT_J_MAJOR> {
+struct wk_tile<I_, J_, T, WK_DATA_LAYOUT_J_MAJOR> {
     static constexpr int I = I_;
     static constexpr int J = J_;
-    static constexpr q35_data_layout dl_ = Q35_DATA_LAYOUT_J_MAJOR;
+    static constexpr wk_data_layout dl_ = WK_DATA_LAYOUT_J_MAJOR;
 
-    static constexpr int ne = q35_tile<I_, J_, T, Q35_DATA_LAYOUT_I_MAJOR>::ne;
+    static constexpr int ne = wk_tile<I_, J_, T, WK_DATA_LAYOUT_I_MAJOR>::ne;
     T x[ne] = {0};
 
     static constexpr __device__ bool supported() {
-        return q35_tile<I_, J_, T, Q35_DATA_LAYOUT_I_MAJOR>::supported();
+        return wk_tile<I_, J_, T, WK_DATA_LAYOUT_I_MAJOR>::supported();
     }
 
     static __device__ __forceinline__ int get_i(const int l) {
-        return q35_tile<I_, J_, T, Q35_DATA_LAYOUT_I_MAJOR>::get_j(l);
+        return wk_tile<I_, J_, T, WK_DATA_LAYOUT_I_MAJOR>::get_j(l);
     }
 
     static __device__ __forceinline__ int get_j(const int l) {
-        return q35_tile<I_, J_, T, Q35_DATA_LAYOUT_I_MAJOR>::get_i(l);
+        return wk_tile<I_, J_, T, WK_DATA_LAYOUT_I_MAJOR>::get_i(l);
     }
 };
 
-namespace q35_mma {
+namespace wk_mma {
 
 // Element-wise (no ldmatrix) load of a tile from row-major shared memory.
 // llama.cpp's MMQ uses this for the activation B tile because it is faster
 // than ldmatrix there (see mmq-vec-dot.cuh: "faster than load_ldmatrix").
-template <int I, int J, typename T, q35_data_layout dl>
-static __device__ __forceinline__ void load_generic(q35_tile<I, J, T, dl> & t,
+template <int I, int J, typename T, wk_data_layout dl>
+static __device__ __forceinline__ void load_generic(wk_tile<I, J, T, dl> & t,
                                                     const T * __restrict__ xs0,
                                                     const int stride) {
 #pragma unroll
@@ -159,7 +159,7 @@ static __device__ __forceinline__ uint32_t swizzle(const uint32_t offset, const 
 // reordering, so it is not enough on its own.
 // 8x8 int tile: 8 rows x 8 int (32 int8).  Loads 2 m8n8 b16 matrices.
 static __device__ __forceinline__ void load_ldmatrix(
-        q35_tile<8, 8, int> & t, const int * __restrict__ xs0, const int stride) {
+        wk_tile<8, 8, int> & t, const int * __restrict__ xs0, const int stride) {
     int * xi = (int *) t.x;
     const int * xs = xs0 + ((threadIdx.x & 31) % 8) * stride + (((threadIdx.x & 31) / 8) * (8 / 2)) % 8;
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
@@ -169,7 +169,7 @@ static __device__ __forceinline__ void load_ldmatrix(
 
 // 16x4 int tile: 16 rows x 4 int (16 int8).
 static __device__ __forceinline__ void load_ldmatrix(
-        q35_tile<16, 4, int> & t, const int * __restrict__ xs0, const int stride) {
+        wk_tile<16, 4, int> & t, const int * __restrict__ xs0, const int stride) {
     int * xi = (int *) t.x;
     const int * xs = xs0 + ((threadIdx.x & 31) % 16) * stride;
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
@@ -179,7 +179,7 @@ static __device__ __forceinline__ void load_ldmatrix(
 
 // 16x8 int tile: 16 rows x 8 int (32 int8).
 static __device__ __forceinline__ void load_ldmatrix(
-        q35_tile<16, 8, int> & t, const int * __restrict__ xs0, const int stride) {
+        wk_tile<16, 8, int> & t, const int * __restrict__ xs0, const int stride) {
     int * xi = (int *) t.x;
     const int * xs = xs0 + ((threadIdx.x & 31) % 16) * stride + ((threadIdx.x & 31) / 16) * (8 / 2);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
@@ -191,8 +191,8 @@ static __device__ __forceinline__ void load_ldmatrix(
 // A fragment: tile<16,4,int> (2 int = 8 int8 per thread), B: tile<8,4,int>
 // (1 int = 4 int8), D: tile<16,8,int> (4 int32).
 static __device__ __forceinline__ void mma(
-        q35_tile<16, 8, int> & D, const q35_tile<16, 4, int> & A, const q35_tile<8, 4, int> & B) {
-#if __CUDA_ARCH__ >= Q35_CC_AMPERE
+        wk_tile<16, 8, int> & D, const wk_tile<16, 4, int> & A, const wk_tile<8, 4, int> & B) {
+#if __CUDA_ARCH__ >= WK_CC_AMPERE
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
         : "+r"(D.x[0]), "+r"(D.x[1]), "+r"(D.x[2]), "+r"(D.x[3])
         : "r"(A.x[0]), "r"(A.x[1]), "r"(B.x[0]));
@@ -211,8 +211,8 @@ static __device__ __forceinline__ void mma(
 // A fragment: tile<16,8,int> (4 int = 16 int8), B: tile<8,8,int> (2 int =
 // 8 int8), D: tile<16,8,int> (4 int32).
 static __device__ __forceinline__ void mma(
-        q35_tile<16, 8, int> & D, const q35_tile<16, 8, int> & A, const q35_tile<8, 8, int> & B) {
-#if __CUDA_ARCH__ >= Q35_CC_AMPERE
+        wk_tile<16, 8, int> & D, const wk_tile<16, 8, int> & A, const wk_tile<8, 8, int> & B) {
+#if __CUDA_ARCH__ >= WK_CC_AMPERE
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+r"(D.x[0]), "+r"(D.x[1]), "+r"(D.x[2]), "+r"(D.x[3])
         : "r"(A.x[0]), "r"(A.x[1]), "r"(A.x[2]), "r"(A.x[3]), "r"(B.x[0]), "r"(B.x[1]));
@@ -233,4 +233,4 @@ static __device__ __forceinline__ void mma(
 #endif
 }
 
-} // namespace q35_mma
+} // namespace wk_mma

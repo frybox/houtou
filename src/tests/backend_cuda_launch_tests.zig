@@ -9,9 +9,9 @@
 //!   * aliased in the CUDA branch, no stub  -> `zig build` (without -Dcuda) fails
 //!     with `struct 'Launch__struct_N' has no member named 'set_int1'` at the call
 //!     site, i.e. the CPU build is broken by CUDA-side work;
-//!   * a call site naming `Kernels.q35_launch_X(...)` instead of `Launch.X(...)`
+//!   * a call site naming `Kernels.wk_launch_X(...)` instead of `Launch.X(...)`
 //!     -> it bypasses the seam, the stub is dead code, and the CPU-only build
-//!     fails at LINK time with `undefined symbol: q35_launch_X`.
+//!     fails at LINK time with `undefined symbol: wk_launch_X`.
 //!
 //! The second is the nastier one: it compiles in the branch it belongs to and only
 //! ever shows up in the build nobody runs while working on CUDA code.
@@ -140,7 +140,7 @@ test "Launch: every CUDA alias has a fallback stub, and vice versa" {
 
 /// `const <name> = Kernels.<something>;` -- a seam alias, not a call.
 /// Requires an `=` and the statement to end at the `;`, so a call expression
-/// stored in a local (`const m = Kernels.q35_X(...)`) is NOT matched.
+/// stored in a local (`const m = Kernels.wk_X(...)`) is NOT matched.
 fn isAlias(line: []const u8) bool {
     // A forwarder (`fn <name>(g: backend.StepCtx, ...)`) is the seam too: its body
     // is where the extern is reached, and it exists in BOTH branches.
@@ -155,18 +155,18 @@ fn isAlias(line: []const u8) bool {
     return std.mem.indexOfScalar(u8, name[0..end], '(') == null;
 }
 
-test "Launch: no call site bypasses the seam with Kernels.q35_*" {
-    // Legal places for `Kernels.q35_*`: the `extern fn` declarations (no
+test "Launch: no call site bypasses the seam with Kernels.wk_*" {
+    // Legal places for `Kernels.wk_*`: the `extern fn` declarations (no
     // `Kernels.` prefix, so they cannot match) and the `const ... = Kernels.
-    // q35_*;` alias lines inside the CUDA branch.  Anything else is a call site,
+    // wk_*;` alias lines inside the CUDA branch.  Anything else is a call site,
     // and a call site that names the extern directly has no fallback.
     //
-    // The prefix is `Kernels.q35_` and NOT `Kernels.q35_launch_`: query-style
+    // The prefix is `Kernels.wk_` and NOT `Kernels.wk_launch_`: query-style
     // helpers are just as linkable-only-with-CUDA as the launchers.  A real miss
-    // slipped through under the narrower prefix -- `q35_attn_chunk_max_rows` was
-    // called as `Kernels.q35_attn_chunk_max_rows` from `dAttnChunk` while
+    // slipped through under the narrower prefix -- `wk_attn_chunk_max_rows` was
+    // called as `Kernels.wk_attn_chunk_max_rows` from `dAttnChunk` while
     // `Launch.attn_chunk` had a stub, so `make cpu` failed with
-    // `undefined symbol: q35_attn_chunk_max_rows` even though this test passed.
+    // `undefined symbol: wk_attn_chunk_max_rows` even though this test passed.
     var it = std.mem.splitScalar(u8, src_text, '\n');
     var line_no: usize = 0;
     // True while inside a `fn <name>(g: backend.StepCtx, ...)` body.  Forwarders
@@ -176,7 +176,7 @@ test "Launch: no call site bypasses the seam with Kernels.q35_*" {
     var nbad: usize = 0;
     while (it.next()) |raw| {
         line_no += 1;
-        // Only the CODE part of the line: `Kernels.q35_*` written in prose
+        // Only the CODE part of the line: `Kernels.wk_*` written in prose
         // (there is such a sentence in `backend_cuda.zig`'s own comment) is not a
         // call site.
         const code = raw[0 .. std.mem.indexOf(u8, raw, "//") orelse raw.len];
@@ -191,29 +191,29 @@ test "Launch: no call site bypasses the seam with Kernels.q35_*" {
             if (std.mem.indexOfScalar(u8, line, '}') != null) in_forwarder = false;
             continue;
         }
-        if (std.mem.indexOf(u8, line, "Kernels.q35_") == null) continue;
+        if (std.mem.indexOf(u8, line, "Kernels.wk_") == null) continue;
         // An ALIAS is `const <name> = Kernels.<...>;` and nothing else.  Testing
         // merely for a leading `const ` also swallowed ordinary
-        // `const m = Kernels.q35_X(...)` call sites -- which is exactly how the
-        // `q35_attn_chunk_max_rows` bypass below stayed invisible for a release.
+        // `const m = Kernels.wk_X(...)` call sites -- which is exactly how the
+        // `wk_attn_chunk_max_rows` bypass below stayed invisible for a release.
         if (isAlias(line)) continue; // that IS the seam
-        // The BODY of a forwarder: `return Kernels.q35_launch_X(...)` inside the
+        // The BODY of a forwarder: `return Kernels.wk_launch_X(...)` inside the
         // `fn <name>(g: backend.StepCtx, ...)` that the branch declares.  That line
         // is the seam's implementation, not a bypass -- but only while it sits
         // inside a forwarder, which `inForwarder` tracks.
         if (in_forwarder) continue;
-        // `q35_func_*` returns a raw function pointer and is only ever used from
+        // `wk_func_*` returns a raw function pointer and is only ever used from
         // inside `if (cuda_linked)`, so the CPU branch never analyses those lines
         // (see `resolve()` in the graph-capture section).  They are a different
         // seam -- `Launch` exists for launch calls, not for node classification --
         // and they need no stub.
-        if (std.mem.indexOf(u8, line, "Kernels.q35_func_") != null) continue;
+        if (std.mem.indexOf(u8, line, "Kernels.wk_func_") != null) continue;
         if (nbad < bad.len) bad[nbad] = line_no;
         nbad += 1;
     }
     if (nbad != 0) {
         std.debug.print(
-            "\nLaunch seam bypassed: {d} call site(s) name `Kernels.q35_*` directly.\n" ++
+            "\nLaunch seam bypassed: {d} call site(s) name `Kernels.wk_*` directly.\n" ++
                 "  -> the CPU-only build links against a symbol that only exists with -Dcuda=true.\n" ++
                 "     Call `Launch.<name>` instead, and give it a stub if it lacks one.\n",
             .{nbad},

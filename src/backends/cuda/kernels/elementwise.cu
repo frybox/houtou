@@ -55,7 +55,7 @@ extern "C" __global__ void k_scale_vec(float *__restrict__ x, float s, int n) {
 }
 
 // `tokens` runs of `n` elements starting `stride` floats apart (see
-// `q35_launch_scale_vec_strided`).  Same `__fmul_rn` per element.
+// `wk_launch_scale_vec_strided`).  Same `__fmul_rn` per element.
 __global__ void k_scale_vec_strided(float *__restrict__ x, float s, int n, int stride) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -98,7 +98,7 @@ extern "C" __global__ void k_copy_range_rows_ctl(float *__restrict__ dst,
 // This is the f32-KV append inside a captured graph.  The captured node holds
 // only `dst_base` (a constant) and the control-block pointer, so a replay needs
 // no `SetParams` even though the destination moves one row per token -- the same
-// argument `q35_k_kv_quant_dslot` is built on for the quantized formats.
+// argument `wk_k_kv_quant_dslot` is built on for the quantized formats.
 extern "C" __global__ void k_copy_range_dslot(float *__restrict__ dst_base,
                                               int dst_stride_floats,
                                               const float *__restrict__ src,
@@ -165,7 +165,7 @@ inline int gridFor(int n) { return (n + kThreads - 1) / kThreads; }
 
 } // namespace
 
-extern "C" int q35_launch_scale_vec(float *d_x, float s, int n, void *stream_v) {
+extern "C" int wk_launch_scale_vec(float *d_x, float s, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_scale_vec<<<gridFor(n), kThreads, 0, stream>>>(d_x, s, n);
@@ -173,9 +173,9 @@ extern "C" int q35_launch_scale_vec(float *d_x, float s, int n, void *stream_v) 
 }
 
 // `tokens * n` elements scaled in ONE launch: token t's run starts `stride`
-// floats past token t-1's.  Same per-element multiply as `q35_launch_scale_vec`,
+// floats past token t-1's.  Same per-element multiply as `wk_launch_scale_vec`,
 // so a prefill chunk gets one launch where it used to get one per token.
-extern "C" int q35_launch_scale_vec_strided(float *d_x, int offset, float s, int n,
+extern "C" int wk_launch_scale_vec_strided(float *d_x, int offset, float s, int n,
                                           int tokens, int stride, void *stream_v) {
     if (n <= 0 || tokens <= 0) return (int)cudaSuccess;
     if (stride < offset + n) return (int)cudaErrorInvalidValue;
@@ -185,7 +185,7 @@ extern "C" int q35_launch_scale_vec_strided(float *d_x, int offset, float s, int
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_add_resid(float *d_dst, const float *d_src, int n, void *stream_v) {
+extern "C" int wk_launch_add_resid(float *d_dst, const float *d_src, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_add_resid<<<gridFor(n), kThreads, 0, stream>>>(d_dst, d_src, n);
@@ -193,19 +193,19 @@ extern "C" int q35_launch_add_resid(float *d_dst, const float *d_src, int n, voi
 }
 
 // Host-stub address of the copy kernel, so a replaying decode graph can find
-// this node's captured arguments (see `q35_func_rope64` for the mechanism).
+// this node's captured arguments (see `wk_func_rope64` for the mechanism).
 // The KV append is why it matters: its destination is `cache + slot * kv_dim`,
 // a pointer that moves once per token.
-extern "C" void *q35_func_copy_range(void) { return (void *)&k_copy_range; }
+extern "C" void *wk_func_copy_range(void) { return (void *)&k_copy_range; }
 
-extern "C" int q35_launch_copy_range(float *d_dst, const float *d_src, int n, void *stream_v) {
+extern "C" int wk_launch_copy_range(float *d_dst, const float *d_src, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_copy_range<<<gridFor(n), kThreads, 0, stream>>>(d_dst, d_src, n);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_deinterleave_qg(float *d_q, float *d_gate, const float *d_src,
+extern "C" int wk_launch_deinterleave_qg(float *d_q, float *d_gate, const float *d_src,
                                           int heads, int hd, void *stream_v) {
     if (heads <= 0 || hd <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -221,7 +221,7 @@ extern "C" int q35_launch_deinterleave_qg(float *d_q, float *d_gate, const float
 // Pure move, no arithmetic, so it is bit-identical to `tokens` per-row calls
 // (that is what `forwardFullChunk` used to make -- 940 launches per 525-token
 // prefill, 1.2% of device time at 6 us each).
-extern "C" int q35_launch_deinterleave_qg_strided(float *d_q, float *d_gate, const float *d_src,
+extern "C" int wk_launch_deinterleave_qg_strided(float *d_q, float *d_gate, const float *d_src,
                                                   int heads, int hd, int tokens,
                                                   void *stream_v) {
     if (heads <= 0 || hd <= 0 || tokens <= 0) return (int)cudaSuccess;
@@ -243,13 +243,13 @@ extern "C" int q35_launch_deinterleave_qg_strided(float *d_q, float *d_gate, con
 // node was costing 14.3 ms/token of the 27B's 33.8 ms decode.
 extern "C" __global__ void k_set_int1(int *d, int v) { *d = v; }
 
-extern "C" int q35_launch_set_int1(int *d, int v, void *stream_v) {
+extern "C" int wk_launch_set_int1(int *d, int v, void *stream_v) {
     if (d == nullptr) return (int)cudaErrorInvalidValue;
     k_set_int1<<<1, 1, 0, (cudaStream_t)stream_v>>>(d, v);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_copy_range_dslot(float *d_dst_base, int dst_stride_floats,
+extern "C" int wk_launch_copy_range_dslot(float *d_dst_base, int dst_stride_floats,
                                           const float *d_src, int rows, int n,
                                           const int *d_ctl, void *stream_v) {
     if (rows <= 0 || n <= 0 || dst_stride_floats <= 0) return (int)cudaSuccess;
@@ -260,7 +260,7 @@ extern "C" int q35_launch_copy_range_dslot(float *d_dst_base, int dst_stride_flo
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_copy_range_rows_ctl(float *d_dst, const float *d_src,
+extern "C" int wk_launch_copy_range_rows_ctl(float *d_dst, const float *d_src,
                                                int row_elems, const int *d_ctl,
                                                int cap_elems, void *stream_v) {
     if (row_elems <= 0 || cap_elems <= 0 || d_ctl == nullptr) return (int)cudaErrorInvalidValue;
@@ -269,7 +269,7 @@ extern "C" int q35_launch_copy_range_rows_ctl(float *d_dst, const float *d_src,
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_zero_buf(float *d_buf, int n, void *stream_v) {
+extern "C" int wk_launch_zero_buf(float *d_buf, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_zero_buf<<<gridFor(n), kThreads, 0, stream>>>(d_buf, n);
@@ -418,7 +418,7 @@ extern "C" __global__ void k_argmax_batch(const float *__restrict__ d_x, int n, 
     if (tid == 0) d_out[blockIdx.y] = s_idx[0];
 }
 
-extern "C" int q35_launch_argmax_batch(const float *d_x, int n, int rows,
+extern "C" int wk_launch_argmax_batch(const float *d_x, int n, int rows,
                                        int *d_out, void *stream_v) {
     // `rows` independent argmaxes over `n` contiguous floats each, written to
     // `d_out[0..rows)`.  One launch, so a speculative verify's per-row picks
@@ -431,7 +431,7 @@ extern "C" int q35_launch_argmax_batch(const float *d_x, int n, int rows,
     return (int)cudaGetLastError();
 }
 
-// `q35_launch_argmax` plus the top-1 softmax probability.  One block, two
+// `wk_launch_argmax` plus the top-1 softmax probability.  One block, two
 // reductions: the (value, index) argmax exactly as `k_argmax` does it, then a
 // sum of `exp(x - best)` over the same row.  The shift keeps the sum finite for
 // any logit range, and it is accumulated in `double` so a 248k-element row does
@@ -481,7 +481,7 @@ __global__ void k_argmax_conf(const float *__restrict__ d_x, int n, int *d_out) 
     }
 }
 
-extern "C" int q35_launch_argmax_conf(const float *d_x, int n, int *d_out, void *stream_v) {
+extern "C" int wk_launch_argmax_conf(const float *d_x, int n, int *d_out, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_argmax_conf<<<1, 256, 0, stream>>>(d_x, n, d_out);
@@ -513,11 +513,11 @@ __global__ void k_conf_sum(const float *x, int n, int *result, double *partials)
     }
 }
 
-extern "C" int q35_launch_argmax_conf_buffered(const float *x, int n, int *out, int words, void *stream_v) {
+extern "C" int wk_launch_argmax_conf_buffered(const float *x, int n, int *out, int words, void *stream_v) {
     // 头部预留四个字以保存结果并保证对齐，随后每个块占两个字。
     // 两次遍历复用这片缓冲，依次保存最大值及下标、双精度部分和。
     const int capacity = (words - 4) / 2;
-    if (n <= kArgmaxThreads * 8 || capacity < 2) return q35_launch_argmax_conf(x, n, out, stream_v);
+    if (n <= kArgmaxThreads * 8 || capacity < 2) return wk_launch_argmax_conf(x, n, out, stream_v);
     const int blocks = min(min((n - 1) / (kArgmaxThreads * 4) + 1, capacity), kArgmaxMaxBlocks);
     cudaStream_t stream = (cudaStream_t)stream_v;
     float *values = reinterpret_cast<float *>(out + 4);
@@ -531,9 +531,9 @@ extern "C" int q35_launch_argmax_conf_buffered(const float *x, int n, int *out, 
 }
 
 // 由图会话提供临时区，捕获时无需分配，多个会话可以独立重放。
-extern "C" int q35_launch_argmax_buffered(const float *x, int n, int *out, float *work, int words, void *stream_v) {
+extern "C" int wk_launch_argmax_buffered(const float *x, int n, int *out, float *work, int words, void *stream_v) {
     const int blocks = min(min((n - 1) / (kArgmaxThreads * 4) + 1, words / 2), kArgmaxMaxBlocks);
-    if (blocks < 2 || n <= kArgmaxThreads * 8) return q35_launch_argmax_batch(x, n, 1, out, stream_v);
+    if (blocks < 2 || n <= kArgmaxThreads * 8) return wk_launch_argmax_batch(x, n, 1, out, stream_v);
     int *indices = reinterpret_cast<int *>(work + blocks);
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_argmax_partial<<<blocks, kArgmaxThreads, 0, stream>>>(x, n, work, indices, blocks);
@@ -543,7 +543,7 @@ extern "C" int q35_launch_argmax_buffered(const float *x, int n, int *out, float
     return cudaGetLastError();
 }
 
-extern "C" int q35_launch_argmax(const float *d_x, int n, int *d_out, void *stream_v) {
+extern "C" int wk_launch_argmax(const float *d_x, int n, int *d_out, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
     if (n <= kArgmaxThreads * 8) {
@@ -606,7 +606,7 @@ __global__ void k_probe_record(float *__restrict__ table, int slot, const float 
 
 // `d_src` 是**设备**指针（读它的第一个 float）。这是唯一安全的形态：主机侧
 // 不能 `ptr[0]` 去读设备内存，而那正是探针最初写法犯的错。
-extern "C" int q35_launch_probe_record(float *d_table, int slot, const float *d_src, void *stream_v) {
+extern "C" int wk_launch_probe_record(float *d_table, int slot, const float *d_src, void *stream_v) {
     if (d_table == nullptr) return (int)cudaErrorInvalidValue;
     k_probe_record<<<1, 1, 0, (cudaStream_t)stream_v>>>(d_table, slot, d_src);
     return (int)cudaGetLastError();
@@ -622,7 +622,7 @@ __global__ void k_xd_ctl_publish(int *__restrict__ ctl, int pos, int base_bits,
     ctl[XD_CTL_ROWS] = rows;
 }
 
-extern "C" int q35_launch_xd_ctl_publish(void *d_ctl, int pos, int base_bits,
+extern "C" int wk_launch_xd_ctl_publish(void *d_ctl, int pos, int base_bits,
                                          int kv_slot, int attn_slot, int rows,
                                          void *stream_v) {
     if (d_ctl == nullptr) return (int)cudaErrorInvalidValue;
@@ -632,7 +632,7 @@ extern "C" int q35_launch_xd_ctl_publish(void *d_ctl, int pos, int base_bits,
 }
 
 __global__ static void selected_sum(const float *value, float *out, int width, int top,
-                                    Q35RowScales s) {
+                                    WKRowScales s) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= width)
         return;
@@ -642,8 +642,8 @@ __global__ static void selected_sum(const float *value, float *out, int width, i
     out[t * width + i] = sum;
 }
 
-extern "C" int q35_launch_weighted_sum_rows(const float *x, float *out, int width, int top,
-                                           int tokens, Q35RowScales scales) {
+extern "C" int wk_launch_weighted_sum_rows(const float *x, float *out, int width, int top,
+                                           int tokens, WKRowScales scales) {
     selected_sum<<<dim3((width + 255) / 256, tokens), 256>>>(x, out, width, top, scales);
     return cudaGetLastError();
 }
@@ -653,7 +653,7 @@ static __global__ void tanh_update(float *x,const float *msg,const float *g,cons
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<n) x[i]=(1-tanhf(f[i]))*x[i]+tanhf(g[i])*msg[i];
 }
-extern "C" int q35_graph_update(float *x,const float *m,const float *g,const float *f,int n,cudaStream_t s) {
+extern "C" int wk_graph_update(float *x,const float *m,const float *g,const float *f,int n,cudaStream_t s) {
     tanh_update<<<(n+255)/256,256,0,s>>>(x,m,g,f,n); return cudaGetLastError();
 }
 static __global__ void residual_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int width,int tokens, float *trace, size_t stride) {
@@ -697,7 +697,7 @@ static __global__ void residual_conv4_batch(float *x, float *history, const floa
         x[(size_t)r * n + c] = sum * rsqrtf(dynamic ? 9.f : 5.f);
     }
 }
-extern "C" int q35_graph_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int heads,int tokens,float *trace,size_t stride,cudaStream_t s){
+extern "C" int wk_graph_conv(float *x,float *hist,const float *w,const float *dyn,int n,int taps,int heads,int tokens,float *trace,size_t stride,cudaStream_t s){
     // 每行 16 个通道，加三行历史后须落在普通 CTA 的 48 KiB 共享内存内。
     if (!trace && taps == 4 && tokens >= 16 && tokens <= 48 * 1024 / (16 * sizeof(float)) - 3) {
         residual_conv4_batch<<<(n+15)/16, 256, (tokens+3)*16*sizeof(float), s>>>(x,hist,w,dyn,n,n/heads,tokens);
@@ -735,7 +735,7 @@ static __global__ void conv4_add(const float *x, const float *scales, float *out
     }
     hist[0] = a; hist[1] = b; hist[2] = c;
 }
-extern "C" int q35_graph_conv4_add(const float *x, const float *scales, float *out, float *hist,
+extern "C" int wk_graph_conv4_add(const float *x, const float *scales, float *out, float *hist,
                                   const float *weights, const float *residual, int n, int count,
                                   int tokens, float *trace, size_t stride, cudaStream_t stream) {
     const int blocks = (n + 127) / 128;
@@ -748,17 +748,17 @@ static __global__ void weighted_rows(const float *x,float *out,const float *scal
     x+=blockIdx.y*k*n; out+=blockIdx.y*n; scales+=blockIdx.y*weight_stride;
     if(i<n){float sum=0;for(int j=0;j<k;++j)sum+=scales[j]*x[j*n+i];out[i]=sum;}
 }
-extern "C" int q35_graph_weighted(const float *x,float *out,const float *w,int n,int k,int tokens,int weight_stride,cudaStream_t s){
+extern "C" int wk_graph_weighted(const float *x,float *out,const float *w,int n,int k,int tokens,int weight_stride,cudaStream_t s){
     weighted_rows<<<dim3((n+255)/256,tokens),256,0,s>>>(x,out,w,n,k,weight_stride);return cudaGetLastError();
 }
 static __global__ void softcap_values(float *x,int n,float cap){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)x[i]=cap*tanhf(x[i]/cap);}
-extern "C" int q35_graph_softcap(float *x,int n,float cap,cudaStream_t s){if(cap>0)softcap_values<<<(n+255)/256,256,0,s>>>(x,n,cap);return cudaGetLastError();}
+extern "C" int wk_graph_softcap(float *x,int n,float cap,cudaStream_t s){if(cap>0)softcap_values<<<(n+255)/256,256,0,s>>>(x,n,cap);return cudaGetLastError();}
 
 static __global__ void scatter_at_position(const float *x, float *dst, const int *pos, int width, int elements) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < elements) dst[(size_t)*pos * width + i] = x[i];
 }
-extern "C" int q35_graph_scatter(const float *x, float *dst, const int *pos, int width, int elements, cudaStream_t stream) {
+extern "C" int wk_graph_scatter(const float *x, float *dst, const int *pos, int width, int elements, cudaStream_t stream) {
     scatter_at_position<<<(elements + 255) / 256, 256, 0, stream>>>(x, dst, pos, width, elements);
     return cudaGetLastError();
 }
@@ -767,11 +767,11 @@ static __global__ void gated_state(float *x,float *joint,const float *bias,int n
     float g=1/(1+expf(-joint[i]-bias[i])),c=tanhf(joint[i+n]+bias[i+n]);
     x[i]=c+g*(x[i]-c);joint[2*n+i]=tanhf(joint[2*n+i]+bias[2*n+i]);
 }
-extern "C" int q35_graph_gated_state(float *x,float *joint,const float *bias,int n,cudaStream_t s){gated_state<<<(n+255)/256,256,0,s>>>(x,joint,bias,n);return cudaGetLastError();}
+extern "C" int wk_graph_gated_state(float *x,float *joint,const float *bias,int n,cudaStream_t s){gated_state<<<(n+255)/256,256,0,s>>>(x,joint,bias,n);return cudaGetLastError();}
 static __global__ void advance_position(int *pos){++*pos;}
-extern "C" int q35_graph_advance(int *pos,cudaStream_t s){advance_position<<<1,1,0,s>>>(pos);return cudaGetLastError();}
+extern "C" int wk_graph_advance(int *pos,cudaStream_t s){advance_position<<<1,1,0,s>>>(pos);return cudaGetLastError();}
 static __global__ void load_token(const int *tokens,const int *at,int *dst){*dst=tokens[*at];}
-extern "C" int q35_graph_load_id(const int *tokens,const int *at,int *dst,cudaStream_t s){load_token<<<1,1,0,s>>>(tokens,at,dst);return cudaGetLastError();}
+extern "C" int wk_graph_load_id(const int *tokens,const int *at,int *dst,cudaStream_t s){load_token<<<1,1,0,s>>>(tokens,at,dst);return cudaGetLastError();}
 
 // 输入行是锚点和草稿链。首个不匹配行提供纠正词，全接受时使用链后的奖励行。
 static __global__ void verify_rows(const int *chain, const int *samples, int n, int eos,
@@ -782,7 +782,7 @@ static __global__ void verify_rows(const int *chain, const int *samples, int n, 
     *next = samples[r];
     *kept = r + (r < n && samples[r] == chain[r]);
 }
-extern "C" int q35_graph_verify_rows(const int *chain, const int *samples, int n, int eos,
+extern "C" int wk_graph_verify_rows(const int *chain, const int *samples, int n, int eos,
                                     int *kept, int *row, int *next, cudaStream_t stream) {
     verify_rows<<<1, 1, 0, stream>>>(chain, samples, n, eos, kept, row, next);
     return cudaGetLastError();
@@ -791,7 +791,7 @@ static __global__ void select_row(float *out, const float *rows, const int *inde
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < width) out[i] = rows[(size_t)*index * width + i];
 }
-extern "C" int q35_graph_select_row(float *out, const float *rows, const int *index, int width, cudaStream_t stream) {
+extern "C" int wk_graph_select_row(float *out, const float *rows, const int *index, int width, cudaStream_t stream) {
     select_row<<<(width + 255) / 256, 256, 0, stream>>>(out, rows, index, width);
     return cudaGetLastError();
 }

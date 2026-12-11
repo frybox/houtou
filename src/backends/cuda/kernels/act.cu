@@ -227,7 +227,7 @@ __global__ void k_silu_tail_rows(float *__restrict__ y, int n, int tokens, int y
 // Decode-rung fused twin of `k_conv_step` + `k_silu_tail`: one launch where the
 // launcher used to issue two.
 //
-// `q35_launch_conv_step` was already one C call, so this saves no host work --
+// `wk_launch_conv_step` was already one C call, so this saves no host work --
 // it saves a LAUNCH, and launch latency is what this rung is made of: a decode
 // token issues 1220 kernels, 723 of them non-matvec, and each costs ~3.7 us
 // standalone no matter how little it computes (/tmp/shp/lch.cu).  `conv_step`
@@ -258,44 +258,44 @@ __global__ void k_conv_step_silu(float *__restrict__ conv, float *__restrict__ y
 
 } // namespace
 
-extern "C" int q35_launch_scaled_silu_split(const float *x, float *active, float *tail, int width,
+extern "C" int wk_launch_scaled_silu_split(const float *x, float *active, float *tail, int width,
                                            int split, float scale, int rows, void *stream) {
     k_scaled_silu_split<<<rows, kThreads, 0, (cudaStream_t)stream>>>(x, active, tail, width, split, scale);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_silu(float *d_x, int n, void *stream_v) {
+extern "C" int wk_launch_silu(float *d_x, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     k_silu<<<gridFor(n), kThreads, 0, (cudaStream_t)stream_v>>>(d_x, n);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_mul_silu(float *d_out, const float *d_gate, int n, void *stream_v) {
+extern "C" int wk_launch_mul_silu(float *d_out, const float *d_gate, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     k_mul_silu<<<gridFor(n), kThreads, 0, (cudaStream_t)stream_v>>>(d_out, d_gate, n);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_mul_sigmoid(float *d_out, const float *d_gate, int n, void *stream_v) {
+extern "C" int wk_launch_mul_sigmoid(float *d_out, const float *d_gate, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     k_mul_sigmoid<<<gridFor(n), kThreads, 0, (cudaStream_t)stream_v>>>(d_out, d_gate, n);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_swiglu(float *d_gate, const float *d_up, int n, void *stream_v) {
+extern "C" int wk_launch_swiglu(float *d_gate, const float *d_up, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     k_swiglu<<<gridFor(n), kThreads, 0, (cudaStream_t)stream_v>>>(d_gate, d_up, n);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_softmax(float *d_x, int n, void *stream_v) {
+extern "C" int wk_launch_softmax(float *d_x, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     // ONE block: the reduction is block-wide, so `n` must fit the stride loop.
     k_softmax<<<1, kThreads, 0, (cudaStream_t)stream_v>>>(d_x, n);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_conv_step(float *d_conv, float *d_y, const float *d_wconv,
+extern "C" int wk_launch_conv_step(float *d_conv, float *d_y, const float *d_wconv,
                                     int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -307,10 +307,10 @@ extern "C" int q35_launch_conv_step(float *d_conv, float *d_y, const float *d_wc
 
 // Batched form: `tokens` rows of `d_y`, consecutive rows `y_stride` floats
 // apart, one shared per-channel history `d_conv`.  Equivalent to calling
-// `q35_launch_conv_step` on each row in ascending order, in TWO launches
+// `wk_launch_conv_step` on each row in ascending order, in TWO launches
 // instead of `2 * tokens`.  See `k_conv_step_rows` for why the per-token
 // coupling does not forbid batching.
-extern "C" int q35_launch_conv_step_rows(float *d_conv, float *d_y,
+extern "C" int wk_launch_conv_step_rows(float *d_conv, float *d_y,
                                          const float *d_wconv, int n, int tokens,
                                          int y_stride, void *stream_v) {
     if (n <= 0 || tokens <= 0) return (int)cudaSuccess;
@@ -325,7 +325,7 @@ extern "C" int q35_launch_conv_step_rows(float *d_conv, float *d_y,
     return (int)cudaGetLastError();
 }
 
-__global__ static void selected_situ(const float *pair, float *gate, int ff, Q35RowScales s,
+__global__ static void selected_situ(const float *pair, float *gate, int ff, WKRowScales s,
                                      float beta, float limit) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, slot = blockIdx.y;
     if (i >= ff)
@@ -335,8 +335,8 @@ __global__ static void selected_situ(const float *pair, float *gate, int ff, Q35
     gate[slot * ff + i] = beta * tanhf(g / beta) / (1 + expf(-g)) * limit * tanhf(u / limit);
 }
 
-extern "C" int q35_launch_situ_rows(const float *pair, float *out, int ff, int count,
-                                   Q35RowScales scales, float beta, float limit) {
+extern "C" int wk_launch_situ_rows(const float *pair, float *out, int ff, int count,
+                                   WKRowScales scales, float beta, float limit) {
     selected_situ<<<dim3((ff + 255) / 256, count), 256>>>(pair, out, ff, scales, beta, limit);
     return cudaGetLastError();
 }
@@ -405,7 +405,7 @@ static __global__ void sigmoid_top8_warp(const float *x, const float *bias, int 
         weights[lane] = probability * (scale / fmaxf(total, 1e-20f) * (down ? down[chosen] : 1));
     }
 }
-extern "C" int q35_graph_route(const float *x,const float *bias,int n,int k,int *ids,float *weights,
+extern "C" int wk_graph_route(const float *x,const float *bias,int n,int k,int *ids,float *weights,
         const float *up,const float *down,float *us,float scale,int tokens,cudaStream_t stream) {
     if (tokens < 16 && n == 128 && k == 8)
         sigmoid_top8_warp<<<tokens,32,0,stream>>>(x,bias,ids,weights,up,down,us,scale);
@@ -418,7 +418,7 @@ static __global__ void situ_device_scales(const float *p,float *out,int width,co
     float g = p[2*i*width+j]*s[i], u = p[(2*i+1)*width+j]*s[i];
     out[i*width+j] = beta*tanhf(g/beta)/(1+expf(-g))*limit*tanhf(u/limit);
 }
-extern "C" int q35_graph_situ(const float *x,float *out,int ff,int k,const float *s,float beta,float limit,cudaStream_t stream) {
+extern "C" int wk_graph_situ(const float *x,float *out,int ff,int k,const float *s,float beta,float limit,cudaStream_t stream) {
     situ_device_scales<<<dim3((ff+255)/256,k),256,0,stream>>>(x,out,ff,s,beta,limit);
     return cudaGetLastError();
 }

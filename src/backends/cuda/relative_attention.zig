@@ -3,7 +3,7 @@ const backend = @import("../../backend.zig");
 extern fn cudaMalloc(*?[*]u8, usize) c_int;
 extern fn cudaFree(?[*]u8) c_int;
 extern fn cudaMemcpy([*]u8, [*]const u8, usize, c_int) c_int;
-extern fn q35_relative_attention([*]const u8, [*]const u8, [*]const u8, [*]const u8, [*]u8, [*]u8, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int) c_int;
+extern fn wk_relative_attention([*]const u8, [*]const u8, [*]const u8, [*]const u8, [*]u8, [*]u8, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int) c_int;
 pub const Cache = struct {
     data: [*]u8,
     bytes: usize,
@@ -41,7 +41,7 @@ pub const Cache = struct {
         const x: [*]u8 = @ptrCast(work.ptr);
         const out = x + 4 * input_rows.len;
         if (cudaMemcpy(x, std.mem.sliceAsBytes(input_rows).ptr, 4 * input_rows.len, 1) != 0) return error.CudaUploadFailed;
-        if (q35_relative_attention(c.data, c.data + c.bytes, x, bias, out, out + 4 * args.out.len, @intCast(pos), @intCast(n), @intCast(cap), @intCast(heads), @intCast(args.kv), @intCast(hd), @intCast(rd), @intCast(args.bias.len / rd), switch (kind) {
+        if (wk_relative_attention(c.data, c.data + c.bytes, x, bias, out, out + 4 * args.out.len, @intCast(pos), @intCast(n), @intCast(cap), @intCast(heads), @intCast(args.kv), @intCast(hd), @intCast(rd), @intCast(args.bias.len / rd), switch (kind) {
             .f32 => -1,
             .f16 => 0,
             .q8_0 => 1,

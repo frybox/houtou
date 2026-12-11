@@ -735,7 +735,7 @@ pub fn kvAppendRows(
 /// `kv_type`: rows `[0, slot]` of `kcache_b` / `vcache_b` (each
 /// `kvRowBytes(kv_dim, kv_type)` bytes per row, row-major) are expanded into
 /// f32 rows in `scratch.k` / `scratch.v` by the C kernels
-/// (`q35_kv_dequant_f16/q8_0/q4_0`), then the f32 oracle
+/// (`wk_kv_dequant_f16/q8_0/q4_0`), then the f32 oracle
 /// (`ew.bufAttnDecode`, the same loop as `ew.bufAttnDecode`'s
 /// `attnDecodeKernel`) runs over those rows — so only the K/V reads change
 /// from the f32 path.
@@ -2198,13 +2198,13 @@ pub fn situRows(pair: backend.Buf, y: backend.Buf, scales: []const f32, beta: f3
     const width = y.len / scales.len;
     for (scales, 0..) |scale, i| {
         const row = pair.span(i * 2 * width, 2 * width);
-        @import("host_ops.zig").q35_host_situ(row.ptr, y.ptr + i * width, @intCast(width), scale, beta, limit);
+        @import("host_ops.zig").wk_host_situ(row.ptr, y.ptr + i * width, @intCast(width), scale, beta, limit);
     }
 }
 pub fn weightedSumRows(x: backend.Buf, y: backend.Buf, scales: []const f32, top: usize) void {
     const width = x.len / scales.len;
     @memset(y.slice(), 0);
-    for (scales, 0..) |scale, i| @import("host_ops.zig").q35_host_axpy(y.ptr + i / top * width, x.ptr + i * width, @intCast(width), scale);
+    for (scales, 0..) |scale, i| @import("host_ops.zig").wk_host_axpy(y.ptr + i / top * width, x.ptr + i * width, @intCast(width), scale);
 }
 
 test "128 列 IQ4_NL 行读取最后一个物理块" {

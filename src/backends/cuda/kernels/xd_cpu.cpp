@@ -4,7 +4,7 @@
 // it launches device kernels through their function pointers.  A build without
 // `-Dcuda=true` has no CUDA headers on the include path and must not link any
 // `__global__` symbol, so `xd.cu` is only ever compiled by nvcc.  This shim is
-// the same source with the kernel half switched off by `Q35_XD_NO_KERNELS`; what
+// the same source with the kernel half switched off by `WK_XD_NO_KERNELS`; what
 // remains is the ABI, the op roster and the argument constructors, which the
 // Zig module needs in every build (see src/backends/cuda/xd.zig).
 //
@@ -14,5 +14,5 @@
 //
 // Keep this file trivial: its only job is the `#include` and the `#define`, so
 // there is exactly one copy of the table's source.
-#define Q35_XD_NO_KERNELS 1
+#define WK_XD_NO_KERNELS 1
 #include "xd.cu"

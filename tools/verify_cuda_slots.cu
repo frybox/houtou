@@ -1,7 +1,7 @@
 // Slot-by-slot numeric acceptance for the P2c device kernels.
 //
 // Method: each kernel is compiled from its real source in src/backends/cuda/kernels/ and
-// called through its real `q35_launch_*` entry point (the same symbol
+// called through its real `wk_launch_*` entry point (the same symbol
 // backend_cuda.zig calls).  The expected value is computed HERE, in C, by a
 // line-by-line transcription of the CPU reference named in the comment above
 // each check (src/backends/cpu/elementwise.zig / src/engine.zig).  The harness therefore
@@ -42,18 +42,18 @@
 #include <string.h>
 
 extern "C" {
-int q35_launch_rmsnorm(float *d_out, const float *d_x, const float *d_w,
+int wk_launch_rmsnorm(float *d_out, const float *d_x, const float *d_w,
                        int rows, int n, float eps, void *stream);
-int q35_launch_softmax(float *d_x, int n, void *stream);
-int q35_launch_swiglu(float *d_gate, const float *d_up, int n, void *stream);
-int q35_launch_gdn_step(float *d_state, const float *d_k, const float *d_v,
+int wk_launch_softmax(float *d_x, int n, void *stream);
+int wk_launch_swiglu(float *d_gate, const float *d_up, int n, void *stream);
+int wk_launch_gdn_step(float *d_state, const float *d_k, const float *d_v,
                         const float *d_q, float *d_km, float *d_delta,
                         float *d_out, float gamma, float beta, int vd,
                         void *stream);
-int q35_launch_gdn_gamma(const float *d_a_raw, float *d_b_raw,
+int wk_launch_gdn_gamma(const float *d_a_raw, float *d_b_raw,
                          const float *d_ssm_a, const float *d_dt_bias,
                          float *d_gamma, int nv, void *stream);
-int q35_launch_attn_decode(const float *d_q, const float *d_gate,
+int wk_launch_attn_decode(const float *d_q, const float *d_gate,
                            const float *d_kcache, const float *d_vcache,
                            float *d_att, float *d_gout, int slot, int heads,
                            int gqa, int hd, int kv_dim, float scale,
@@ -113,10 +113,10 @@ static void check_rmsnorm(int n) {
 
     float *dx = up(x, n), *dw = up(w, n), *dout = NULL;
     cudaMalloc(&dout, (size_t)n * 4);
-    q35_launch_rmsnorm(dout, dx, dw, 1, n, eps, NULL);
+    wk_launch_rmsnorm(dout, dx, dw, 1, n, eps, NULL);
     down(got, dout, n);
     report("rmsnorm", got, want, n);
-    if (getenv("Q35_SHOW")) for (int i = 0; i < 3; ++i) printf("   [%d] got=%.8g want=%.8g\n", i, got[i], want[i]);
+    if (getenv("WK_SHOW")) for (int i = 0; i < 3; ++i) printf("   [%d] got=%.8g want=%.8g\n", i, got[i], want[i]);
     cudaFree(dx); cudaFree(dw); cudaFree(dout); free(x); free(w); free(want); free(got);
 }
 
@@ -131,7 +131,7 @@ static void check_softmax(int n) {
     for (int i = 0; i < n; ++i) want[i] /= sum;
 
     float *dx = up(x, n);
-    q35_launch_softmax(dx, n, NULL);
+    wk_launch_softmax(dx, n, NULL);
     down(got, dx, n);
     report("softmax", got, want, n);
     cudaFree(dx); free(x); free(want); free(got);
@@ -147,7 +147,7 @@ static void check_swiglu(int n) {
         want[i] = (gv / (1.0f + expf(-gv))) * u[i];
     }
     float *dg = up(g, n), *du = up(u, n);
-    q35_launch_swiglu(dg, du, n, NULL);
+    wk_launch_swiglu(dg, du, n, NULL);
     down(got, dg, n);
     report("swiglu", got, want, n);
     cudaFree(dg); cudaFree(du); free(g); free(u); free(want); free(got);
@@ -186,7 +186,7 @@ static void check_gdn_step(int vd, float gamma, float beta) {
     float *dS = up(S, nn), *dk = up(k, vd), *dv = up(v, vd), *dq = up(q, vd);
     float *dkm = NULL, *ddelta = NULL, *dout = NULL;
     cudaMalloc(&dkm, vd * 4); cudaMalloc(&ddelta, vd * 4); cudaMalloc(&dout, vd * 4);
-    const int rc = q35_launch_gdn_step(dS, dk, dv, dq, dkm, ddelta, dout, gamma, beta, vd, NULL);
+    const int rc = wk_launch_gdn_step(dS, dk, dv, dq, dkm, ddelta, dout, gamma, beta, vd, NULL);
     if (rc != 0) { printf("gdn_step launch FAILED rc=%d (%s)\n", rc, cudaGetErrorString((cudaError_t)rc)); g_fail = 1; return; }
     down(gotS, dS, nn); down(got_km, dkm, vd); down(got_delta, ddelta, vd); down(got_out, dout, vd);
     report("gdn_step km", got_km, want_km, vd);
@@ -219,7 +219,7 @@ static void check_gdn_gamma(int nv) {
     }
     float *da = up(a, nv), *db = up(b, nv), *dA = up(A, nv), *ddt = up(dt, nv), *dg = NULL;
     cudaMalloc(&dg, nv * 4);
-    q35_launch_gdn_gamma(da, db, dA, ddt, dg, nv, NULL);
+    wk_launch_gdn_gamma(da, db, dA, ddt, dg, nv, NULL);
     down(got_b, db, nv); down(got_g, dg, nv);
     report("gdn_gamma beta", got_b, want_b, nv);
     report("gdn_gamma gamma", got_g, want_g, nv);
@@ -281,7 +281,7 @@ static void check_attn(int slot, int heads, int gqa, int hd) {
     float *dkc = up(kc, nrows * kv_dim), *dvc = up(vc, nrows * kv_dim);
     float *datt = NULL, *dgout = NULL;
     cudaMalloc(&datt, nrows * 4); cudaMalloc(&dgout, heads * hd * 4);
-    const int rc = q35_launch_attn_decode(dq, dgate, dkc, dvc, datt, dgout, slot,
+    const int rc = wk_launch_attn_decode(dq, dgate, dkc, dvc, datt, dgout, slot,
                                           heads, gqa, hd, kv_dim, scale, NULL);
     if (rc != 0) { printf("attn_decode launch FAILED rc=%d (%s)\n", rc, cudaGetErrorString((cudaError_t)rc)); g_fail = 1; return; }
     float *got_att = (float *)malloc(nrows * 4);
@@ -289,7 +289,7 @@ static void check_attn(int slot, int heads, int gqa, int hd) {
     down(got_att, datt, nrows);
     report("attn gout (slot=5)", got, want, heads * hd);
     report("attn probs", got_att, want_att, nrows);
-    if (getenv("Q35_SHOW")) {
+    if (getenv("WK_SHOW")) {
         int worst = 0; double wd = 0;
         for (int i = 0; i < nrows; ++i) {
             double d = fabs((double)got_att[i] - (double)want_att[i]);
@@ -346,7 +346,7 @@ static void check_gdn_drift(int vd, int steps) {
         cudaMemcpy(dk, k, vd * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dv, v, vd * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dq, q, vd * 4, cudaMemcpyHostToDevice);
-        if (q35_launch_gdn_step(dS, dk, dv, dq, dkm, ddelta, dout, 0.98f, 0.5f, vd, NULL) != 0) {
+        if (wk_launch_gdn_step(dS, dk, dv, dq, dkm, ddelta, dout, 0.98f, 0.5f, vd, NULL) != 0) {
             printf("gdn drift launch failed\n"); g_fail = 1; return;
         }
         if (step == steps - 1) {

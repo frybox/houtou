@@ -16,7 +16,7 @@
 //
 //   1. one cudaMalloc of ~40 KB -- the sum of the twelve tables (twice in the
 //      process lifetime only if the host page size is 4 KiB instead of 64 KiB;
-//      see the alignment note in q35_launch_init_tables),
+//      see the alignment note in wk_launch_init_tables),
 //   2. one cudaMemcpyAsync of each host array into its slice of that buffer,
 //   3. one cudaMemcpyToSymbolAsync per table, writing the *device address* of
 //      its slice into the `__device__` pointer of the same name,
@@ -26,7 +26,7 @@
 // reach the uploaded copy -- see iq_tables.cuh for why the pointer carries the
 // table's name.
 //
-// The host end of step 2 is NOT written here: `q35_host_tables()` (in
+// The host end of step 2 is NOT written here: `wk_host_tables()` (in
 // iq_tables_host.c) returns the twelve (address, length) records, expanded from
 // src/backends/cuda/kernels/iq_tables_list.inc -- the one place that knows the order,
 // types and lengths of the tables.  This file expands the same list, in the same
@@ -37,7 +37,7 @@
 // WHY cudaMemcpyToSymbolAsync AND NOT A LITTLE INIT KERNEL
 // ---------------------------------------------------------------------------
 // An earlier revision wired the pointers up with a
-// `q35_init_tables_kernel<<<1,1>>>` and justified it with the claim that under
+// `wk_init_tables_kernel<<<1,1>>>` and justified it with the claim that under
 // -rdc=true a cudaMemcpyToSymbol on a `__device__` object resolves through a
 // HOST STUB and fails with cudaErrorInvalidDeviceSymbol at run time.  That claim
 // was RE-MEASURED on this toolchain (nvcc 13.0, V13.0.88, RTX 4090 D sm_89) and
@@ -107,7 +107,7 @@
 // header does not emit `extern` declarations for the objects this file owns --
 // see the guard's comment in iq_tables.cuh (no-rdc builds treat that pair as a
 // redefinition).
-#define Q35_IQ_TABLES_DEFINING_POINTERS 1
+#define WK_IQ_TABLES_DEFINING_POINTERS 1
 #include "iq_tables.cuh"
 
 // ---------------------------------------------------------------------------
@@ -116,13 +116,13 @@
 // tables: 12 pointers, 96 bytes.  Their order is the .inc's order, which is also
 // the order of the host records -- record i is written into pointer i.
 // ---------------------------------------------------------------------------
-/* The PTX symbols are `q35_d_<table>` -- NOT `<table>`: a `__device__` pointer
+/* The PTX symbols are `wk_d_<table>` -- NOT `<table>`: a `__device__` pointer
  * definition also emits a host stub under the same name, which now collides with
  * src/iq_tables.zig's `pub export const <table>[n]` in the shared executable.
  * See the long note in iq_tables.cuh (measured multiple-definition + segfault). */
-#define Q35_DEV_PTR_DEF(name, elem, count) __device__ const elem *q35_d_##name;
-Q35_IQ_TABLE_LIST(Q35_DEV_PTR_DEF)
-#undef Q35_DEV_PTR_DEF
+#define WK_DEV_PTR_DEF(name, elem, count) __device__ const elem *wk_d_##name;
+WK_IQ_TABLE_LIST(WK_DEV_PTR_DEF)
+#undef WK_DEV_PTR_DEF
 
 namespace {
 
@@ -132,22 +132,22 @@ namespace {
 // byte size is count * sizeof(elem), the same arithmetic iq_tables_host.c does
 // with sizeof(array).
 struct TablePlan {
-    const void *host;   // host address of the table   (filled from q35_host_tables)
+    const void *host;   // host address of the table   (filled from wk_host_tables)
     size_t bytes;       // its size in bytes           (same source)
     size_t offset;      // its slice in the device buffer (computed below)
     const void *symbol; // address OF the `__device__` pointer object (the symbol)
 };
 
-constexpr int kTableCount = Q35_HOST_TABLE_COUNT;   // == 12, from the shared list
+constexpr int kTableCount = WK_HOST_TABLE_COUNT;   // == 12, from the shared list
 
 // Device pointer per table index, again expanded from the shared list so the
 // order is stated once.  `elem` is unused: a memcpy of a pointer *value* needs
 // only the symbol, not the pointee's type.
-#define Q35_PLAN_SYMBOL(name, elem, count) (const void *)&q35_d_##name,
+#define WK_PLAN_SYMBOL(name, elem, count) (const void *)&wk_d_##name,
 const void *const kSymbols[kTableCount] = {
-    Q35_IQ_TABLE_LIST(Q35_PLAN_SYMBOL)
+    WK_IQ_TABLE_LIST(WK_PLAN_SYMBOL)
 };
-#undef Q35_PLAN_SYMBOL
+#undef WK_PLAN_SYMBOL
 
 } // namespace
 
@@ -157,17 +157,17 @@ const void *const kSymbols[kTableCount] = {
 // NOT `inline` and not `constexpr` on purpose while these were host pointers
 // into a separately linked .so: an aggressively folded plan could drop the
 // array addresses as dead constants and let the linker believe nothing
-// referenced the tables.  That is no longer possible (q35_host_tables() is an
+// referenced the tables.  That is no longer possible (wk_host_tables() is an
 // opaque call across translation units and its records are runtime values), but
 // the function stays out of line because it is called once per process.
 //
 // The offsets are accumulated here rather than written out in the initializer
 // because a hand-maintained running sum twelve entries long is the class of
 // copy-paste bug that silently shifts every table by 8 bytes.
-static void q35_plan_tables(TablePlan (&plan)[kTableCount], size_t *total_out) {
-    const q35_host_table *hosts = nullptr;
+static void wk_plan_tables(TablePlan (&plan)[kTableCount], size_t *total_out) {
+    const wk_host_table *hosts = nullptr;
     int n = 0;
-    q35_host_tables(&hosts, &n);
+    wk_host_tables(&hosts, &n);
 
     // A count mismatch means the .inc and this file disagree about how many
     // tables exist -- refuse rather than copy half of them.
@@ -203,7 +203,7 @@ size_t g_init_bytes = 0;             // device bytes actually uploaded
  *
  * Returns 0 (cudaSuccess) or the numeric cudaError_t of the first failure, so
  * src/backends/cuda/backend.zig can turn it into a named error with cudaGetErrorString()
- * -- the same contract as every other q35_launch_* here (see api.h).  A failure
+ * -- the same contract as every other wk_launch_* here (see api.h).  A failure
  * is NEVER swallowed: the backend refuses to run IQ types rather than index a
  * null pointer.
  *
@@ -216,7 +216,7 @@ size_t g_init_bytes = 0;             // device bytes actually uploaded
  * cudaMemcpyAsync on that stream so a future non-null caller still gets correct
  * ordering; with null it is the default stream, i.e. the same as cudaMemcpy.
  */
-extern "C" int q35_launch_init_tables(void *stream) {
+extern "C" int wk_launch_init_tables(void *stream) {
     if (g_init_attempted) return g_init_error;
     g_init_attempted = true;
 
@@ -224,9 +224,9 @@ extern "C" int q35_launch_init_tables(void *stream) {
 
     TablePlan plan[kTableCount];
     size_t total = 0;
-    q35_plan_tables(plan, &total);
+    wk_plan_tables(plan, &total);
     if (total == 0) {
-        // q35_host_tables() reported an unexpected table count (see q35_plan_tables).
+        // wk_host_tables() reported an unexpected table count (see wk_plan_tables).
         // cudaErrorInvalidValue, not a silent success: the backend must refuse IQ.
         g_init_error = static_cast<int>(cudaErrorInvalidValue);
         return g_init_error;
@@ -251,7 +251,7 @@ extern "C" int q35_launch_init_tables(void *stream) {
                               cudaMemcpyHostToDevice, s);
         if (err != cudaSuccess) {
             // Keep the allocation: the process-wide pointer is freed by
-            // q35_launch_deinit_tables(), and freeing here would leave the
+            // wk_launch_deinit_tables(), and freeing here would leave the
             // backend unable to retry or to report a consistent state.
             g_init_error = static_cast<int>(err);
             return g_init_error;
@@ -292,7 +292,7 @@ extern "C" int q35_launch_init_tables(void *stream) {
 /* Bytes the codebooks occupy on the device; 0 when the upload did not happen.
  * Pure host read of file-scope state (no CUDA call), for the backend's
  * WUKONG_PROF line. */
-extern "C" unsigned long long q35_iq_tables_bytes(void) {
+extern "C" unsigned long long wk_iq_tables_bytes(void) {
     return static_cast<unsigned long long>(g_init_bytes);
 }
 
@@ -300,14 +300,14 @@ extern "C" unsigned long long q35_iq_tables_bytes(void) {
  * pointer if init failed, which is why the backend turns a failure into a load
  * error -- but it makes "did init actually run?" answerable from a debugger or a
  * test without a device query. */
-extern "C" int q35_iq_tables_ready(void) {
+extern "C" int wk_iq_tables_ready(void) {
     return (g_init_bytes != 0) ? 1 : 0;
 }
 
 /* Release the device buffer.  Called from CudaBackend.deinit so a second backend
  * in the same process (tests) does not leak it.  Safe when the upload never
  * happened.  Resets the idempotence flag so a later backend re-uploads. */
-extern "C" void q35_launch_deinit_tables(void) {
+extern "C" void wk_launch_deinit_tables(void) {
     if (g_tables != nullptr) {
         (void)cudaFree(g_tables);
         g_tables = nullptr;

@@ -89,50 +89,50 @@ const cuda_arch = "-arch=sm_89";
 /// registration check inside `if (cuda_enabled)` compares the two so the
 /// omission fails loudly at build time instead of silently at run time.
 const cuda_sources = [_][]const u8{
-    // GPU hardware probe (q35_gpu_cc, q35_gpu_sm_count, q35_gpu_name):
+    // GPU hardware probe (wk_gpu_cc, wk_gpu_sm_count, wk_gpu_name):
     // the CUDA-side mirror of src/backends/cpu/x86/cpu_caps.c, host-only code,
     // probed once on first use.
     "caps.cu",
-    // block quantize / dequantize launchers (q35_launch_quantize_q8_0,
-    // q35_launch_dequantize_q8_0)
+    // block quantize / dequantize launchers (wk_launch_quantize_q8_0,
+    // wk_launch_dequantize_q8_0)
     "convert.cu",
     // Placeholder for the device-side IQ codebooks.  The data used to be defined
     // here (via the macro-instantiated host header); it now lives only in
     // src/iq_tables.zig, and the device side has not been ported yet.  Kept in
     // the list so the build graph is unchanged; see the file's header comment.
     "iq_tables.cu",
-    // mat-vec launchers (q35_launch_mul_mat_vec_q8_0, q35_launch_mul_mat_vec_f32)
+    // mat-vec launchers (wk_launch_mul_mat_vec_q8_0, wk_launch_mul_mat_vec_f32)
     "mmvq.cu",
     "mmvq_small.cu",
     // prefill (tokens > 1) mat-mul with K-dimension reuse + coalesced loads:
-    // q35_launch_mul_mat_vec_tile, dispatched from mmvq.cu behind
+    // wk_launch_mul_mat_vec_tile, dispatched from mmvq.cu behind
     // $WUKONG_CUDA_MMQ; see that file's header for the tile and why the
     // reduction order is still b = 0..nblk-1 left to right.
     "mmq.cu",
-    // pure elementwise activation launchers (q35_launch_scale_vec,
+    // pure elementwise activation launchers (wk_launch_scale_vec,
     // _add_resid, _copy_range, _zero_buf) -- P2b, first batch
     "elementwise.cu",
-    // normalisation launchers (q35_launch_rmsnorm, _l2norm) -- P2b, second
+    // normalisation launchers (wk_launch_rmsnorm, _l2norm) -- P2b, second
     // batch; first kernels here whose reduction order differs from the CPU's
     "norm.cu",
-    // activation launchers (q35_launch_silu, _mul_silu, _mul_sigmoid,
+    // activation launchers (wk_launch_silu, _mul_silu, _mul_sigmoid,
     // _swiglu, _softmax, _conv_step) -- P2b, second batch.  ULP-level (the
     // device expf is not glibc's), see the file header.
     "act.cu",
     "row_ops.cu",
     "dense_gemm.cu",
     // P2c: the state-machine kernels that only became device-able once KV and
-    // the GDN state are device regions -- q35_launch_attn_decode
-    // (scores/softmax/PV/gate) and q35_launch_gdn_step + _gdn_gamma (delta
+    // the GDN state are device regions -- wk_launch_attn_decode
+    // (scores/softmax/PV/gate) and wk_launch_gdn_step + _gdn_gamma (delta
     // rule).  These are the only kernels here with a WRITTEN accumulation
     // contract, because GDN state error carries across tokens; see both files.
     "attn.cu",
     "gdn.cu",
-    // q35_launch_rope64 -- rotary embedding.  NOT bit-exact (the device powf
+    // wk_launch_rope64 -- rotary embedding.  NOT bit-exact (the device powf
     // is not glibc's, and the phase error grows with `pos`), so dRope64 keeps
     // it behind $WUKONG_CUDA_ROPE; see rope.cu's header for why.
     "rope.cu",
-    // Device-side sampling (q35_launch_sample): temperature -> top-k -> top-p ->
+    // Device-side sampling (wk_launch_sample): temperature -> top-k -> top-p ->
     // draw, all reading their per-token parameters from one device control
     // block so the chain can live INSIDE the captured decode graph.  Replaces
     // the host sampler's 1 MB D2H; see the file header for the graph constraint
@@ -193,12 +193,12 @@ pub fn build(b: *std.Build) void {
     // The CUDA backend needs exactly one compile-time fact -- "were the .cu
     // objects put on the link line?" -- and it must come from the build, not
     // from probing the symbol table.  The previous mechanism
-    // (`@hasDecl(Kernels, "q35_launch_mul_mat_vec")` over a struct of
+    // (`@hasDecl(Kernels, "wk_launch_mul_mat_vec")` over a struct of
     // `extern fn`) was wrong: `@hasDecl` asks "does this type have such a
     // member?", and it answers `false` for these even when the C definition is
     // linked into the very same executable -- so every CUDA build silently took
     // the CPU-only stub branch, printing "this executable was built without CUDA
-    // kernels" while `nm` showed all nine `T q35_launch_*` linked in.
+    // kernels" while `nm` showed all nine `T wk_launch_*` linked in.
     //
     // ONE variable, ONE source of truth: `cuda_enabled` is read here and used
     // both for this option and for the `if (cuda_enabled)` block below that
@@ -409,7 +409,7 @@ pub fn build(b: *std.Build) void {
     // §1.4.
     //
     // WHY IT IS COMPILED TWICE, ON PURPOSE:
-    //   * with `Q35_XD_NO_KERNELS`, through Zig's own C++ front end, into `mod`.
+    //   * with `WK_XD_NO_KERNELS`, through Zig's own C++ front end, into `mod`.
     //     That object has no kernel definitions and no references to any, so a
     //     CPU-only build links and the module's roster/ABI queries work.  It is
     //     what makes `src/tests/graph_tests.zig` runnable in `zig build test`.
@@ -421,7 +421,7 @@ pub fn build(b: *std.Build) void {
     // The ABI asserts in xd.h run in both compilations, so `src/backends/cuda/xd.zig`'s
     // layout checks are checked from the C++ side as well.
     {
-        // `xd_cpu.cpp` is `xd.cu` with `Q35_XD_NO_KERNELS` defined (see the
+        // `xd_cpu.cpp` is `xd.cu` with `WK_XD_NO_KERNELS` defined (see the
         // file): same table source, kernel half switched off, and a `.cpp`
         // extension so Zig's C++ front end (not its CUDA path) compiles it.
         const xd_host = b.addSystemCommand(&.{ b.graph.zig_exe, "c++", "-std=c++17", "-O2", "-c", "-I" });
@@ -445,7 +445,7 @@ pub fn build(b: *std.Build) void {
         // Registration check: every .cu on disk must be in `cuda_sources` at the
         // top of this file.  Without this, adding a kernel file is a silent
         // no-op at build time and only shows up at run time as
-        // `missingKernel(lib, path, "q35_launch_...")` from backend_cuda.zig.
+        // `missingKernel(lib, path, "wk_launch_...")` from backend_cuda.zig.
         std.debug.print("cuda: {} file(s) in {s}, {} registered for nvcc -c\n", .{ cuda_files.len, cuda_dir, cuda_sources.len });
         var unregistered: usize = 0;
         for (cuda_files) |p| {
@@ -561,7 +561,7 @@ pub fn build(b: *std.Build) void {
         // already chain through stage 1).
         for (objs) |o| dlink.addFileArg(o);
 
-        // The host half of the IQ codebook upload: `q35_host_tables()` in
+        // The host half of the IQ codebook upload: `wk_host_tables()` in
         // src/backends/cuda/kernels/iq_tables_host.c.  It is PLAIN C, not CUDA -- it only
         // declares the twelve arrays that src/iq_tables.zig defines and records
         // their addresses and `sizeof`s -- so it is compiled with Zig's own C
@@ -593,7 +593,7 @@ pub fn build(b: *std.Build) void {
             // Same dependency discipline as stage 1: the .inc it expands and the
             // .cuh it may include are not on the command line.
             for (cuda_files) |p| step.addFileInput(b.path(p));
-            // `q35_host_tables` need not be device-linked, so it goes to the
+            // `wk_host_tables` need not be device-linked, so it goes to the
             // executable directly (nvlink would ignore a host-only object).
             exe.root_module.addObjectFile(host_obj);
             test_mod.addObjectFile(host_obj);

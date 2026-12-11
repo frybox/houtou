@@ -136,7 +136,7 @@ static __global__ void rms_pair(float *out, const float *a, const float *b, int 
     const float scale = 1.f / sqrtf(block_reduce(ss) / (float)n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * scale;
 }
-extern "C" int q35_graph_rms_pair(float *out, const float *a, const float *b, int n, float eps, int rows, cudaStream_t stream) {
+extern "C" int wk_graph_rms_pair(float *out, const float *a, const float *b, int n, float eps, int rows, cudaStream_t stream) {
     rms_pair<<<dim3(2, rows), kThreads, 0, stream>>>(out, a, b, n, eps);
     return cudaGetLastError();
 }
@@ -176,7 +176,7 @@ __global__ void k_l2norm_strided(float *__restrict__ x, int n, float eps,
 // The GDN prelude normalises `nk` q rows and `nk` k rows that sit in ONE
 // contiguous buffer (`qkv`: q at 0, k at `kq_dim`, v after), then scales only
 // the q rows by 1/sqrt(kd).  That was three launches per layer -- two
-// `q35_launch_l2norm` plus one `q35_launch_scale_vec` -- 144 per token across
+// `wk_launch_l2norm` plus one `wk_launch_scale_vec` -- 144 per token across
 // the 48 recurrent layers.
 //
 // Why it is worth fusing.  A decode token issues 1220 kernels, 723 of them
@@ -214,7 +214,7 @@ __global__ void k_l2norm_qk_scale(float *__restrict__ x, int nk, int kd,
 
 } // namespace
 
-extern "C" int q35_launch_l2norm_qk_scale(float *d_x, int nk, int kd, int k_offset,
+extern "C" int wk_launch_l2norm_qk_scale(float *d_x, int nk, int kd, int k_offset,
                                           float eps, float qscale, void *stream_v) {
     if (nk <= 0 || kd <= 0) return (int)cudaSuccess;
     if (k_offset < nk * kd) return (int)cudaErrorInvalidValue;
@@ -223,13 +223,13 @@ extern "C" int q35_launch_l2norm_qk_scale(float *d_x, int nk, int kd, int k_offs
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_rmsnorm_sigmoid128(float *x, const float *gate, const float *w, int rows,
+extern "C" int wk_launch_rmsnorm_sigmoid128(float *x, const float *gate, const float *w, int rows,
                                              float eps, void *stream) {
     rmsnorm_sigmoid128<<<rows, 128, 0, (cudaStream_t)stream>>>(x, gate, w, eps);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_rmsnorm(float *d_out, const float *d_x, const float *d_w,
+extern "C" int wk_launch_rmsnorm(float *d_out, const float *d_x, const float *d_w,
                                   int rows, int n, float eps, void *stream_v) {
     if (n <= 0 || rows <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -237,7 +237,7 @@ extern "C" int q35_launch_rmsnorm(float *d_out, const float *d_x, const float *d
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_l2norm(float *d_x, int rows, int n, float eps, void *stream_v) {
+extern "C" int wk_launch_l2norm(float *d_x, int rows, int n, float eps, void *stream_v) {
     if (n <= 0 || rows <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_l2norm<<<rows, kThreads, 0, stream>>>(d_x, n, eps);
@@ -248,7 +248,7 @@ extern "C" int q35_launch_l2norm(float *d_x, int rows, int n, float eps, void *s
 // `row_stride` floats past token t-1's.  `row_offset` selects which run inside
 // the row block (the q run at 0, the k run at `kq_dim`); it is an element offset
 // so the caller does not have to slice the Buf.
-extern "C" int q35_launch_l2norm_strided(float *d_x, int row_offset, int rows, int n,
+extern "C" int wk_launch_l2norm_strided(float *d_x, int row_offset, int rows, int n,
                                         float eps, int tokens, int row_stride,
                                         void *stream_v) {
     if (n <= 0 || rows <= 0 || tokens <= 0) return (int)cudaSuccess;
@@ -276,7 +276,7 @@ static __global__ void clip_head(float *x, const float *w, int n, float threshol
     const int head = blockIdx.x;
     clip_row(x + (blockIdx.y * gridDim.x + head) * n, w ? w + head * n : nullptr, n, threshold, alpha, floor, *pos + blockIdx.y);
 }
-extern "C" int q35_graph_clip(float *x,const float *w,int n,int h,float threshold,float alpha,int floor,const int *pos,int tokens,cudaStream_t s){
+extern "C" int wk_graph_clip(float *x,const float *w,int n,int h,float threshold,float alpha,int floor,const int *pos,int tokens,cudaStream_t s){
     clip_head<<<dim3(h,tokens),kThreads,0,s>>>(x,w,n,threshold,alpha,floor,pos);return cudaGetLastError();
 }
 struct ConvCacheRow {
@@ -331,11 +331,11 @@ static __global__ void prepare_attention(ClipRow query, ClipRow relative, ConvCa
         const float ss = block_reduce(__fmul_rn(x, x));
         const float scale = is_key ? query.threshold / fmaxf(query.threshold, sqrtf(ss)) : 1.f / sqrtf(ss / 128.f + eps);
         const size_t at = (size_t)((*pos + t) % slots) * kv_heads * 128 + i;
-        row.cache[at] = q35_st_scale_bits(x * scale);
+        row.cache[at] = wk_st_scale_bits(x * scale);
         __syncthreads();
     }
 }
-extern "C" int q35_graph_prepare_attention(const ClipRow *queries, const ConvCacheRow *cache, const int *pos,
+extern "C" int wk_graph_prepare_attention(const ClipRow *queries, const ConvCacheRow *cache, const int *pos,
         int slots, int heads, int kv_heads, float alpha, int floor, float eps, int tokens, float *key_trace, float *value_trace, size_t stride, cudaStream_t stream) {
     prepare_attention<<<2 * (heads + kv_heads), 128, 0, stream>>>(queries[0], queries[1], cache[0], cache[1],
         pos, slots, heads, kv_heads, alpha, floor, eps, tokens, key_trace, value_trace, stride);
@@ -384,7 +384,7 @@ static int launch_mix(Rows states, const float *q, float *out, float *scores, in
     mix_states<<<dim3((n + 255) / 256, nq, tokens), 256, 0, stream>>>(states, out, scores, n, count);
     return cudaGetLastError();
 }
-extern "C" int q35_graph_mix(const float *x, const float *const *parts, const float *q, float *out,
+extern "C" int wk_graph_mix(const float *x, const float *const *parts, const float *q, float *out,
                              float *scores, int n, int count, int nq, int tokens, cudaStream_t stream) {
     if (x) return launch_mix(ContiguousMixRows{x}, q, out, scores, n, count, nq, tokens, stream);
     MixRows states{};

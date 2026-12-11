@@ -4,12 +4,12 @@
 #include <stdint.h>
 #include <string.h>
 
-void q35_host_rms_norm(float *dst, const float *src, const float *weight, int n, float eps) {
+void wk_host_rms_norm(float *dst, const float *src, const float *weight, int n, float eps) {
     float inv = 1 / sqrtf(f32_dot_f32(n, src, src) / n + eps);
     for (int i = 0; i < n; i++)
         dst[i] = src[i] * inv * (weight ? weight[i] : 1);
 }
-void q35_host_softmax_mix(float *dst, const float *const *states, int count, const float *query, int n,
+void wk_host_softmax_mix(float *dst, const float *const *states, int count, const float *query, int n,
              float *score) {
     float peak = -INFINITY, sum = 0;
     for (int j = 0; j < count; j++) {
@@ -36,7 +36,7 @@ static inline float gate_tanh(float x) {
     t = (2 * t) / (1 + t * t);
     return (2 * t) / (1 + t * t);
 }
-void q35_host_tanh_gated_update(float *dst, const float *msg, const float *gain, const float *forget, int n) {
+void wk_host_tanh_gated_update(float *dst, const float *msg, const float *gain, const float *forget, int n) {
     for (int i = 0; i < n; i++)
         dst[i] = (1 - gate_tanh(forget[i])) * dst[i] + gate_tanh(gain[i]) * msg[i];
 }
@@ -58,7 +58,7 @@ static inline __attribute__((always_inline)) void residual_short_conv(float *x, 
         x[i] = sum * scale;
     }
 }
-void q35_host_residual_short_conv(float *x, float *history, const float *w, const float *dynamic,
+void wk_host_residual_short_conv(float *x, float *history, const float *w, const float *dynamic,
                                   int n, int taps, int heads) {
     if (taps == 4) {
         // 每个头共用动态系数，固定四个 tap 使编译器展开历史移位。
@@ -72,7 +72,7 @@ void q35_host_residual_short_conv(float *x, float *history, const float *w, cons
         residual_short_conv(x, history, w, dynamic, n, taps, heads);
     }
 }
-void q35_host_clip_head_norm(float *x, const float *weight, int n, int heads, float threshold, float tau) {
+void wk_host_clip_head_norm(float *x, const float *weight, int n, int heads, float threshold, float tau) {
     for (int h = 0; h < heads; h++) {
         float *v = x + h * n;
         if (weight)
@@ -84,7 +84,7 @@ void q35_host_clip_head_norm(float *x, const float *weight, int n, int heads, fl
     }
 }
 // 距离达到 extent 时偏置为零。分母包含可学习的 sink，其值向量为零。
-void q35_host_gated_relative_attention(float *dst, const float *q, const float *keys, const float *values,
+void wk_host_gated_relative_attention(float *dst, const float *q, const float *keys, const float *values,
                 const float *rel, const float *bias, const float *sink, const float *gate, int pos,
                 int capacity, int heads, int kvheads, int d, int rd, int extent, float *scores) {
     int first = pos >= capacity ? pos - capacity + 1 : 0;
@@ -114,7 +114,7 @@ void q35_host_gated_relative_attention(float *dst, const float *q, const float *
             out[j] /= sum * (1 + expf(-gate[h * d + j]));
     }
 }
-void q35_host_sigmoid_topk(float *score, const float *bias, int n, int k, int *ids, float *weights,
+void wk_host_sigmoid_topk(float *score, const float *bias, int n, int k, int *ids, float *weights,
                float scale) {
     for (int i = 0; i < n; i++)
         score[i] = 1 / (1 + expf(-score[i]));
@@ -137,24 +137,24 @@ void q35_host_sigmoid_topk(float *score, const float *bias, int n, int k, int *i
     for (int j = 0; j < k; j++)
         weights[j] *= scale / fmaxf(sum, 1e-20f);
 }
-void q35_host_situ(const float *pair, float *out, int n, float scale, float beta, float lb) {
+void wk_host_situ(const float *pair, float *out, int n, float scale, float beta, float lb) {
     for (int i = 0; i < n; i++) {
         float g = pair[i] * scale, u = pair[n + i] * scale;
         out[i] = beta * tanhf(g / beta) / (1 + expf(-g)) * lb * tanhf(u / lb);
     }
 }
-void q35_host_axpy(float *dst, const float *src, int n, float scale) {
+void wk_host_axpy(float *dst, const float *src, int n, float scale) {
     for (int i = 0; i < n; i++)
         dst[i] += scale * src[i];
 }
-void q35_host_softcap(float *x, int n, float cap) {
+void wk_host_softcap(float *x, int n, float cap) {
     if (cap > 0)
         for (int i = 0; i < n; i++)
             x[i] = cap * tanhf(x[i] / cap);
 }
 
 // 每个头的两个半区依次配对，对应 ggml 的 NEOX 旋转。
-void q35_host_rope_neox(float *x, int heads, int dim, int pos, float base) {
+void wk_host_rope_neox(float *x, int heads, int dim, int pos, float base) {
     for (int i = 0; i < dim / 2; ++i) {
         float angle = pos * powf(base, -2.0f * i / dim);
         float c = cosf(angle), s = sinf(angle);
@@ -168,7 +168,7 @@ void q35_host_rope_neox(float *x, int heads, int dim, int pos, float base) {
 }
 
 // 已提交上下文与临时双向块共用 softmax 分母，临时行只对本次预测可见。
-void q35_host_block_attention(float *out, const float *q, const float *ck, const float *cv,
+void wk_host_block_attention(float *out, const float *q, const float *ck, const float *cv,
                               int past, const float *bk, const float *bv, int block, int heads,
                               int kv, int dim, float *scores) {
     int stride = kv * dim;
@@ -186,15 +186,15 @@ void q35_host_block_attention(float *out, const float *q, const float *ck, const
         memset(row, 0, dim * sizeof(float));
         for (int t = 0; t < past + block; ++t) {
             const float *v = t < past ? cv + t * stride : bv + (t - past) * stride;
-            q35_host_axpy(row, v + off, dim, scores[t] / sum);
+            wk_host_axpy(row, v + off, dim, scores[t] / sum);
         }
     }
 }
-void q35_host_swiglu(float *gate, const float *up, int n) {
+void wk_host_swiglu(float *gate, const float *up, int n) {
     for (int i = 0; i < n; ++i)
         gate[i] = gate[i] / (1 + expf(-gate[i])) * up[i];
 }
-void q35_host_gated_state(float *state, float *joint, const float *bias, int n) {
+void wk_host_gated_state(float *state, float *joint, const float *bias, int n) {
     for (int i = 0; i < n; ++i) {
         float g = 1 / (1 + expf(-(joint[i] + bias[i]))), c = tanhf(joint[n + i] + bias[n + i]);
         state[i] = c + g * (state[i] - c);
@@ -204,18 +204,18 @@ void q35_host_gated_state(float *state, float *joint, const float *bias, int n) 
 
 static float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-void q35_host_silu_div(float *x, int n, float divisor) {
+void wk_host_silu_div(float *x, int n, float divisor) {
     for (int i = 0; i < n; ++i) {
         float v = x[i] / divisor;
         x[i] = v * sigmoid(v);
     }
 }
-void q35_host_sigmoid_weighted_mean(float *y, const float *x, const float *gate, int n, int streams) {
+void wk_host_sigmoid_weighted_mean(float *y, const float *x, const float *gate, int n, int streams) {
     memset(y, 0, n * sizeof(float));
     for (int s = 0; s < streams; ++s)
         for (int i = 0; i < n; ++i) y[i] += x[s*n+i] * sigmoid(gate[s*n+i]) / streams;
 }
-void q35_host_decode_e4m3fn(float *y, const uint8_t *x, int n, float scale) {
+void wk_host_decode_e4m3fn(float *y, const uint8_t *x, int n, float scale) {
     for (int i = 0; i < n; ++i) {
         int v = x[i] & 127, e = v >> 3, m = v & 7;
         float a = v == 127 ? NAN : ldexpf(e ? 8+m : m, e ? e-10 : -9);
@@ -231,15 +231,15 @@ static float conv(float *history, const float *w, float cur, int pos, int taps, 
     if (span) history[(pos%span)*(size_t)width+ch] = cur;
     return acc * sigmoid(acc);
 }
-void q35_host_conv_silu(float *out, const float *x, float *history, const float *w,
+void wk_host_conv_silu(float *out, const float *x, float *history, const float *w,
                         int n, int width, int offset, int pos, int taps, int dilation) {
     for (int i = 0; i < n; ++i)
         out[i] = conv(history, w + (size_t)i * taps, x[i], pos, taps, dilation, offset + i, width);
 }
-void q35_host_scale_copy(float *dst, const float *src, int n, float scale) {
+void wk_host_scale_copy(float *dst, const float *src, int n, float scale) {
     for (int i = 0; i < n; ++i) dst[i] = src[i] * scale;
 }
-void q35_host_delta_step(float *y, float *s, const float *q, const float *k, const float *v,
+void wk_host_delta_step(float *y, float *s, const float *q, const float *k, const float *v,
                          int dim, float gamma, float beta) {
     for (int j = 0; j < dim; ++j) {
         float *col = s + (size_t)j * dim;
@@ -248,11 +248,11 @@ void q35_host_delta_step(float *y, float *s, const float *q, const float *k, con
         y[j] = f32_dot_f32(dim, col, q) / sqrtf(dim);
     }
 }
-void q35_host_mul_sigmoid(float *y, const float *gate, int n) {
+void wk_host_mul_sigmoid(float *y, const float *gate, int n) {
     for (int i = 0; i < n; ++i) y[i] *= sigmoid(gate[i]);
 }
 
-void q35_host_topk_softmax(float *scores, int n, int *ids, float *weights, int k) {
+void wk_host_topk_softmax(float *scores, int n, int *ids, float *weights, int k) {
     float sum = 0, peak = 0;
     for (int j = 0; j < k; ++j) {
         int best = 0;
@@ -267,7 +267,7 @@ void q35_host_topk_softmax(float *scores, int n, int *ids, float *weights, int k
     for (int j = 0; j < k; ++j) weights[j] /= sum;
 }
 
-void q35_host_relu_dot_scores(float *scores, const float *q, const float *pooled, int pools, int heads, int dim) {
+void wk_host_relu_dot_scores(float *scores, const float *q, const float *pooled, int pools, int heads, int dim) {
     for (int p = 0; p < pools; ++p) {
         float sum = 0;
         for (int h = 0; h < heads; ++h)

@@ -57,10 +57,10 @@ fn array(a: A, g: *const gguf.File, comptime key: []const u8) ![]usize {
     return out;
 }
 fn norm(x: []f32, w: []const f32, eps: f32) void {
-    ops.q35_host_rms_norm(x.ptr, x.ptr, w.ptr, @intCast(x.len), eps);
+    ops.wk_host_rms_norm(x.ptr, x.ptr, w.ptr, @intCast(x.len), eps);
 }
 fn add(dst: []f32, src: []const f32, weight: f32) void {
-    ops.q35_host_axpy(dst.ptr, src.ptr, @intCast(dst.len), weight);
+    ops.wk_host_axpy(dst.ptr, src.ptr, @intCast(dst.len), weight);
 }
 fn proj(a: A, o: *backend.MatvecContext, m: Matrix, x: []const f32) ![]f32 {
     const y = try a.alloc(f32, x.len / m.cols * m.rows);
@@ -173,7 +173,7 @@ pub const Model = struct {
     }
     fn rotate(m: *Model, x: []f32, w: []const f32, pos: usize) void {
         for (0..x.len / m.hd) |i| norm(part(x, i, m.hd), w, m.eps);
-        ops.q35_host_rope_neox(x.ptr, @intCast(x.len / m.hd), @intCast(m.hd), @intCast(pos), m.base);
+        ops.wk_host_rope_neox(x.ptr, @intCast(x.len / m.hd), @intCast(m.hd), @intCast(pos), m.base);
     }
 };
 const KV = struct { k: []f32, v: []f32 };
@@ -232,13 +232,13 @@ pub const Session = struct {
             }
             // dflash.cpp 的块掩码对每一行使用锚点的滑窗，并包含所有临时掩码行。
             const start = if (l.swa) s.len -| (m.window - 1) else 0;
-            for (0..rows) |r| ops.q35_host_block_attention(part(att, r, qd).ptr, part(q, r, qd).ptr, c.k[start * kd ..].ptr, c.v[start * kd ..].ptr, @intCast(s.len - start), k.ptr, v.ptr, @intCast(rows), @intCast(m.h), @intCast(m.kv), @intCast(m.hd), scores.ptr);
+            for (0..rows) |r| ops.wk_host_block_attention(part(att, r, qd).ptr, part(q, r, qd).ptr, c.k[start * kd ..].ptr, c.v[start * kd ..].ptr, @intCast(s.len - start), k.ptr, v.ptr, @intCast(rows), @intCast(m.h), @intCast(m.kv), @intCast(m.hd), scores.ptr);
             add(x, try proj(a, &m.o, l.out, att), 1);
             @memcpy(input, x);
             for (0..rows) |r| norm(part(input, r, m.d), l.fnorm, m.eps);
             const gate = try proj(a, &m.o, l.gate, input);
             const up = try proj(a, &m.o, l.up, input);
-            ops.q35_host_swiglu(gate.ptr, up.ptr, @intCast(up.len));
+            ops.wk_host_swiglu(gate.ptr, up.ptr, @intCast(up.len));
             add(x, try proj(a, &m.o, l.down, gate), 1);
         }
         const joint = try a.alloc(f32, m.joint.cols);
@@ -256,7 +256,7 @@ pub const Session = struct {
             m.w1.row(joint[m.rank .. 2 * m.rank], prev);
             @memcpy(joint[2 * m.rank ..][0..m.d], hidden);
             const gates = try proj(a, &m.o, m.joint, joint);
-            ops.q35_host_gated_state(state.ptr, gates.ptr, m.jbias.ptr, @intCast(m.rank));
+            ops.wk_host_gated_state(state.ptr, gates.ptr, m.jbias.ptr, @intCast(m.rank));
             try m.w2.apply(&m.o, bias, gates[2 * m.rank ..], 0);
             add(logits, bias, 1);
             add(logits, m.w2bias, 1);

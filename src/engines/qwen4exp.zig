@@ -19,7 +19,7 @@ fn sigmoid(x: f32) f32 {
 fn inject(res: [*]f32, value: [*]const f32, gates: [*]const f32, width: usize, streams: usize) void {
     for (0..streams) |s| {
         const gain = 2 * sigmoid(gates[s] / @as(f32, @floatFromInt(streams)));
-        ops.q35_host_axpy(res + s * width, value, ci(width), gain);
+        ops.wk_host_axpy(res + s * width, value, ci(width), gain);
     }
 }
 
@@ -27,24 +27,24 @@ fn applyPle(res: [*]f32, key: [*]f32, value: [*]const f32, kn: [*]const f32, qn:
     const n = ci(width);
     for (0..streams) |s| {
         const off = s * width;
-        ops.q35_host_rms_norm(tmp, res + off, qn + off, n, eps);
-        ops.q35_host_rms_norm(key + off, key + off, kn + off, n, eps);
+        ops.wk_host_rms_norm(tmp, res + off, qn + off, n, eps);
+        ops.wk_host_rms_norm(key + off, key + off, kn + off, n, eps);
         const dot = f32_dot_f32(n, key + off, tmp) / @sqrt(@as(f32, @floatFromInt(width)));
         const gate = sigmoid(if (dot == 0) 0 else std.math.copysign(@sqrt(@max(@abs(dot), 1e-6)), dot));
-        ops.q35_host_scale_copy(tmp, value, n, gate);
-        ops.q35_host_rms_norm(key + off, tmp, cn + off, n, eps);
-        ops.q35_host_conv_silu(key + off, key + off, history, weights + off * taps, n, ci(width * streams), ci(off), ci(pos), ci(taps), ci(dilation));
-        ops.q35_host_axpy(tmp, key + off, n, 1);
-        ops.q35_host_axpy(res + off, tmp, n, 1);
+        ops.wk_host_scale_copy(tmp, value, n, gate);
+        ops.wk_host_rms_norm(key + off, tmp, cn + off, n, eps);
+        ops.wk_host_conv_silu(key + off, key + off, history, weights + off * taps, n, ci(width * streams), ci(off), ci(pos), ci(taps), ci(dilation));
+        ops.wk_host_axpy(tmp, key + off, n, 1);
+        ops.wk_host_axpy(res + off, tmp, n, 1);
     }
 }
 
 fn applyRecurrent(out: [*]f32, qkv: [*]f32, z: [*]const f32, ba: [*]const f32, dt: [*]const f32, decay: [*]const f32, weights: [*]const f32, norm: [*]const f32, history: [*]f32, state: [*]f32, pos: usize, taps: usize, dim: usize, nk: usize, nv: usize, eps: f32) void {
     const channels = ci((2 * nk + nv) * dim);
-    ops.q35_host_conv_silu(qkv, qkv, history, weights, channels, channels, 0, ci(pos), ci(taps), 1);
+    ops.wk_host_conv_silu(qkv, qkv, history, weights, channels, channels, 0, ci(pos), ci(taps), 1);
     for (0..2 * nk) |h| {
         const x = qkv + h * dim;
-        ops.q35_host_scale_copy(x, x, ci(dim), 1 / @sqrt(f32_dot_f32(ci(dim), x, x) + eps));
+        ops.wk_host_scale_copy(x, x, ci(dim), 1 / @sqrt(f32_dot_f32(ci(dim), x, x) + eps));
     }
     // 转换器按交错顺序存放值头，见 qwen4exp.cpp 的线性注意力路径。
     for (0..nv) |h| {
@@ -52,9 +52,9 @@ fn applyRecurrent(out: [*]f32, qkv: [*]f32, z: [*]const f32, ba: [*]const f32, d
         const alpha = ba[nv + h] + dt[h];
         const gamma = @exp(decay[h] * (@max(alpha, 0) + std.math.log1p(@exp(-@abs(alpha)))));
         const y = out + h * dim;
-        ops.q35_host_delta_step(y, state + h * dim * dim, qkv + kh * dim, qkv + (nk + kh) * dim, qkv + (2 * nk + h) * dim, ci(dim), gamma, sigmoid(ba[h]));
-        ops.q35_host_rms_norm(y, y, norm, ci(dim), eps);
-        ops.q35_host_mul_sigmoid(y, z + h * dim, ci(dim));
+        ops.wk_host_delta_step(y, state + h * dim * dim, qkv + kh * dim, qkv + (nk + kh) * dim, qkv + (2 * nk + h) * dim, ci(dim), gamma, sigmoid(ba[h]));
+        ops.wk_host_rms_norm(y, y, norm, ci(dim), eps);
+        ops.wk_host_mul_sigmoid(y, z + h * dim, ci(dim));
     }
 }
 
@@ -109,7 +109,7 @@ fn projected(a: A, o: *backend.MatvecContext, m: Matrix, x: []const f32, plane: 
     return y;
 }
 fn rms(x: []f32, y: []const f32, w: []const f32, eps: f32) void {
-    ops.q35_host_rms_norm(x.ptr, y.ptr, w.ptr, ci(x.len), eps);
+    ops.wk_host_rms_norm(x.ptr, y.ptr, w.ptr, ci(x.len), eps);
 }
 const Source = struct { g: *const gguf.File, t: *const gguf.Tensor };
 const Loader = struct {
@@ -182,10 +182,10 @@ pub const HC = struct {
             rms(xn[i..][0..e.d], res[i..][0..e.d], h.norm[i..][0..e.d], e.eps);
         }
         const lo = try h.down.apply(a, &e.o, xn, 0);
-        ops.q35_host_silu_div(lo.ptr, ci(h.down.split), @floatFromInt(e.hc));
+        ops.wk_host_silu_div(lo.ptr, ci(h.down.split), @floatFromInt(e.hc));
         const gates = try projected(a, &e.o, h.up, lo[0..h.down.split], 0);
         const x = try a.alloc(f32, e.d);
-        ops.q35_host_sigmoid_weighted_mean(x.ptr, xn.ptr, gates.ptr, ci(e.d), ci(e.hc));
+        ops.wk_host_sigmoid_weighted_mean(x.ptr, xn.ptr, gates.ptr, ci(e.d), ci(e.hc));
         return .{ .x = x, .inject = lo[h.down.split..] };
     }
 };
@@ -446,11 +446,11 @@ pub const Engine = struct {
         const keep = @min(pools, e.budget / ratio);
         const tail = (pos + 1) % ratio;
         const ik = try projected(a, &e.o, w.ik, x, 0);
-        ops.q35_host_axpy(s.partial.ptr, ik.ptr, ci(e.idim), 1 / @as(f32, @floatFromInt(ratio)));
+        ops.wk_host_axpy(s.partial.ptr, ik.ptr, ci(e.idim), 1 / @as(f32, @floatFromInt(ratio)));
         if (tail == 0) {
             const p = s.pooled[(pools - 1) * e.idim ..][0..e.idim];
             rms(p, s.partial, w.ikn, e.eps);
-            ops.q35_host_rope_neox(p.ptr, 1, ci(e.rd), ci(pos + 1 - ratio), e.theta);
+            ops.wk_host_rope_neox(p.ptr, 1, ci(e.rd), ci(pos + 1 - ratio), e.theta);
             @memset(s.partial, 0);
         }
         const selected = try a.alloc(c_int, keep);
@@ -459,11 +459,11 @@ pub const Engine = struct {
             for (0..e.ih) |h| {
                 const q = iq[h * e.idim ..][0..e.idim];
                 rms(q, q, w.iqn, e.eps);
-                ops.q35_host_rope_neox(q.ptr, 1, ci(e.rd), ci(pos), e.theta);
+                ops.wk_host_rope_neox(q.ptr, 1, ci(e.rd), ci(pos), e.theta);
             }
             const scores = try a.alloc(f32, pools);
-            ops.q35_host_relu_dot_scores(scores.ptr, iq.ptr, s.pooled.ptr, ci(pools), ci(e.ih), ci(e.idim));
-            ops.q35_host_topk_softmax(scores.ptr, ci(pools), selected.ptr, (try a.alloc(f32, keep)).ptr, ci(keep));
+            ops.wk_host_relu_dot_scores(scores.ptr, iq.ptr, s.pooled.ptr, ci(pools), ci(e.ih), ci(e.idim));
+            ops.wk_host_topk_softmax(scores.ptr, ci(pools), selected.ptr, (try a.alloc(f32, keep)).ptr, ci(keep));
         } else for (selected, 0..) |*j, i| j.* = ci(i);
         const qg = try projected(a, &e.o, w.q, x, 0);
         const k = try projected(a, &e.o, w.k, x, 0);
@@ -473,7 +473,7 @@ pub const Engine = struct {
         for (0..e.kv) |h| {
             const key = k[h * e.hd ..][0..e.hd];
             rms(key, key, w.kn, e.eps);
-            ops.q35_host_rope_neox(key.ptr, 1, ci(e.rd), ci(pos), e.theta);
+            ops.wk_host_rope_neox(key.ptr, 1, ci(e.rd), ci(pos), e.theta);
         }
         ops.storeKV(e.kt, s.keys[pos * rb ..][0..rb], k);
         ops.storeKV(e.kt, s.values[pos * rb ..][0..rb], v);
@@ -490,12 +490,12 @@ pub const Engine = struct {
         for (0..e.heads) |h| {
             const z = q[h * e.hd ..][0..e.hd];
             rms(z, qg[2 * h * e.hd ..][0..e.hd], w.qn, e.eps);
-            ops.q35_host_rope_neox(z.ptr, 1, ci(e.rd), ci(pos), e.theta);
+            ops.wk_host_rope_neox(z.ptr, 1, ci(e.rd), ci(pos), e.theta);
             @memcpy(gate[h * e.hd ..][0..e.hd], qg[(2 * h + 1) * e.hd ..][0..e.hd]);
         }
         const y = try a.alloc(f32, q.len);
-        ops.q35_host_block_attention(y.ptr, q.ptr, keys.ptr, values.ptr, ci(n), keys.ptr, values.ptr, 0, ci(e.heads), ci(e.kv), ci(e.hd), (try a.alloc(f32, n)).ptr);
-        ops.q35_host_mul_sigmoid(y.ptr, gate.ptr, ci(y.len));
+        ops.wk_host_block_attention(y.ptr, q.ptr, keys.ptr, values.ptr, ci(n), keys.ptr, values.ptr, 0, ci(e.heads), ci(e.kv), ci(e.hd), (try a.alloc(f32, n)).ptr);
+        ops.wk_host_mul_sigmoid(y.ptr, gate.ptr, ci(y.len));
         return projected(a, &e.o, w.out, y, 0);
     }
     fn forward(e: *Engine, session: A, state: []State, history: []const u32, ple_hist: []f32, logits: ?[]f32) !void {
@@ -537,24 +537,24 @@ pub const Engine = struct {
             const router = try projected(a, &e.o, w.router, x, 0);
             const ids = try a.alloc(c_int, e.top);
             const weights = try a.alloc(f32, e.top);
-            ops.q35_host_topk_softmax(router.ptr, ci(router.len), ids.ptr, weights.ptr, ci(e.top));
+            ops.wk_host_topk_softmax(router.ptr, ci(router.len), ids.ptr, weights.ptr, ci(e.top));
             const sg = try projected(a, &e.o, w.sg, x, 0);
             const su = try projected(a, &e.o, w.su, x, 0);
-            ops.q35_host_swiglu(sg.ptr, su.ptr, ci(sg.len));
+            ops.wk_host_swiglu(sg.ptr, su.ptr, ci(sg.len));
             const sum = try projected(a, &e.o, w.sd, sg, 0);
             const g = f32_dot_f32(ci(e.d), w.shared_gate.ptr, x.ptr);
             const shared_weight = 1 / (1 + @exp(-g));
             const mixed = try zeros(a, e.d);
-            ops.q35_host_axpy(mixed.ptr, sum.ptr, ci(e.d), shared_weight);
+            ops.wk_host_axpy(mixed.ptr, sum.ptr, ci(e.d), shared_weight);
             // 主机专家走 CPU 上下文，其余（及全部驻留显存时）仍走设备。
             const expert_ctx = if (e.host_experts) &e.host_o.? else &e.o;
             for (ids, weights) |id, weight| {
                 const plane: usize = @intCast(id);
                 const pair = try w.experts.apply(a, expert_ctx, x, plane);
                 const f = w.experts.split;
-                ops.q35_host_swiglu(pair.ptr, pair[f..].ptr, ci(f));
+                ops.wk_host_swiglu(pair.ptr, pair[f..].ptr, ci(f));
                 const y = try projected(a, expert_ctx, w.down, pair[0..f], plane);
-                ops.q35_host_axpy(mixed.ptr, y.ptr, ci(e.d), weight * e.expert_scale);
+                ops.wk_host_axpy(mixed.ptr, y.ptr, ci(e.d), weight * e.expert_scale);
             }
             inject(res.ptr, mixed.ptr, post.inject.ptr, e.d, e.hc);
         }
@@ -646,9 +646,9 @@ pub fn readPleRow(p: Ple, emb: []f32, indices: []usize, history: []const u32) vo
     hashRows(indices, history, p.eos, p.mul, p.sizes, p.offsets, p.per);
     for (indices, 0..) |id, h| {
         const row = emb[h * p.table.cols ..][0..p.table.cols];
-        if (p.table.kind == .f8_e4m3) ops.q35_host_decode_e4m3fn(row.ptr, p.table.bytes[id * p.table.cols ..].ptr, ci(row.len), p.scale) else {
+        if (p.table.kind == .f8_e4m3) ops.wk_host_decode_e4m3fn(row.ptr, p.table.bytes[id * p.table.cols ..].ptr, ci(row.len), p.scale) else {
             p.table.row(row, id);
-            if (p.scale != 1) ops.q35_host_scale_copy(row.ptr, row.ptr, ci(row.len), p.scale);
+            if (p.scale != 1) ops.wk_host_scale_copy(row.ptr, row.ptr, ci(row.len), p.scale);
         }
     }
 }
@@ -1313,10 +1313,10 @@ test "HC 的缩放、门控均值与逐流残差符合标量" {
     const x = [_]f32{ 2, -4, 6, 3 };
     var gate = [_]f32{ 1, 2, -1, 0 };
     const raw = gate;
-    ops.q35_host_silu_div(&gate, 4, 2);
+    ops.wk_host_silu_div(&gate, 4, 2);
     for (raw, gate) |v, r| try std.testing.expectApproxEqAbs(v / 2 / (1 + @exp(-v / 2)), r, 1e-6);
     var y: [2]f32 = undefined;
-    ops.q35_host_sigmoid_weighted_mean(&y, &x, &raw, 2, 2);
+    ops.wk_host_sigmoid_weighted_mean(&y, &x, &raw, 2, 2);
     var res = x;
     inject(&res, &y, &raw, 2, 2);
     for (0..2) |i| {
@@ -1324,23 +1324,23 @@ test "HC 的缩放、门控均值与逐流残差符合标量" {
         try std.testing.expectApproxEqAbs(z, y[i], 1e-6);
         for (0..2) |h| try std.testing.expectApproxEqAbs(x[2 * h + i] + 2 * z / (1 + @exp(-raw[h] / 2)), res[2 * h + i], 1e-6);
     }
-    ops.q35_host_mul_sigmoid(&y, &raw, 2);
+    ops.wk_host_mul_sigmoid(&y, &raw, 2);
     for (y, 0..) |v, i| try std.testing.expectApproxEqAbs((x[i] / (1 + @exp(-raw[i])) + x[i + 2] / (1 + @exp(-raw[i + 2]))) / 2 / (1 + @exp(-raw[i])), v, 1e-6);
 }
 test "QSA 排序对各头先取正部，路由只在选中专家间归一化" {
     var scores: [3]f32 = undefined;
-    ops.q35_host_relu_dot_scores(&scores, &.{ 1, 0, -2, 1 }, &.{ 1, 1, 3, 0, 0, -1 }, 3, 2, 2);
+    ops.wk_host_relu_dot_scores(&scores, &.{ 1, 0, -2, 1 }, &.{ 1, 1, 3, 0, 0, -1 }, 3, 2, 2);
     for (scores, [_]f32{ 1, 3, 0 }) |v, x| try std.testing.expectApproxEqAbs(x / @sqrt(@as(f32, 2)), v, 1e-6);
     var ids: [2]c_int = undefined;
     var w: [2]f32 = undefined;
-    ops.q35_host_topk_softmax(&scores, 3, &ids, &w, 2);
+    ops.wk_host_topk_softmax(&scores, 3, &ids, &w, 2);
     try std.testing.expectEqualSlices(c_int, &.{ 1, 0 }, &ids);
     try std.testing.expectApproxEqAbs(1 / (1 + @exp(-@sqrt(@as(f32, 2)))), w[0], 1e-6);
     try std.testing.expectApproxEqAbs(1 - w[0], w[1], 1e-6);
 }
 test "PLE FP8 行保留次正规数、极值、符号及独立比例" {
     var out: [6]f32 = undefined;
-    ops.q35_host_decode_e4m3fn(&out, &.{ 0, 1, 0x38, 0x7e, 0xfe, 0xff }, 6, 0.5);
+    ops.wk_host_decode_e4m3fn(&out, &.{ 0, 1, 0x38, 0x7e, 0xfe, 0xff }, 6, 0.5);
     try std.testing.expectEqualSlices(f32, &.{ 0, 1.0 / 1024.0, 0.5, 224, -224 }, out[0..5]);
     try std.testing.expect(std.math.isNan(out[5]));
 }

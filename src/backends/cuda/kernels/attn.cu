@@ -63,7 +63,7 @@
 // written row).  Qwen3.5 max_seq is well under this; a longer sequence would
 // exceed the 48 KB default smem budget, so the launcher checks and refuses
 // rather than silently truncating the attention window.
-#define Q35_ATTN_MAX_ROWS 8192
+#define WK_ATTN_MAX_ROWS 8192
 
 // Chunk-wide causal attention for PREFILL: one launch for a whole chunk instead
 // of one launch per token.
@@ -103,16 +103,16 @@
 // softmax reduces in increasing t, V is reduced in increasing t.  Gated against
 // the per-row launches in `/tmp/gate_attn_chunk.cu`: bit-identical.
 
-// The largest `rows` that `q35_launch_attn_chunk` will accept at this `slot0`.
+// The largest `rows` that `wk_launch_attn_chunk` will accept at this `slot0`.
 // `s_scores` must hold the longest prefix any row sees, i.e. slot0+rows floats,
 // so this is bounded by the 48 KB dynamic shared budget.
-#define Q35_ATTN_CHUNK_SMEM_MAX (48 * 1024 / (int)sizeof(float))
+#define WK_ATTN_CHUNK_SMEM_MAX (48 * 1024 / (int)sizeof(float))
 
 // Extra bytes the chunk kernel needs in its dynamic block beyond the scores and
 // the two scalars: the q8_0 copy of Q (`hd/4` int) plus two floats plus one
 // per-32-element-block Q sum (`hd/32` int) for q4_0's offset correction.
 // f32 and f16 request the plain size.
-static inline size_t q35_attn_chunk_extra_smem(int hd, int kv_kind)
+static inline size_t wk_attn_chunk_extra_smem(int hd, int kv_kind)
 {
     if (kv_kind != 1 && kv_kind != 2) return 0;
     return (size_t)(hd / 4) * sizeof(int) + 2 * sizeof(float) + (size_t)(hd / 32) * sizeof(int);
@@ -120,18 +120,18 @@ static inline size_t q35_attn_chunk_extra_smem(int hd, int kv_kind)
 
 // ---------------------------------------------------------------------------
 // Quantized-KV dequant, on read.  When the cache is not f32 the K/V rows are
-// the byte-packed layouts the CPU writes (`q35_kv_quant_*`, kv.c) and every
+// the byte-packed layouts the CPU writes (`wk_kv_quant_*`, kv.c) and every
 // kernel below decodes an element as it reads it.  `kv_kind` is -1 for f32
 // (the original code path, unchanged) and 0/1/2 for f16/q8_0/q4_0, matching
 // the `kind` the quantizer was launched with.
 //
-// `q35_kv_f16_to_f32` mirrors the CPU's `kv_f16_to_f32` (kv.c) bit for bit --
+// `wk_kv_f16_to_f32` mirrors the CPU's `kv_f16_to_f32` (kv.c) bit for bit --
 // the SAME manual subnormal/normal/inf decode, so a quantized element decoded
-// here equals the CPU's dequant of the same byte.  `q35_kv_block_elem`
+// here equals the CPU's dequant of the same byte.  `wk_kv_block_elem`
 // decodes element `k` (0..31) of one 32-element block, expression-for-
-// expression with `q35_kv_dequant_q8_0` / `q35_kv_dequant_q4_0` /
-// `q35_kv_dequant_f16`.
-__device__ __forceinline__ float q35_kv_f16_to_f32(unsigned short h)
+// expression with `wk_kv_dequant_q8_0` / `wk_kv_dequant_q4_0` /
+// `wk_kv_dequant_f16`.
+__device__ __forceinline__ float wk_kv_f16_to_f32(unsigned short h)
 {
     const unsigned sign = (unsigned)(h & 0x8000u) << 16;
     const unsigned exp = (unsigned)(h >> 10) & 0x1Fu;
@@ -152,27 +152,27 @@ __device__ __forceinline__ float q35_kv_f16_to_f32(unsigned short h)
 }
 
 // Byte stride of one 32-element KV block in `kind`.
-__device__ __forceinline__ int q35_kv_stride(int kind)
+__device__ __forceinline__ int wk_kv_stride(int kind)
 {
     return (kind == 0) ? 64 : (kind == 1) ? 34 : 18;
 }
 
 // Scalar decode of element `k` (0..31) of one 32-element block.  This is the
-// REFERENCE: expression-for-expression with `q35_kv_dequant_q8_0` /
-// `q35_kv_dequant_q4_0` / `q35_kv_dequant_f16` in src/backends/cpu/x86/kv.c, which
+// REFERENCE: expression-for-expression with `wk_kv_dequant_q8_0` /
+// `wk_kv_dequant_q4_0` / `wk_kv_dequant_f16` in src/backends/cpu/x86/kv.c, which
 // `kv_tests.zig` pins against the Zig oracle.  The kernels below keep using it
 // wherever a single element is what they need; the block-level fast paths are
 // separate and must produce the same bits.
-__device__ __forceinline__ float q35_kv_block_elem(const unsigned char *block, int k, int kind)
+__device__ __forceinline__ float wk_kv_block_elem(const unsigned char *block, int k, int kind)
 {
     if (kind == 0) {
         const unsigned short h = (unsigned short)block[2 * k] |
                                  ((unsigned short)block[2 * k + 1] << 8);
-        return q35_kv_f16_to_f32(h);
+        return wk_kv_f16_to_f32(h);
     }
     const unsigned short h = (unsigned short)block[0] |
                              ((unsigned short)block[1] << 8);
-    const float d = q35_kv_f16_to_f32(h);
+    const float d = wk_kv_f16_to_f32(h);
     if (kind == 1) {
         return __fmul_rn(d, (float)(signed char)block[2 + k]);
     }
@@ -191,7 +191,7 @@ __device__ __forceinline__ float q35_kv_block_elem(const unsigned char *block, i
 // Two block-level fast paths sit on top of it, both shaped after
 // llama.cpp's CUDA flash attention (ggml/src/ggml-cuda/fattn-common.cuh):
 //
-//   * `q35_kv_dot32_q8` -- one 32-element block against a q8_0-quantized Q,
+//   * `wk_kv_dot32_q8` -- one 32-element block against a q8_0-quantized Q,
 //     as an integer dot product: q8_0 K is int8 x int8, q4_0 K is nibble x
 //     int8.  `dp4a` is 4 MACs per instruction, so the arithmetic that used to
 //     be 32 float mul+add plus 32 decodes becomes 8 integer ops plus one
@@ -199,7 +199,7 @@ __device__ __forceinline__ float q35_kv_block_elem(const unsigned char *block, i
 //     :304).  The q4_0 `-8` offset needs the sum of the 32 Q quants, which is
 //     the `Q_s` side channel the caller accumulates once per Q row.
 //
-//   * `q35_kv_dequant4` -- four CONSECUTIVE elements of one block, decoded
+//   * `wk_kv_dequant4` -- four CONSECUTIVE elements of one block, decoded
 //     together.  The V side multiplies each block by a single probability, so
 //     the cost there is per-element decode plus one float op, not a dot
 //     product; this is llama.cpp's `dequantize_V_q4_0<T, 4>` (dequantize_V_*
@@ -207,12 +207,12 @@ __device__ __forceinline__ float q35_kv_block_elem(const unsigned char *block, i
 //     turning them into four floats with one int->float4 conversion keeps the
 //     value bit-identical to the scalar path.
 //
-// f16 is handled by `q35_kv_ld4` alone: `half2`->float2 IS the decode.
+// f16 is handled by `wk_kv_ld4` alone: `half2`->float2 IS the decode.
 
 // 4 CONSECUTIVE elements starting at `elem` of the block at `blk` (elem%4==0).
-// Writes to `out[0..4]`.  Exactly the arithmetic of `q35_kv_block_elem` on
+// Writes to `out[0..4]`.  Exactly the arithmetic of `wk_kv_block_elem` on
 // each of the four, including the f16 scale round-trip.
-__device__ __forceinline__ void q35_kv_dequant4(const unsigned char *blk, int elem,
+__device__ __forceinline__ void wk_kv_dequant4(const unsigned char *blk, int elem,
                                                 int kind, float *out)
 {
     if (kind == 0) {
@@ -258,7 +258,7 @@ __device__ __forceinline__ void q35_kv_dequant4(const unsigned char *blk, int el
 
 // `dp4a`: 4 signed int8 MACs in one instruction (`__dp4a` on sm_61+; every
 // target this project builds for has it).
-__device__ __forceinline__ int q35_dp4a(int a, int b, int c)
+__device__ __forceinline__ int wk_dp4a(int a, int b, int c)
 {
     return __dp4a(a, b, c);
 }
@@ -273,7 +273,7 @@ __device__ __forceinline__ int q35_dp4a(int a, int b, int c)
 // the same algebra:
 //   q8_0: sum_i Kq[i]*Qq[i]
 //   q4_0: sum_i (n[i]) * Qq[i]  where element = (n - 8) * d  ->  sum_i n*Q - 8*sum_i Q
-__device__ __forceinline__ int q35_kv_dot32_q8(const unsigned char *blk, const int *q8, int qsum,
+__device__ __forceinline__ int wk_kv_dot32_q8(const unsigned char *blk, const int *q8, int qsum,
                                                int kind)
 {
     int sumi = 0;
@@ -286,7 +286,7 @@ __device__ __forceinline__ int q35_kv_dot32_q8(const unsigned char *blk, const i
         for (int i = 0; i < 8; ++i) {
             int u;
             __builtin_memcpy(&u, blk + 2 + 4 * i, sizeof(u));
-            sumi = q35_dp4a(u, q8[i], sumi);
+            sumi = wk_dp4a(u, q8[i], sumi);
         }
         return sumi;
     }
@@ -302,7 +302,7 @@ __device__ __forceinline__ int q35_kv_dot32_q8(const unsigned char *blk, const i
         __builtin_memcpy(&w, blk + 2 + 4 * i, sizeof(w));
         const int lo = w & 0x0F0F0F0F;
         const int hi = (w >> 4) & 0x0F0F0F0F;
-        sumi4 = q35_dp4a(hi, q8[4 + i], q35_dp4a(lo, q8[i], sumi4));
+        sumi4 = wk_dp4a(hi, q8[4 + i], wk_dp4a(lo, q8[i], sumi4));
     }
     return sumi4 - 8 * qsum;
 }
@@ -310,7 +310,7 @@ __device__ __forceinline__ int q35_kv_dot32_q8(const unsigned char *blk, const i
 // Quantize one head's Q into q8_0 words and accumulate each 32-element block's
 // quant sum.  Inlined: it runs once per (row, head) by thread 0, and the call
 // overhead of `noinline` cost the packed formats 18% (2026-11).
-__device__ __forceinline__ void q35_kv_prep_q(const float *__restrict__ qs, int hd,
+__device__ __forceinline__ void wk_kv_prep_q(const float *__restrict__ qs, int hd,
                                               int *__restrict__ s_q8, int *__restrict__ s_qblk,
                                               float *__restrict__ s_qpar)
 {
@@ -344,7 +344,7 @@ __device__ __forceinline__ void q35_kv_prep_q(const float *__restrict__ qs, int 
 // (token, head): row r at `r * heads * hd + h * hd`, matching the chunk buffers
 // `qK`/`gateK`/`goutK` that engine.zig fills.
 template <int KIND>
-__global__ void q35_attn_chunk_kernel(
+__global__ void wk_attn_chunk_kernel(
     const float *__restrict__ d_q,
     const float *__restrict__ d_gate,
     const float *__restrict__ d_kcache,
@@ -374,7 +374,7 @@ __global__ void q35_attn_chunk_kernel(
     constexpr int kv_kind = KIND;
     const unsigned char *kcache_b = (const unsigned char *)d_kcache;
     const unsigned char *vcache_b = (const unsigned char *)d_vcache;
-    const size_t stride = q35_kv_stride(kv_kind);
+    const size_t stride = wk_kv_stride(kv_kind);
     const size_t row_b = (size_t)(kv_dim / 32) * stride;
 
     extern __shared__ float s_scores[];
@@ -404,7 +404,7 @@ __global__ void q35_attn_chunk_kernel(
     // half-written words.
     if (int_dot) {
         if (gridDim.x < 32) {
-            if (tid == 0) q35_kv_prep_q(qs, hd, s_q8, s_qblk, s_qpar);
+            if (tid == 0) wk_kv_prep_q(qs, hd, s_q8, s_qblk, s_qpar);
         } else {
             if (tid < 32) {
                 float peak = 0;
@@ -447,8 +447,8 @@ __global__ void q35_attn_chunk_kernel(
             if constexpr (int_dot) {
                 for (int b = lane; b < hd / 32; b += lanes) {
                     const unsigned char *blk = kcache_b + (base / 32 + b) * stride;
-                    const float d = q35_kv_f16_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
-                    const int dot = q35_kv_dot32_q8(blk, s_q8 + b * 8, s_qblk[b], KIND);
+                    const float d = wk_kv_f16_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+                    const int dot = wk_kv_dot32_q8(blk, s_q8 + b * 8, s_qblk[b], KIND);
                     acc = __fadd_rn(acc, __fmul_rn(d * s_qpar[0], float(dot)));
                 }
             } else {
@@ -479,9 +479,9 @@ __global__ void q35_attn_chunk_kernel(
                 for (int b = 0; b < hd / 32; ++b) {
                     const unsigned char *blk = krow + (size_t)b * stride;
                     // K's block scale, decoded exactly as the scalar path does.
-                    const float d = q35_kv_f16_to_f32((unsigned short)blk[0] |
+                    const float d = wk_kv_f16_to_f32((unsigned short)blk[0] |
                                                       ((unsigned short)blk[1] << 8));
-                    const int isum = q35_kv_dot32_q8(blk, s_q8 + b * 8, s_qblk[b], kv_kind);
+                    const int isum = wk_kv_dot32_q8(blk, s_q8 + b * 8, s_qblk[b], kv_kind);
                     acc = __fadd_rn(acc, __fmul_rn(d * qd, (float)isum));
                 }
             } else {
@@ -561,7 +561,7 @@ __global__ void q35_attn_chunk_kernel(
             gout[j] = acc * (1.0f / (1.0f + expf(-g)));
         }
     } else {
-        // Four CONSECUTIVE j per thread, so one `q35_kv_dequant4` feeds four
+        // Four CONSECUTIVE j per thread, so one `wk_kv_dequant4` feeds four
         // accumulators instead of being decoded and then 3/4 discarded.  That
         // is llama.cpp's V layout (`dequantize_V<T, 4>`, fattn-common.cuh).
         //
@@ -589,7 +589,7 @@ __global__ void q35_attn_chunk_kernel(
                 const float w = s_scores[t];
                 const unsigned char *vrow = vcache_b + (size_t)t * row_b;
                 float v4[4];
-                q35_kv_dequant4(vrow + (size_t)b * stride, go, kv_kind, v4);
+                wk_kv_dequant4(vrow + (size_t)b * stride, go, kv_kind, v4);
                 a0 = __fadd_rn(a0, __fmul_rn(w, v4[0]));
                 a1 = __fadd_rn(a1, __fmul_rn(w, v4[1]));
                 a2 = __fadd_rn(a2, __fmul_rn(w, v4[2]));
@@ -604,20 +604,20 @@ __global__ void q35_attn_chunk_kernel(
     }
 }
 
-extern "C" int q35_launch_attn_chunk(const float *d_q, const float *d_gate,
+extern "C" int wk_launch_attn_chunk(const float *d_q, const float *d_gate,
                                      const float *d_kcache, const float *d_vcache,
                                      float *d_gout, int slot0, int rows, int heads,
                                      int gqa, int hd, int kv_dim, float scale,
                                      int kv_kind, void *stream)
 {
     if (rows <= 0 || heads <= 0 || hd <= 0) return (int)cudaSuccess;
-    if (slot0 < 0 || slot0 + rows > Q35_ATTN_MAX_ROWS) return cudaErrorInvalidValue;
-    if (slot0 + rows > Q35_ATTN_CHUNK_SMEM_MAX) return cudaErrorInvalidValue;
+    if (slot0 < 0 || slot0 + rows > WK_ATTN_MAX_ROWS) return cudaErrorInvalidValue;
+    if (slot0 + rows > WK_ATTN_CHUNK_SMEM_MAX) return cudaErrorInvalidValue;
     // Scores + the two scalars + (block formats) the q8_0 copy of Q.  Reserved
     // unconditionally would overstate the f32/f16 requirement, so it follows
     // `kv_kind`.
     const size_t smem = (size_t)(slot0 + rows + 2) * sizeof(float) +
-                        q35_attn_chunk_extra_smem(hd, kv_kind);
+                        wk_attn_chunk_extra_smem(hd, kv_kind);
     // One instantiation per KV family.  Templating on the kind is what keeps the
     // f32 and f16 paths free of the quantized formats' shared-memory prep: with
     // a run-time `kv_kind` the dead `int_dot` block still changed how the f32
@@ -626,19 +626,19 @@ extern "C" int q35_launch_attn_chunk(const float *d_q, const float *d_gate,
     dim3 grid((unsigned)rows, (unsigned)heads);
     switch (kv_kind) {
         case 0:
-            q35_attn_chunk_kernel<0><<<grid, 128, smem, (cudaStream_t)stream>>>(
+            wk_attn_chunk_kernel<0><<<grid, 128, smem, (cudaStream_t)stream>>>(
                 d_q, d_gate, d_kcache, d_vcache, d_gout, slot0, nullptr, heads, gqa, hd, kv_dim, scale);
             break;
         case 1:
-            q35_attn_chunk_kernel<1><<<grid, 128, smem, (cudaStream_t)stream>>>(
+            wk_attn_chunk_kernel<1><<<grid, 128, smem, (cudaStream_t)stream>>>(
                 d_q, d_gate, d_kcache, d_vcache, d_gout, slot0, nullptr, heads, gqa, hd, kv_dim, scale);
             break;
         case 2:
-            q35_attn_chunk_kernel<2><<<grid, 128, smem, (cudaStream_t)stream>>>(
+            wk_attn_chunk_kernel<2><<<grid, 128, smem, (cudaStream_t)stream>>>(
                 d_q, d_gate, d_kcache, d_vcache, d_gout, slot0, nullptr, heads, gqa, hd, kv_dim, scale);
             break;
         default:
-            q35_attn_chunk_kernel<-1><<<grid, 128, smem, (cudaStream_t)stream>>>(
+            wk_attn_chunk_kernel<-1><<<grid, 128, smem, (cudaStream_t)stream>>>(
                 d_q, d_gate, d_kcache, d_vcache, d_gout, slot0, nullptr, heads, gqa, hd, kv_dim, scale);
             break;
     }
@@ -650,57 +650,57 @@ extern "C" int q35_launch_attn_chunk(const float *d_q, const float *d_gate,
 // 捕获时 `slot0` 会被固化，`smem` 也会固化。重放时两者都必须保持不变，否则
 // 每个 token 都要重新捕获（等于没捕获）。把 slot 放进设备内存 + 固定 smem
 // 交给 `cudaFuncSetAttribute` 之后，graph 节点就彻底静态了 —— 与
-// `q35_launch_attn_decode_dyn` 同一个思路。
-extern "C" int q35_launch_attn_chunk_dyn(const float *d_q, const float *d_gate,
+// `wk_launch_attn_decode_dyn` 同一个思路。
+extern "C" int wk_launch_attn_chunk_dyn(const float *d_q, const float *d_gate,
                                          const float *d_kcache, const float *d_vcache,
                                          float *d_gout, const int *d_slot0, int rows,
                                          int heads, int gqa, int hd, int kv_dim,
                                          float scale, int kv_kind, void *stream)
 {
     if (rows <= 0 || heads <= 0 || hd <= 0) return (int)cudaSuccess;
-    // 固定最大值：`slot0 + rows` 最多到 `Q35_ATTN_CHUNK_SMEM_MAX`。
-    const size_t smem = (size_t)(Q35_ATTN_MAX_ROWS + 2) * sizeof(float) +
-                        q35_attn_chunk_extra_smem(hd, kv_kind);
+    // 固定最大值：`slot0 + rows` 最多到 `WK_ATTN_CHUNK_SMEM_MAX`。
+    const size_t smem = (size_t)(WK_ATTN_MAX_ROWS + 2) * sizeof(float) +
+                        wk_attn_chunk_extra_smem(hd, kv_kind);
     dim3 grid((unsigned)rows, (unsigned)heads);
-    #define Q35_CHUNK_DYN_LAUNCH(K) \
-        q35_attn_chunk_kernel<K><<<grid, 128, smem, (cudaStream_t)stream>>>( \
+    #define WK_CHUNK_DYN_LAUNCH(K) \
+        wk_attn_chunk_kernel<K><<<grid, 128, smem, (cudaStream_t)stream>>>( \
             d_q, d_gate, d_kcache, d_vcache, d_gout, 0, d_slot0, heads, gqa, hd, kv_dim, scale)
     switch (kv_kind) {
-        case 0:  Q35_CHUNK_DYN_LAUNCH(0); break;
-        case 1:  Q35_CHUNK_DYN_LAUNCH(1); break;
-        case 2:  Q35_CHUNK_DYN_LAUNCH(2); break;
-        default: Q35_CHUNK_DYN_LAUNCH(-1); break;
+        case 0:  WK_CHUNK_DYN_LAUNCH(0); break;
+        case 1:  WK_CHUNK_DYN_LAUNCH(1); break;
+        case 2:  WK_CHUNK_DYN_LAUNCH(2); break;
+        default: WK_CHUNK_DYN_LAUNCH(-1); break;
     }
-    #undef Q35_CHUNK_DYN_LAUNCH
+    #undef WK_CHUNK_DYN_LAUNCH
     return (int)cudaGetLastError();
 }
 
 /// 上面那个 launcher 需要的 dynamic shared 字节数，用于
-/// `cudaFuncSetAttribute`。与 `q35_attn_chunk_extra_smem` 同源。
-extern "C" unsigned long long q35_attn_chunk_dyn_smem(int hd, int kv_kind)
+/// `cudaFuncSetAttribute`。与 `wk_attn_chunk_extra_smem` 同源。
+extern "C" unsigned long long wk_attn_chunk_dyn_smem(int hd, int kv_kind)
 {
-    return (unsigned long long)((size_t)(Q35_ATTN_MAX_ROWS + 2) * sizeof(float) +
-                                q35_attn_chunk_extra_smem(hd, kv_kind));
+    return (unsigned long long)((size_t)(WK_ATTN_MAX_ROWS + 2) * sizeof(float) +
+                                wk_attn_chunk_extra_smem(hd, kv_kind));
 }
 
-extern "C" int q35_attn_chunk_max_rows(int slot0, int hd, int kv_kind){
-    if (slot0 < 0 || slot0 >= Q35_ATTN_CHUNK_SMEM_MAX) return 0;
+extern "C" int wk_attn_chunk_max_rows(int slot0, int hd, int kv_kind){
+    if (slot0 < 0 || slot0 >= WK_ATTN_CHUNK_SMEM_MAX) return 0;
     if (hd <= 0) return 0;
     // Room left for scores once the fixed part (2 scalars + the q8_0 copy of Q
     // for the block formats) is paid.  The caller passes the same `hd`/
     // `kv_kind` it will hand to the launcher, so the two agree.
-    const size_t fixed = 2 * sizeof(float) + q35_attn_chunk_extra_smem(hd, kv_kind);
+    const size_t fixed = 2 * sizeof(float) + wk_attn_chunk_extra_smem(hd, kv_kind);
     const size_t budget = (size_t)48 * 1024;
     if (fixed >= budget) return 0;
     const int room = (int)((budget - fixed) / sizeof(float)) - slot0;
-    const int max_rows = Q35_ATTN_CHUNK_SMEM_MAX - slot0;
+    const int max_rows = WK_ATTN_CHUNK_SMEM_MAX - slot0;
     return room < max_rows ? room : max_rows;
 }
 
 
 // One block per head.  Threads cooperate differently in the three phases, but
 // every sum keeps the CPU's index order.
-__global__ void q35_attn_decode_kernel(
+__global__ void wk_attn_decode_kernel(
     const float *__restrict__ d_q,
     const float *__restrict__ d_gate,
     const float *__restrict__ d_kcache,
@@ -750,7 +750,7 @@ __global__ void q35_attn_decode_kernel(
             const int base = kvh * hd;
             for (int j = 0; j < hd; ++j) {
                 const unsigned char *blk = krow + ((size_t)((base + j) / 32)) * stride;
-                acc = __fadd_rn(acc, __fmul_rn(qs[j], q35_kv_block_elem(blk, (base + j) % 32, kv_kind)));
+                acc = __fadd_rn(acc, __fmul_rn(qs[j], wk_kv_block_elem(blk, (base + j) % 32, kv_kind)));
             }
         }
         s_scores[t] = __fmul_rn(acc, scale);
@@ -803,7 +803,7 @@ __global__ void q35_attn_decode_kernel(
             for (int t = 0; t < n; ++t) {
                 const float w = s_scores[t];
                 const unsigned char *vrow = vcache_b + (size_t)t * row_b;
-                const float vv = q35_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
+                const float vv = wk_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
                 acc = __fadd_rn(acc, __fmul_rn(w, vv));
             }
         }
@@ -812,12 +812,12 @@ __global__ void q35_attn_decode_kernel(
 }
 
 
-#ifndef Q35_ATTN_SMEM_DYNSLOT
-#define Q35_ATTN_SMEM_DYNSLOT ((Q35_ATTN_MAX_ROWS + 2) * (int)sizeof(float))
+#ifndef WK_ATTN_SMEM_DYNSLOT
+#define WK_ATTN_SMEM_DYNSLOT ((WK_ATTN_MAX_ROWS + 2) * (int)sizeof(float))
 #endif
 
 // Device-slot variant of the kernel above: `n` comes from DEVICE memory and the
-// dynamic shared block is always `Q35_ATTN_SMEM_DYNSLOT` bytes.
+// dynamic shared block is always `WK_ATTN_SMEM_DYNSLOT` bytes.
 //
 // WHY THIS EXISTS -- it is a CUDA-graph fix, not a kernel change.
 // The score/softmax/PV kernel was the one node whose retarget needed
@@ -840,7 +840,7 @@ __global__ void q35_attn_decode_kernel(
 //
 // The arithmetic is the scalar-`slot` kernel's, term for term: same phase order,
 // same increasing CPU index order in every reduction, same `-inf` start.
-__global__ void q35_attn_decode_kernel_dyn(
+__global__ void wk_attn_decode_kernel_dyn(
     const float *__restrict__ d_q,
     const float *__restrict__ d_gate,
     const float *__restrict__ d_kcache,
@@ -878,7 +878,7 @@ __global__ void q35_attn_decode_kernel_dyn(
             const int base = kvh * hd;
             for (int j = 0; j < hd; ++j) {
                 const unsigned char *blk = krow + ((size_t)((base + j) / 32)) * stride;
-                acc = __fadd_rn(acc, __fmul_rn(qs[j], q35_kv_block_elem(blk, (base + j) % 32, kv_kind)));
+                acc = __fadd_rn(acc, __fmul_rn(qs[j], wk_kv_block_elem(blk, (base + j) % 32, kv_kind)));
             }
         }
         s_scores[t] = __fmul_rn(acc, scale);
@@ -921,7 +921,7 @@ __global__ void q35_attn_decode_kernel_dyn(
             for (int t = 0; t < n; ++t) {
                 const float w = s_scores[t];
                 const unsigned char *vrow = vcache_b + (size_t)t * row_b;
-                const float vv = q35_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
+                const float vv = wk_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
                 acc = __fadd_rn(acc, __fmul_rn(w, vv));
             }
         }
@@ -931,7 +931,7 @@ __global__ void q35_attn_decode_kernel_dyn(
 
 // Gate multiply, applied to the WHOLE gout after every head is written -- the
 // CPU does this as one `mulSigmoidVec(gout, gate)` call.
-__global__ void q35_attn_gate_kernel(float *__restrict__ d_gout,
+__global__ void wk_attn_gate_kernel(float *__restrict__ d_gout,
                                      const float *__restrict__ d_gate, int n)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -940,13 +940,13 @@ __global__ void q35_attn_gate_kernel(float *__restrict__ d_gout,
     d_gout[i] = d_gout[i] * (1.0f / (1.0f + expf(-g)));
 }
 
-// Host-stub address of the decode-attention kernel; see `q35_func_rope64` in
+// Host-stub address of the decode-attention kernel; see `wk_func_rope64` in
 // rope.cu for why the graph path needs it.  Only the score/softmax/PV kernel is
 // reported: its per-token variable is `slot`.  The gate kernel that follows it
 // in the same launcher has no per-token argument, so it is never retargeted.
-extern "C" void *q35_func_attn_decode(void) { return (void *)&q35_attn_decode_kernel; }
+extern "C" void *wk_func_attn_decode(void) { return (void *)&wk_attn_decode_kernel; }
 
-extern "C" int q35_launch_attn_decode(const float *d_q, const float *d_gate,
+extern "C" int wk_launch_attn_decode(const float *d_q, const float *d_gate,
                                       const float *d_kcache,
                                       const float *d_vcache, float *d_att,
                                       float *d_gout, int slot, int heads,
@@ -955,11 +955,11 @@ extern "C" int q35_launch_attn_decode(const float *d_q, const float *d_gate,
 {
     if (heads <= 0 || hd <= 0) return (int)cudaSuccess;
     const int n = slot + 1;
-    if (n > Q35_ATTN_MAX_ROWS) return cudaErrorInvalidValue;
+    if (n > WK_ATTN_MAX_ROWS) return cudaErrorInvalidValue;
     // 128 threads: enough to cover hd (128) in one pass for the per-element
     // phases, and 128 rows in flight for the per-row phases.
     // +2 floats: the two shared scalars that share the dynamic block.
-    q35_attn_decode_kernel<<<heads, 128, (size_t)(n + 2) * sizeof(float), (cudaStream_t)stream>>>(
+    wk_attn_decode_kernel<<<heads, 128, (size_t)(n + 2) * sizeof(float), (cudaStream_t)stream>>>(
         d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, slot, heads, gqa, hd,
         kv_dim, scale, kv_kind);
     int rc = (int)cudaGetLastError();
@@ -967,19 +967,19 @@ extern "C" int q35_launch_attn_decode(const float *d_q, const float *d_gate,
     const int total = heads * hd;
     const int threads = 128;
     const int blocks = (total + threads - 1) / threads;
-    q35_attn_gate_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(d_gout, d_gate, total);
+    wk_attn_gate_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(d_gout, d_gate, total);
     return (int)cudaGetLastError();
 }
 
 // Address of the device-slot kernel for the graph-capture path.
-extern "C" void *q35_func_attn_decode_dyn(void) { return (void *)&q35_attn_decode_kernel_dyn; }
+extern "C" void *wk_func_attn_decode_dyn(void) { return (void *)&wk_attn_decode_kernel_dyn; }
 
 // Launch the device-slot variant: `slot` is read from DEVICE memory (`d_slot`,
 // one int) and the dynamic shared block is the fixed maximum, so neither the
 // argument block nor `shared_mem_bytes` changes between tokens and a captured
 // node never needs retargeting.  The caller publishes `d_slot` (see
-// `q35_launch_set_int1`).
-extern "C" int q35_launch_attn_decode_dyn(const float *d_q, const float *d_gate,
+// `wk_launch_set_int1`).
+extern "C" int wk_launch_attn_decode_dyn(const float *d_q, const float *d_gate,
                                           const float *d_kcache,
                                           const float *d_vcache, float *d_att,
                                           float *d_gout, const int *d_slot,
@@ -988,7 +988,7 @@ extern "C" int q35_launch_attn_decode_dyn(const float *d_q, const float *d_gate,
 {
     if (heads <= 0 || hd <= 0) return (int)cudaSuccess;
     if (d_slot == nullptr) return (int)cudaErrorInvalidValue;
-    q35_attn_decode_kernel_dyn<<<heads, 128, (size_t)Q35_ATTN_SMEM_DYNSLOT, (cudaStream_t)stream>>>(
+    wk_attn_decode_kernel_dyn<<<heads, 128, (size_t)WK_ATTN_SMEM_DYNSLOT, (cudaStream_t)stream>>>(
         d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_slot, heads, gqa, hd,
         kv_dim, scale, kv_kind);
     int rc = (int)cudaGetLastError();
@@ -996,7 +996,7 @@ extern "C" int q35_launch_attn_decode_dyn(const float *d_q, const float *d_gate,
     const int total = heads * hd;
     const int threads = 128;
     const int blocks = (total + threads - 1) / threads;
-    q35_attn_gate_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(d_gout, d_gate, total);
+    wk_attn_gate_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(d_gout, d_gate, total);
     return (int)cudaGetLastError();
 }
 
@@ -1026,7 +1026,7 @@ extern "C" int q35_launch_attn_decode_dyn(const float *d_q, const float *d_gate,
 // serial order because the project's gate for a non-split change is bit-exact
 // token equality; it is kept here with its measurement so the trade-off is
 // visible rather than rediscovered.
-__global__ void q35_attn_decode_kernel_coal(
+__global__ void wk_attn_decode_kernel_coal(
     const float *__restrict__ d_q,
     const float *__restrict__ d_gate,
     const float *__restrict__ d_kcache,
@@ -1064,7 +1064,7 @@ __global__ void q35_attn_decode_kernel_coal(
             const int base = kvh * hd;
             for (int j = lane; j < hd; j += 32) {
                 const unsigned char *blk = krow + ((size_t)((base + j) / 32)) * stride;
-                acc = __fadd_rn(acc, __fmul_rn(qs[j], q35_kv_block_elem(blk, (base + j) % 32, kv_kind)));
+                acc = __fadd_rn(acc, __fmul_rn(qs[j], wk_kv_block_elem(blk, (base + j) % 32, kv_kind)));
             }
         }
         for (int o = 16; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, o));
@@ -1112,7 +1112,7 @@ __global__ void q35_attn_decode_kernel_coal(
             const int off = base % 32;
             for (int t = 0; t < n; ++t) {
                 const unsigned char *vrow = vcache_b + (size_t)t * row_b;
-                const float vv = q35_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
+                const float vv = wk_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
                 a = __fadd_rn(a, __fmul_rn(s_scores[t], vv));
             }
         }
@@ -1120,12 +1120,12 @@ __global__ void q35_attn_decode_kernel_coal(
     }
 }
 
-extern "C" void *q35_func_attn_decode_coal(void) { return (void *)&q35_attn_decode_kernel_coal; }
+extern "C" void *wk_func_attn_decode_coal(void) { return (void *)&wk_attn_decode_kernel_coal; }
 
 // Launch the warp-tiled variant.  Uses 256 threads (8 warps) per block so a
 // block covers 8 rows at once instead of 4 with 128 -- the score phase is the
 // uncoalesced one and this is where the width pays.
-extern "C" int q35_launch_attn_decode_coal(const float *d_q, const float *d_gate,
+extern "C" int wk_launch_attn_decode_coal(const float *d_q, const float *d_gate,
                                            const float *d_kcache,
                                            const float *d_vcache, float *d_att,
                                            float *d_gout, int slot, int heads,
@@ -1134,8 +1134,8 @@ extern "C" int q35_launch_attn_decode_coal(const float *d_q, const float *d_gate
 {
     if (heads <= 0 || hd <= 0) return (int)cudaSuccess;
     const int n = slot + 1;
-    if (n > Q35_ATTN_MAX_ROWS) return cudaErrorInvalidValue;
-    q35_attn_decode_kernel_coal<<<heads, 256, (size_t)(n + 2) * sizeof(float), (cudaStream_t)stream>>>(
+    if (n > WK_ATTN_MAX_ROWS) return cudaErrorInvalidValue;
+    wk_attn_decode_kernel_coal<<<heads, 256, (size_t)(n + 2) * sizeof(float), (cudaStream_t)stream>>>(
         d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, slot, heads, gqa, hd,
         kv_dim, scale, kv_kind);
     int rc = (int)cudaGetLastError();
@@ -1143,7 +1143,7 @@ extern "C" int q35_launch_attn_decode_coal(const float *d_q, const float *d_gate
     const int total = heads * hd;
     const int threads = 128;
     const int blocks = (total + threads - 1) / threads;
-    q35_attn_gate_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(d_gout, d_gate, total);
+    wk_attn_gate_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(d_gout, d_gate, total);
     return (int)cudaGetLastError();
 }
 
@@ -1162,9 +1162,9 @@ extern "C" int q35_launch_attn_decode_coal(const float *d_q, const float *d_gate
 // the reference in the last bits.  That is the SAME trade the decode matvec split
 // path already makes (`mmvq.cu`), and it is gated the same way: integer-exact
 // token IDs plus zero MVCHECK mismatches, not bit equality.
-#define Q35_ATTN_SPLIT_MAX 16
+#define WK_ATTN_SPLIT_MAX 16
 
-__global__ void q35_attn_decode_kernel_split(
+__global__ void wk_attn_decode_kernel_split(
     const float *__restrict__ d_q,
     const float *__restrict__ d_gate,
     const float *__restrict__ d_kcache,
@@ -1200,7 +1200,7 @@ __global__ void q35_attn_decode_kernel_split(
     // The first version did exactly that and was caught by the microbench
     // (`mismatched=6144`, worst error 0.35 = the scale of the output itself).
     // So probabilities come from `d_prob`, written by the score kernel.
-    const float *__restrict__ prob = d_prob + (size_t)h * (size_t)Q35_ATTN_MAX_ROWS + (size_t)t0;
+    const float *__restrict__ prob = d_prob + (size_t)h * (size_t)WK_ATTN_MAX_ROWS + (size_t)t0;
 
     // PV over this block's slice -> d_part[h][s][j].
     float *__restrict__ part = d_part + ((size_t)h * split + s) * (size_t)hd;
@@ -1216,7 +1216,7 @@ __global__ void q35_attn_decode_kernel_split(
             const int off = base % 32;
             for (int i = 0; i < cnt; ++i) {
                 const unsigned char *vrow = vcache_b + (size_t)(t0 + i) * row_b;
-                const float vv = q35_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
+                const float vv = wk_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
                 a = __fadd_rn(a, __fmul_rn(prob[i], vv));
             }
         }
@@ -1225,7 +1225,7 @@ __global__ void q35_attn_decode_kernel_split(
 }
 
 // Reduce the per-block PV partials in slice order, apply the gate.
-__global__ void q35_attn_reduce_kernel(const float *__restrict__ d_part,
+__global__ void wk_attn_reduce_kernel(const float *__restrict__ d_part,
                                        const float *__restrict__ d_gate,
                                        float *__restrict__ d_gout, int heads,
                                        int hd, int split)
@@ -1246,7 +1246,7 @@ __global__ void q35_attn_reduce_kernel(const float *__restrict__ d_part,
 //
 // Pass 1 writes raw scores (no softmax) into `d_att`, so block boundaries cannot
 // change the result.  A host-visible global max/sum is then computed by
-// `q35_attn_softmax_kernel` (one block per head, so it sees every row), and the
+// `wk_attn_softmax_kernel` (one block per head, so it sees every row), and the
 // probabilities are written back in place.  Pass 2 (the PV walk above) consumes
 // them.
 //
@@ -1264,12 +1264,12 @@ __global__ void q35_attn_reduce_kernel(const float *__restrict__ d_part,
 // ---------------------------------------------------------------------------
 // Device-slot form of the split path, so a CUDA-graph node never retargets.
 //
-// Same three phases as `q35_launch_attn_decode_split2`, but `slot` comes from
+// Same three phases as `wk_launch_attn_decode_split2`, but `slot` comes from
 // DEVICE memory and `split` is a constant, so the argument blocks are frozen for
 // the whole run.  The dynamic shared block is sized for the MAXIMUM window --
 // the split kernels use no shared memory (their partials live in `d_part`), so
 // this costs nothing.
-__global__ void q35_attn_score_split_kernel_dyn(
+__global__ void wk_attn_score_split_kernel_dyn(
     const float *__restrict__ d_q,
     const float *__restrict__ d_kcache,
     float *__restrict__ d_att,
@@ -1290,7 +1290,7 @@ __global__ void q35_attn_score_split_kernel_dyn(
     const int nwarps = blockDim.x >> 5;
     const int per = (n + split - 1) / split;
     const int t0 = s * per, t1 = min(n, t0 + per);
-    float *__restrict__ mine = d_att + ((size_t)blockIdx.y * heads + h) * Q35_ATTN_MAX_ROWS;
+    float *__restrict__ mine = d_att + ((size_t)blockIdx.y * heads + h) * WK_ATTN_MAX_ROWS;
     for (int t = t0 + warp; t < t1; t += nwarps) {
         float acc = 0.0f;
         if (kv_kind < 0) {
@@ -1301,7 +1301,7 @@ __global__ void q35_attn_score_split_kernel_dyn(
             const int base = kvh * hd;
             for (int j = lane; j < hd; j += 32) {
                 const unsigned char *blk = krow + ((size_t)((base + j) / 32)) * stride;
-                acc = __fadd_rn(acc, __fmul_rn(qs[j], q35_kv_block_elem(blk, (base + j) % 32, kv_kind)));
+                acc = __fadd_rn(acc, __fmul_rn(qs[j], wk_kv_block_elem(blk, (base + j) % 32, kv_kind)));
             }
         }
         for (int o = 16; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, o));
@@ -1309,14 +1309,14 @@ __global__ void q35_attn_score_split_kernel_dyn(
     }
 }
 
-__global__ void q35_attn_softmax_kernel_dyn(float *__restrict__ d_att,
+__global__ void wk_attn_softmax_kernel_dyn(float *__restrict__ d_att,
                                             const int *__restrict__ d_slot,
                                             int heads)
 {
     const int h = blockIdx.x;
     if (h >= heads) return;
     const int n = *d_slot + blockIdx.y + 1;
-    float *__restrict__ a = d_att + ((size_t)blockIdx.y * heads + h) * Q35_ATTN_MAX_ROWS;
+    float *__restrict__ a = d_att + ((size_t)blockIdx.y * heads + h) * WK_ATTN_MAX_ROWS;
     const int tid = threadIdx.x, nt = blockDim.x;
     __shared__ float s_max, s_sum;
     __shared__ float s_w[256];
@@ -1332,7 +1332,7 @@ __global__ void q35_attn_softmax_kernel_dyn(float *__restrict__ d_att,
     __syncthreads();
     for (int t = tid; t < n; t += nt) a[t] = expf(a[t] - s_max);
     __syncthreads();
-    // Serial sum, CPU order -- see the note in `q35_attn_softmax_kernel`.
+    // Serial sum, CPU order -- see the note in `wk_attn_softmax_kernel`.
     if (tid == 0) {
         float sm = 0.0f;
         for (int t = 0; t < n; ++t) sm += a[t];
@@ -1342,7 +1342,7 @@ __global__ void q35_attn_softmax_kernel_dyn(float *__restrict__ d_att,
     for (int t = tid; t < n; t += nt) a[t] = a[t] / s_sum;
 }
 
-__global__ void q35_attn_pv_split_kernel_dyn(
+__global__ void wk_attn_pv_split_kernel_dyn(
     const float *__restrict__ d_vcache,
     float *__restrict__ d_part,
     const float *__restrict__ d_prob,
@@ -1363,7 +1363,7 @@ __global__ void q35_attn_pv_split_kernel_dyn(
     const int per = (n + split - 1) / split;
     const int t0 = s * per, t1 = min(n, t0 + per);
     const int cnt = t1 > t0 ? t1 - t0 : 0;
-    const float *__restrict__ prob = d_prob + ((size_t)blockIdx.y * heads + h) * Q35_ATTN_MAX_ROWS + (size_t)t0;
+    const float *__restrict__ prob = d_prob + ((size_t)blockIdx.y * heads + h) * WK_ATTN_MAX_ROWS + (size_t)t0;
     float *__restrict__ part = d_part + (((size_t)blockIdx.y * heads + h) * split + s) * (size_t)hd;
     for (int j = warp * 32 + lane; j < hd; j += nwarps * 32) {
         float a = 0.0f;
@@ -1377,7 +1377,7 @@ __global__ void q35_attn_pv_split_kernel_dyn(
             const int off = base % 32;
             for (int i = 0; i < cnt; ++i) {
                 const unsigned char *vrow = vcache_b + (size_t)(t0 + i) * row_b;
-                const float vv = q35_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
+                const float vv = wk_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
                 a = __fadd_rn(a, __fmul_rn(prob[i], vv));
             }
         }
@@ -1385,14 +1385,14 @@ __global__ void q35_attn_pv_split_kernel_dyn(
     }
 }
 
-extern "C" void *q35_func_attn_score_split_dyn(void) { return (void *)&q35_attn_score_split_kernel_dyn; }
-extern "C" void *q35_func_attn_pv_split_dyn(void) { return (void *)&q35_attn_pv_split_kernel_dyn; }
-extern "C" void *q35_func_attn_softmax_dyn(void) { return (void *)&q35_attn_softmax_kernel_dyn; }
-extern "C" void *q35_func_attn_reduce(void) { return (void *)&q35_attn_reduce_kernel; }
+extern "C" void *wk_func_attn_score_split_dyn(void) { return (void *)&wk_attn_score_split_kernel_dyn; }
+extern "C" void *wk_func_attn_pv_split_dyn(void) { return (void *)&wk_attn_pv_split_kernel_dyn; }
+extern "C" void *wk_func_attn_softmax_dyn(void) { return (void *)&wk_attn_softmax_kernel_dyn; }
+extern "C" void *wk_func_attn_reduce(void) { return (void *)&wk_attn_reduce_kernel; }
 
 // Four nodes, all with constant arguments: score-split, softmax, PV-split,
 // reduce+gate.  `split` is a constant so the grid is fixed too.
-extern "C" int q35_launch_attn_rows_split_dyn(
+extern "C" int wk_launch_attn_rows_split_dyn(
     const float *d_q, const float *d_gate, const float *d_kcache,
     const float *d_vcache, float *d_att, float *d_gout, float *d_part,
     const int *d_slot, int heads, int gqa, int hd, int kv_dim, float scale,
@@ -1401,35 +1401,35 @@ extern "C" int q35_launch_attn_rows_split_dyn(
     if (heads <= 0 || hd <= 0) return (int)cudaSuccess;
     if (d_slot == nullptr || d_part == nullptr) return (int)cudaErrorInvalidValue;
     if (split < 2) split = 2;
-    if (split > Q35_ATTN_SPLIT_MAX) split = Q35_ATTN_SPLIT_MAX;
-    q35_attn_score_split_kernel_dyn<<<dim3(heads * split, rows), 256, 0, (cudaStream_t)stream>>>(
+    if (split > WK_ATTN_SPLIT_MAX) split = WK_ATTN_SPLIT_MAX;
+    wk_attn_score_split_kernel_dyn<<<dim3(heads * split, rows), 256, 0, (cudaStream_t)stream>>>(
         d_q, d_kcache, d_att, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind);
     int rc = (int)cudaGetLastError();
     if (rc != (int)cudaSuccess) return rc;
-    q35_attn_softmax_kernel_dyn<<<dim3(heads, rows), 256, 0, (cudaStream_t)stream>>>(d_att, d_slot, heads);
+    wk_attn_softmax_kernel_dyn<<<dim3(heads, rows), 256, 0, (cudaStream_t)stream>>>(d_att, d_slot, heads);
     rc = (int)cudaGetLastError();
     if (rc != (int)cudaSuccess) return rc;
-    q35_attn_pv_split_kernel_dyn<<<dim3(heads * split, rows), 256, 0, (cudaStream_t)stream>>>(
+    wk_attn_pv_split_kernel_dyn<<<dim3(heads * split, rows), 256, 0, (cudaStream_t)stream>>>(
         d_vcache, d_part, d_att, d_slot, heads, gqa, hd, kv_dim, split, kv_kind);
     rc = (int)cudaGetLastError();
     if (rc != (int)cudaSuccess) return rc;
     const int total = rows * heads * hd;
-    q35_attn_reduce_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+    wk_attn_reduce_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
         d_part, d_gate, d_gout, rows * heads, hd, split);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_attn_decode_split_dyn(
+extern "C" int wk_launch_attn_decode_split_dyn(
     const float *d_q, const float *d_gate, const float *d_kcache,
     const float *d_vcache, float *d_att, float *d_gout, float *d_part,
     const int *d_slot, int heads, int gqa, int hd, int kv_dim, float scale,
     int split, int kv_kind, void *stream)
 {
-    return q35_launch_attn_rows_split_dyn(d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part,
+    return wk_launch_attn_rows_split_dyn(d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part,
                                          d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind, 1, stream);
 }
 
-__global__ void q35_attn_score_split_kernel(
+__global__ void wk_attn_score_split_kernel(
     const float *__restrict__ d_q,
     const float *__restrict__ d_kcache,
     float *__restrict__ d_att,
@@ -1449,7 +1449,7 @@ __global__ void q35_attn_score_split_kernel(
     const int nwarps = blockDim.x >> 5;
     const int per = (n + split - 1) / split;
     const int t0 = s * per, t1 = min(n, t0 + per);
-    float *__restrict__ mine = d_att + (size_t)h * (size_t)Q35_ATTN_MAX_ROWS;
+    float *__restrict__ mine = d_att + (size_t)h * (size_t)WK_ATTN_MAX_ROWS;
     for (int t = t0 + warp; t < t1; t += nwarps) {
         float acc = 0.0f;
         if (kv_kind < 0) {
@@ -1460,19 +1460,19 @@ __global__ void q35_attn_score_split_kernel(
             const int base = kvh * hd;
             for (int j = lane; j < hd; j += 32) {
                 const unsigned char *blk = krow + ((size_t)((base + j) / 32)) * stride;
-                acc = __fadd_rn(acc, __fmul_rn(qs[j], q35_kv_block_elem(blk, (base + j) % 32, kv_kind)));
+                acc = __fadd_rn(acc, __fmul_rn(qs[j], wk_kv_block_elem(blk, (base + j) % 32, kv_kind)));
             }
         }
         for (int o = 16; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, o));
         if (lane == 0) mine[t] = __fmul_rn(acc, scale);
     }
 }
-__global__ void q35_attn_softmax_kernel(float *__restrict__ d_att, int slot, int heads)
+__global__ void wk_attn_softmax_kernel(float *__restrict__ d_att, int slot, int heads)
 {
     const int h = blockIdx.x;
     if (h >= heads) return;
     const int n = slot + 1;
-    float *__restrict__ a = d_att + (size_t)h * (size_t)Q35_ATTN_MAX_ROWS;
+    float *__restrict__ a = d_att + (size_t)h * (size_t)WK_ATTN_MAX_ROWS;
     const int tid = threadIdx.x, nt = blockDim.x;
     __shared__ float s_max, s_sum;
     __shared__ float s_w[256];
@@ -1501,9 +1501,9 @@ __global__ void q35_attn_softmax_kernel(float *__restrict__ d_att, int slot, int
     __syncthreads();
     for (int t = tid; t < n; t += nt) a[t] = a[t] / s_sum;
 }
-extern "C" void *q35_func_attn_score_split(void) { return (void *)&q35_attn_score_split_kernel; }
+extern "C" void *wk_func_attn_score_split(void) { return (void *)&wk_attn_score_split_kernel; }
 
-extern "C" int q35_launch_attn_decode_split2(const float *d_q, const float *d_gate,
+extern "C" int wk_launch_attn_decode_split2(const float *d_q, const float *d_gate,
                                              const float *d_kcache,
                                              const float *d_vcache, float *d_att,
                                              float *d_gout, float *d_part, int slot,
@@ -1513,28 +1513,28 @@ extern "C" int q35_launch_attn_decode_split2(const float *d_q, const float *d_ga
 {
     if (heads <= 0 || hd <= 0) return (int)cudaSuccess;
     const int n = slot + 1;
-    if (n > Q35_ATTN_MAX_ROWS) return cudaErrorInvalidValue;
+    if (n > WK_ATTN_MAX_ROWS) return cudaErrorInvalidValue;
     if (split < 1) split = 1;
-    if (split > Q35_ATTN_SPLIT_MAX) split = Q35_ATTN_SPLIT_MAX;
+    if (split > WK_ATTN_SPLIT_MAX) split = WK_ATTN_SPLIT_MAX;
     if (split > n) split = n;
     if (split == 1 || d_part == nullptr)
-        return q35_launch_attn_decode_coal(d_q, d_gate, d_kcache, d_vcache, d_att,
+        return wk_launch_attn_decode_coal(d_q, d_gate, d_kcache, d_vcache, d_att,
                                            d_gout, slot, heads, gqa, hd, kv_dim,
                                            scale, kv_kind, stream);
-    q35_attn_score_split_kernel<<<heads * split, 256, 0, (cudaStream_t)stream>>>(
+    wk_attn_score_split_kernel<<<heads * split, 256, 0, (cudaStream_t)stream>>>(
         d_q, d_kcache, d_att, slot, heads, gqa, hd, kv_dim, scale, split, kv_kind);
     int rc = (int)cudaGetLastError();
     if (rc != (int)cudaSuccess) return rc;
-    q35_attn_softmax_kernel<<<heads, 256, 0, (cudaStream_t)stream>>>(d_att, slot, heads);
+    wk_attn_softmax_kernel<<<heads, 256, 0, (cudaStream_t)stream>>>(d_att, slot, heads);
     rc = (int)cudaGetLastError();
     if (rc != (int)cudaSuccess) return rc;
-    q35_attn_decode_kernel_split<<<heads * split, 256, 0, (cudaStream_t)stream>>>(
+    wk_attn_decode_kernel_split<<<heads * split, 256, 0, (cudaStream_t)stream>>>(
         d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, d_part, d_att, slot, heads,
         gqa, hd, kv_dim, scale, split, kv_kind);
     rc = (int)cudaGetLastError();
     if (rc != (int)cudaSuccess) return rc;
     const int total = heads * hd;
-    q35_attn_reduce_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+    wk_attn_reduce_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
         d_part, d_gate, d_gout, heads, hd, split);
     return (int)cudaGetLastError();
 }
@@ -1543,7 +1543,7 @@ extern "C" int q35_launch_attn_decode_split2(const float *d_q, const float *d_ga
 __device__ static float relative_cache_value(const unsigned char *p, int i, int kind) {
     if (kind < 0)
         return ((const float *)p)[i];
-    return q35_kv_block_elem(p + (i / 32) * q35_kv_stride(kind), i % 32, kind);
+    return wk_kv_block_elem(p + (i / 32) * wk_kv_stride(kind), i % 32, kind);
 }
 // 图中四个投影各自连续；旧的连续输入接口按同一行跨距引用四个字段。
 struct RelativeInputs {
@@ -1738,7 +1738,7 @@ __global__ static void relative_attention_merge(const float *partial, RelativeIn
         if (j < hd) dst[(row * heads + h) * hd + j] = sum / (denom * (1 + expf(-gate[j])));
     }
 }
-extern "C" int q35_relative_attention(const unsigned char *k, const unsigned char *v,
+extern "C" int wk_relative_attention(const unsigned char *k, const unsigned char *v,
                                       const float *x, const float *bias, float *dst, float *partial,
                                       int pos, int rows, int cap, int heads, int kv, int hd, int rd,
                                       int extent, int kind) {
@@ -1866,7 +1866,7 @@ static __global__ void relative_attention_tile(const __half *keys, const __half 
     }
 }
 
-extern "C" int q35_graph_relative(const unsigned char *k,const unsigned char *v,
+extern "C" int wk_graph_relative(const unsigned char *k,const unsigned char *v,
         const float *q,const float *rel,const float *sink,const float *gate,
         const float *bias,float *out,float *partial,const int *pos,int cap,int h,int kv,int hd,int rd,int extent,int kind,int slots,int tokens,cudaStream_t s){
     const RelativeInputs inputs{q, rel, sink, gate, h * hd, h * rd, h};
@@ -1934,7 +1934,7 @@ static __global__ void block_values(const float *v,const float *cv,float *out,fl
         const float *value=t<past?cv+(size_t)(start+t)*kv*hd:v+(size_t)(t-past)*kv*hd;
         acc+=scores[t]*value[head/(h/kv)*hd+j];}out[(r*h+head)*hd+j]=acc/partial[0];}
 }
-extern "C" int q35_graph_block_attn(const float *q,const float *k,const float *v,const float *ck,const float *cv,
+extern "C" int wk_graph_block_attn(const float *q,const float *k,const float *v,const float *ck,const float *cv,
         float *out,float *scores,const int *pos,int cap,int window,int rows,int h,int kv,int hd,cudaStream_t s){
     block_scores<<<dim3((min(cap,window)+rows+3)/4,h,rows),128,0,s>>>(q,k,ck,scores,pos,cap,window,rows,h,kv,hd);
     block_values<<<dim3(h,rows),128,0,s>>>(v,cv,out,scores,pos,cap,window,rows,h,kv,hd);return cudaGetLastError();
@@ -1946,7 +1946,7 @@ static __device__ float indexed_kv(const float *p, size_t i, int kind) {
         return p[i];
     if (!kind)
         return __half2float(((const half *)p)[i]);
-    return q35_kv_block_elem((const unsigned char *)p + i / 32 * q35_kv_stride(kind), i % 32, kind);
+    return wk_kv_block_elem((const unsigned char *)p + i / 32 * wk_kv_stride(kind), i % 32, kind);
 }
 static __device__ int pool_row(int j, const int *ids, int pools, int keep, int ratio) {
     if (!ids)

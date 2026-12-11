@@ -15,7 +15,7 @@
  * --------------
  *   src/backends/cuda/kernels/iq_tables_host.c  -- `extern const T name[N];` plus one
  *        record per table (`const void *host` + `bytes`) in exactly this order;
- *        that array is what `q35_host_tables()` hands back to the .cu.
+ *        that array is what `wk_host_tables()` hands back to the .cu.
  *   src/backends/cuda/kernels/iq_tables.cu      -- the twelve `__device__ const T *name`
  *        pointers (this order: record i of the host list is the target of
  *        pointer i) and the offsets of the single ~40 KB device buffer.
@@ -33,9 +33,9 @@
  *     #include "iq_tables_list.inc"     // expands MY_VISITOR 12 times
  *     #undef MY_VISITOR
  *
- * iq_tables_list.inc defines `Q35_IQ_TABLE_LIST(X)` as the X-taking iterator
+ * iq_tables_list.inc defines `WK_IQ_TABLE_LIST(X)` as the X-taking iterator
  * and `#include`s itself recursively (X-macro, the same idiom as the old
- * `Q35_TABLE_LIST` in iq_tables.cu), so an includer never writes a table name
+ * `WK_TABLE_LIST` in iq_tables.cu), so an includer never writes a table name
  * more than once across *all* of its expansions.  This .inc must stay
  * includable from plain C (a .c file compiled with `gcc -std=c11` includes it),
  * so: no C++, no CUDA, no `__device__`.
@@ -43,17 +43,17 @@
  * `count` is in ELEMENTS; byte size is `count * sizeof(elem)` and is computed by
  * each consumer from the element type, not maintained by hand.
  *
- * The order is the historical Q35_TABLE_LIST order, which is also the order of
+ * The order is the historical WK_TABLE_LIST order, which is also the order of
  * the export block in src/iq_tables.zig.  Deliberately not alphabetical, and
  * deliberately unchanged from the previous revision, so the upload plan stays
  * diffable.
  */
 
-#ifdef Q35_IQ_TABLE_LIST
-#  error "iq_tables_list.inc: do not define Q35_IQ_TABLE_LIST yourself (only the one below exists)"
+#ifdef WK_IQ_TABLE_LIST
+#  error "iq_tables_list.inc: do not define WK_IQ_TABLE_LIST yourself (only the one below exists)"
 #endif
 
-#define Q35_IQ_TABLE_LIST(X)                          \
+#define WK_IQ_TABLE_LIST(X)                          \
     X(kmask_iq2xs,   uint8_t,  8)   /* ggml-common.h:509       8 B   */ \
     X(ksigns_iq2xs,  uint8_t,  128) /* ggml-common.h:513       128 B */ \
     X(ksigns64,      uint64_t, 128) /* ggml-common.h:524       1 KiB */ \
@@ -70,11 +70,11 @@
 /* Element count of the list, derived -- never typed -- so it cannot drift from
  * the list above.  An integer constant expression, valid in C and C++.
  *
- * `Q35_IQ_TABLE_COUNT_ONE` must NOT be `#undef`ed after the line below: a
+ * `WK_IQ_TABLE_COUNT_ONE` must NOT be `#undef`ed after the line below: a
  * function-like macro named inside another macro's replacement list is only
  * looked up when the outer macro is expanded, i.e. after the #undef would have
  * removed it (measured: the count then expanded to the bare identifier and the
  * per-element visitor was never applied).  It is prefixed, so it cannot collide
  * with a name an includer defines.  Adding a row above needs no edit here. */
-#define Q35_HOST_TABLE_COUNT (0 Q35_IQ_TABLE_LIST(Q35_IQ_TABLE_COUNT_ONE))
-#define Q35_IQ_TABLE_COUNT_ONE(name, elem, count) + 1
+#define WK_HOST_TABLE_COUNT (0 WK_IQ_TABLE_LIST(WK_IQ_TABLE_COUNT_ONE))
+#define WK_IQ_TABLE_COUNT_ONE(name, elem, count) + 1

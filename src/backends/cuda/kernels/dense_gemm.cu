@@ -5,16 +5,16 @@
 #include "k_group.cuh"
 
 // 句柄与工作区属于录图会话；显式工作区避免 cuBLAS 在捕获期间分配临时内存。
-extern "C" int q35_dense_create(cublasHandle_t *handle, cudaStream_t stream, void *work, size_t bytes) {
+extern "C" int wk_dense_create(cublasHandle_t *handle, cudaStream_t stream, void *work, size_t bytes) {
     cublasStatus_t rc = cublasCreate(handle);
     if (rc == CUBLAS_STATUS_SUCCESS) rc = cublasSetStream(*handle, stream);
     if (rc == CUBLAS_STATUS_SUCCESS) rc = cublasSetWorkspace(*handle, work, bytes);
     return rc;
 }
-extern "C" void q35_dense_destroy(cublasHandle_t handle) { cublasDestroy(handle); }
+extern "C" void wk_dense_destroy(cublasHandle_t handle) { cublasDestroy(handle); }
 
 // FP32 投影保留输入尾数；路由分数接近时舍入到 TF32 会影响专家选择。
-extern "C" int q35_dense_project_f32(cublasHandle_t handle, const float *weights, const float *input,
+extern "C" int wk_dense_project_f32(cublasHandle_t handle, const float *weights, const float *input,
                                     float *output, int cols, int rows, int tokens) {
     const float one = 1.f, zero = 0.f;
     return cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &one,
@@ -43,28 +43,28 @@ static __global__ void dense_weights(const unsigned char *w, __nv_bfloat162 *dst
         if (pair < capacity / 2) dst[pair] = __float2bfloat162_rn(0.f);
         return;
     }
-    constexpr int width = Kind == Q35_TT_Q8_0 ? 32 : 256;
+    constexpr int width = Kind == WK_TT_Q8_0 ? 32 : 256;
     const int j = 2 * (pair % (width / 2));
-    constexpr int bytes = Kind == Q35_TT_Q8_0 ? 34 : Kind == Q35_TT_Q6_K ? 210 : 144;
+    constexpr int bytes = Kind == WK_TT_Q8_0 ? 34 : Kind == WK_TT_Q6_K ? 210 : 144;
     const unsigned char *block = w + (pair / (width / 2)) * bytes;
-    if constexpr (Kind == Q35_TT_Q6_K) {
+    if constexpr (Kind == WK_TT_Q6_K) {
         // 两个相邻元素共用 16 元素分组比例，解包复用整数 MMA 的规范布局。
-        const unsigned word = q35_k_word<Q35_TT_Q6_K>(block, j / 32, (j % 32) & ~3) >> (8 * (j % 4));
+        const unsigned word = wk_k_word<WK_TT_Q6_K>(block, j / 32, (j % 32) & ~3) >> (8 * (j % 4));
         const int lo = (signed char)word, hi = (signed char)(word >> 8);
-        const float scale = q35_f16_at(block, 208) * q35_k_scale16<Q35_TT_Q6_K>(block, j / 16);
+        const float scale = wk_f16_at(block, 208) * wk_k_scale16<WK_TT_Q6_K>(block, j / 16);
         dst[pair] = __floats2bfloat162_rn(lo * scale, hi * scale);
-    } else if constexpr (Kind == Q35_TT_Q4_K) {
+    } else if constexpr (Kind == WK_TT_Q4_K) {
         // 对应 dequantize_row_q4_K，每 32 个值共用比例和最小值。
         unsigned char sc, mn;
-        q35_get_scale_min_k4(j / 32, block + 4, &sc, &mn);
+        wk_get_scale_min_k4(j / 32, block + 4, &sc, &mn);
         const int shift = 4 * ((j / 32) % 2);
         const auto *q = block + 16 + (j / 64) * 32 + j % 32;
-        const float d = q35_f16_at(block, 0) * sc, m = q35_f16_at(block, 2) * mn;
+        const float d = wk_f16_at(block, 0) * sc, m = wk_f16_at(block, 2) * mn;
         dst[pair] = __floats2bfloat162_rn(d * ((q[0] >> shift) & 15) - m, d * ((q[1] >> shift) & 15) - m);
     } else {
         const int lo = (signed char)block[2 + j];
         const int hi = (signed char)block[3 + j];
-        const float scale = q35_f16_at(block, 0);
+        const float scale = wk_f16_at(block, 0);
         dst[pair] = __floats2bfloat162_rn(lo * scale, hi * scale);
     }
 }
@@ -116,20 +116,20 @@ static __global__ void short_bf16_gemm(const __nv_bfloat16 *input, const __nv_bf
 }
 
 // 展开结果与投影的 BF16 输入布局相同，直发批次可在权重只读期间复用。
-extern "C" int q35_dense_expand(const unsigned char *w, __nv_bfloat16 *weights, size_t count, size_t capacity,
+extern "C" int wk_dense_expand(const unsigned char *w, __nv_bfloat16 *weights, size_t count, size_t capacity,
                                 int kind, cudaStream_t stream) {
     const unsigned blocks = (capacity + 511) / 512;
     auto *pairs = reinterpret_cast<__nv_bfloat162 *>(weights);
     switch (kind) {
-        case Q35_TT_Q6_K: dense_weights<Q35_TT_Q6_K><<<blocks, 256, 0, stream>>>(w, pairs, count, capacity); break;
-        case Q35_TT_Q8_0: dense_weights<Q35_TT_Q8_0><<<blocks, 256, 0, stream>>>(w, pairs, count, capacity); break;
-        case Q35_TT_Q4_K: dense_weights<Q35_TT_Q4_K><<<blocks, 256, 0, stream>>>(w, pairs, count, capacity); break;
+        case WK_TT_Q6_K: dense_weights<WK_TT_Q6_K><<<blocks, 256, 0, stream>>>(w, pairs, count, capacity); break;
+        case WK_TT_Q8_0: dense_weights<WK_TT_Q8_0><<<blocks, 256, 0, stream>>>(w, pairs, count, capacity); break;
+        case WK_TT_Q4_K: dense_weights<WK_TT_Q4_K><<<blocks, 256, 0, stream>>>(w, pairs, count, capacity); break;
         default: return -1;
     }
     return cudaGetLastError();
 }
 
-extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, const float *x, float *out,
+extern "C" int wk_dense_project(cublasHandle_t handle, const unsigned char *w, const float *x, float *out,
                                  int cols, int rows, int tokens, int kind, int tile, int split, __nv_bfloat16 *input,
                                  __nv_bfloat16 *weights, cudaStream_t stream) {
     const size_t n = (size_t)tokens * cols;
@@ -143,19 +143,19 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
         const int stride = r < split ? split : rows - split;
         const int remaining = (r < split ? split : rows) - r;
         // BF16 矩阵已经完整可读，宽分段无需沿用临时反量化缓冲的大小限制。
-        const bool group_wide = handle && kind == Q35_TT_BF16 && cols == 2048 && (tokens == 896 || tokens == 1024) &&
-                                remaining >= 8192 && remaining % 512 == 0 && stride % 8 == 0 && q35_gpu_cc() == 809;
+        const bool group_wide = handle && kind == WK_TT_BF16 && cols == 2048 && (tokens == 896 || tokens == 1024) &&
+                                remaining >= 8192 && remaining % 512 == 0 && stride % 8 == 0 && wk_gpu_cc() == 809;
         const int nr = group_wide ? remaining : min(tile, remaining);
         float *dst = r < split ? out + r : out + (size_t)tokens * split + (r - split);
         const size_t count = (size_t)nr * cols;
         const __nv_bfloat16 *matrix = weights;
-        if (kind == Q35_TT_BF16) {
+        if (kind == WK_TT_BF16) {
             matrix = reinterpret_cast<const __nv_bfloat16 *>(w) + (size_t)r * cols;
         } else {
             const size_t offset = (size_t)r * cols;
-            const size_t bytes = kind == Q35_TT_Q8_0 ? offset / 32 * 34 :
-                                 offset / 256 * (kind == Q35_TT_Q6_K ? 210 : 144);
-            if (q35_dense_expand(w + bytes, weights, count, count, kind, stream) != 0) return -1;
+            const size_t bytes = kind == WK_TT_Q8_0 ? offset / 32 * 34 :
+                                 offset / 256 * (kind == WK_TT_Q6_K ? 210 : 144);
+            if (wk_dense_expand(w + bytes, weights, count, count, kind, stream) != 0) return -1;
         }
         // 行主序 Y=XWᵀ 在列主序库中计算为 Yᵀ=WXᵀ；每块写入所属分段的行跨距。
         if (!handle) {
@@ -170,7 +170,7 @@ extern "C" int q35_dense_project(cublasHandle_t handle, const unsigned char *w, 
         cublasStatus_t rc;
         const bool group_short = (cols == 256 && tokens >= 512 && nr >= 4096) ||
                                  (cols == 512 && (tokens == 896 || tokens == 1024) && nr == 2048);
-        if (group_wide || (group_short && nr % channels == 0 && stride % 8 == 0 && q35_gpu_cc() == 809)) {
+        if (group_wide || (group_short && nr % channels == 0 && stride % 8 == 0 && wk_gpu_cc() == 809)) {
             rc = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, channels, tokens, cols,
                                             &alpha, matrix, CUDA_R_16BF, cols, channels * cols,
                                             input, CUDA_R_16BF, cols, 0, &beta, dst, CUDA_R_32F,
@@ -195,7 +195,7 @@ static __global__ void pack_gate_weights(const uint32_t *src, uint2 *dst, int wi
     src += row * 128 + k * 8 + lane % 4;
     dst[i] = make_uint2(src[0], src[4]);
 }
-extern "C" int q35_pack_gate_weights(const void *src, void *dst, int width, cudaStream_t stream) {
+extern "C" int wk_pack_gate_weights(const void *src, void *dst, int width, cudaStream_t stream) {
     pack_gate_weights<<<width, 256, 0, stream>>>(static_cast<const uint32_t *>(src), static_cast<uint2 *>(dst), width);
     return cudaGetLastError();
 }
@@ -260,7 +260,7 @@ static __global__ void projected_sigmoid_mean(const uint4 *input, const uint2 *w
         }
     }
 }
-extern "C" int q35_projected_sigmoid_mean(const float *input, const void *weights, const float *x, float *out,
+extern "C" int wk_projected_sigmoid_mean(const float *input, const void *weights, const float *x, float *out,
                                          int rows, int width, void *tmp, const float *norm, const float *inverse, cudaStream_t stream) {
     auto *a = static_cast<uint4 *>(tmp);
     pack_gate_input<<<rows/8, 256, 0, stream>>>(input, a);
@@ -297,7 +297,7 @@ static __global__ void norm_to_bf16(const float *x, const float *weight, float *
 #pragma unroll
     for (int i = 0; i < 16; ++i) out[i*128 + tid] = __float2bfloat16_rn(values[i] * inv * weight[i*128 + tid]);
 }
-extern "C" int q35_norm_to_bf16(const float *x, const float *weight, float *inverse, void *out,
+extern "C" int wk_norm_to_bf16(const float *x, const float *weight, float *inverse, void *out,
                                 int rows, float eps, cudaStream_t stream) {
     norm_to_bf16<<<4 * rows, 128, 0, stream>>>(x, weight, inverse, static_cast<__nv_bfloat16 *>(out), eps);
     return cudaGetLastError();
@@ -313,7 +313,7 @@ static __global__ void sum_projection_slices(const float *parts, float *out, int
     for (int j = 0; j < 8; ++j) sum += parts[(size_t)j * elements + i];
     out[i] = sum;
 }
-extern "C" int q35_dense_split_project(cublasHandle_t handle, const void *w, const void *x, float *out,
+extern "C" int wk_dense_split_project(cublasHandle_t handle, const void *w, const void *x, float *out,
                                       float *parts, int cols, int rows, int tokens, cudaStream_t stream) {
     const int slice = cols / 8, elements = rows * tokens;
     const float one = 1.f, zero = 0.f;

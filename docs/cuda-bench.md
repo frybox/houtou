@@ -2,27 +2,27 @@
 
 日期：2026-10-31。历史原始数据（用 `git show` 查阅）：`3234d15:bench_raw/cuda_qwen35.tsv`（69 行）、`3234d15:bench_raw/cuda_llamacpp.tsv`（66 行）。
 
-## `q35_dot_i8_local`：把 `"memory"` clobber 的代价只留在真正需要它的操作数上（+9%）
+## `wk_dot_i8_local`：把 `"memory"` clobber 的代价只留在真正需要它的操作数上（+9%）
 
-`e3a8e1a` 给 `q35_ld_u16_low` 加了 `"memory"` clobber，修的是真 bug（q4_k SPLIT 的
-`q35_vec_dot_q4_k_q8_k_part` 写本地 `w8[16]` 再用 `q35_ld_u32` 读回来，没有 clobber 时
+`e3a8e1a` 给 `wk_ld_u16_low` 加了 `"memory"` clobber，修的是真 bug（q4_k SPLIT 的
+`wk_vec_dot_q4_k_q8_k_part` 写本地 `w8[16]` 再用 `wk_ld_u32` 读回来，没有 clobber 时
 ptxas 会把 load 排到 store 前面，读到上一轮的 `w8`，Q4_K_M/Q3_K_M 输出乱码）。
-但 clobber 让**每一次** `q35_ld_u16/u32` 都变成编译器的全屏障 —— 而 IQ 内层循环每轮调它
+但 clobber 让**每一次** `wk_ld_u16/u32` 都变成编译器的全屏障 —— 而 IQ 内层循环每轮调它
 ~47 次，编译器再也不能跨调用保留寄存器值。
 
 实测代价：**34.4 → 33.4 tok/s（−3%）**（`91fcdef` vs `e3a8e1a`，各跑两次，27B IQ3_XXS `-n 400`）。
 
-关键观察：clobber 之所以必要，只是因为 `q35_ld_u32` 被用来读**本地栈数组**；
+关键观察：clobber 之所以必要，只是因为 `wk_ld_u32` 被用来读**本地栈数组**；
 真正的权重流 / 激活流本身不可能被 store 重排。所以按操作数拆开：
 
 | 操作数 | 来源 | 读法 |
 |--------|------|------|
-| `w`（`q35_dot_i8_local` 的） | 本地 scratch `signed char[16]` | `__builtin_memcpy` 普通读，编译器可跟踪 |
-| `a` | q8_K 激活流（`y + 4`，真全局内存） | 仍走 `q35_ld_u32` 的 asm + clobber |
-| 其余所有 `q35_ld_u16/u32` 调用点 | 权重 | 不变（asm + clobber） |
+| `w`（`wk_dot_i8_local` 的） | 本地 scratch `signed char[16]` | `__builtin_memcpy` 普通读，编译器可跟踪 |
+| `a` | q8_K 激活流（`y + 4`，真全局内存） | 仍走 `wk_ld_u32` 的 asm + clobber |
+| 其余所有 `wk_ld_u16/u32` 调用点 | 权重 | 不变（asm + clobber） |
 
-`q35_dot_i8_local` 用在两个本地 `w8` 的调用点（`q35_dot_scaled16` 与 q4_k `_part`），
-第三个调用点（`q35_dot_i8((const signed char *)(w + 2), ...)`）读的是真权重，保持原样。
+`wk_dot_i8_local` 用在两个本地 `w8` 的调用点（`wk_dot_scaled16` 与 q4_k `_part`），
+第三个调用点（`wk_dot_i8((const signed char *)(w + 2), ...)`）读的是真权重，保持原样。
 两条路径的 dp4a 累加顺序与逐元素乘的顺序完全一致，所以结果位精确。
 
 **实测**：33.4 → **36.4 tok/s**（36.41/36.45，`-n 400`），长 prompt **36.11/36.08**，
@@ -40,7 +40,7 @@ prefill 119 → **126 tok/s**。比 clobber 之前（34.4）还快 —— 因为
 **已否决：把 `addResid` 与紧随其后的 `rmsnorm` 融成一个 kernel。**
 推理是这两者总是相邻（`forwardFull`/`forwardGdn` 的结尾 + `forwardMlp` 的开头），
 中间的 kernel 边界让 add 的尾部排空落在 norm 的关键路径上（`mb_dep` 测过 7–55%）。
-实现了 `q35_launch_add_resid_rmsnorm` 并跨层融合（用 `x1_ready` 标志跳过下一层自己的 norm），
+实现了 `wk_launch_add_resid_rmsnorm` 并跨层融合（用 `x1_ready` 标志跳过下一层自己的 norm），
 graph 节点 2436 → 2309，**位精确**（0.8B 与 27B 的 `WUKONG_DUMP_IDS` md5 前后完全相同：
 CPU `1a2745e9…` / 27B CPU `55ca96e8…` / CUDA `3109fa4c…`），但**实测 34.4 → 33.3 tok/s**。
 原因：`k_add_resid` 是 `gridFor(n)` = 4 个 block，`k_rmsnorm` 是 1 个 block/row，融合后
@@ -178,8 +178,8 @@ launch 延迟受限（各 ~1–2 µs）而不是算力受限，省下的那次 l
 ## 已完成的四个 split（P3）
 
 decode matvec 占 decode 时间 **87%**；把 256 元素权重块按 K 维切给同一 warp 的多个 lane、
-最后 butterfly 归约，是唯一有效的杠杆（`q35_k_mul_mat_vec_q_split_t<WARPS,SPLIT>`，
-`q35_split_units()` 声明每种类型的合法切分数）。**切分边界必须让每个 lane 的权重读取连续**：
+最后 butterfly 归约，是唯一有效的杠杆（`wk_k_mul_mat_vec_q_split_t<WARPS,SPLIT>`，
+`wk_split_units()` 声明每种类型的合法切分数）。**切分边界必须让每个 lane 的权重读取连续**：
 
 | 提交 | 类型 | units | 依据 | 收益 |
 |---|---|---|---|---|
@@ -193,7 +193,7 @@ decode matvec 占 decode 时间 **87%**；把 256 元素权重块按 K 维切给
 
 ## 三条血泪教训（都已写进代码注释）
 
-1. **`q35_split_units` 必须是无副作用常量表**。它标了 `__device__ __host__`，
+1. **`wk_split_units` 必须是无副作用常量表**。它标了 `__device__ __host__`，
    split kernel 每 block 调一次；曾在此处加 `getenv()` 做 A/B 开关，host 侧正常执行，
    设备侧结果被静默污染 —— 3579 个 token 的乱码，而 MVCHECK 全 0。
    A/B 开关只能放在 launcher（host-only）。
@@ -266,7 +266,7 @@ WUKONG_MVCHECK=1       # 逐类型与 CPU 后端比对（开销极大）
 `attn_decode` 曾是 decode 里除 matvec 之外最大的一项：**`WUKONG_ABLATE=attn_decode`
 能省 14.3 ms/token**（33.8 → 19.4 ms），且**与上下文长度无关**（n=60/300/900 都是 14.3）。
 当时误判成 CUDA graph 的 `GraphExecKernelNodeSetParams`，花了一轮把 `slot` 改成设备标量
-（`q35_attn_decode_kernel_dyn` + `q35_launch_set_int1`）——**24 次/token 的 SetParams 全部消失，
+（`wk_attn_decode_kernel_dyn` + `wk_launch_set_int1`）——**24 次/token 的 SetParams 全部消失，
 tok/s 一点没动**。所以那个归因是错的。
 
 真实原因是**访存**，而且必须用 24 份各自独立的 per-layer KV cache 才量得出来：
@@ -278,24 +278,24 @@ tok/s 一点没动**。所以那个归因是错的。
   而每个 lane 串行走完整个 n 行；naive kernel 还把第 `t` 行分给第 `t` 号线程，
   一个 warp 的 32 个线程读相距 4 KB 的 32 行，每行只用 `hd/kv_dim = 256/1024`。
 - 两步修复，都在 `attn.cu`：
-  1. `q35_attn_decode_kernel_coal`：warp 读一行的连续段、lane 铺 `j`、
+  1. `wk_attn_decode_kernel_coal`：warp 读一行的连续段、lane 铺 `j`、
      `__shfl_down_sync` 归约 → **33 → 68 GB/s**（3.09 → 1.50 ms），逐位不变。
-  2. `q35_attn_score_split_kernel` + `q35_attn_softmax_kernel` +
-     `q35_attn_decode_kernel_split` + `q35_attn_reduce_kernel`（`split2`）：
+  2. `wk_attn_score_split_kernel` + `wk_attn_softmax_kernel` +
+     `wk_attn_decode_kernel_split` + `wk_attn_reduce_kernel`（`split2`）：
      **score 和 PV 两段行走都按行切成 `split` 份**（切一段没用，实测只切 PV
      反而 1.52 → 1.66 ms）→ **325 GB/s / 0.555 ms @ slot 917**，8.9×。
 - **精确性**：score 的 j 求和仍是串行顺序，softmax 仍是 CPU 的 max/串行求和/除法顺序，
   唯一被二级树重结合的是 PV 的 t 求和 —— 即便这样也是 `mismatched=0 worst=0`
   （对每个 head、slot 0/5/63/300/516–519/530/700/1023 全对）。
 - **必须让 `split` 留在 CUDA graph 里**才有收益（graph 关掉时 28.99 → 30.90，
-  开 graph 才到 31.5）。做法是设备标量版 `q35_launch_attn_decode_split_dyn`：
+  开 graph 才到 31.5）。做法是设备标量版 `wk_launch_attn_decode_split_dyn`：
   每层 **4 个常量参数节点**（score/softmax/PV/reduce+gate），
   在节点普查里各有自己的 class（`attn_score`/`attn_reduce`），永不需要 SetParams。
 - 三个 bug 全是 microbench 抓到的，值得记下：
   1. softmax 拆成独立 kernel 后**每个 head 一个 block**，但引擎给所有 head 的是
      **同一份 `slot+1` 行**（原 kernel 一个 head 一个 block 所以无所谓）。
      不改就是 head>0 读到别的 head 的分数 → **输出非确定**（同一条命令跑两次 md5 不同）。
-     现在 split 路径用自己的 `heads * Q35_ATTN_MAX_ROWS` scratch（`d_att_prob`）。
+     现在 split 路径用自己的 `heads * WK_ATTN_MAX_ROWS` scratch（`d_att_prob`）。
   2. PV kernel 的 `d_prob` 少了同样的 per-head 步长，`split2` 与 `split_dyn` 差 0.35。
   3. 文件里还留着旧 launcher 的副本，仍在跑"不切分的 pass 1"。
 
@@ -339,7 +339,7 @@ slot（169 次 `add_resid`、84 次 `swiglu`、63 次 `l2norm`、21 次 `rmsnorm
 
 ### 权重 32-bit 读取：4×u8 → 2×u16（活实现 +4%，纯加载 +13%）
 
-`q35_ld_u32()`（`vecdotq.cuh`）原本写成 `p[0] | p[1]<<8 | p[2]<<16 | p[3]<<24`。
+`wk_ld_u32()`（`vecdotq.cuh`）原本写成 `p[0] | p[1]<<8 | p[2]<<16 | p[3]<<24`。
 看起来编译器会合并成一条 32-bit load，**实际不会**：`-arch=sm_89` 的 PTX 里是
 **四条 `ld.global.u8`**。`__builtin_memcpy`、packed struct 解引用、对 `const unsigned*`
 用 `__ldg` 三种写法全都还是四条——nvcc 无法从 `unsigned char *` 推出对齐。
@@ -390,7 +390,7 @@ CUDA 侧 `dRmsnormRows_body` **没有** graph 门槛（`dRope64Rows_body` 才有
 
 RoPE 没有一起批量，是**故意**的：`dRope64_body` 用 `k_rope64_dpos` 从设备缓冲读
 {pos, base}，所以那 448 个节点重放时一次 `GraphExecKernelNodeSetParams` 都不需要；
-而 `rope64_rows` 是**另一个 kernel**（`k_rope64_rows`），没有 `q35_func_rope64` 这个
+而 `rope64_rows` 是**另一个 kernel**（`k_rope64_rows`），没有 `wk_func_rope64` 这个
 host-stub 身份，graph 按节点地址匹配不到它，所以 `dRope64Rows_body` 里有 capture 门槛。
 把 decode 的 rope 批量需要给 graph 加一条新的重定位路径，收益仅是每 token 少 ~298 个节点
 的派发，暂不做。
@@ -454,12 +454,12 @@ host-stub 身份，graph 按节点地址匹配不到它，所以 `dRope64Rows_bo
 双流收益最小的正是它们。为 3% 去把 CUDA graph 改成 capture 期双流 + event 连接，
 是对最热路径的侵入式改动，风险收益不成比例。
 
-### `q35_ld_u16`：同一个缺陷的第二处（+0.2%）
+### `wk_ld_u16`：同一个缺陷的第二处（+0.2%）
 
-`q35_ld_u32` 修好之后 mmvq 的 PTX 里还剩 **10905 条 `ld.global.u8`**——因为
-`q35_ld_u16()` 是同一段字节链的 16 位版本：`p[0] | p[1]<<8`，一样编译成**两条**
+`wk_ld_u32` 修好之后 mmvq 的 PTX 里还剩 **10905 条 `ld.global.u8`**——因为
+`wk_ld_u16()` 是同一段字节链的 16 位版本：`p[0] | p[1]<<8`，一样编译成**两条**
 `ld.global.u8`（nvcc 推不出 `unsigned char *` 的对齐，原因与 u32 那处完全相同）。
-改成复用 `q35_ld_u16_low()` 后 mmvq 的 u8 load 降到 **9555**，端到端
+改成复用 `wk_ld_u16_low()` 后 mmvq 的 u8 load 降到 **9555**，端到端
 33.55 → **33.74 tok/s**（`-n 400` 两次 33.77/33.71）。
 
 影响比 u32 小得多，因为 24 个调用点里多数是每块只读一次的 scale 字段，不在内层循环里。
@@ -475,9 +475,9 @@ IQ4_XS 从 **506 → 584 GB/s（+15%）**，但**端到端 33.6 → 28.3 tok/s�
 
 ### 已否决：把 IQ2_XXS 点积改写成整数域（dp4a）
 
-理由看起来充分：`q35_vec_dot_iq2_xxs_q8_k_acc` 是**纯 float 标量**——每个 32 元素组跑 8 次
+理由看起来充分：`wk_vec_dot_iq2_xxs_q8_k_acc` 是**纯 float 标量**——每个 32 元素组跑 8 次
 `fadd(db*g*q8)`，完全没有 dp4a；而结构完全相同的 IQ3_XXS 走整数域、实测 644 GB/s，
-IQ2_XXS 只有 349。改写后（`q35_iq_signs8` + `__vsub4` + `dp4a`，与 IQ3_XXS 同构）
+IQ2_XXS 只有 349。改写后（`wk_iq_signs8` + `__vsub4` + `dp4a`，与 IQ3_XXS 同构）
 **MVCHECK 全部 `mismatched=0`，数值正确——但带宽 349.3 → 349.3，一点没动。**
 所以 IQ2_XXS 不是计算瓶颈，改计算路径无效。已回滚。
 
@@ -493,7 +493,7 @@ IQ2_XXS 只有 349。改写后（`q35_iq_signs8` + `__vsub4` + `dp4a`，与 IQ3_
 
 ### 27B decode 的 matvec：4-warp → 2-warp（+0.7 tok/s）
 
-`q35_coop_warps()` 在 sm_89 上原本写死 4 warps（128 线程），依据是 header 里那条
+`wk_coop_warps()` 在 sm_89 上原本写死 4 warps（128 线程），依据是 header 里那条
 124 vs 77 tok/s 的旧测量。**那条测量早于 K-split decode 路径**：行被拆到 lane 上之后，
 限制占用率的是每 block 的 shared memory（`warps * rpb * nblk` 个 float），
 64 线程让驻留 block 数翻倍。27B IQ3_XXS 重测（`-n 300` 与 `-n 400` 各两轮）：
@@ -506,7 +506,7 @@ IQ2_XXS 只有 349。改写后（`q35_iq_signs8` + `__vsub4` + `dp4a`，与 IQ3_
 | 4 | 31.76 / 31.55 | 31.59 |
 
 `warps=3` 一律比 2 和 4 更差：launch 的 `switch` 只有 `{1,2,4,8}`，3 会落到 `default:`
-即 8-warp kernel。占用率探测 `q35_coop_occ_best_warps()` 因此也改成把 3 夹到 2，
+即 8-warp kernel。占用率探测 `wk_coop_occ_best_warps()` 因此也改成把 3 夹到 2，
 不再让一条"探测出来却执行成别的形状"的路径存在。默认值现在是 2：**31.6 → 32.2**。
 
 ### matvec 带宽随形状塌陷（微基准，`/tmp/mb/mb_ladder.cu`）
@@ -559,7 +559,7 @@ IQ2_XXS 只有 349。改写后（`q35_iq_signs8` + `__vsub4` + `dp4a`，与 IQ3_
 - **decode（mmvq）**：`mmvq.cu:1534` 在发起 matvec 之前调
   `quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), ...)`，
   它落在 `quantize.cu:570` 的 `ggml_cuda_kernel_launch(quantize_q8_1, ...)` ——
-  **独立的 kernel launch**，和本项目的 `q35_launch_quantize_q8k` 是一回事。
+  **独立的 kernel launch**，和本项目的 `wk_launch_quantize_q8k` 是一回事。
 - **prefill（mmq）**：`mmq.cu:253` 同样先调 `quantize_mmq_q8_1_cuda(...)`，
   它在 `quantize.cu:574` 也是独立 `__global__`（`CUDA_QUANTIZE_BLOCK_SIZE_MMQ` 的 block）。
 - `vecdotq.cuh` 里没有"从 f32 现算 Q8_K"的路径：所有 dot kernel 的第二个参数都是

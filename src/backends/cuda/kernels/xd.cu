@@ -7,7 +7,7 @@
 // WHY ONE LIST.  For every kernel four things must agree: the declaration, the
 // argument order and widths, the grid/block/shared-memory it launches with, and
 // the code that retargets a captured node at replay.  In this repository they
-// live in api.h, the kernel's .cu, the matching `q35_launch_*` and
+// live in api.h, the kernel's .cu, the matching `wk_launch_*` and
 // backend_cuda.zig's extern list -- four places, each able to desynchronise
 // silently.  Here each op is one entry `{key, shape(a), launch(a, stream)}`,
 // both written over the SAME `xd_slot` array, and `launch` calls the kernel
@@ -24,11 +24,11 @@
 // arguments, what does the launch look like".
 #include "xd.h"
 
-// The CPU-only half (Q35_XD_NO_KERNELS) contains no CUDA call at all, so it does
+// The CPU-only half (WK_XD_NO_KERNELS) contains no CUDA call at all, so it does
 // not include the CUDA headers: that lets Zig's own C++ front end compile it
 // without a toolkit (it also keeps the plain `zig build` free of a CUDA include
 // path).  The CUDA half obviously does include them.
-#if !defined(Q35_XD_NO_KERNELS)
+#if !defined(WK_XD_NO_KERNELS)
 #include <cuda_runtime.h>
 #endif
 #include <cstdio>
@@ -37,7 +37,7 @@
 // The only pieces the two halves share are these entry points, whose stream /
 // graph handles are opaque here.  Declaring them keeps the guarded halves free
 // of cuda* types.
-#if defined(Q35_XD_NO_KERNELS)
+#if defined(WK_XD_NO_KERNELS)
 typedef void *cudaStream_t;
 #endif
 
@@ -58,13 +58,13 @@ typedef void (*kfn_argmax)(const float *, int, int *);
 typedef void (*kfn_argmax_batch)(const float *, int, int *);
 typedef void (*kfn_set_int1)(int *, int);
 
-#if !defined(Q35_XD_NO_KERNELS)
+#if !defined(WK_XD_NO_KERNELS)
 // The kernel symbols, declared locally: only this file launches them.
 #define XD_DECL(sym) extern "C" __global__ void sym
 XD_DECL(k_rope64_dpos(float *, int, int, const void *));
-XD_DECL(q35_k_kv_quant_dslot(const float *, unsigned char *, const int *, int, int, int));
-XD_DECL(q35_gdn_step_rows_kernel(float *, int, const float *, int, const float *, int, const float *, int, float *, float *, float *, const float *, const float *, int, int, int));
-XD_DECL(q35_gdn_gamma_kernel(const float *, float *, const float *, const float *, float *, int));
+XD_DECL(wk_k_kv_quant_dslot(const float *, unsigned char *, const int *, int, int, int));
+XD_DECL(wk_gdn_step_rows_kernel(float *, int, const float *, int, const float *, int, const float *, int, float *, float *, float *, const float *, const float *, int, int, int));
+XD_DECL(wk_gdn_gamma_kernel(const float *, float *, const float *, const float *, float *, int));
 XD_DECL(k_rmsnorm(float *, const float *, const float *, int, float));
 XD_DECL(k_swiglu(float *, const float *, int));
 XD_DECL(k_silu(float *, int));
@@ -77,7 +77,7 @@ XD_DECL(k_argmax(const float *, int, int *));
 XD_DECL(k_argmax_batch(const float *, int, int *));
 XD_DECL(k_set_int1(int *, int));
 #undef XD_DECL
-#endif // Q35_XD_NO_KERNELS
+#endif // WK_XD_NO_KERNELS
 
 namespace {
 
@@ -106,7 +106,7 @@ struct xd_entry {
 };
 
 // ---------------------------------------------------------------------------
-// The table.  Each row mirrors a `q35_launch_*` in the kernel file it names:
+// The table.  Each row mirrors a `wk_launch_*` in the kernel file it names:
 // the grid formula is copied from that function and the argument list is the
 // kernel's parameter list.  `launch` issues the same kernels the launcher did,
 // in the same order.
@@ -114,7 +114,7 @@ struct xd_entry {
 // The slot INDICES are part of the row's contract with the Zig caller, which
 // fills the slots in the order written here.
 // ---------------------------------------------------------------------------
-#if !defined(Q35_XD_NO_KERNELS)
+#if !defined(WK_XD_NO_KERNELS)
 #define XD_ONE(k) { (void *)&k, nullptr }
 
 const xd_entry kOps[] = {
@@ -141,11 +141,11 @@ const xd_entry kOps[] = {
       },
       [](const xd_slot *a, cudaStream_t s) {
           // convert.cu: blocks = ceil(nblocks_per_row * rows_this / 128).
-          q35_k_kv_quant_dslot<<<cdiv((unsigned)(aI(a, 3) * aI(a, 4)), 128u), 128, 0, s>>>(
+          wk_k_kv_quant_dslot<<<cdiv((unsigned)(aI(a, 3) * aI(a, 4)), 128u), 128, 0, s>>>(
               (const float *)aP(a, 0), (unsigned char *)aP(a, 1), (const int *)aP(a, 2),
               aI(a, 3), aI(a, 4), aI(a, 5));
       },
-      XD_ONE(q35_k_kv_quant_dslot) },
+      XD_ONE(wk_k_kv_quant_dslot) },
 
     // ---- GDN state (gdn.cu) ----------------------------------------------
     { "gdn_step_rows",
@@ -153,26 +153,26 @@ const xd_entry kOps[] = {
           return xd_shape{(unsigned)aI(a, 0), 1, 1, (unsigned)aI(a, 2), 1, 1, 0};
       },
       [](const xd_slot *a, cudaStream_t s) {
-          // gdn.cu: one block per value head, Q35_GDN_THREADS threads.
-          q35_gdn_step_rows_kernel<<<(unsigned)aI(a, 13), kGdnThreads, 0, s>>>(
+          // gdn.cu: one block per value head, WK_GDN_THREADS threads.
+          wk_gdn_step_rows_kernel<<<(unsigned)aI(a, 13), kGdnThreads, 0, s>>>(
               (float *)aP(a, 0), aI(a, 1), (const float *)aP(a, 2), aI(a, 3),
               (const float *)aP(a, 4), aI(a, 5), (const float *)aP(a, 6), aI(a, 7),
               (float *)aP(a, 8), (float *)aP(a, 9), (float *)aP(a, 10),
               (const float *)aP(a, 11), (const float *)aP(a, 12),
               aI(a, 14), aI(a, 15), aI(a, 16));
       },
-      XD_ONE(q35_gdn_step_rows_kernel) },
+      XD_ONE(wk_gdn_step_rows_kernel) },
     { "gdn_gamma",
       [](const xd_slot *a) -> xd_shape {
           return xd_shape{cdiv((unsigned)aI(a, 5), kEltThreads), 1, 1, kEltThreads, 1, 1, 0};
       },
       [](const xd_slot *a, cudaStream_t s) {
           // gdn.cu: 32 threads/block, blocks = ceil(nv / 32).
-          q35_gdn_gamma_kernel<<<cdiv((unsigned)aI(a, 5), 32u), 32, 0, s>>>(
+          wk_gdn_gamma_kernel<<<cdiv((unsigned)aI(a, 5), 32u), 32, 0, s>>>(
               (const float *)aP(a, 0), (float *)aP(a, 1), (const float *)aP(a, 2),
               (const float *)aP(a, 3), (float *)aP(a, 4), aI(a, 5));
       },
-      XD_ONE(q35_gdn_gamma_kernel) },
+      XD_ONE(wk_gdn_gamma_kernel) },
 
     // ---- normalisation (norm.cu) -----------------------------------------
     { "rmsnorm",
@@ -279,12 +279,12 @@ const xd_entry kOps[] = {
 
 constexpr int kNumOps = (int)(sizeof(kOps) / sizeof(kOps[0]));
 
-#endif // Q35_XD_NO_KERNELS
+#endif // WK_XD_NO_KERNELS
 
 } // namespace
 
 // The table and xd.h's `enum xd_op` must list the same ops in the same order.
-#if defined(Q35_XD_NO_KERNELS)
+#if defined(WK_XD_NO_KERNELS)
 // CPU-only build: the table does not exist, but the ABI and the roster size are
 // still facts the Zig side checks.  `kNumOps` is the roster length, which
 // `enum xd_op` carries.
@@ -292,7 +292,7 @@ constexpr int kNumOps = (int)XD_OP_COUNT;
 #endif
 static_assert(kNumOps == (int)XD_OP_COUNT, "xd.cu's table and xd.h's enum disagree");
 
-#if !defined(Q35_XD_NO_KERNELS)
+#if !defined(WK_XD_NO_KERNELS)
 // ---------------------------------------------------------------------------
 // Argument entry constructors (xd.h).
 // ---------------------------------------------------------------------------
@@ -645,4 +645,4 @@ int xd_apply(xd_node *node, void *gexec_v) {
 } // extern "C"
 
 
-#endif // Q35_XD_NO_KERNELS
+#endif // WK_XD_NO_KERNELS

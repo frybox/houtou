@@ -16,7 +16,7 @@
  * SO HOW DOES DEVICE CODE READ THEM?
  * ----------------------------------
  * A CUDA kernel cannot dereference a host pointer, so at start-up
- * `q35_launch_init_tables()` (src/backends/cuda/kernels/iq_tables.cu) copies the twelve
+ * `wk_launch_init_tables()` (src/backends/cuda/kernels/iq_tables.cu) copies the twelve
  * host arrays into one device buffer and points a device global at each.  Every
  * kernel that needs a table reads it through a pointer that this header
  * declares:
@@ -38,7 +38,7 @@
  * arrays with their real (unprefixed) names and exposes them through the small
  * API declared at the bottom of this header:
  *
- *     void q35_host_tables(const q35_host_table **out, int *count);
+ *     void wk_host_tables(const wk_host_table **out, int *count);
  *
  * Record i is the host address and byte count of the i-th table of
  * iq_tables_list.inc, which is also the order of the twelve pointers below --
@@ -70,8 +70,8 @@
  * translation unit.
  */
 
-#ifndef Q35_CUDA_IQ_TABLES_CUH
-#define Q35_CUDA_IQ_TABLES_CUH
+#ifndef WK_CUDA_IQ_TABLES_CUH
+#define WK_CUDA_IQ_TABLES_CUH
 
 #ifdef __CUDACC__
 #include <cstdint>
@@ -85,9 +85,9 @@
  * (shared with iq_tables_host.c), so this header spells no table name at all.
  *
  * DECLARED here, DEFINED in src/backends/cuda/kernels/iq_tables.cu, assigned by
- * q35_launch_init_tables() before the first kernel launch.
+ * wk_launch_init_tables() before the first kernel launch.
  *
- * WHY THE SYMBOL NAME IS `q35_d_<table>` AND NOT JUST `<table>`
+ * WHY THE SYMBOL NAME IS `wk_d_<table>` AND NOT JUST `<table>`
  * -----------------------------------------------------------
  * A `__device__ const T *iq1s_grid;` definition emits a HOST object too: 8 bytes
  * in .bss (the device-pointer stub cudaMemcpyToSymbol writes through), and
@@ -104,7 +104,7 @@
  * used to live in its own libqwen35-cuda-kernels.so, where `extern __device__`
  * only produced an undefined reference and there was nothing to collide with.
  *
- * So the PTX symbol is `q35_d_iq1s_grid`, `q35_d_iq_pow3`, ... and the host-side
+ * So the PTX symbol is `wk_d_iq1s_grid`, `wk_d_iq_pow3`, ... and the host-side
  * `#define`s at the bottom of this block restore the plain table name for every
  * device-side use site, which is why convert.cu / vecdotq.cuh / mmvq.cu are
  * unchanged and still read `iq1s_grid[idx]`.  The macro is scoped to
@@ -112,18 +112,18 @@
  * code that included this header: nothing else in those .cu files uses those
  * names (verified: 22 references, all table indexing).
  *
- * The defining translation unit sets Q35_IQ_TABLES_DEFINING_POINTERS before
+ * The defining translation unit sets WK_IQ_TABLES_DEFINING_POINTERS before
  * including this header, so `extern __device__ const T *p;` is not emitted next
  * to the definition -- that pair is "redefinition" whenever nvcc runs WITHOUT
  * -rdc (it treats the extern declaration as a static definition, warning
  * #20044-D).  The guard is what lets `zig build cuda-check` (no -rdc) compile
  * both this file and its consumers.
  */
-#ifndef Q35_IQ_TABLES_DEFINING_POINTERS
-#define Q35_DEV_PTR_DECL(name, elem, count) \
-    extern __device__ const elem *q35_d_##name;
-Q35_IQ_TABLE_LIST(Q35_DEV_PTR_DECL)
-#undef Q35_DEV_PTR_DECL
+#ifndef WK_IQ_TABLES_DEFINING_POINTERS
+#define WK_DEV_PTR_DECL(name, elem, count) \
+    extern __device__ const elem *wk_d_##name;
+WK_IQ_TABLE_LIST(WK_DEV_PTR_DECL)
+#undef WK_DEV_PTR_DECL
 #endif
 
 /* Restore the plain table names for device code.  This is the one place in the
@@ -132,18 +132,18 @@ Q35_IQ_TABLE_LIST(Q35_DEV_PTR_DECL)
  * a NAME mapping, not a second "table <-> address/size" correspondence (that
  * lives only in the .inc); the scripts/ check for drift is `zig build test`
  * failing to compile every consumer if a name is missing, which is loud. */
-#define kmask_iq2xs      q35_d_kmask_iq2xs
-#define ksigns_iq2xs     q35_d_ksigns_iq2xs
-#define ksigns64         q35_d_ksigns64
-#define iq2xxs_grid      q35_d_iq2xxs_grid
-#define iq2xs_grid       q35_d_iq2xs_grid
-#define iq2s_grid        q35_d_iq2s_grid
-#define iq3xxs_grid      q35_d_iq3xxs_grid
-#define iq3s_grid        q35_d_iq3s_grid
-#define kvalues_iq4nl    q35_d_kvalues_iq4nl
-#define kvalues_fp4      q35_d_kvalues_fp4
-#define iq1s_grid        q35_d_iq1s_grid
-#define iq_pow3          q35_d_iq_pow3
+#define kmask_iq2xs      wk_d_kmask_iq2xs
+#define ksigns_iq2xs     wk_d_ksigns_iq2xs
+#define ksigns64         wk_d_ksigns64
+#define iq2xxs_grid      wk_d_iq2xxs_grid
+#define iq2xs_grid       wk_d_iq2xs_grid
+#define iq2s_grid        wk_d_iq2s_grid
+#define iq3xxs_grid      wk_d_iq3xxs_grid
+#define iq3s_grid        wk_d_iq3s_grid
+#define kvalues_iq4nl    wk_d_kvalues_iq4nl
+#define kvalues_fp4      wk_d_kvalues_fp4
+#define iq1s_grid        wk_d_iq1s_grid
+#define iq_pow3          wk_d_iq_pow3
 
 extern "C" {
 
@@ -154,40 +154,40 @@ extern "C" {
 typedef struct {
     const void *host;               /* address of the table in this executable */
     unsigned long long bytes;       /* its size in bytes, straight from sizeof */
-} q35_host_table;
+} wk_host_table;
 
 /* Fills `*out` with a pointer to a static array of `*count` records, one per
- * table, in iq_tables_list.inc order; `*count == Q35_HOST_TABLE_COUNT`.  Either
+ * table, in iq_tables_list.inc order; `*count == WK_HOST_TABLE_COUNT`.  Either
  * out-parameter may be null.  The records are host memory owned by
  * iq_tables_host.c -- copy the addresses out, do not keep the pointer past the
  * upload (deinit re-arms init, so a later call re-reads them). */
-void q35_host_tables(const q35_host_table **out, int *count);
+void wk_host_tables(const wk_host_table **out, int *count);
 
 /* The upload itself, implemented in iq_tables.cu; the authoritative
- * declarations are in api.h (with the rest of the q35_launch_* family) -- these
+ * declarations are in api.h (with the rest of the wk_launch_* family) -- these
  * repeats are for device-side-only translation units and tests that include this
  * header without api.h.  Keep the signatures byte-identical to api.h. */
-int q35_launch_init_tables(void *stream);
-unsigned long long q35_iq_tables_bytes(void);
-int q35_iq_tables_ready(void);
-void q35_launch_deinit_tables(void);
+int wk_launch_init_tables(void *stream);
+unsigned long long wk_iq_tables_bytes(void);
+int wk_iq_tables_ready(void);
+void wk_launch_deinit_tables(void);
 
 } /* extern "C" */
 
 #else /* !__CUDACC__ */
 
 /* Plain C/C++ callers of the API above (a test, say) can include this header for
- * `q35_host_table` / `q35_host_tables` -- the device declarations are skipped,
+ * `wk_host_table` / `wk_host_tables` -- the device declarations are skipped,
  * since a non-CUDA compiler cannot parse `__device__`. */
 #include <stddef.h>
 
 typedef struct {
     const void *host;
     unsigned long long bytes;
-} q35_host_table;
+} wk_host_table;
 
-void q35_host_tables(const q35_host_table **out, int *count);
+void wk_host_tables(const wk_host_table **out, int *count);
 
 #endif /* __CUDACC__ */
 
-#endif /* Q35_CUDA_IQ_TABLES_CUH */
+#endif /* WK_CUDA_IQ_TABLES_CUH */

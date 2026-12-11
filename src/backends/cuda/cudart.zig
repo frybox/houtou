@@ -8,7 +8,7 @@
 //! libcudart is the *only* library still opened at run time.  The CUDA kernels
 //! (`src/backends/cuda/kernels/*.cu`) are ordinary objects linked into the executable;
 //! `src/backends/cuda/backend.zig` reaches them through plain `extern` declarations, so
-//! nothing here has to resolve `q35_launch_*` -- there is no kernel `.so` and no
+//! nothing here has to resolve `wk_launch_*` -- there is no kernel `.so` and no
 //! dynamic symbol lookup for them.  The `-Dcuda=true` build adds the objects
 //! (and their cudart import library); a plain CPU build does not, and this
 //! module is then simply never called.

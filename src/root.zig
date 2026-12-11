@@ -133,7 +133,7 @@ test {
 test {
     // `Launch` (backend_cuda.zig) is a two-branch comptime table: real aliases vs
     // fallback stubs.  Only one branch exists per build, so nothing can notice the
-    // lists drifting -- and a call site that names `Kernels.q35_launch_*` instead
+    // lists drifting -- and a call site that names `Kernels.wk_launch_*` instead
     // of `Launch.*` bypasses the seam and breaks `make cpu` at link time.  Both
     // happened; these are the structural checks that make them fail a test run.
     _ = @import("tests/backend_cuda_launch_tests.zig");

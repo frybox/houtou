@@ -35,8 +35,8 @@
 // gate kernel) records SEVERAL nodes under one `xd_node`.  They are kept in
 // launch order and re-pointed in launch order, so the replay reproduces the
 // eager sequence exactly.
-#ifndef Q35_CUDA_XD_H
-#define Q35_CUDA_XD_H
+#ifndef WK_CUDA_XD_H
+#define WK_CUDA_XD_H
 
 #include <stddef.h>
 
@@ -291,4 +291,4 @@ int xd_rec_set_int1(void *stream, xd_node *out, int *d, int v);
 }
 #endif
 
-#endif // Q35_CUDA_XD_H
+#endif // WK_CUDA_XD_H

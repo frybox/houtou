@@ -2,7 +2,7 @@
 const houtou = @import("houtou");
 const quant = houtou.quant_dequant;
 
-export fn q35_ref_block(type_id: u32, weight: [*]const u8, activation: [*]const u8) f64 {
+export fn wk_ref_block(type_id: u32, weight: [*]const u8, activation: [*]const u8) f64 {
     const ty: houtou.gguf.TensorType = @enumFromInt(type_id);
     const row = weight[0..houtou.gguf.blockBytes(ty)];
     var values: [256]f32 = undefined;

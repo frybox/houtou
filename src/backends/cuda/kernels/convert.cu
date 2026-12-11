@@ -25,7 +25,7 @@
 // reference, not merely close, because the CUDA backend uses it for the
 // embedding / lm_head rows and any 1-ulp drift compounds.  The rules that fall
 // out of the Zig sources and are obeyed below:
-//   * f16 -> f32 via q35_ld_scale (exact, common.cuh), never `__half2float`.
+//   * f16 -> f32 via wk_ld_scale (exact, common.cuh), never `__half2float`.
 //   * Expression order copied literally, including the `d*x - min` vs
 //     `(d*x) - min` grouping and the `d * 0.5f * (0.5f + s)` triples used by
 //     the IQ dequantizers.
@@ -42,27 +42,27 @@
 // ---------------------------------------------------------------------------
 
 // One thread per 32-element block.
-__global__ void q35_k_quantize_q8_0(const float *__restrict__ x,
+__global__ void wk_k_quantize_q8_0(const float *__restrict__ x,
                                     unsigned char *__restrict__ out,
                                     int nblocks) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const float *xb = x + (size_t)b * Q35_QK8_0;
-    unsigned char *ob = out + (size_t)b * Q35_Q8_0_BLOCK_BYTES;
+    const float *xb = x + (size_t)b * WK_QK8_0;
+    unsigned char *ob = out + (size_t)b * WK_Q8_0_BLOCK_BYTES;
 
     float amax = 0.0f;
 #pragma unroll
-    for (int k = 0; k < Q35_QK8_0; ++k) {
+    for (int k = 0; k < WK_QK8_0; ++k) {
         const float a = fabsf(xb[k]);
         if (a > amax) amax = a;  // same comparison chain as the CPU loop
     }
     const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
     const float inv = amax > 0.0f ? 1.0f / scale : 0.0f;
-    q35_store_scale(ob, scale);
+    wk_store_scale(ob, scale);
 
     signed char *qs = (signed char *)(ob + 2);
 #pragma unroll
-    for (int k = 0; k < Q35_QK8_0; ++k) {
+    for (int k = 0; k < WK_QK8_0; ++k) {
         // round half away from zero, matching `(int)(v + (v>=0 ? 0.5f : -0.5f))`
         // in kernels32.c:1059.  rintf() would be round-half-to-even -- wrong.
         const float v = xb[k] * inv;
@@ -91,8 +91,8 @@ static __global__ void quantize_q8_0_batch(const float *x, unsigned char *out, i
     for (int d = 4; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(mask, peak, d, 8));
     const float scale = peak > 0 ? peak / 127.f : 1.f;
     const float inv = peak > 0 ? 1.f / scale : 0.f;
-    unsigned char *dst = out + (size_t)b * Q35_Q8_0_BLOCK_BYTES;
-    if (!lane) q35_store_scale(dst, scale);
+    unsigned char *dst = out + (size_t)b * WK_Q8_0_BLOCK_BYTES;
+    if (!lane) wk_store_scale(dst, scale);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float z = v[i] * inv;
@@ -105,27 +105,27 @@ static __global__ void quantize_q8_0_batch(const float *x, unsigned char *out, i
 // 32-element block.  `kind` selects the format -- 0 = f16 (64 B/block, no
 // header), 1 = block_q8_0 (34 B, d@0 + 32 x int8 @2), 2 = block_q4_0
 // (18 B, d@0 + 16 packed-nibble bytes @2).  Every byte is bit-identical to the
-// CPU's `q35_kv_quant_*` (src/backends/cpu/x86/kv.c), which is the reference the
-// attention dequant below (`q35_kv_block_elem` in attn.cu) decodes:
-//   * f16 elements and both scale headers go through q35_st_scale_bits, i.e.
+// CPU's `wk_kv_quant_*` (src/backends/cpu/x86/kv.c), which is the reference the
+// attention dequant below (`wk_kv_block_elem` in attn.cu) decodes:
+//   * f16 elements and both scale headers go through wk_st_scale_bits, i.e.
 //     k32_f32_to_f16bits (round-to-nearest-even), the SAME function the CPU
 //     writes with (kv.c `kv_f32_to_f16bits`);
-//   * q8_0 quants reuse `q35_k_quantize_q8_0`'s rounding expression for
+//   * q8_0 quants reuse `wk_k_quantize_q8_0`'s rounding expression for
 //     expression (kernels32.c:1059);
 //   * q4_0 quants use the same `(int)(v + (v>=0?0.5f:-0.5f)) + 8` and the
 //     byte-k packing (element k low, element 16+k high) that
 //     `quant.dequantQ4_0` reads.
-__global__ void q35_k_kv_quant(const float *__restrict__ x,
+__global__ void wk_k_kv_quant(const float *__restrict__ x,
                                unsigned char *__restrict__ out, int nblocks, int kind)
 {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const float *xb = x + (size_t)b * Q35_QK8_0;
+    const float *xb = x + (size_t)b * WK_QK8_0;
     if (kind == 0) {
         unsigned char *ob = out + (size_t)b * 64;
 #pragma unroll
-        for (int k = 0; k < Q35_QK8_0; ++k) {
-            const unsigned short h = q35_st_scale_bits(xb[k]);
+        for (int k = 0; k < WK_QK8_0; ++k) {
+            const unsigned short h = wk_st_scale_bits(xb[k]);
             ob[2 * k] = (unsigned char)(h & 0xffu);
             ob[2 * k + 1] = (unsigned char)(h >> 8);
         }
@@ -133,19 +133,19 @@ __global__ void q35_k_kv_quant(const float *__restrict__ x,
     }
     float amax = 0.0f;
 #pragma unroll
-    for (int k = 0; k < Q35_QK8_0; ++k) {
+    for (int k = 0; k < WK_QK8_0; ++k) {
         const float a = fabsf(xb[k]);
         if (a > amax) amax = a;
     }
     if (kind == 1) {
-        // block_q8_0: identical to `q35_k_quantize_q8_0` above.
+        // block_q8_0: identical to `wk_k_quantize_q8_0` above.
         const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
         const float inv = amax > 0.0f ? 1.0f / scale : 0.0f;
-        unsigned char *ob = out + (size_t)b * Q35_Q8_0_BLOCK_BYTES;
-        q35_store_scale(ob, scale);
+        unsigned char *ob = out + (size_t)b * WK_Q8_0_BLOCK_BYTES;
+        wk_store_scale(ob, scale);
         signed char *qs = (signed char *)(ob + 2);
 #pragma unroll
-        for (int k = 0; k < Q35_QK8_0; ++k) {
+        for (int k = 0; k < WK_QK8_0; ++k) {
             const float v = xb[k] * inv;
             int q = (int)(v + (v >= 0.0f ? 0.5f : -0.5f));
             if (q > 127) q = 127;
@@ -153,11 +153,11 @@ __global__ void q35_k_kv_quant(const float *__restrict__ x,
             qs[k] = (signed char)q;
         }
     } else {
-        // kind == 2, block_q4_0: kv.c `q35_kv_quant_q4_0`.
+        // kind == 2, block_q4_0: kv.c `wk_kv_quant_q4_0`.
         const float scale = amax > 0.0f ? amax / 8.0f : 1.0f;
         const float inv = amax > 0.0f ? 1.0f / scale : 0.0f;
         unsigned char *ob = out + (size_t)b * 18;
-        q35_store_scale(ob, scale);
+        wk_store_scale(ob, scale);
 #pragma unroll
         for (int k = 0; k < 16; ++k) {
             const float v0 = xb[k] * inv;
@@ -185,15 +185,15 @@ __global__ void q35_k_kv_quant(const float *__restrict__ x,
 
 // block_q8_0 -> 32 floats.  quant_dequant.zig has no q8_0 dequant of its own;
 // the reference is the CPU dequantRowInto q8_0 bypass, i.e. d * qs[k].
-__global__ void q35_k_dequantize_q8_0(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_q8_0(const unsigned char *__restrict__ src,
                                       float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_Q8_0);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_Q8_0);
     const unsigned char *sb = src + blk_off;
     float *db = dst + (size_t)b * 32;
-    const float d = q35_ld_scale(sb);
+    const float d = wk_ld_scale(sb);
     const signed char *qs = (const signed char *)(sb + 2);
 #pragma unroll
     for (int k = 0; k < 32; ++k) db[k] = __fmul_rn(d, (float)qs[k]);
@@ -202,15 +202,15 @@ __global__ void q35_k_dequantize_q8_0(const unsigned char *__restrict__ src,
 // block_q4_0 -> 32 floats.  quant_dequant.zig:78 dequantQ4_0.
 //   y[j]    = ((qs[j] & 0xF) - 8) * d
 //   y[16+j] = ((qs[j] >>  4) - 8) * d
-__global__ void q35_k_dequantize_q4_0(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_q4_0(const unsigned char *__restrict__ src,
                                       float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_Q4_0);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_Q4_0);
     const unsigned char *sb = src + blk_off;
     float *db = dst + (size_t)b * 32;
-    const float d = q35_ld_scale(sb);
+    const float d = wk_ld_scale(sb);
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int v = (int)sb[2 + j];
@@ -221,16 +221,16 @@ __global__ void q35_k_dequantize_q4_0(const unsigned char *__restrict__ src,
 
 // block_q4_1 -> 32 floats.  quant_dequant.zig:92 dequantQ4_1.
 //   y = q*d + m   (multiply then add, both rounded)
-__global__ void q35_k_dequantize_q4_1(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_q4_1(const unsigned char *__restrict__ src,
                                       float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_Q4_1);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_Q4_1);
     const unsigned char *sb = src + blk_off;
     float *db = dst + (size_t)b * 32;
-    const float d = q35_ld_scale(sb);
-    const float m = q35_ld_scale(sb + 2);
+    const float d = wk_ld_scale(sb);
+    const float m = wk_ld_scale(sb + 2);
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int v = (int)sb[4 + j];
@@ -241,15 +241,15 @@ __global__ void q35_k_dequantize_q4_1(const unsigned char *__restrict__ src,
 
 // block_iq4_nl -> 32 floats.  quant_dequant.zig:347 dequantIQ4NL.
 //   y = d * kvalues_iq4nl[nibble]      (no -8 bias; nonlinear table)
-__global__ void q35_k_dequantize_iq4_nl(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_iq4_nl(const unsigned char *__restrict__ src,
                                         float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_IQ4_NL);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_IQ4_NL);
     const unsigned char *sb = src + blk_off;
     float *db = dst + (size_t)b * 32;
-    const float d = q35_ld_scale(sb);
+    const float d = wk_ld_scale(sb);
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int v = (int)sb[2 + j];
@@ -261,7 +261,7 @@ __global__ void q35_k_dequantize_iq4_nl(const unsigned char *__restrict__ src,
 // f16 / bf16 -> 32 floats.  2 B per element, so 64 B per 32-element block.
 // bf16 -> f32 is exact (truncated high half of an f32: a pure 16-bit shift,
 // kernels32.c:1105 k32_bf16_to_f32).
-__global__ void q35_k_dequantize_f16(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_f16(const unsigned char *__restrict__ src,
                                      float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
@@ -270,10 +270,10 @@ __global__ void q35_k_dequantize_f16(const unsigned char *__restrict__ src,
     const unsigned char *sb = src + blk_off;
     float *db = dst + (size_t)b * 32;
 #pragma unroll
-    for (int k = 0; k < 32; ++k) db[k] = q35_f16_at(sb, 2 * k);
+    for (int k = 0; k < 32; ++k) db[k] = wk_f16_at(sb, 2 * k);
 }
 
-__global__ void q35_k_dequantize_bf16(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_bf16(const unsigned char *__restrict__ src,
                                       float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
@@ -283,13 +283,13 @@ __global__ void q35_k_dequantize_bf16(const unsigned char *__restrict__ src,
     float *db = dst + (size_t)b * 32;
 #pragma unroll
     for (int k = 0; k < 32; ++k) {
-        const unsigned int bits = (unsigned int)q35_ld_u16(sb + 2 * k) << 16;
+        const unsigned int bits = (unsigned int)wk_ld_u16(sb + 2 * k) << 16;
         db[k] = __uint_as_float(bits);
     }
 }
 
 // f32 passthrough: keeps the type switch uniform for callers.
-__global__ void q35_k_copy_f32(const float *__restrict__ src, float *__restrict__ dst,
+__global__ void wk_k_copy_f32(const float *__restrict__ src, float *__restrict__ dst,
                                int nblocks) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t n = (size_t)nblocks * 32;
@@ -304,16 +304,16 @@ __global__ void q35_k_copy_f32(const float *__restrict__ src, float *__restrict_
 //   16 bytes each; element = dl * 2bit - ml.  NOTE the per-16-element
 //   scale/min alternation (sc0 -> bytes 0..15, sc1 -> bytes 16..31) and that
 //   the low nibble of scales[] is the scale, the high nibble the min.
-__global__ void q35_k_dequantize_q2_k(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_q2_k(const unsigned char *__restrict__ src,
                                       float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_Q2_K);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_Q2_K);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 80);
-    const float min = q35_f16_at(sb, 82);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 80);
+    const float min = wk_f16_at(sb, 82);
     const unsigned char *scales = sb;
     size_t y = 0;
     int is = 0;
@@ -342,25 +342,25 @@ __global__ void q35_k_dequantize_q2_k(const unsigned char *__restrict__ src,
 //   (the Zig/C reference comment calls this out); the 6-bit scale is used
 //   minus 32, and the 2-bit value becomes `2bit - 4` when the hmask bit is
 //   clear, `2bit` when it is set.
-__global__ void q35_k_dequantize_q3_k(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_q3_k(const unsigned char *__restrict__ src,
                                       float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_Q3_K);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_Q3_K);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d_all = q35_f16_at(sb, 108);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d_all = wk_f16_at(sb, 108);
     const unsigned char *q = sb + 32;
     const unsigned char *hm = sb;
     signed char scales[16];
-    q35_q3k_unpack_scales(sb + 96, scales);
+    wk_q3k_unpack_scales(sb + 96, scales);
 
     int is = 0;
     size_t y = 0;
     unsigned int m = 1;  // NOT reset per 128-chunk (matches the reference)
     size_t q_off = 0;
-    for (int n = 0; n < Q35_QK_K; n += 128) {
+    for (int n = 0; n < WK_QK_K; n += 128) {
         for (int j = 0; j < 4; ++j) {
             const int shift = 2 * j;
             const int sval = (int)scales[is++] - 32;
@@ -387,24 +387,24 @@ __global__ void q35_k_dequantize_q3_k(const unsigned char *__restrict__ src,
 // get_scale_min_k4 (quant_dequant.zig:42).
 //   144 B = d @0 (f16) | dmin @2 (f16) | scales[12] @4 | qs[128] @16
 //   y = d1*q4 - m1 (low nibble), d2*q4 - m2 (high nibble), 4 chunks of 64.
-__global__ void q35_k_dequantize_q4_k(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_q4_k(const unsigned char *__restrict__ src,
                                       float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_Q4_K);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_Q4_K);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 0);
-    const float min = q35_f16_at(sb, 2);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 0);
+    const float min = wk_f16_at(sb, 2);
     const unsigned char *scales = sb + 4;
     const unsigned char *q = sb + 16;
     size_t y = 0;
     int is = 0;
     for (int c = 0; c < 4; ++c) {
         unsigned char sc0, m0, sc1, m1;
-        q35_get_scale_min_k4(is + 0, scales, &sc0, &m0);
-        q35_get_scale_min_k4(is + 1, scales, &sc1, &m1);
+        wk_get_scale_min_k4(is + 0, scales, &sc0, &m0);
+        wk_get_scale_min_k4(is + 1, scales, &sc1, &m1);
         const float d1 = __fmul_rn(d, (float)(int)sc0);
         const float mm1 = __fmul_rn(min, (float)(int)m0);
         const float d2 = __fmul_rn(d, (float)(int)sc1);
@@ -423,16 +423,16 @@ __global__ void q35_k_dequantize_q4_k(const unsigned char *__restrict__ src,
 //   176 B = d @0 | dmin @2 | scales[12] @4 | qh[32] @16 | ql[128] @48
 //   bm1 starts at 1 and bm2 at 2, both <<= 2 per chunk (bit pairs per 64-elem
 //   group), so the 5th bit came from qh[l] & {1,2,4,8} then {16,32,64,128}.
-__global__ void q35_k_dequantize_q5_k(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_q5_k(const unsigned char *__restrict__ src,
                                       float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_Q5_K);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_Q5_K);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 0);
-    const float min = q35_f16_at(sb, 2);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 0);
+    const float min = wk_f16_at(sb, 2);
     const unsigned char *scales = sb + 4;
     const unsigned char *qh = sb + 16;
     const unsigned char *ql = sb + 48;
@@ -441,8 +441,8 @@ __global__ void q35_k_dequantize_q5_k(const unsigned char *__restrict__ src,
     unsigned short bm1 = 1, bm2 = 2;
     for (int c = 0; c < 4; ++c) {
         unsigned char sc0, m0, sc1, m1;
-        q35_get_scale_min_k4(is + 0, scales, &sc0, &m0);
-        q35_get_scale_min_k4(is + 1, scales, &sc1, &m1);
+        wk_get_scale_min_k4(is + 0, scales, &sc0, &m0);
+        wk_get_scale_min_k4(is + 1, scales, &sc1, &m1);
         const float d1 = __fmul_rn(d, (float)(int)sc0);
         const float mm1 = __fmul_rn(min, (float)(int)m0);
         const float d2 = __fmul_rn(d, (float)(int)sc1);
@@ -467,21 +467,21 @@ __global__ void q35_k_dequantize_q5_k(const unsigned char *__restrict__ src,
 //   210 B = ql[128] @0 | qh[64] @128 | scales[16] i8 @192 | d @208 (f16)
 //   Six-bit values are (4 low bits from ql) | (2 high bits from qh) - 32, and
 //   the per-16-element scale index is scb + is + {0,2,4,6}.
-__global__ void q35_k_dequantize_q6_k(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_q6_k(const unsigned char *__restrict__ src,
                                       float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_Q6_K);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_Q6_K);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 208);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 208);
     const unsigned char *ql = sb;
     const unsigned char *qh = sb + 128;
     signed char sc[16];
     for (int i = 0; i < 16; ++i) sc[i] = (signed char)sb[192 + i];
 
-    for (int n = 0; n < Q35_QK_K; n += 128) {
+    for (int n = 0; n < WK_QK_K; n += 128) {
         const int qlb = n / 2;   // 0 or 64
         const int qhb = n / 4;   // 0 or 32
         const int scb = n / 16;  // 0 or 8
@@ -504,16 +504,16 @@ __global__ void q35_k_dequantize_q6_k(const unsigned char *__restrict__ src,
 //   136 B = d @0 (f16) | scales_h @2 (u16) | scales_l[4] @4 | qs[128] @8
 //   ls = 4 low bits of scales_l[ib/2] (shifted by 4*(ib%2)) | 2 bits of
 //   scales_h (shifted by 2*ib) << 4, then (ls - 32) scales d.
-__global__ void q35_k_dequantize_iq4_xs(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_iq4_xs(const unsigned char *__restrict__ src,
                                         float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_IQ4_XS);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_IQ4_XS);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 0);
-    const unsigned int sh = (unsigned int)q35_ld_u16(sb + 2);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 0);
+    const unsigned int sh = (unsigned int)wk_ld_u16(sb + 2);
     const unsigned char *sl = sb + 4;
     const unsigned char *qs = sb + 8;
     size_t y = 0;
@@ -536,20 +536,20 @@ __global__ void q35_k_dequantize_iq4_xs(const unsigned char *__restrict__ src,
 //   db    = d * (0.5 + (aux32 >> 28)) * 0.5
 //   signs = ksigns_iq2xs[(aux32 >> 7*l) & 127]; grid = iq3xxs_grid[qs[...]]
 // Byte j of the packed u32 is value j (little-endian, hence the >> 8*j below).
-__global__ void q35_k_dequantize_iq3_xxs(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_iq3_xxs(const unsigned char *__restrict__ src,
                                          float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_IQ3_XXS);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_IQ3_XXS);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 0);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 0);
     const unsigned char *qs = sb + 2;
     const unsigned char *ss = sb + 66;
     size_t y = 0;
     for (int ib32 = 0; ib32 < 8; ++ib32) {
-        const unsigned int aux32 = q35_ld_u32(ss + 4 * ib32);
+        const unsigned int aux32 = wk_ld_u32(ss + 4 * ib32);
         const float dbk = __fmul_rn(__fmul_rn(d, 0.5f + (float)(aux32 >> 28)), 0.5f);
         for (int l = 0; l < 4; ++l) {
             const unsigned char signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
@@ -572,15 +572,15 @@ __global__ void q35_k_dequantize_iq3_xxs(const unsigned char *__restrict__ src,
 //   110 B = d @0 | qs[64] @2 | qh[8] @66 | signs[32] @74 | scales[4] @106
 //   qh bit 0x100 selects the grid high bit; db1 from the low nibble of
 //   scales, db2 from the high nibble; each p covers 64 elements.
-__global__ void q35_k_dequantize_iq3_s(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_iq3_s(const unsigned char *__restrict__ src,
                                        float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_IQ3_S);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_IQ3_S);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 0);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 0);
     const unsigned char *qs = sb + 2;
     const unsigned char *qh = sb + 66;
     const unsigned char *signs = sb + 74;
@@ -616,20 +616,20 @@ __global__ void q35_k_dequantize_iq3_s(const unsigned char *__restrict__ src,
 // IQ2_XXS -> 256 floats.  quant_dequant.zig:751 dequantIQ2XXS.
 //   66 B = d @0 (f16) | qs[32] (as u16) @2
 //   db = d * (0.5 + (aux1>>28)) * 0.25 ; 8 bytes per grid entry.
-__global__ void q35_k_dequantize_iq2_xxs(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_iq2_xxs(const unsigned char *__restrict__ src,
                                          float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_IQ2_XXS);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_IQ2_XXS);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 0);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 0);
     const unsigned char *qs = sb + 2;
     size_t y = 0;
     for (int ib32 = 0; ib32 < 8; ++ib32) {
         const unsigned char *a = qs + 8 * ib32;
-        const unsigned int aux1 = q35_ld_u32(a + 4);
+        const unsigned int aux1 = wk_ld_u32(a + 4);
         const float dbk = __fmul_rn(__fmul_rn(d, 0.5f + (float)(aux1 >> 28)), 0.25f);
         for (int l = 0; l < 4; ++l) {
             const unsigned long long g = iq2xxs_grid[a[l]];
@@ -650,15 +650,15 @@ __global__ void q35_k_dequantize_iq2_xxs(const unsigned char *__restrict__ src,
 //   NOTE this uses f16 d * (0.5+nibble) * 0.25 -- the *dequant* form -- not the
 //   integer `2*nibble+1` form the dot product uses (both are equal in exact
 //   arithmetic; the dequant reference is the float one, so we match that here).
-__global__ void q35_k_dequantize_iq2_xs(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_iq2_xs(const unsigned char *__restrict__ src,
                                         float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_IQ2_XS);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_IQ2_XS);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 0);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 0);
     const unsigned char *qs16 = sb + 2;
     const unsigned char *scales = sb + 66;
     size_t y = 0;
@@ -667,7 +667,7 @@ __global__ void q35_k_dequantize_iq2_xs(const unsigned char *__restrict__ src,
         const float db0 = __fmul_rn(__fmul_rn(d, 0.5f + (float)(int)(sc & 0x0F)), 0.25f);
         const float db1 = __fmul_rn(__fmul_rn(d, 0.5f + (float)(int)(sc >> 4)), 0.25f);
         for (int l = 0; l < 4; ++l) {
-            const unsigned int q16 = (unsigned int)q35_ld_u16(qs16 + (4 * ib32 + l) * 2);
+            const unsigned int q16 = (unsigned int)wk_ld_u16(qs16 + (4 * ib32 + l) * 2);
             const unsigned long long g = iq2xs_grid[q16 & 511u];
             const unsigned char signs = ksigns_iq2xs[q16 >> 9];
             const float dl = (l / 2 == 0) ? db0 : db1;
@@ -685,15 +685,15 @@ __global__ void q35_k_dequantize_iq2_xs(const unsigned char *__restrict__ src,
 //   82 B = d @0 | qs[64] @2 | qh[8] @66 | scales[8] @74
 //   Signs live inside qs at +32 (row[34..66]); the grid index takes 2 bits of
 //   qh[ib32] at 8-2*l (mask 0x300, so a 10-bit index into iq2s_grid[1024]).
-__global__ void q35_k_dequantize_iq2_s(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_iq2_s(const unsigned char *__restrict__ src,
                                        float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_IQ2_S);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_IQ2_S);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 0);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 0);
     size_t y = 0;
     for (int ib32 = 0; ib32 < 8; ++ib32) {
         const unsigned char sc = sb[74 + ib32];
@@ -720,19 +720,19 @@ __global__ void q35_k_dequantize_iq2_s(const unsigned char *__restrict__ src,
 //   50 B = d @0 (f16) | qs[32] @2 | qh[8] as u16 @34
 //   y = dl * (grid + delta), dl = d*(2*((qh>>12)&7)+1), delta = +-0.125.
 //   The grid entry is SIGNED (int8 +-1-packed), hence the signed char cast.
-__global__ void q35_k_dequantize_iq1_s(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_iq1_s(const unsigned char *__restrict__ src,
                                        float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_IQ1_S);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_IQ1_S);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const float d = q35_f16_at(sb, 0);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const float d = wk_f16_at(sb, 0);
     const unsigned char *qs = sb + 2;
     size_t y = 0;
     for (int ib = 0; ib < 8; ++ib) {
-        const unsigned int qh16 = (unsigned int)q35_ld_u16(sb + 34 + 2 * ib);
+        const unsigned int qh16 = (unsigned int)wk_ld_u16(sb + 34 + 2 * ib);
         const float dl = __fmul_rn(d, (float)(2 * (int)((qh16 >> 12) & 7) + 1));
         const float delta = (qh16 & 0x8000u) ? -0.125f : 0.125f;
         for (int l = 0; l < 4; ++l) {
@@ -753,23 +753,23 @@ __global__ void q35_k_dequantize_iq1_s(const unsigned char *__restrict__ src,
 //   d is an f16 assembled from the top bits of the four 16-bit scale words
 //   (iq1m_scale_t); per-32 scales are 3-bit at 6*(ib%2)+{0,3}; deltas come from
 //   qh bits 0x08/0x80.
-__global__ void q35_k_dequantize_iq1_m(const unsigned char *__restrict__ src,
+__global__ void wk_k_dequantize_iq1_m(const unsigned char *__restrict__ src,
                                        float *__restrict__ dst, int nblocks,
                                       const int *__restrict__ d_blk_off) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
-    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(Q35_BYTES_IQ1_M);
+    const size_t blk_off = d_blk_off ? (size_t)d_blk_off[b] : (size_t)b * (size_t)(WK_BYTES_IQ1_M);
     const unsigned char *sb = src + blk_off;
-    float *db = dst + (size_t)b * Q35_QK_K;
-    const unsigned int s0 = (unsigned int)q35_ld_u16(sb + 48);
-    const unsigned int s1 = (unsigned int)q35_ld_u16(sb + 50);
-    const unsigned int s2 = (unsigned int)q35_ld_u16(sb + 52);
-    const unsigned int s3 = (unsigned int)q35_ld_u16(sb + 54);
+    float *db = dst + (size_t)b * WK_QK_K;
+    const unsigned int s0 = (unsigned int)wk_ld_u16(sb + 48);
+    const unsigned int s1 = (unsigned int)wk_ld_u16(sb + 50);
+    const unsigned int s2 = (unsigned int)wk_ld_u16(sb + 52);
+    const unsigned int s3 = (unsigned int)wk_ld_u16(sb + 54);
     const unsigned int scale_u16 = (s0 >> 12) | ((s1 >> 8) & 0x00F0u) |
                                    ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u);
     const unsigned char bits[2] = {(unsigned char)(scale_u16 & 0xFFu),
                                    (unsigned char)(scale_u16 >> 8)};
-    const float d = q35_f16_at(bits, 0);
+    const float d = wk_f16_at(bits, 0);
     const unsigned int sc_u16[4] = {s0, s1, s2, s3};
     const unsigned char *qs = sb;
     const unsigned char *qh = sb + 32;
@@ -813,7 +813,7 @@ __global__ void q35_k_dequantize_iq1_m(const unsigned char *__restrict__ src,
 // returned as the numeric cudaError_t (0 == cudaSuccess).
 // ---------------------------------------------------------------------------
 
-extern "C" int q35_launch_quantize_q8_0(const float *d_x, void *d_out_v,
+extern "C" int wk_launch_quantize_q8_0(const float *d_x, void *d_out_v,
                                         int nblocks, void *stream_v) {
     unsigned char *d_out = (unsigned char *)d_out_v;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -824,13 +824,13 @@ extern "C" int q35_launch_quantize_q8_0(const float *d_x, void *d_out_v,
         return (int)cudaGetLastError();
     }
     const int blocks = (nblocks + threads - 1) / threads;
-    q35_k_quantize_q8_0<<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks);
+    wk_k_quantize_q8_0<<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks);
     return (int)cudaGetLastError();
 }
 
 // Host-stub address of the KV quantizer; the decode-graph path matches its
-// captured nodes on this value (see `q35_func_copy_range`).
-extern "C" void *q35_func_kv_quant(void) { return (void *)&q35_k_kv_quant; }
+// captured nodes on this value (see `wk_func_copy_range`).
+extern "C" void *wk_func_kv_quant(void) { return (void *)&wk_k_kv_quant; }
 
 // 变体：目标行号从 DEVICE 读（`d_slot`，一个 int），行基址固定。
 //
@@ -842,7 +842,7 @@ extern "C" void *q35_func_kv_quant(void) { return (void *)&q35_k_kv_quant; }
 // 见 `ggml-cuda.cu:4706` 的 `properties_changed` 判据）。
 //
 // 只实现 `kind == 0`（f16，本仓库 decode 的默认 KV 类型）。其它类型由调用方
-// 回退到 host-slot 的 `q35_launch_kv_quant`，那条路本来就带 graph 重定向。
+// 回退到 host-slot 的 `wk_launch_kv_quant`，那条路本来就带 graph 重定向。
 __device__ void write_kv_slot(const float *__restrict__ x,
                                      unsigned char *__restrict__ out_base,
                                      const int *__restrict__ d_slot,
@@ -856,15 +856,15 @@ __device__ void write_kv_slot(const float *__restrict__ x,
     const int bi = b - row * nblocks_per_row;
     // `d_slot` 指向每步控制块（xd.h），读到的是本步的 KV 起始行。
     const int slot = cap ? (*d_slot + row) % cap : d_slot[XD_CTL_KV_SLOT] + row;
-    const float *xb = x + (size_t)b * Q35_QK8_0;
+    const float *xb = x + (size_t)b * WK_QK8_0;
     // 块字节数随 kind 变（f16 64 / q8_0 34 / q4_0 18），所以先按 `bi` 定位
-    // 块内偏移，再按 kind 决定块的写法；算术逐字照抄 `q35_k_kv_quant`。
+    // 块内偏移，再按 kind 决定块的写法；算术逐字照抄 `wk_k_kv_quant`。
     const int blk_bytes = (kind == 0) ? 64 : (kind == 1) ? 34 : 18;
     unsigned char *ob = out_base + (size_t)slot * row_bytes + (size_t)bi * blk_bytes;
     if (kind == 0) {
 #pragma unroll
-        for (int k = 0; k < Q35_QK8_0; ++k) {
-            const unsigned short h = q35_st_scale_bits(xb[k]);
+        for (int k = 0; k < WK_QK8_0; ++k) {
+            const unsigned short h = wk_st_scale_bits(xb[k]);
             ob[2 * k] = (unsigned char)(h & 0xffu);
             ob[2 * k + 1] = (unsigned char)(h >> 8);
         }
@@ -872,17 +872,17 @@ __device__ void write_kv_slot(const float *__restrict__ x,
     }
     float amax = 0.0f;
 #pragma unroll
-    for (int k = 0; k < Q35_QK8_0; ++k) {
+    for (int k = 0; k < WK_QK8_0; ++k) {
         const float a = fabsf(xb[k]);
         if (a > amax) amax = a;
     }
     if (kind == 1) {
         const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
         const float inv = amax > 0.0f ? 1.0f / scale : 0.0f;
-        q35_store_scale(ob, scale);
+        wk_store_scale(ob, scale);
         signed char *qs = (signed char *)(ob + 2);
 #pragma unroll
-        for (int k = 0; k < Q35_QK8_0; ++k) {
+        for (int k = 0; k < WK_QK8_0; ++k) {
             const float v = xb[k] * inv;
             int q = (int)(v + (v >= 0.0f ? 0.5f : -0.5f));
             if (q > 127) q = 127;
@@ -895,7 +895,7 @@ __device__ void write_kv_slot(const float *__restrict__ x,
     {
         const float scale = amax > 0.0f ? amax / 8.0f : 1.0f;
         const float inv = amax > 0.0f ? 1.0f / scale : 0.0f;
-        q35_store_scale(ob, scale);
+        wk_store_scale(ob, scale);
 #pragma unroll
         for (int k = 0; k < 16; ++k) {
             const float v0 = xb[k] * inv;
@@ -911,7 +911,7 @@ __device__ void write_kv_slot(const float *__restrict__ x,
     }
 }
 
-extern "C" __global__ void q35_k_kv_quant_dslot(const float *x,unsigned char *out,const int *ctl,int nb,int rows,int bytes,int kind){
+extern "C" __global__ void wk_k_kv_quant_dslot(const float *x,unsigned char *out,const int *ctl,int nb,int rows,int bytes,int kind){
     write_kv_slot(x,out,ctl,nb,rows,bytes,kind,0);
 }
 static __global__ void ring_store(const float *x,unsigned char *out,const int *pos,int nb,int bytes,int kind,int cap,int tokens){
@@ -922,14 +922,14 @@ static __global__ void ring_plain(const float *x,unsigned char *out,const int *p
     if(i>=n)return;
     size_t index=(size_t)((*pos+int(blockIdx.y))%cap)*n+i;
     x+=blockIdx.y*n;
-    if(kind<0)((float *)out)[index]=x[i];else ((unsigned short *)out)[index]=q35_st_scale_bits(x[i]);
+    if(kind<0)((float *)out)[index]=x[i];else ((unsigned short *)out)[index]=wk_st_scale_bits(x[i]);
 }
-extern "C" int q35_graph_store(const float *x,unsigned char *out,const int *pos,int n,int bytes,int kind,int cap,int tokens,cudaStream_t s){
+extern "C" int wk_graph_store(const float *x,unsigned char *out,const int *pos,int n,int bytes,int kind,int cap,int tokens,cudaStream_t s){
     if(kind<=0) ring_plain<<<dim3((n+255)/256,tokens),256,0,s>>>(x,out,pos,n,kind,cap);
     else ring_store<<<(tokens*(n/32)+127)/128,128,0,s>>>(x,out,pos,n/32,bytes,kind,cap,tokens);
     return cudaGetLastError();
 }
-extern "C" int q35_launch_kv_quant_dslot(const float *d_x, void *d_out_base,
+extern "C" int wk_launch_kv_quant_dslot(const float *d_x, void *d_out_base,
                                          const int *d_slot, int nblocks_per_row,
                                          int rows_this, int row_bytes, int kind,
                                          void *stream_v)
@@ -938,16 +938,16 @@ extern "C" int q35_launch_kv_quant_dslot(const float *d_x, void *d_out_base,
     const int total = nblocks_per_row * rows_this;
     const int threads = 128;
     const int blocks = (total + threads - 1) / threads;
-    q35_k_kv_quant_dslot<<<blocks, threads, 0, (cudaStream_t)stream_v>>>(
+    wk_k_kv_quant_dslot<<<blocks, threads, 0, (cudaStream_t)stream_v>>>(
         d_x, (unsigned char *)d_out_base, d_slot, nblocks_per_row, rows_this,
         row_bytes, kind);
     return (int)cudaGetLastError();
 }
 
-extern "C" void *q35_func_kv_quant_dslot(void) { return (void *)&q35_k_kv_quant_dslot; }
+extern "C" void *wk_func_kv_quant_dslot(void) { return (void *)&wk_k_kv_quant_dslot; }
 
 // `nblocks` = number of 32-element blocks in the rows being written.
-extern "C" int q35_launch_kv_quant(const float *d_x, void *d_out_v, int nblocks,
+extern "C" int wk_launch_kv_quant(const float *d_x, void *d_out_v, int nblocks,
                                    int kind, void *stream_v)
 {
     unsigned char *d_out = (unsigned char *)d_out_v;
@@ -955,17 +955,17 @@ extern "C" int q35_launch_kv_quant(const float *d_x, void *d_out_v, int nblocks,
     if (nblocks <= 0) return (int)cudaSuccess;
     const int threads = 128;
     const int blocks = (nblocks + threads - 1) / threads;
-    q35_k_kv_quant<<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, kind);
+    wk_k_kv_quant<<<blocks, threads, 0, stream>>>(d_x, d_out, nblocks, kind);
     return (int)cudaGetLastError();
 }
 
-// Type dispatch for dequantization.  `ttype` is the Q35_TT_* id from api.h,
+// Type dispatch for dequantization.  `ttype` is the WK_TT_* id from api.h,
 // which mirrors src/gguf.zig's TensorType enumeration.  Native block sizes are
-// the ones in vecdotq.cuh (Q35_BYTES_*), not the 256-element GGUF row framing.
+// the ones in vecdotq.cuh (WK_BYTES_*), not the 256-element GGUF row framing.
 //
-// The switch is factored into q35_launch_dequantize() so the row entry point
+// The switch is factored into wk_launch_dequantize() so the row entry point
 // below shares it: both differ only in how they compute `nblocks`.
-static int q35_launch_dequantize_impl(int ttype, const void *d_src_v, float *d_dst,
+static int wk_launch_dequantize_impl(int ttype, const void *d_src_v, float *d_dst,
                                       int nblocks, void *stream_v) {
     const unsigned char *d_src = (const unsigned char *)d_src_v;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -973,66 +973,66 @@ static int q35_launch_dequantize_impl(int ttype, const void *d_src_v, float *d_d
     const int threads = 128;
     const int blocks = (nblocks + threads - 1) / threads;
     switch (ttype) {
-        case Q35_TT_Q8_0:
-            q35_k_dequantize_q8_0<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_Q8_0:
+            wk_k_dequantize_q8_0<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_Q4_0:
-            q35_k_dequantize_q4_0<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_Q4_0:
+            wk_k_dequantize_q4_0<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_Q4_1:
-            q35_k_dequantize_q4_1<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_Q4_1:
+            wk_k_dequantize_q4_1<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_IQ4_NL:
-            q35_k_dequantize_iq4_nl<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_IQ4_NL:
+            wk_k_dequantize_iq4_nl<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_F16:
-            q35_k_dequantize_f16<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_F16:
+            wk_k_dequantize_f16<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_BF16:
-            q35_k_dequantize_bf16<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_BF16:
+            wk_k_dequantize_bf16<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_F32:
-            q35_k_copy_f32<<<blocks, threads, 0, stream>>>((const float *)d_src_v, d_dst,
+        case WK_TT_F32:
+            wk_k_copy_f32<<<blocks, threads, 0, stream>>>((const float *)d_src_v, d_dst,
                                                            nblocks);
             break;
-        case Q35_TT_Q2_K:
-            q35_k_dequantize_q2_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_Q2_K:
+            wk_k_dequantize_q2_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_Q3_K:
-            q35_k_dequantize_q3_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_Q3_K:
+            wk_k_dequantize_q3_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_Q4_K:
-            q35_k_dequantize_q4_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_Q4_K:
+            wk_k_dequantize_q4_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_Q5_K:
-            q35_k_dequantize_q5_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_Q5_K:
+            wk_k_dequantize_q5_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_Q6_K:
-            q35_k_dequantize_q6_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_Q6_K:
+            wk_k_dequantize_q6_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_IQ4_XS:
-            q35_k_dequantize_iq4_xs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_IQ4_XS:
+            wk_k_dequantize_iq4_xs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_IQ3_XXS:
-            q35_k_dequantize_iq3_xxs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_IQ3_XXS:
+            wk_k_dequantize_iq3_xxs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_IQ3_S:
-            q35_k_dequantize_iq3_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_IQ3_S:
+            wk_k_dequantize_iq3_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_IQ2_XXS:
-            q35_k_dequantize_iq2_xxs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_IQ2_XXS:
+            wk_k_dequantize_iq2_xxs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_IQ2_XS:
-            q35_k_dequantize_iq2_xs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_IQ2_XS:
+            wk_k_dequantize_iq2_xs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_IQ2_S:
-            q35_k_dequantize_iq2_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_IQ2_S:
+            wk_k_dequantize_iq2_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_IQ1_S:
-            q35_k_dequantize_iq1_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_IQ1_S:
+            wk_k_dequantize_iq1_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
-        case Q35_TT_IQ1_M:
-            q35_k_dequantize_iq1_m<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
+        case WK_TT_IQ1_M:
+            wk_k_dequantize_iq1_m<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, nullptr);
             break;
         default:
             return (int)cudaErrorInvalidValue;
@@ -1044,37 +1044,37 @@ static int q35_launch_dequantize_impl(int ttype, const void *d_src_v, float *d_d
 // Returns 0 on an unknown type; otherwise *block_elems / *block_bytes are set.
 // Lives in convert.cu rather than mmvq.cu because both files need it and each
 // .cu is a separate translation unit.
-extern "C" int q35_quant_geom(int ttype, int *block_elems, int *block_bytes) {
+extern "C" int wk_quant_geom(int ttype, int *block_elems, int *block_bytes) {
     switch (ttype) {
-        case Q35_TT_Q8_0:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = Q35_BYTES_Q8_0;    return 1;
-        case Q35_TT_Q4_0:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = Q35_BYTES_Q4_0;    return 1;
-        case Q35_TT_Q4_1:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = Q35_BYTES_Q4_1;    return 1;
-        case Q35_TT_Q5_0:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = Q35_BYTES_Q5_0;    return 1;
-        case Q35_TT_Q5_1:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = Q35_BYTES_Q5_1;    return 1;
-        case Q35_TT_IQ4_NL:  if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = Q35_BYTES_IQ4_NL;  return 1;
-        case Q35_TT_F16:
-        case Q35_TT_BF16:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = 64;               return 1;
-        case Q35_TT_F32:     if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = 128;              return 1;
-        case Q35_TT_Q2_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_Q2_K;    return 1;
-        case Q35_TT_Q3_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_Q3_K;    return 1;
-        case Q35_TT_Q4_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_Q4_K;    return 1;
-        case Q35_TT_Q5_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_Q5_K;    return 1;
-        case Q35_TT_Q6_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_Q6_K;    return 1;
-        case Q35_TT_IQ1_S:   if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_IQ1_S;   return 1;
-        case Q35_TT_IQ1_M:   if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_IQ1_M;   return 1;
-        case Q35_TT_IQ2_XXS: if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_IQ2_XXS; return 1;
-        case Q35_TT_IQ2_XS:  if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_IQ2_XS;  return 1;
-        case Q35_TT_IQ2_S:   if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_IQ2_S;   return 1;
-        case Q35_TT_IQ3_XXS: if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_IQ3_XXS; return 1;
-        case Q35_TT_IQ3_S:   if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_IQ3_S;   return 1;
-        case Q35_TT_IQ4_XS:  if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = Q35_BYTES_IQ4_XS;  return 1;
+        case WK_TT_Q8_0:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = WK_BYTES_Q8_0;    return 1;
+        case WK_TT_Q4_0:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = WK_BYTES_Q4_0;    return 1;
+        case WK_TT_Q4_1:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = WK_BYTES_Q4_1;    return 1;
+        case WK_TT_Q5_0:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = WK_BYTES_Q5_0;    return 1;
+        case WK_TT_Q5_1:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = WK_BYTES_Q5_1;    return 1;
+        case WK_TT_IQ4_NL:  if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = WK_BYTES_IQ4_NL;  return 1;
+        case WK_TT_F16:
+        case WK_TT_BF16:    if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = 64;               return 1;
+        case WK_TT_F32:     if (block_elems) *block_elems = 32;  if (block_bytes) *block_bytes = 128;              return 1;
+        case WK_TT_Q2_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_Q2_K;    return 1;
+        case WK_TT_Q3_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_Q3_K;    return 1;
+        case WK_TT_Q4_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_Q4_K;    return 1;
+        case WK_TT_Q5_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_Q5_K;    return 1;
+        case WK_TT_Q6_K:    if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_Q6_K;    return 1;
+        case WK_TT_IQ1_S:   if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_IQ1_S;   return 1;
+        case WK_TT_IQ1_M:   if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_IQ1_M;   return 1;
+        case WK_TT_IQ2_XXS: if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_IQ2_XXS; return 1;
+        case WK_TT_IQ2_XS:  if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_IQ2_XS;  return 1;
+        case WK_TT_IQ2_S:   if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_IQ2_S;   return 1;
+        case WK_TT_IQ3_XXS: if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_IQ3_XXS; return 1;
+        case WK_TT_IQ3_S:   if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_IQ3_S;   return 1;
+        case WK_TT_IQ4_XS:  if (block_elems) *block_elems = 256; if (block_bytes) *block_bytes = WK_BYTES_IQ4_XS;  return 1;
         default:             return 0;  // type has no CUDA implementation
     }
 }
 
-// 同 `q35_launch_dequantize_impl`，但每块的源偏移来自设备表 `d_blk_off`
-// （由 `q35_k_row_block_off` 展开）。`nblocks` 这里是 total = rows * 该行块数。
-static int q35_launch_dequantize_impl_off(int ttype, const unsigned char *d_src,
+// 同 `wk_launch_dequantize_impl`，但每块的源偏移来自设备表 `d_blk_off`
+// （由 `wk_k_row_block_off` 展开）。`nblocks` 这里是 total = rows * 该行块数。
+static int wk_launch_dequantize_impl_off(int ttype, const unsigned char *d_src,
                                           float *d_dst, int nblocks,
                                           const int *d_blk_off, void *stream_v) {
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -1082,33 +1082,33 @@ static int q35_launch_dequantize_impl_off(int ttype, const unsigned char *d_src,
     const int threads = 128;
     const int blocks = (nblocks + threads - 1) / threads;
     switch (ttype) {
-        case Q35_TT_Q8_0:    q35_k_dequantize_q8_0<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_Q4_0:    q35_k_dequantize_q4_0<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_Q4_1:    q35_k_dequantize_q4_1<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_IQ4_NL:  q35_k_dequantize_iq4_nl<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_F16:     q35_k_dequantize_f16<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_BF16:    q35_k_dequantize_bf16<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_Q2_K:    q35_k_dequantize_q2_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_Q3_K:    q35_k_dequantize_q3_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_Q4_K:    q35_k_dequantize_q4_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_Q5_K:    q35_k_dequantize_q5_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_Q6_K:    q35_k_dequantize_q6_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_IQ4_XS:  q35_k_dequantize_iq4_xs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_IQ3_XXS: q35_k_dequantize_iq3_xxs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_IQ3_S:   q35_k_dequantize_iq3_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_IQ2_XXS: q35_k_dequantize_iq2_xxs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_IQ2_XS:  q35_k_dequantize_iq2_xs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_IQ2_S:   q35_k_dequantize_iq2_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_IQ1_S:   q35_k_dequantize_iq1_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
-        case Q35_TT_IQ1_M:   q35_k_dequantize_iq1_m<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_Q8_0:    wk_k_dequantize_q8_0<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_Q4_0:    wk_k_dequantize_q4_0<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_Q4_1:    wk_k_dequantize_q4_1<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_IQ4_NL:  wk_k_dequantize_iq4_nl<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_F16:     wk_k_dequantize_f16<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_BF16:    wk_k_dequantize_bf16<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_Q2_K:    wk_k_dequantize_q2_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_Q3_K:    wk_k_dequantize_q3_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_Q4_K:    wk_k_dequantize_q4_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_Q5_K:    wk_k_dequantize_q5_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_Q6_K:    wk_k_dequantize_q6_k<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_IQ4_XS:  wk_k_dequantize_iq4_xs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_IQ3_XXS: wk_k_dequantize_iq3_xxs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_IQ3_S:   wk_k_dequantize_iq3_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_IQ2_XXS: wk_k_dequantize_iq2_xxs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_IQ2_XS:  wk_k_dequantize_iq2_xs<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_IQ2_S:   wk_k_dequantize_iq2_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_IQ1_S:   wk_k_dequantize_iq1_s<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
+        case WK_TT_IQ1_M:   wk_k_dequantize_iq1_m<<<blocks, threads, 0, stream>>>(d_src, d_dst, nblocks, d_blk_off); break;
         default:             return (int)cudaErrorInvalidValue;
     }
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_dequantize(int ttype, const void *d_src, float *d_dst,
+extern "C" int wk_launch_dequantize(int ttype, const void *d_src, float *d_dst,
                                      int nblocks, void *stream) {
-    return q35_launch_dequantize_impl(ttype, d_src, d_dst, nblocks, stream);
+    return wk_launch_dequantize_impl(ttype, d_src, d_dst, nblocks, stream);
 }
 
 // Row entry point: dequantize `cols` floats starting at d_src_row.  Mirrors
@@ -1117,14 +1117,14 @@ extern "C" int q35_launch_dequantize(int ttype, const void *d_src, float *d_dst,
 // size (for the 32-element family -- q4_0, q4_1, q5_0, q5_1, iq4_nl, q8_0 --
 // the byte offset of a row is still cols/block_elems*block_bytes, so any
 // natural GGUF width works; we do NOT require cols % 256 == 0).
-extern "C" int q35_launch_dequantize_row(int ttype, const void *d_src_row,
+extern "C" int wk_launch_dequantize_row(int ttype, const void *d_src_row,
                                          float *d_dst, int cols, void *stream) {
     if (cols <= 0) return (int)cudaSuccess;
     int block_elems = 0, block_bytes = 0;
-    if (!q35_quant_geom(ttype, &block_elems, &block_bytes)) return (int)cudaErrorInvalidValue;
+    if (!wk_quant_geom(ttype, &block_elems, &block_bytes)) return (int)cudaErrorInvalidValue;
     (void)block_bytes;
     if (cols % block_elems != 0) return (int)cudaErrorInvalidValue;
-    return q35_launch_dequantize_impl(ttype, d_src_row, d_dst, cols / block_elems,
+    return wk_launch_dequantize_impl(ttype, d_src_row, d_dst, cols / block_elems,
                                       stream);
 }
 
@@ -1135,7 +1135,7 @@ extern "C" int q35_launch_dequantize_row(int ttype, const void *d_src_row,
 // GPU 上读，所以先在这里展开成一张表，再交给各类型的解码 kernel。
 //
 // 表布局：`out[r * nblocks + b] = tok[r] * row_bytes + b * block_bytes`。
-__global__ void q35_k_row_block_off(const int *__restrict__ d_ctl, int rows,
+__global__ void wk_k_row_block_off(const int *__restrict__ d_ctl, int rows,
                                     int nblocks, int row_bytes, int block_bytes,
                                     int *__restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1154,7 +1154,7 @@ __global__ void q35_k_row_block_off(const int *__restrict__ d_ctl, int rows,
 //
 // `*scratch` 是调用方常驻的设备缓冲（至少 `rows * nblocks` 个 int），用来放
 // 展开出来的偏移表；由后端在 `allocScratch` 时按上界分配，capture 内不分配。
-extern "C" int q35_launch_dequantize_rows_ctl(int ttype, const void *d_src_base,
+extern "C" int wk_launch_dequantize_rows_ctl(int ttype, const void *d_src_base,
                                               float *d_dst, int cols, int row_bytes,
                                               const int *d_ctl, int rows,
                                               int *scratch, int scratch_ints,
@@ -1165,24 +1165,24 @@ extern "C" int q35_launch_dequantize_rows_ctl(int ttype, const void *d_src_base,
     }
     if (rows > XD_CTL_TOKENS) return (int)cudaErrorInvalidValue;
     int block_elems = 0, block_bytes = 0;
-    if (!q35_quant_geom(ttype, &block_elems, &block_bytes)) return (int)cudaErrorInvalidValue;
+    if (!wk_quant_geom(ttype, &block_elems, &block_bytes)) return (int)cudaErrorInvalidValue;
     if (cols % block_elems != 0) return (int)cudaErrorInvalidValue;
     const int nblocks = cols / block_elems;
     const int total = rows * nblocks;
     if (scratch == nullptr || scratch_ints < total) return (int)cudaErrorInvalidValue;
     // f32 embedding 表在 GGUF 里基本不存在（`token_embd` 总是量化的），
-    // `q35_quant_geom` 对它的 block_bytes 是 128，偏移表照样成立，
+    // `wk_quant_geom` 对它的 block_bytes 是 128，偏移表照样成立，
     // 但 F32 走的是拷贝 kernel 不是解量化，这里直接拒绝让上层退 CPU。
-    if (ttype == Q35_TT_F32) return (int)cudaErrorInvalidValue;
+    if (ttype == WK_TT_F32) return (int)cudaErrorInvalidValue;
     {
         const int threads = 128;
         const int blocks = (total + threads - 1) / threads;
-        q35_k_row_block_off<<<blocks, threads, 0, (cudaStream_t)stream_v>>>(
+        wk_k_row_block_off<<<blocks, threads, 0, (cudaStream_t)stream_v>>>(
             d_ctl, rows, nblocks, row_bytes, block_bytes, scratch);
         const cudaError_t rc = cudaGetLastError();
         if (rc != cudaSuccess) return (int)rc;
     }
-    return q35_launch_dequantize_impl_off(ttype, (const unsigned char *)d_src_base, d_dst,
+    return wk_launch_dequantize_impl_off(ttype, (const unsigned char *)d_src_base, d_dst,
                                           total, scratch, stream_v);
 }
 
@@ -1206,7 +1206,7 @@ extern "C" int q35_launch_dequantize_rows_ctl(int ttype, const void *d_src_base,
 //
 // Layout of the OUTPUT (per token row, `cols` values):
 //   for k_block in cols/128:
-//     q35_block_q8_1_mmq = { float d4[4]; int8 qs[128]; }
+//     wk_block_q8_1_mmq = { float d4[4]; int8 qs[128]; }
 //   The qs order within a block is the natural element order (group g holds
 //   values 32g..32g+31), NOT a strided sub-lane order -- the transpose
 //   upstream refers to is the 128-grouping itself.
@@ -1214,21 +1214,21 @@ extern "C" int q35_launch_dequantize_rows_ctl(int ttype, const void *d_src_base,
 // One thread handles 4 consecutive values; 8 threads cooperate on one group of
 // 32 (vals_per_scale/4 == 8) via __shfl_xor.  Threads are laid out so that
 // lane == (i0/4) % 32, which is what makes the shuffles land inside a group.
-__global__ void q35_k_quantize_q8_1_mmq(const float *__restrict__ x,
-                                        q35_block_q8_1_mmq *__restrict__ y,
+__global__ void wk_k_quantize_q8_1_mmq(const float *__restrict__ x,
+                                        wk_block_q8_1_mmq *__restrict__ y,
                                         int nblocks_k,   // 128-value blocks per row
                                         int nrows) {
     // i0 = 4 * global thread index; blockIdx.y is the token row.
     const int i0 = (int)(blockDim.x * blockIdx.x + threadIdx.x) * 4;
     const int row = blockIdx.y;
     if (row >= nrows) return;
-    if (i0 >= nblocks_k * Q35_QK8_1_MMQ) return;
+    if (i0 >= nblocks_k * WK_QK8_1_MMQ) return;
 
-    const float4 *x4 = (const float4 *)(x + (size_t)row * (size_t)nblocks_k * Q35_QK8_1_MMQ);
-    q35_block_q8_1_mmq *yr = y + (size_t)row * (size_t)nblocks_k;
+    const float4 *x4 = (const float4 *)(x + (size_t)row * (size_t)nblocks_k * WK_QK8_1_MMQ);
+    wk_block_q8_1_mmq *yr = y + (size_t)row * (size_t)nblocks_k;
 
-    const int k_block = i0 / Q35_QK8_1_MMQ;   // which 128-value block
-    const int iqs     = i0 % Q35_QK8_1_MMQ;   // element index inside the block
+    const int k_block = i0 / WK_QK8_1_MMQ;   // which 128-value block
+    const int iqs     = i0 % WK_QK8_1_MMQ;   // element index inside the block
 
     const float4 xi = x4[i0 / 4];
 
@@ -1239,7 +1239,7 @@ __global__ void q35_k_quantize_q8_1_mmq(const float *__restrict__ x,
     amax = fmaxf(amax, fabsf(xi.z));
     amax = fmaxf(amax, fabsf(xi.w));
 #pragma unroll
-    for (int offset = Q35_QK8_1 / 8; offset > 0; offset >>= 1) {
+    for (int offset = WK_QK8_1 / 8; offset > 0; offset >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset, 32));
     }
 
@@ -1266,18 +1266,18 @@ __global__ void q35_k_quantize_q8_1_mmq(const float *__restrict__ x,
 // `cols / 128`), and `nrows` the token count.  Both rows and blocks are
 // flattened into one 2-D grid, matching the upstream num_blocks(block_num_x,
 // ne1, ...) shape.
-extern "C" int q35_launch_quantize_q8_1_mmq(const float *d_x, void *d_y_v,
+extern "C" int wk_launch_quantize_q8_1_mmq(const float *d_x, void *d_y_v,
                                             int nblocks_k, int nrows,
                                             void *stream_v) {
-    q35_block_q8_1_mmq *d_y = (q35_block_q8_1_mmq *)d_y_v;
+    wk_block_q8_1_mmq *d_y = (wk_block_q8_1_mmq *)d_y_v;
     cudaStream_t stream = (cudaStream_t)stream_v;
     if (nblocks_k <= 0 || nrows <= 0) return (int)cudaSuccess;
     // 4 values per thread: blockDim covers whole 128-value blocks.
-    const int vals = nblocks_k * Q35_QK8_1_MMQ;
+    const int vals = nblocks_k * WK_QK8_1_MMQ;
     const int threads = 256;
     const int blocks = (vals / 4 + threads - 1) / threads;
     dim3 grid((unsigned)blocks, (unsigned)nrows);
-    q35_k_quantize_q8_1_mmq<<<grid, threads, 0, stream>>>(d_x, d_y, nblocks_k, nrows);
+    wk_k_quantize_q8_1_mmq<<<grid, threads, 0, stream>>>(d_x, d_y, nblocks_k, nrows);
     return (int)cudaGetLastError();
 }
 
@@ -1285,12 +1285,12 @@ static __global__ void gather_plain(const void *w,float *out,const int *id,int n
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;
     size_t j=(size_t)id[blockIdx.y*stride]*n+i;
     out += (size_t)blockIdx.y*n;
-    if(type==Q35_TT_F32)out[i]=((const float*)w)[j];
-    else {unsigned u=((const unsigned short*)w)[j];out[i]=type==Q35_TT_F16?__half2float(__ushort_as_half(u)):__uint_as_float(u<<16);}
+    if(type==WK_TT_F32)out[i]=((const float*)w)[j];
+    else {unsigned u=((const unsigned short*)w)[j];out[i]=type==WK_TT_F16?__half2float(__ushort_as_half(u)):__uint_as_float(u<<16);}
 }
-extern "C" int q35_graph_gather(int type,const void *w,float *out,int n,int bytes,const int *ctl,int *scratch,cudaStream_t s){
-    if(type==Q35_TT_F32||type==Q35_TT_F16||type==Q35_TT_BF16){gather_plain<<<(n+255)/256,256,0,s>>>(w,out,ctl+XD_CTL_TOK,n,type,0);return cudaGetLastError();}
-    return q35_launch_dequantize_rows_ctl(type,w,out,n,bytes,ctl,1,scratch,n,s);
+extern "C" int wk_graph_gather(int type,const void *w,float *out,int n,int bytes,const int *ctl,int *scratch,cudaStream_t s){
+    if(type==WK_TT_F32||type==WK_TT_F16||type==WK_TT_BF16){gather_plain<<<(n+255)/256,256,0,s>>>(w,out,ctl+XD_CTL_TOK,n,type,0);return cudaGetLastError();}
+    return wk_launch_dequantize_rows_ctl(type,w,out,n,bytes,ctl,1,scratch,n,s);
 }
 
 // 图重放时从设备端起点取词元。逐行控制块供后续草稿上下文使用，
@@ -1306,12 +1306,12 @@ static __global__ void prompt_offsets(const int *ids, const int *base, int *cont
         offsets[row*blocks+i] = id*row_bytes + i*block_bytes;
 }
 
-extern "C" int q35_graph_gather_prompt(int type, const void *w, float *out, int cols, int row_bytes,
+extern "C" int wk_graph_gather_prompt(int type, const void *w, float *out, int cols, int row_bytes,
                                        const int *ids, const int *base, int *controls, int rows,
                                        int *offsets, cudaStream_t stream) {
-    const bool plain = type == Q35_TT_F32 || type == Q35_TT_F16 || type == Q35_TT_BF16;
+    const bool plain = type == WK_TT_F32 || type == WK_TT_F16 || type == WK_TT_BF16;
     int elems = 1, bytes = 0;
-    if (!plain && (!q35_quant_geom(type, &elems, &bytes) || cols % elems)) return cudaErrorInvalidValue;
+    if (!plain && (!wk_quant_geom(type, &elems, &bytes) || cols % elems)) return cudaErrorInvalidValue;
     const int blocks = plain ? 0 : cols / elems;
     prompt_offsets<<<rows,32,0,stream>>>(ids,base,controls,blocks,row_bytes,bytes,offsets);
     cudaError_t rc = cudaGetLastError();
@@ -1320,5 +1320,5 @@ extern "C" int q35_graph_gather_prompt(int type, const void *w, float *out, int 
         gather_plain<<<dim3((cols+255)/256,rows),256,0,stream>>>(w,out,controls+XD_CTL_TOK,cols,type,XD_CTL_INTS);
         return cudaGetLastError();
     }
-    return q35_launch_dequantize_impl_off(type, (const unsigned char *)w, out, rows*blocks, offsets, stream);
+    return wk_launch_dequantize_impl_off(type, (const unsigned char *)w, out, rows*blocks, offsets, stream);
 }

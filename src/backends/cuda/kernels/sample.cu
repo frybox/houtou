@@ -27,7 +27,7 @@
 // graph.  The selection below is therefore multi-pass ON THE DEVICE -- never
 // "loop until the host learns the prefix".
 //
-// Control block (`q35_sample_ctl`): 16 x int32, so any field can carry an f32
+// Control block (`wk_sample_ctl`): 16 x int32, so any field can carry an f32
 // bit pattern or half of a u64.  Mirrored EXACTLY by `SampleCtl` in
 // src/backends/cuda/backend.zig -- change both or neither.
 //
@@ -121,7 +121,7 @@ enum : int {
     CTL_SEL_PREFIX = SCTL_BASE + 11,
     CTL_SEL_MASK = SCTL_BASE + 12,
     CTL_SEL_RANK = SCTL_BASE + 13,
-    // 整个块（位置 + 采样）的 int 数。`q35_sample_ctl_ints()` 返回它，
+    // 整个块（位置 + 采样）的 int 数。`wk_sample_ctl_ints()` 返回它，
     // Zig 侧用它核对 `@sizeOf(GraphCtl) / 4`。
     CTL_INTS = SCTL_BASE + 16,
 };
@@ -639,7 +639,7 @@ __global__ void k_amax_final(const float *__restrict__ pv, const int *__restrict
 // Every launcher takes the SAME device arguments (`d_logits`, `d_ctl`,
 // `d_scratch`) plus the stream, so a captured graph node's parameter list never
 // changes from token to token -- the whole point of the control block.
-// Nothing here allocates: the two regions come from `q35_launch_sample_init`,
+// Nothing here allocates: the two regions come from `wk_launch_sample_init`,
 // which the host runs before any capture opens (`cudaMalloc` inside a capture is
 // illegal).
 //
@@ -651,8 +651,8 @@ __global__ void k_amax_final(const float *__restrict__ pv, const int *__restrict
 // hundreds of forward-pass launches that precede it.
 extern "C" {
 
-int q35_sample_scratch_ints(void) { return SCRATCH_INTS; }
-int q35_sample_ctl_ints(void) { return CTL_INTS; }
+int wk_sample_scratch_ints(void) { return SCRATCH_INTS; }
+int wk_sample_ctl_ints(void) { return CTL_INTS; }
 
 // Allocate both regions once.  Idempotent: a NULL input means "not allocated
 // yet".  Returns a cudaError_t value.
@@ -674,7 +674,7 @@ int q35_sample_ctl_ints(void) { return CTL_INTS; }
 // `d_scratch` 是每次发射的工作区，主机从不碰它。
 // `d_ctl` 现在由调用方（XG 的控制块，`backend.GraphCtl`）提供，这里**只**分配
 // scratch 工作区。传进来的 `d_ctl` 必须已至少 `CTL_INTS` 个 int。
-int q35_launch_sample_init(void **d_ctl, void **d_scratch) {
+int wk_launch_sample_init(void **d_ctl, void **d_scratch) {
     if (d_ctl == nullptr || d_scratch == nullptr) return (int)cudaErrorInvalidValue;
     if (*d_ctl == nullptr) return (int)cudaErrorInvalidValue;
     if (*d_scratch == nullptr) {
@@ -688,7 +688,7 @@ int q35_launch_sample_init(void **d_ctl, void **d_scratch) {
 }
 
 // 只回收 scratch：`d_ctl` 归调用方（图的控制块）。
-void q35_launch_sample_deinit(void **d_ctl, void **d_scratch) {
+void wk_launch_sample_deinit(void **d_ctl, void **d_scratch) {
     (void)d_ctl;
     if (d_scratch && *d_scratch) { cudaFree(*d_scratch); *d_scratch = nullptr; }
 }
@@ -714,7 +714,7 @@ void q35_launch_sample_deinit(void **d_ctl, void **d_scratch) {
 // it decides the grid shape, so the host has to know it, and it is constant for
 // the whole run (the lm_head row length never changes).  Everything that varies
 // per token stays in `d_ctl`, which this function never dereferences.
-int q35_launch_sample_with_weights(const float *d_logits, int n, int *d_ctl, void *d_scratch,
+int wk_launch_sample_with_weights(const float *d_logits, int n, int *d_ctl, void *d_scratch,
                                    float *weights, void *stream_v) {
     if (d_logits == nullptr || d_ctl == nullptr || d_scratch == nullptr) {
         return (int)cudaErrorInvalidValue;
@@ -916,7 +916,7 @@ __global__ void k_plain_draw(const float *x, int n, const float *maxv, const dou
     }
 }
 
-extern "C" int q35_launch_sample_plain(const float *logits, int n, int *ctl, void *scratch, void *stream_v) {
+extern "C" int wk_launch_sample_plain(const float *logits, int n, int *ctl, void *scratch, void *stream_v) {
     if (logits == nullptr || ctl == nullptr || n <= 0) return (int)cudaErrorInvalidValue;
     auto stream = (cudaStream_t)stream_v;
     const int tiles = (n - 1) / kPlainTile + 1;
@@ -936,14 +936,14 @@ extern "C" int q35_launch_sample_plain(const float *logits, int n, int *ctl, voi
     return (int)cudaGetLastError();
 }
 
-int q35_launch_sample(const float *logits, int n, int *ctl, void *scratch, void *stream) {
-    return q35_launch_sample_with_weights(logits, n, ctl, scratch, nullptr, stream);
+int wk_launch_sample(const float *logits, int n, int *ctl, void *scratch, void *stream) {
+    return wk_launch_sample_with_weights(logits, n, ctl, scratch, nullptr, stream);
 }
 
 } // extern "C"
 
 // 条件句柄在每次 GraphLaunch 时重置，循环终止条件由本次设备采样结果决定。
-extern "C" int q35_graph_begin_loop(cudaStream_t stream,cudaGraph_t *parent,cudaGraphConditionalHandle *handle){
+extern "C" int wk_graph_begin_loop(cudaStream_t stream,cudaGraph_t *parent,cudaGraphConditionalHandle *handle){
     cudaError_t rc=cudaGraphCreate(parent,0);if(rc)return rc;
     rc=cudaGraphConditionalHandleCreate(handle,*parent,1,cudaGraphCondAssignDefault);
     cudaGraphNodeParams params{};params.type=cudaGraphNodeTypeConditional;
@@ -959,6 +959,6 @@ static __global__ void verify_prefix(cudaGraphConditionalHandle handle,int *comm
     if(i<length && next==chain[i]){output[i]=next;*committed=i+1;cudaGraphSetConditional(handle,next!=eos);}
     else cudaGraphSetConditional(handle,0);
 }
-extern "C" int q35_graph_verify_end(cudaGraphConditionalHandle handle,int *count,const int *chain,int length,int *out,const int *sample,int eos,cudaStream_t s){
+extern "C" int wk_graph_verify_end(cudaGraphConditionalHandle handle,int *count,const int *chain,int length,int *out,const int *sample,int eos,cudaStream_t s){
     verify_prefix<<<1,1,0,s>>>(handle,count,chain,length,out,sample,eos);return cudaGetLastError();
 }

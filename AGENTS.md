@@ -23,33 +23,33 @@
 |--------|------|------|
 | Zig（宿主侧唯一定义） | `pub export const T[n]` | `src/iq_tables.zig` |
 | x86 C kernel | `extern const T[n];`（只声明） | `src/backends/cpu/x86/iq_tables.h` |
-| CUDA device | `extern __device__ const T *q35_d_<name>;`（指针）+ `#define <name> q35_d_<name>` 别名 | `src/backends/cuda/kernels/iq_tables.cuh` |
+| CUDA device | `extern __device__ const T *wk_d_<name>;`（指针）+ `#define <name> wk_d_<name>` 别名 | `src/backends/cuda/kernels/iq_tables.cuh` |
 
 - **Zig 侧持有宿主侧的定义**，x86 kernel 只 `extern` 引用，
   **不要**再写 `src/backends/cpu/x86/iq_tables_data.c` 之类的定义单元——曾试过，链接器把它和
   生成物的符号分开，出现同一张表两个地址，被 `src/tests/iq_table_tests.zig` 抓到。
 - **CUDA 侧的表是 host 符号 + 启动时 H2D**（2026-10 改造，取代旧的
-  `Q35_TABLES_CUDA` 宏实例化 `__device__` 数组）。数据仍只有一份：
+  `WK_TABLES_CUDA` 宏实例化 `__device__` 数组）。数据仍只有一份：
   12 张表是**可执行文件里** `src/iq_tables.zig` 的那批 host 符号，
   `.cu` 目标文件被链接进同一个 `zig-out/bin/qwen35`，因此设备侧既没有第二份数据、
   也没有 `.so` 或任何运行期符号查找（`src/backends/cuda/backend.zig` 头部注释是这条约定的权威表述）。
-  - `src/backends/cuda/kernels/iq_tables.cuh` 用 X-macro 声明 12 个 `extern __device__ const T *q35_d_<表名>;`
+  - `src/backends/cuda/kernels/iq_tables.cuh` 用 X-macro 声明 12 个 `extern __device__ const T *wk_d_<表名>;`
     —— 是**指针**，每个 device 指针指向一份 `cudaMalloc` 常驻缓冲里的一段，
-    再由 `q35_launch_init_tables()` 把表数据 H2D 拷进去。
-    同文件底部另有 12 条 `#define <表名> q35_d_<表名>` 别名，把 `iq1s_grid[idx]` 这类
+    再由 `wk_launch_init_tables()` 把表数据 H2D 拷进去。
+    同文件底部另有 12 条 `#define <表名> wk_d_<表名>` 别名，把 `iq1s_grid[idx]` 这类
     索引表达式（`convert.cu` + `vecdotq.cuh` 约 46 处）原样还原成表名，调用点一字不改。
   - `src/backends/cuda/kernels/iq_tables.cu` 定义这 12 个指针 + 一份常驻设备缓冲（一次 `cudaMalloc` 装下
-    12 张表），`q35_launch_init_tables()` 在**首次 GPU 计算前**（`CudaBackend` 的 scratch 分配里）
+    12 张表），`wk_launch_init_tables()` 在**首次 GPU 计算前**（`CudaBackend` 的 scratch 分配里）
     先逐表 `cudaMemcpyAsync` 拷数据，再用**每表一次 `cudaMemcpyToSymbolAsync`** 把该表的设备地址
-    写进对应的 `q35_d_*` 指针符号。显式**不用** init kernel（`<<<1,1>>>` 里写 `__device__` 指针，
+    写进对应的 `wk_d_*` 指针符号。显式**不用** init kernel（`<<<1,1>>>` 里写 `__device__` 指针，
     `iq_tables.cu` 头部注释记录了当年实测翻车的经过）。幂等，失败即报错不静默继续。
   - 主机地址来自 `src/backends/cuda/kernels/iq_tables_host.c`（纯 C，无设备命名空间）：
     它直接 `extern const T <表名>[n];` —— 与 Zig 侧导出名完全相同、**没有前缀** ——
-    并实现 `q35_host_tables()` 返回 (地址, 字节数) 的静态记录数组，顺序即
+    并实现 `wk_host_tables()` 返回 (地址, 字节数) 的静态记录数组，顺序即
     `iq_tables_list.inc` 的顺序。`build.zig` 用 `zig cc` 单独把它编成 .o 再
     `addObjectFile` 给可执行文件（不登记进 CPU kernel 静态库），所以只有 `-Dcuda=true` 的
     exe 带它。
-  - **设备指针符号为什么叫 `q35_d_<表名>`（踩过的坑，不要改回去）**：
+  - **设备指针符号为什么叫 `wk_d_<表名>`（踩过的坑，不要改回去）**：
     `__device__ const T *iq1s_grid;` 的定义会**同时生成一个同名 host stub**
     （`readelf -sW` 显示 `OBJECT GLOBAL HIDDEN ... 8 iq1s_grid`）。CUDA kernel 以前在独立的
     `libqwen35-cuda-kernels.so` 里，那里 `extern __device__` 只产生未定义引用，没有东西可冲突；
@@ -62,7 +62,7 @@
 - **`src/backends/cuda/kernels/iq_tables_list.inc` 是"表名 ↔ 元素类型 ↔ 长度 ↔ 顺序"的唯一来源**，
   `iq_tables.cuh`（设备指针声明）、`iq_tables_host.c`（host 记录）都只展开它，
   `iq_tables.cu` 的偏移与 symbol 数组也由它推。**新增/删除表必须同时改它和
-  `src/iq_tables.zig`**（漏改的表现是 `q35_host_tables()` 的 count 与 `.cu` 侧不一致，
+  `src/iq_tables.zig`**（漏改的表现是 `wk_host_tables()` 的 count 与 `.cu` 侧不一致，
   或某个消费方编译不过）。
 - **`-rdc=true` + 设备链接**仍由 `build.zig` 的 stage1/stage2 带着
   （全链：`nvcc -rdc=true -c` 编每个 `.cu` → `zig cc` 编 `iq_tables_host.c` →
@@ -213,23 +213,23 @@
 | `WUKONG_KERNEL_CHECK` | ~~kernel 结果与 Zig 参照逐块比对~~ **已于 `0cdfb23` 删除** |
 | `WUKONG_DUMP_OUT` / `WUKONG_DUMP_IDS` | 导出中间输出 / token id。**调试用**（定位分叉起点），不是验收判据，见 §4 |
 | `WUKONG_NO_BATCH` | 关闭 K-token 批量 prefill chunk |
-| `WUKONG_GDN_WY` | **仅 CUDA 后端**。`=0` 退回逐 token 的 `q35_gdn_step_rows_chunk_kernel`（即 WY 版的对照/回归参照），其它值或不设走 WY 分块版。见 §5 末尾的 GDN 说明 |
+| `WUKONG_GDN_WY` | **仅 CUDA 后端**。`=0` 退回逐 token 的 `wk_gdn_step_rows_chunk_kernel`（即 WY 版的对照/回归参照），其它值或不设走 WY 分块版。见 §5 末尾的 GDN 说明 |
 | `WUKONG_PROF` / `WUKONG_PROF_POST` / `WUKONG_STAT` | 性能剖析（`PROF-M` 行由 `backend_cpu` 输出） |
 | `WUKONG_MVCHECK` | **仅 CUDA 后端、仅调试用，不是计算路径**。每个量化 matvec 之后，用内嵌的 CPU 后端对同一行再算一遍并逐行比对，打印 `MVCHECK[<type>] rows= cols= mismatched= batchk= k=`。用于确认"GPU kernel 结果与 CPU 参照一致"（CUDA 逐格式验收的自动化手段）。开销极大，只在 A/B 时开 |
 | `WUKONG_MVCHECK_ONLY` | 限定只对某一种量化类型做 MVCHECK（值 = `q.ttype` 的 tagName，如 `iq1_s`）。batch-K 参照需要 CPU scratch 按 K 塑形，不是每种类型在每个 launch 顺序下都能活，所以追单一 kernel 时用这个定向跑 |
 | `WUKONG_CUDA_SAMPLE_CPU` | **仅 CUDA 后端、仅调试**。把 `sample` 交给 CPU 参照，喂的是**同一份 GPU logits**（D2H 后）。这是唯一能隔离采样器差异的 A/B。capture 内会 `graphAbandon` 降级，故配合 `WUKONG_CUDA_GRAPH=0` 使用 |
-| `WUKONG_CUDA_COOP_WARPS` | **仅 CUDA 后端**。decode（tokens==1）warp-per-row matvec 的 block 形状（1..8 个 warp/block），A/B 用。不设时由硬件探测决定：sm_89 → 4（本机实测最佳），其他 cc → 占用率公式（cudaOccupancyMaxActiveBlocksPerMultiprocessor 选驻留 warp 最多的形状），见 `mmvq.cu` 的 `q35_coop_warps()`。探测来源是 `caps.cu`（`q35_gpu_cc()`/`q35_gpu_sm_count()`/`q35_gpu_name()`，一次探测、缓存读，x86 侧 `cpu_caps.c` 的 CUDA 镜像） |
-| `WUKONG_CUDA_SPLIT` | **仅 CUDA 后端**。decode K-split 的每 block lane 数，默认 8。合法值 0/1/2/4/8/16/32；launcher 会把它 clamp 成 `q35_split_units(ttype)` 的最大因子，并对每种类型再按 `q35_split_min_per` 收窄。`split<2` 退回 coop kernel |
+| `WUKONG_CUDA_COOP_WARPS` | **仅 CUDA 后端**。decode（tokens==1）warp-per-row matvec 的 block 形状（1..8 个 warp/block），A/B 用。不设时由硬件探测决定：sm_89 → 4（本机实测最佳），其他 cc → 占用率公式（cudaOccupancyMaxActiveBlocksPerMultiprocessor 选驻留 warp 最多的形状），见 `mmvq.cu` 的 `wk_coop_warps()`。探测来源是 `caps.cu`（`wk_gpu_cc()`/`wk_gpu_sm_count()`/`wk_gpu_name()`，一次探测、缓存读，x86 侧 `cpu_caps.c` 的 CUDA 镜像） |
+| `WUKONG_CUDA_SPLIT` | **仅 CUDA 后端**。decode K-split 的每 block lane 数，默认 8。合法值 0/1/2/4/8/16/32；launcher 会把它 clamp 成 `wk_split_units(ttype)` 的最大因子，并对每种类型再按 `wk_split_min_per` 收窄。`split<2` 退回 coop kernel |
 | `WUKONG_SPLITDBG` | **仅 CUDA 后端**。每次走 split 路径的 launcher 往 stderr 打一行 `[split] ttype= rows= cols= nblk= split= warps= shmem=`。确认某类型**真的**走了 split、以及 per 是多少，只需看这一行——不要凭 tok/s 反推 |
 | `WUKONG_MVLIST` | **仅 CUDA 后端**。打印每个 matvec 调用的 `[mvl] <type> rows= cols=`。用来算「一 token 里每种类型多少流量」，是决定优化优先级的唯一可靠依据（按 launch 次数或按代码直觉都会排错序） |
 | `WUKONG_CUDA_RPB` | **仅 CUDA 后端**。decode coop 内核的 rows-per-warp（1..32，默认 1）。实测 1 最优，2/4/8/16 单调变差（47.5 → 46.8 → 45.9 → 43.5 → 38.9 tok/s）。加行/block 会减少 block 数，并行度损失大于局部性收益。 |
 | `WUKONG_CUDA_MEMONLY` | **仅 CUDA 后端**。只搬权重不做点积，测「纯访存下限」。27B IQ3_XXS 实测 27.0 tok/s → 说明瓶颈是访问模式而非设备带宽（4090D 理论 ~1000 GB/s，实测各类型 130–660） |
-| `WUKONG_COOP_MAX_TOKENS` / `_<TT>` / `WUKONG_COOPDBG` | **仅 CUDA 后端**。prefill matvec 在「warp-per-row」与「mma tile」之间的切换点，**按量化类型**给（值 = 仍走 warp-per-row 的最大 tokens = 实测拐点 − 1）。默认见 `q35_coop_max_tokens()` 的表：IQ3_XXS=5、IQ4_XS=6，其余 4。`_<TT>` 是单类型覆盖（TT = `Q35_TT_*` 数值 tag）。`WUKONG_COOPDBG=1` 对每个类型打一行 `[coop] ttype= max_tokens= (table/default)`，确认路由**真的**生效只看这一行 |
+| `WUKONG_COOP_MAX_TOKENS` / `_<TT>` / `WUKONG_COOPDBG` | **仅 CUDA 后端**。prefill matvec 在「warp-per-row」与「mma tile」之间的切换点，**按量化类型**给（值 = 仍走 warp-per-row 的最大 tokens = 实测拐点 − 1）。默认见 `wk_coop_max_tokens()` 的表：IQ3_XXS=5、IQ4_XS=6，其余 4。`_<TT>` 是单类型覆盖（TT = `WK_TT_*` 数值 tag）。`WUKONG_COOPDBG=1` 对每个类型打一行 `[coop] ttype= max_tokens= (table/default)`，确认路由**真的**生效只看这一行 |
 
 调试方法论：
 0. **CUDA 侧的坑（2026-11 全部踩过，逐条都有代价）**：
    - **绝对不要在 `__device__`/`__device__ __host__` 函数里 `getenv`**。
-     `q35_split_units` 是 `__device__ __host__` 且被 split kernel 每 block 调用；
+     `wk_split_units` 是 `__device__ __host__` 且被 split kernel 每 block 调用；
      在那里加 `getenv` 做 A/B 编译能过、host 侧正常，**设备侧结果被静默污染**：
      输出 3579 个 token 的乱码，而 MVCHECK 全是 0。A/B 开关只放 launcher（host-only）。
      该函数必须保持成无副作用常量表。
@@ -257,7 +257,7 @@
      - graph on/off 的 token 流**本来就会分叉**（既存，已用改动前的构建复现）：
        不要把它当成采样器的回归信号，用 `WUKONG_DUMP_IDS` 看分叉起点。
      **被拒绝的 slice 返回 0 = 假加速**。切分必须能算它拿到的每一种 range；
-     `q35_split_min_per` 的 clamp 只是第一道防线。
+     `wk_split_min_per` 的 clamp 只是第一道防线。
    - **切分数必须从 `_acc` 的循环步长推导，不能猜**。IQ4_XS 是 4 不是 8
      （`_acc` 每步 `h >>= 4` 一次）。三个错误的 rebase 都只影响靠后的 slice，
      `lo=0` 仍然正确，模型能正常跑一个 token——所以必须在**奇数 `lo` 与非零 `lo`
@@ -268,7 +268,7 @@
    - **共享数组会让 split 反向变慢**。Q5_K 与 Q4_K 行结构相同，但 `qh[32]` 是 4 个
      row slice 都要**整块重读**的共享数组（每个 slice 用不同 bit 掩码取同一批字节），
      4 路 split 把 qh 流量变成 4 倍：实测 25.29 → 24.09 tok/s。
-     所以 `q35_split_units(Q35_TT_Q5_K)` 返回 **0**，`_part` body 留着等共享内存 staging。
+     所以 `wk_split_units(WK_TT_Q5_K)` 返回 **0**，`_part` body 留着等共享内存 staging。
    - **CUDA graph capture 期间 kernel 不执行**。开着 graph 去 dump 中间缓冲只会读到
      陈旧零值，看着像「输出全是 0.0」。调试一律先 `WUKONG_CUDA_GRAPH=0`。
    - **发散 warp 上的全掩码 `__syncwarp()` 是硬挂死**，不是崩溃：
@@ -277,8 +277,8 @@
    - **多形状 microbench 会污染 context**：`cudaFree` + event 复用后，第一次出错之后的
      所有行都打印垃圾 GB/s（1e12+）配 "invalid resource handle"。要么一进程一形状，
      要么先验算再计时（`/tmp/mb/mb_ok.cu` 会先检查每行输出非零且有限，再进计时循环）。
-   - **microbench 的 ttype 编号是 `Q35_TT_*`（`api.h`），不是 GGUF 的枚举**。
-     两套编号不同：GGUF 里 IQ3_S 是 19，而 `Q35_TT_IQ1_S` 才是 19。混用会静默
+   - **microbench 的 ttype 编号是 `WK_TT_*`（`api.h`），不是 GGUF 的枚举**。
+     两套编号不同：GGUF 里 IQ3_S 是 19，而 `WK_TT_IQ1_S` 才是 19。混用会静默
      bench 到另一种格式（曾把每个 "iq3_s" 行测成 IQ1_S 的耗时）。
    - **`/tmp/mb/*.o` 是手编的，不会跟着 `make cuda` 更新**。改了 `.cuh` 之后
      一定要重编 `mmvq.o` 再链接，否则 bench 跑的仍是旧 kernel（症状：新加的 split
@@ -334,9 +334,9 @@
    - **加 warp**：`COOP_WARPS=1/2/4/8` → 46.3 / **47.5** / 45.7 / 38.7 tok/s。w=2 确认最优，
      因为 K 已经按 split 分给多个 warp，再加 warp 是重复切分。
    - **给 Q8_0 补 `_part`**：Q8_0 是唯一没有 `_part` 的 decode 类型，所以
-     `q35_split_units()` 返回 0，`rows=48` 的那三个 ssm alpha/beta 投影一直回退到
+     `wk_split_units()` 返回 0，`rows=48` 的那三个 ssm alpha/beta 投影一直回退到
      **thread-per-row** 内核（32 个 lane 读 32 个不同的行，ncu 实测约 1.9 GB/s、
-     96 次 × 130 µs）。补上 `q35_vec_dot_q8_0_q8_0_part`（32 元素块切 4 份）
+     96 次 × 130 µs）。补上 `wk_vec_dot_q8_0_q8_0_part`（32 元素块切 4 份）
      之后确实走了 split，但**端到端更慢**：45.98 vs 基线 47.4，
      且 split=2/4/8 → 35.3 / 43.2 / 46.0 tok/s，单调向上却仍不及基线。
      根因：Q8_0 的 `nblk = cols/32 = 160`（是 256 元素块类型的 8 倍），
@@ -362,7 +362,7 @@
      而 dp4a 是 s8×s8，`__vsub4(v, 0x20202020)` 一条指令把权重搬进有符号域，
      修正项不存在（`vecdotq.cuh:641` 的 `vec_dot_q6_K_q8_1_impl_mmvq` 就是这么写的）。
      **但「我们的 CUDA 也就不需要 bsums」是错的**：`vecdotq.cuh` 里有 6 处
-     `q35_q8k_bsum` —— Q2_K(415)、Q4_K(535/581)、Q5_K(611)、IQ1_S(1280/1315)。
+     `wk_q8k_bsum` —— Q2_K(415)、Q4_K(535/581)、Q5_K(611)、IQ1_S(1280/1315)。
      Q4_K/Q5_K 的 `−dmin·m` min 项是 `Σ_j bsum_j · min_j`，与权重符号性**无关**，
      dp4a 救不了它。llama.cpp 能甩掉 bsums 是因为它把这些项重推成了
      `block_q8_1` 的 32 元素粒度 `ds=half2(d,sum)`（必要时用 `d2s6` 布局拿到 16 粒度），
@@ -412,7 +412,7 @@
    新增类型时照此办：先在测试里造块字节，与 `quant.rowDotXxx` 参照对齐。
 6. **GDN 的 state 更新走 WY/UT 分块（`e33de40`），不是逐 token 递推**。这条值得单独记，
    因为它把 27B prefill 的整条差距一次性消掉了，而根因不是带宽而是**深度**：
-   - 旧 kernel `q35_gdn_step_rows_chunk_kernel` 串行走 t，并行轴只有 (head, column)
+   - 旧 kernel `wk_gdn_step_rows_chunk_kernel` 串行走 t，并行轴只有 (head, column)
      = 48×128 = 6144 线程（占 4090D 的 2.6%），且每线程的 `acc` 是串行 FADD 链，
      **4 cycle 延迟完全暴露**。ablation 实测 93 ms / 419 ms = prefill 的 22%，
      而 llama.cpp 侧同一 ablation 是 ~0。
@@ -437,16 +437,16 @@
 7. **prefill 的差距全在 `matvec_batchk`（mma gemm），而 mma 的差距在主因是 barrier 数不是指令数**
    （`679b0c1`，2026-11）：
    - 定位工具是**同形状 A/B microbench**（`/tmp/mbm/ggml_ref.cu` 跑 llama.cpp 的 ggml
-     MUL_MAT，`/tmp/mbm/mb_ab.cu` 跑我们的 `q35_launch_mul_mat_vec_tile`，**同 rows/cols/tokens、
+     MUL_MAT，`/tmp/mbm/mb_ab.cu` 跑我们的 `wk_launch_mul_mat_vec_tile`，**同 rows/cols/tokens、
      同 IQ3_XXS 权重**）。端到端只有 1.15×，单形状上是 1.83× —— 端到端被非 gemm 算子稀释了。
      **不要用手工估算 FLOPs 代替这个 A/B**。
    - 归因办法是**在 kernel 里按 ablation 拆时间**（unpack / staging / mma 三段），
      而不是猜。实测 ffn gate/up 0.956 ms 里 unpack 只有 0.12 ms。
-   - **真相：sB 一次只装 `Q35_MMQ_TILE_TOKENS`(16) 行，所以每 16 个 token 就要重新 staging +
+   - **真相：sB 一次只装 `WK_MMQ_TILE_TOKENS`(16) 行，所以每 16 个 token 就要重新 staging +
      两次 `__syncthreads()`**。128-token 的 J slab 里 = 每个 super-block 16 个 barrier，
      而 llama.cpp 的 `mul_mat_q_process_tile` 一次装 128 行、两次 `vec_dot` 夹一对 barrier = **4 个**。
      我们多 4×；而每 SM 只驻留 1 个 block 时，一次 barrier 就是整个 SM 排空。
-   - 修法：`Q35_MMQ_STAGE_TILES`（NSTG）让 NSTG 个 acc-tile 共用一次 staging。
+   - 修法：`WK_MMQ_STAGE_TILES`（NSTG）让 NSTG 个 acc-tile 共用一次 staging。
      **mma tile 仍是 TT 个 token，所以 `acc[MAX_TILES][NACC]` 和各 fragment 数组都不用动**，
      只有 sB 变深 —— 这是寄存器没有爆炸的原因。token 循环因此拆成
      「外层 staging 循环 + 内层 sub-tile 循环」。
@@ -505,8 +505,8 @@
      - **stream-K（按 K 切分）已实测，此路不通，不要重走**（2026-11）。
        动机曾看起来很硬：27B ffn down 是 `rows=5120 cols=17408`，8 warps 下一 block
        吃 128 行 → 只有 **40 blocks / 114 SM（35% 占用）**，且 K 长达 68 个 super-block。
-       实现路径是给 `q35_k_mmq_mma_iq` 加 `ksplit`/`grid.z`，切片写独立部分和平面，
-       再用 `q35_k_mmq_kreduce` 按 z 升序折叠（**不用 atomicAdd**：那会乱序 float 求和，
+       实现路径是给 `wk_k_mmq_mma_iq` 加 `ksplit`/`grid.z`，切片写独立部分和平面，
+       再用 `wk_k_mmq_kreduce` 按 z 升序折叠（**不用 atomicAdd**：那会乱序 float 求和，
        2026-10 就是因此被否的，而按 z 折叠是确定性的）。
        数值上完全成立——先按 §4 条款 6 建了 f64 参照（`/tmp/sc/streamk_ref.cu`）+ f32 分叉检查
        （`/tmp/sc/f32check.cu`）：切分本身 rel=0（f64 无损），f32 侧 rel≈1e-7，
@@ -515,7 +515,7 @@
        `ksplit=0`（基线）1531 / `auto` 1500 / `2` 1365 / `4` 1328 / `8` 1226 —— **单调变差**。
        根因是折叠代价：我的部分和平面是 `ksplit × tokens × rows` 个 float，
        ffn down 在 ksplit=8 时是 **86 MB** 额外流量（权重本身才 38 MB），
-       ncu 单独计时 `q35_k_mmq_kreduce` 就 **95–347 µs**，而整个 GEMM 才 566 µs。
+       ncu 单独计时 `wk_k_mmq_kreduce` 就 **95–347 µs**，而整个 GEMM 才 566 µs。
        另一个隐性代价：切完 K 每 block 只剩 23 个 super-block，
        prologue/epilogue 的固定开销占比反而上升。
        **llama.cpp 能用 stream-K 是因为它的 fixup buffer 只存每个 block 的边界 tile**
@@ -783,7 +783,7 @@ stalled_long_scoreboard                   3.97       <-- 压倒性主导
 **三个已验证的否证（都有实测数字，不要再走）**：
 
 1. **"每 lane 读整块会提高 sector 利用率"——错**。新写
-   `q35_k_mul_mat_vec_q_block_t`（lane 读完整 98 B 块，跨 warp shared 归约）：
+   `wk_k_mul_mat_vec_q_block_t`（lane 读完整 98 B 块，跨 warp shared 归约）：
    sector 数 68.9M → 53.1M（**−23%**，方向对了），但
    sector 有效率 9.44% → **7.26%（更差）**，寄存器 55 → **100**，
    `warps_active` 68% → **31.6%**，端到端 53.8 → **31.9 tok/s**。
@@ -796,7 +796,7 @@ stalled_long_scoreboard                   3.97       <-- 压倒性主导
    `long_scoreboard` 才是大头，那是内存延迟，不是算力依赖。
 
 3. **"逐指令对照 dot 实现能找到差异"——没有差异**。
-   `q35_vec_dot_iq3_xxs_q8_k_acc` 与 llama.cpp 的
+   `wk_vec_dot_iq3_xxs_q8_k_acc` 与 llama.cpp 的
    `vec_dot_iq3_xxs_q8_1` 逐表达式一致：同样的 `unpack_ksigns`
    （`(v ^ (popc(v)&1)<<7) * 0x01010101`）、同样的
    `__vcmpne4` + `__vsub4` 符号处理、同样的 8 次 dp4a、同样的
@@ -961,7 +961,7 @@ Strata 的 `docs/BATCHING.md` 记录串行窗口是 **2.0 行/轮**、批量 `--
 **已实测排除的方向（全部有数字，不要重走）**
 
 1. **不是 kernel 选错。** `mul_mat_vec` 对 IQ 类型本来就分派到 tensor-core
-   （`mmq_mma_iq_launch`），prefill 与 verify 用同一套。`q35_launch_mul_mat_vec_tile`
+   （`mmq_mma_iq_launch`），prefill 与 verify 用同一套。`wk_launch_mul_mat_vec_tile`
    是它的底层入口，曾被误以为"从未被调用"而试图重新接线；实际强行接到
    `matvecBatchK` 会喂错激活布局（tile 读 `block_q8_1_mmq`，mmvq 读 q8_K），
    `MVCHECK mismatched=119966`，且慢 3 倍。
@@ -1012,13 +1012,13 @@ KV 更省显存也让接受率更高（草稿头的 attention 读到的是量化
 
 **如果要继续，只有两条路**（都不在本轮范围内）：
 - 把 verify 的 k 行做成真正的 GEMM 摊薄，且要压住 tile kernel 在 k=2 时的固定
-  开销 —— 需要改 `q35_k_mmq_mma_iq` 的 tile 形状，预期收益上限 1.6×。
+  开销 —— 需要改 `wk_k_mmq_mma_iq` 的 tile 形状，预期收益上限 1.6×。
 - Strata 的 `--batch-mtp` 是**多流**特性（单流 decode 开关前后相同：81.7/82.0
   tok/s），追它需要先有多流，不是单流的优化。
 
 ### 5.dd split kernel 的 token 维复用（2026-11，已落地）
 
-**上面"零摊薄"的一半根因已经修掉**：`q35_k_mul_mat_vec_q_split_t` 原来的循环是
+**上面"零摊薄"的一半根因已经修掉**：`wk_k_mul_mat_vec_q_split_t` 原来的循环是
 `for t { for b { dot } }` —— 每个 token 把整行权重**重读一遍**。改成 llama.cpp
 `mul_mat_vec_q` 的形状 `for b { for t { dot } }` 之后，一个权重块只读一次、喂给
 批次里所有 token。实测（27B IQ3_XXS，`-n 64`，q8_0 KV）：
@@ -1041,7 +1041,7 @@ GEMM 摊薄路。
    main 线程在 `cuLaunchKernel` 的 `sched_yield` 自旋，GPU 100% 但无进展）。
    症状极具误导性：`cudaGetLastError()` 永远是 0。修法是把 body 无条件展开、
    只对**存储**加 `if (live)`，且把 butterfly 提到 token 循环之外。
-   **触发条件**：`nblk % (WARPS * Q35_WARP / SPLIT) != 0`。27B 的 ffn down
+   **触发条件**：`nblk % (WARPS * WK_WARP / SPLIT) != 0`。27B 的 ffn down
    (`nblk=68`, split=8, warps=2 → group stride 16, 68%16=4) 和 Q4_K
    (`nblk=20`, split=4, warps=2 → stride 16) 都会命中。
 2. **`tokens` 必须是编译期模板参数**，这是 llama.cpp `ncols_dst` 的真正原因。
@@ -1050,9 +1050,9 @@ GEMM 摊薄路。
    `gpu__time_duration` 反而比改前更高（619→665 ms）。改成
    `template <int WARPS, int SPLIT, int TOK>` 按 `tokens` 分派 1..8 之后
    `STACK:0`、REG 54，才真正拿到收益。**新增实例化必须同时改
-   `cudaFuncSetAttribute` 的 `Q35_SPLIT_ATTR` 列表**，漏一个就是首次启动崩溃。
+   `cudaFuncSetAttribute` 的 `WK_SPLIT_ATTR` 列表**，漏一个就是首次启动崩溃。
 
-**验证手段**：`/tmp/splitshim` 的独立探针（直接调 `q35_launch_mul_mat_vec`，
+**验证手段**：`/tmp/splitshim` 的独立探针（直接调 `wk_launch_mul_mat_vec`，
 自带真实 IQ 表与合法 q8_K/q8_0 激活），8 种 split 类型 × k=1/2 逐位一致；
 主程序用 `WUKONG_SPEC_MTP` 端到端 + `make test` 139/139。**探针里复现死锁是
 关键**——引擎复现要 60 s 超时，探针 1 s 出结果，而且能单独指定形状与类型。
@@ -1073,11 +1073,11 @@ GEMM 摊薄路。
 | 16 | — | 215.8 | 158 |
 
 tile 从 k=2 到 k=16 只涨 10 µs，**摊薄是真的**；但它的 k=2 起点是 206 µs，
-而 split 只要 78 µs。交叉点在 k=5，与既有 `q35_coop_max_tokens` 表一致。
+而 split 只要 78 µs。交叉点在 k=5，与既有 `wk_coop_max_tokens` 表一致。
 所以问题不是"tile 不摊薄"，是"tile 在这个形状上本来就慢 5 倍"。
 
 **慢的原因：grid 并行度不足，不是 token 浪费。** 先按直觉以为是
-`Q35_MMQ_TILE_TOKENS=16` 导致 k=2 也做 16 行的工作，于是做成模板参数并加了
+`WK_MMQ_TILE_TOKENS=16` 导致 k=2 也做 16 行的工作，于是做成模板参数并加了
 `TT=8` 实例 —— **实测更慢**（k=2: 218 µs vs 206）。ncu 给出真因：
 
 ```
@@ -1127,13 +1127,13 @@ ncu 直接给出性质：`sm__throughput 69.2%` / `dram 18.1%`，指令数 3100 
 **split kernel 是 compute-bound**，而 llama.cpp 的 k=4 只比 k=1 多 27%，说明
 它的计算被访存完全掩盖。
 
-**根因**：`q35_dot_blk_part` 每次调用都解码权重，而调用方对每个 token 调一次。
-对 IQ3_XXS 来说，`iq3xxs_grid[...]` 两次查表、`q35_iq_signs8` 符号展开、
+**根因**：`wk_dot_blk_part` 每次调用都解码权重，而调用方对每个 token 调一次。
+对 IQ3_XXS 来说，`iq3xxs_grid[...]` 两次查表、`wk_iq_signs8` 符号展开、
 `__vcmpne4`/`__vsub4` 全都只依赖权重 `pb`，与激活无关 —— 但它们被重复做了
 `tokens` 遍。
 
-**修法**（`dotq.cuh` 的 `Q35W32` + `q35_decode_iq3_xxs_32` +
-`q35_dot_blk_part_tok_iq3_xxs`）：把上述解码提到 token 循环外算一次，token 循环里
+**修法**（`dotq.cuh` 的 `WKW32` + `wk_decode_iq3_xxs_32` +
+`wk_dot_blk_part_tok_iq3_xxs`）：把上述解码提到 token 循环外算一次，token 循环里
 只留 dp4a。实测（`/tmp/splitshim/bench`，40 次取稳，us/call）：
 
 | rows × 5120 | 改前 k=4 | 改后 k=4 | 提升 | k=1 提升 |
@@ -1148,7 +1148,7 @@ ncu 直接给出性质：`sm__throughput 69.2%` / `dram 18.1%`，指令数 3100 
 端到端（27B IQ3_XXS，64 token，q8_0 KV）：draft=1 **43.45 → 45.25**、
 draft=3 **31.44 → 33.86**、无 MTP 54.1 → 54.27（不回归）。`make test` 139/139。
 
-**踩过的坑**：第一版漏了本 lane 的激活偏移（`q35_q8k_qs(a)` 应从 `lo*32` 开始，
+**踩过的坑**：第一版漏了本 lane 的激活偏移（`wk_q8k_qs(a)` 应从 `lo*32` 开始，
 不是块首），结果 k=1 对、k=4 全错（`-74079.5` 变成 `-444053.5`），而且
 **编译报错时跑的是旧二进制，看起来"更快"** —— 改 kernel 后一定要先确认
 `nvcc` 真的成功再信性能数字。
@@ -1165,11 +1165,11 @@ IQ3_S 照同样的模板做完并逐位对拍通过后，性能是 **100.07 µs�
 （`(ib32 - lo)` 里 `lo` 是运行时值）我一度怀疑是原因，把 slice 指针全部提前
 算好、`ib32` 改为随结构体传入之后，仍然是 100.07 µs。
 
-差别在**解码本身有多贵**：IQ3_XXS 每组要做 `q35_iq_signs8`（popcount + 乘法）
+差别在**解码本身有多贵**：IQ3_XXS 每组要做 `wk_iq_signs8`（popcount + 乘法）
 加两次 `__vcmpne4`，这些能省；IQ3_S 只是 `iq3s_grid[...]` 查表加几次移位，
 省下来的时间抵不过多出来的地址算术。
 
-所以 `q35_has_tok_reuse()` 的注释写明了：**只列实测有收益的类型**。新增一种之前
+所以 `wk_has_tok_reuse()` 的注释写明了：**只列实测有收益的类型**。新增一种之前
 先用 `/tmp/splitshim/bench` 同形状量 k=4 的前后值，对拍可关掉复用再编一份
 `bench_ref` 逐元素比（这一轮就是这么验 IQ3_S 的）。
 
@@ -1180,7 +1180,7 @@ IQ3_S 照同样的模板做完并逐位对拍通过后，性能是 **100.07 µs�
 | `mul_mat_q_fusion`（MLP 的 gate+up 合成一次发射，写回时算 swiglu） | 按字节只占 MTP 流量的 1.7%，收益上限 1% |
 | 按 ncols 调 warp 数（`calc_nwarps`：k≤4 → 4 warps，我们默认 2） | `WUKONG_CUDA_COOP_WARPS=2/4` → 40.75 / 40.88 tok/s |
 
-kernel 选择本身也已经对齐：`mmvq.cu` 的 `q35_coop_max_tokens(ttype)` 就是按类型
+kernel 选择本身也已经对齐：`mmvq.cu` 的 `wk_coop_max_tokens(ttype)` 就是按类型
 的 crossover（IQ3_XXS=5），k=2 时我们和 llama.cpp 一样走 warp-per-row，不走 mma
 tile。`WUKONG_COOPDBG=1` 可以直接看到这个判定。
 

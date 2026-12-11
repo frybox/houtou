@@ -224,7 +224,7 @@ extern "C" __global__ void k_rope64_dpos(float *__restrict__ x, int heads, int h
 //
 // WHY THIS EXISTS: the decode path has to keep its rope nodes recognisable to
 // the captured graph, and a node is retargetable only if its host-stub address
-// is known (`q35_func_rope64_dpos`).  That forced the decode engine to issue
+// is known (`wk_func_rope64_dpos`).  That forced the decode engine to issue
 // ONE `k_rope64_dpos` PER HEAD -- `heads`(40) + `kv_heads`(8) = 48 launches per
 // full-attn layer, i.e. 768 per token over the 16 attn layers.  ncu on 27B
 // IQ3_XXS decode measured `k_rope64_dpos` at 12.84 ms / 6188 calls over 20
@@ -263,7 +263,7 @@ __global__ void k_rope64_rows_dpos(float *__restrict__ x, int rows, int heads, i
 // launcher takes the address rather than the value so that the captured decode
 // graph never has to rewrite this node: the caller stores the new position once
 // per token and every rope node in the graph reads it.
-extern "C" int q35_launch_rope64_dpos(float *d_x, int heads, int hd, const void *d_dyn,
+extern "C" int wk_launch_rope64_dpos(float *d_x, int heads, int hd, const void *d_dyn,
                                       void *stream_v) {
     if (heads <= 0 || hd < 64) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -274,8 +274,8 @@ extern "C" int q35_launch_rope64_dpos(float *d_x, int heads, int hd, const void 
 }
 
 // Host-stub address of `k_rope64_dpos`, for the decode graph to recognise these
-// nodes -- the same role `q35_func_rope64` plays for the constant-`pos` kernel.
-extern "C" void *q35_func_rope64_dpos(void) { return (void *)&k_rope64_dpos; }
+// nodes -- the same role `wk_func_rope64` plays for the constant-`pos` kernel.
+extern "C" void *wk_func_rope64_dpos(void) { return (void *)&k_rope64_dpos; }
 
 // Publish {pos, base} into the channel `k_rope64_dpos` reads.  A one-thread
 // kernel rather than a host-to-device copy on purpose: a copy is not capturable,
@@ -288,7 +288,7 @@ __global__ void k_rope64_setenv(int *dyn, int pos, float base) {
     dyn[1] = __float_as_int(base);
 }
 
-extern "C" int q35_launch_rope64_setenv(int *d_dyn, int pos, float base, void *stream_v) {
+extern "C" int wk_launch_rope64_setenv(int *d_dyn, int pos, float base, void *stream_v) {
     if (d_dyn == nullptr) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_rope64_setenv<<<1, 1, 0, stream>>>(d_dyn, pos, base);
@@ -298,14 +298,14 @@ extern "C" int q35_launch_rope64_setenv(int *d_dyn, int pos, float base, void *s
 // Row-batched `rope64`: `d_x` is `rows * heads * hd` contiguous f32, row r
 // (token `pos0 + r`) is `heads * hd` floats of which each `hd`-wide head gets
 // its first 64 rotated.  Row r is the same arithmetic as a single
-// `q35_launch_rope64(d_x + r*heads*hd, heads, hd, pos0 + r, base)`.
+// `wk_launch_rope64(d_x + r*heads*hd, heads, hd, pos0 + r, base)`.
 //
 // PREFILL ONLY.  The decode path must keep issuing one `k_rope64` per tensor per
 // token because the decode CUDA graph identifies and retargets those nodes by
-// host-stub address (`q35_func_rope64`); a batched node has no such identity.
+// host-stub address (`wk_func_rope64`); a batched node has no such identity.
 // Prefill never captures a graph (see `forwardChunk`'s `stepEnd` contract), so
 // batching there is free.
-extern "C" int q35_launch_rope64_rows(float *d_x, int rows, int heads, int hd, int pos0,
+extern "C" int wk_launch_rope64_rows(float *d_x, int rows, int heads, int hd, int pos0,
                                      float base, void *stream_v) {
     if (rows <= 0 || heads <= 0 || hd < 64) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -315,13 +315,13 @@ extern "C" int q35_launch_rope64_rows(float *d_x, int rows, int heads, int hd, i
     k_rope64_rows<<<blocks, threads, 0, stream>>>(d_x, rows, heads, hd, pos0, base);
     return (int)cudaGetLastError();
 }
-extern "C" int q35_launch_mrope64(float *x, int heads, int hd, int t, int y, int col,
+extern "C" int wk_launch_mrope64(float *x, int heads, int hd, int t, int y, int col,
                                    float base, void *stream) {
     k_rope64_rows<true><<<(heads + kHeadsPerBlock - 1) / kHeadsPerBlock,
         kHalf * kHeadsPerBlock, 0, (cudaStream_t)stream>>>(x, 1, heads, hd, t, base, y, col);
     return (int)cudaGetLastError();
 }
-extern "C" int q35_launch_rope_rows_dim(float *d_x, int rows, int heads, int hd, int pos0,
+extern "C" int wk_launch_rope_rows_dim(float *d_x, int rows, int heads, int hd, int pos0,
                                        float base, int rotary_dim, void *stream_v) {
     if (rows <= 0 || heads <= 0 || rotary_dim < 2 || rotary_dim > hd) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -332,7 +332,7 @@ extern "C" int q35_launch_rope_rows_dim(float *d_x, int rows, int heads, int hd,
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_rope64_rows_dpos(float *d_x, int rows, int heads, int hd,
+extern "C" int wk_launch_rope64_rows_dpos(float *d_x, int rows, int heads, int hd,
                                            const void *d_dyn, void *stream_v) {
     if (rows <= 0 || heads <= 0 || hd < 64) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
@@ -343,7 +343,7 @@ extern "C" int q35_launch_rope64_rows_dpos(float *d_x, int rows, int heads, int 
     return (int)cudaGetLastError();
 }
 
-extern "C" void *q35_func_rope64_rows_dpos(void) { return (void *)&k_rope64_rows_dpos; }
+extern "C" void *wk_func_rope64_rows_dpos(void) { return (void *)&k_rope64_rows_dpos; }
 
 // `d_x` is `heads * hd` contiguous f32; only the first 64 of each `hd` are
 // rotated.  `heads * hd` must be the tensor's element count.  hd <= 0 or
@@ -356,9 +356,9 @@ extern "C" void *q35_func_rope64_rows_dpos(void) { return (void *)&k_rope64_rows
 // token have to be found and rewritten; matching on the stub is what makes that
 // identification exact instead of a guess from argument values, which cannot
 // distinguish kernels that merely happen to have a small int in a similar slot.
-extern "C" void *q35_func_rope64(void) { return (void *)&k_rope64; }
+extern "C" void *wk_func_rope64(void) { return (void *)&k_rope64; }
 
-extern "C" int q35_launch_rope64(float *d_x, int heads, int hd, int pos, float base, void *stream_v) {
+extern "C" int wk_launch_rope64(float *d_x, int heads, int hd, int pos, float base, void *stream_v) {
     if (heads <= 0 || hd < 64) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
     const int threads = kHalf * kHeadsPerBlock;
@@ -379,9 +379,9 @@ static __global__ void rotate_position(float *x, int hd, const int *pos, int off
         x[i + hd / 2] = a * sn + b * cs;
     }
 }
-extern "C" int q35_graph_rope(float *x, const float *w, int hd, int heads, int tokens, const int *pos,
+extern "C" int wk_graph_rope(float *x, const float *w, int hd, int heads, int tokens, const int *pos,
                               int offset, float base, float eps, cudaStream_t stream) {
-    int rc = q35_launch_rmsnorm(x, x, w, heads * tokens, hd, eps, stream);
+    int rc = wk_launch_rmsnorm(x, x, w, heads * tokens, hd, eps, stream);
     if (rc) return rc;
     rotate_position<<<dim3(heads, tokens), 128, 0, stream>>>(x, hd, pos, offset, base);
     return cudaGetLastError();

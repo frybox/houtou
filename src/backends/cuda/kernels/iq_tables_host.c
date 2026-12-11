@@ -13,7 +13,7 @@
  *
  * Consequence for the build: compile this file (plain C: `gcc -std=c11 -O2 -c`)
  * onto the SAME link line as the .cu objects.  If it is missing,
- * `q35_host_tables()` is an undefined symbol at link time -- loud, not silent.
+ * `wk_host_tables()` is an undefined symbol at link time -- loud, not silent.
  * It must NOT be dropped on the grounds that "the tables live in Zig anyway":
  * Zig emits them as `pub export const`, but an exported array that nothing
  * references may still be garbage-collected out of a statically linked
@@ -43,7 +43,7 @@
  *
  * WHAT IT EXPORTS (declared `extern "C"` in iq_tables.cuh)
  * -------------------------------------------------------
- *   void q35_host_tables(const q35_host_table **out, int *count);
+ *   void wk_host_tables(const wk_host_table **out, int *count);
  *
  * `*out` receives a pointer to a static array of `*count` records, in
  * iq_tables_list.inc order, each holding the HOST address of one table and its
@@ -54,8 +54,8 @@
 
 #include <stdint.h>
 
-/* The single table list.  It defines Q35_IQ_TABLE_LIST(X) and
- * Q35_HOST_TABLE_COUNT; no bytes, no lengths of its own. */
+/* The single table list.  It defines WK_IQ_TABLE_LIST(X) and
+ * WK_HOST_TABLE_COUNT; no bytes, no lengths of its own. */
 #include "iq_tables_list.inc"
 
 /* ---- the addresses ------------------------------------------------------ */
@@ -63,14 +63,14 @@
  * i.e. `const T[n]` with external linkage -- the same spelling as the x86
  * kernels' src/backends/cpu/x86/iq_tables.h.  A table renamed there and not here is
  * an undefined symbol at link time, not a wrong copy at run time. */
-#define Q35_DECLARE_TABLE(name, elem, count) extern const elem name[count];
-Q35_IQ_TABLE_LIST(Q35_DECLARE_TABLE)
-#undef Q35_DECLARE_TABLE
+#define WK_DECLARE_TABLE(name, elem, count) extern const elem name[count];
+WK_IQ_TABLE_LIST(WK_DECLARE_TABLE)
+#undef WK_DECLARE_TABLE
 
 typedef struct {
     const void *host;           /* address of the table in this executable */
     unsigned long long bytes;
-} q35_host_table;
+} wk_host_table;
 
 /* Descriptor table: element i is the i-th `__device__` pointer in
  * iq_tables.cu (same .inc, same order).  `sizeof(name)` rather than
@@ -79,22 +79,22 @@ typedef struct {
  * instead of the wished-for one.  `(const void *)` keeps the address a
  * relocation against the array symbol -- see the file comment on keeping the
  * tables in the image. */
-#define Q35_TABLE_RECORD(name, elem, count) \
+#define WK_TABLE_RECORD(name, elem, count) \
     { (const void *)(name), (unsigned long long)sizeof(name) },
-static const q35_host_table kHostTables[] = {
-    Q35_IQ_TABLE_LIST(Q35_TABLE_RECORD)
+static const wk_host_table kHostTables[] = {
+    WK_IQ_TABLE_LIST(WK_TABLE_RECORD)
 };
-#undef Q35_TABLE_RECORD
+#undef WK_TABLE_RECORD
 
 /* The order of `kHostTables` IS the device pointer order: a mismatch is a
  * silent wrong table, so pin the count to the shared list at compile time. */
 _Static_assert(sizeof(kHostTables) / sizeof(kHostTables[0]) ==
-                   (unsigned long long)Q35_HOST_TABLE_COUNT,
+                   (unsigned long long)WK_HOST_TABLE_COUNT,
                "iq_tables_host.c: the descriptor table does not cover every table "
                "of iq_tables_list.inc");
 
-void q35_host_tables(const q35_host_table **out, int *count)
+void wk_host_tables(const wk_host_table **out, int *count)
 {
     if (out) *out = kHostTables;
-    if (count) *count = (int)Q35_HOST_TABLE_COUNT;
+    if (count) *count = (int)WK_HOST_TABLE_COUNT;
 }

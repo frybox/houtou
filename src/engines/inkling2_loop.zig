@@ -96,7 +96,7 @@ fn ci(n: usize) c_int {
     return @intCast(n);
 }
 fn norm(dst: []f32, src: []const f32, w: ?[]const f32, eps: f32) void {
-    ops.q35_host_rms_norm(dst.ptr, src.ptr, if (w) |v| v.ptr else null, ci(dst.len), eps);
+    ops.wk_host_rms_norm(dst.ptr, src.ptr, if (w) |v| v.ptr else null, ci(dst.len), eps);
 }
 fn mix(a: A, blocks: []const []const f32, cur: []const f32, queries: []const f32) ![]f32 {
     const d = cur.len;
@@ -107,7 +107,7 @@ fn mix(a: A, blocks: []const []const f32, cur: []const f32, queries: []const f32
     states[blocks.len] = tmp.ptr;
     for (blocks, 0..) |b, i| states[blocks.len - 1 - i] = b.ptr;
     const scores = try a.alloc(f32, states.len);
-    for (0..queries.len / d) |j| ops.q35_host_softmax_mix(out.ptr + j * d, states.ptr, ci(states.len), queries.ptr + j * d, ci(d), scores.ptr);
+    for (0..queries.len / d) |j| ops.wk_host_softmax_mix(out.ptr + j * d, states.ptr, ci(states.len), queries.ptr + j * d, ci(d), scores.ptr);
     return out;
 }
 fn row(x: []f32, i: usize, width: usize) []f32 {
@@ -129,7 +129,7 @@ fn controlRows(a: A, o: *backend.MatvecContext, c: Controller, x: []f32, lanes: 
     const code = try projectRows(a, o, c.down, pair);
     const gain = try projectRows(a, o, c.gain, code);
     const forget = try projectRows(a, o, c.forget, code);
-    for (lanes, 0..) |lane, t| ops.q35_host_tanh_gated_update(row(x, t, d).ptr, lane.msg.?.ptr + index * d, row(gain, t, d).ptr, row(forget, t, d).ptr, ci(d));
+    for (lanes, 0..) |lane, t| ops.wk_host_tanh_gated_update(row(x, t, d).ptr, lane.msg.?.ptr + index * d, row(gain, t, d).ptr, row(forget, t, d).ptr, ci(d));
 }
 const Lane = struct { cur: []f32, blocks: std.ArrayList([]const f32) = .empty, prelude: []f32 = undefined, prefix: usize = 0, bank: []const []const f32 = &.{}, bank_out: []const f32 = undefined, msg: ?[]f32 = null };
 // 每个候选行仅保存该行写入前会被覆盖的环形槽和卷积历史。
@@ -361,13 +361,13 @@ pub const Engine = struct {
         return result;
     }
     fn convolve(e: *Engine, l: *const Layer, s: *State, i: usize, x: []f32, dynamic: ?[]const f32) void {
-        ops.q35_host_residual_short_conv(x.ptr, s.hist[i].ptr, l.conv[i].ptr, if (dynamic) |v| v.ptr else null, ci(x.len), ci(e.taps), ci(if (dynamic != null) l.kv else 1));
+        ops.wk_host_residual_short_conv(x.ptr, s.hist[i].ptr, l.conv[i].ptr, if (dynamic) |v| v.ptr else null, ci(x.len), ci(e.taps), ci(if (dynamic != null) l.kv else 1));
     }
     fn normalizeAttention(e: *Engine, l: *const Layer, pos: usize, q: []f32, k: []f32, val: []f32, r: []f32) void {
         const tau = if (l.swa) 1 else 1 + e.alpha * @log(@max(1, @as(f32, @floatFromInt(pos + 1)) / @as(f32, @floatFromInt(e.floor))));
-        ops.q35_host_clip_head_norm(q.ptr, l.clipq.ptr, ci(e.hd), ci(l.heads), e.qclip, tau);
-        ops.q35_host_clip_head_norm(k.ptr, null, ci(e.hd), ci(l.kv), e.qclip, 1);
-        ops.q35_host_clip_head_norm(r.ptr, l.clipr.ptr, ci(e.rd), ci(l.heads), e.rclip, tau);
+        ops.wk_host_clip_head_norm(q.ptr, l.clipq.ptr, ci(e.hd), ci(l.heads), e.qclip, tau);
+        ops.wk_host_clip_head_norm(k.ptr, null, ci(e.hd), ci(l.kv), e.qclip, 1);
+        ops.wk_host_clip_head_norm(r.ptr, l.clipr.ptr, ci(e.rd), ci(l.heads), e.rclip, tau);
         for (0..l.kv) |h| {
             const v = val[h * e.hd ..][0..e.hd];
             norm(v, v, null, e.eps);
@@ -425,7 +425,7 @@ pub const Engine = struct {
                 const saved = try token_arena.alloc(f32, d);
                 norm(saved, lane.cur, null, 1e-6);
                 try lane.blocks.append(token_arena, saved);
-            } else ops.q35_host_axpy(residual.ptr, lane.cur.ptr, ci(d), 1);
+            } else ops.wk_host_axpy(residual.ptr, lane.cur.ptr, ci(d), 1);
             @memcpy(row(ff, t, d), try mix(a, lane.blocks.items, residual, l.fq));
         }
         if (lanes[0].msg != null) try controlRows(a, o, l.loop.?.ctrl[3], ff, lanes, 3, d);
@@ -436,7 +436,7 @@ pub const Engine = struct {
         const scores = try projectRows(a, o, l.router, ff);
         const ids = try a.alloc(c_int, n * l.top);
         const weights = try a.alloc(f32, n * l.top);
-        for (0..n) |t| ops.q35_host_sigmoid_topk(row(scores, t, e.experts).ptr, if (l.bias) |b| b.ptr else null, ci(e.experts), ci(l.top), ids.ptr + t * l.top, weights.ptr + t * l.top, e.scale);
+        for (0..n) |t| ops.wk_host_sigmoid_topk(row(scores, t, e.experts).ptr, if (l.bias) |b| b.ptr else null, ci(e.experts), ci(l.top), ids.ptr + t * l.top, weights.ptr + t * l.top, e.scale);
         const outs = try token_arena.alloc(f32, n * d);
         try expertFfn(o, a, .{ .up = l.up, .down = l.down, .ids = ids, .weights = weights, .up_scale = l.us, .down_scale = l.ds, .beta = e.beta, .limit = e.lb }, ff, outs);
         for (lanes, 0..) |*lane, t| {
@@ -445,7 +445,7 @@ pub const Engine = struct {
                 if (t > 0) @memcpy(undo[t * nvis + visit_id].hist[3], s.hist[3]);
             };
             e.convolve(l, s, 3, out, null);
-            ops.q35_host_axpy(out.ptr, row(residuals, t, d).ptr, ci(d), 1);
+            ops.wk_host_axpy(out.ptr, row(residuals, t, d).ptr, ci(d), 1);
             lane.cur = out;
         }
     }
@@ -490,7 +490,7 @@ pub const Engine = struct {
             }
             if (logits) |ys| {
                 try e.head.applyRows(&e.o, ys, if (ys.len == e.vocab) hidden[hidden.len - e.d ..] else hidden, e.vocab);
-                ops.q35_host_softcap(ys.ptr, ci(ys.len), e.cap);
+                ops.wk_host_softcap(ys.ptr, ci(ys.len), e.cap);
             }
         }
     }

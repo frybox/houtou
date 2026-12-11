@@ -6,26 +6,26 @@ const F = [*]f32;
 const C = ?[*]const f32;
 pub const Vec = []f32;
 pub const Slot = struct { exec: P = null, loop: bool = false };
-extern fn q35_graph_begin_loop(P, *P, *u64) c_int;
-extern fn q35_graph_verify_end(u64, F, F, c_int, F, F, c_int, P) c_int;
-extern fn q35_gpu_cc() c_int;
-extern fn q35_gpu_sm_count() c_int;
+extern fn wk_graph_begin_loop(P, *P, *u64) c_int;
+extern fn wk_graph_verify_end(u64, F, F, c_int, F, F, c_int, P) c_int;
+extern fn wk_gpu_cc() c_int;
+extern fn wk_gpu_sm_count() c_int;
 
 pub fn preferredLongBatch() usize {
     // 4090 D 的 114 个 SM 在 896 行批宽下能更快完成四流投影。
-    return if (q35_gpu_cc() == 809 and q35_gpu_sm_count() == 114) 896 else 1024;
+    return if (wk_gpu_cc() == 809 and wk_gpu_sm_count() == 114) 896 else 1024;
 }
-extern fn q35_dense_create(*P, P, F, usize) c_int;
-extern fn q35_dense_destroy(P) void;
+extern fn wk_dense_create(*P, P, F, usize) c_int;
+extern fn wk_dense_destroy(P) void;
 extern fn cublasSetWorkspace_v2(P, P, usize) c_int;
-extern fn q35_dense_expand([*]const u8, F, usize, usize, c_int, P) c_int;
-extern fn q35_pack_gate_weights(F, F, c_int, P) c_int;
-extern fn q35_norm_to_bf16(F, C, F, F, c_int, f32, P) c_int;
-extern fn q35_project_q8_gate_mean([*]const u8, F, F, F, c_int, c_int, P) c_int;
-extern fn q35_projected_sigmoid_mean(F, F, F, F, c_int, c_int, F, C, ?F, P) c_int;
-extern fn q35_dense_split_project(P, [*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
-extern fn q35_dense_project_f32(P, [*]const u8, F, F, c_int, c_int, c_int) c_int;
-extern fn q35_dense_project(P, [*]const u8, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
+extern fn wk_dense_expand([*]const u8, F, usize, usize, c_int, P) c_int;
+extern fn wk_pack_gate_weights(F, F, c_int, P) c_int;
+extern fn wk_norm_to_bf16(F, C, F, F, c_int, f32, P) c_int;
+extern fn wk_project_q8_gate_mean([*]const u8, F, F, F, c_int, c_int, P) c_int;
+extern fn wk_projected_sigmoid_mean(F, F, F, F, c_int, c_int, F, C, ?F, P) c_int;
+extern fn wk_dense_split_project(P, [*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
+extern fn wk_dense_project_f32(P, [*]const u8, F, F, c_int, c_int, c_int) c_int;
+extern fn wk_dense_project(P, [*]const u8, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
 extern fn cudaStreamCreateWithFlags(*P, c_uint) c_int;
 extern fn cudaStreamDestroy(P) c_int;
 extern fn cudaStreamSynchronize(P) c_int;
@@ -43,48 +43,48 @@ extern fn cudaMemcpyAsync(P, ?*const anyopaque, usize, c_int, P) c_int;
 extern fn cudaMemsetAsync(P, c_int, usize, P) c_int;
 extern fn cudaGetErrorString(c_int) [*:0]const u8;
 const Q8Projection = extern struct { weights: [*]const u8, input: F, output: F, rows: c_int };
-extern fn q35_graph_q8_group([*]const Q8Projection, c_int, c_int, F, c_int, P) c_int;
-extern fn q35_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
-extern fn q35_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
+extern fn wk_graph_q8_group([*]const Q8Projection, c_int, c_int, F, c_int, P) c_int;
+extern fn wk_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
+extern fn wk_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
-extern fn q35_expert_tile_ints(c_int, c_int, c_int) c_int;
-extern fn q35_grouped_swiglu([*]const u8, [*]const u8, [*]const u8, usize, usize, F, F, c_int, c_int, c_int, F, c_int, c_int, c_int, c_int, c_int, F, F, F, F, P) c_int;
-extern fn q35_grouped_experts([*]const u8, usize, F, F, c_int, c_int, F, c_int, c_int, c_int, c_int, F, F, P) c_int;
-extern fn q35_selected_swiglu([*]const u8, [*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
-extern fn q35_graph_indexed([*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
-extern fn q35_graph_gather_prompt(c_int, [*]const u8, F, c_int, c_int, F, F, F, c_int, F, P) c_int;
-extern fn q35_graph_gather(c_int, [*]const u8, F, c_int, c_int, F, F, P) c_int;
-extern fn q35_launch_rmsnorm_sigmoid128(F, F, C, c_int, f32, P) c_int;
-extern fn q35_launch_rmsnorm(F, F, C, c_int, c_int, f32, P) c_int;
-extern fn q35_launch_add_resid(F, F, c_int, P) c_int;
-extern fn q35_graph_mix(C, ?[*]const F, C, F, F, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_expert_tile_ints(c_int, c_int, c_int) c_int;
+extern fn wk_grouped_swiglu([*]const u8, [*]const u8, [*]const u8, usize, usize, F, F, c_int, c_int, c_int, F, c_int, c_int, c_int, c_int, c_int, F, F, F, F, P) c_int;
+extern fn wk_grouped_experts([*]const u8, usize, F, F, c_int, c_int, F, c_int, c_int, c_int, c_int, F, F, P) c_int;
+extern fn wk_selected_swiglu([*]const u8, [*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
+extern fn wk_graph_indexed([*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
+extern fn wk_graph_gather_prompt(c_int, [*]const u8, F, c_int, c_int, F, F, F, c_int, F, P) c_int;
+extern fn wk_graph_gather(c_int, [*]const u8, F, c_int, c_int, F, F, P) c_int;
+extern fn wk_launch_rmsnorm_sigmoid128(F, F, C, c_int, f32, P) c_int;
+extern fn wk_launch_rmsnorm(F, F, C, c_int, c_int, f32, P) c_int;
+extern fn wk_launch_add_resid(F, F, c_int, P) c_int;
+extern fn wk_graph_mix(C, ?[*]const F, C, F, F, c_int, c_int, c_int, c_int, P) c_int;
 const ConvCacheRow = extern struct { input: F, history: F, weights: C, dynamic: C, cache: F };
 const ClipRow = extern struct { input: F, weights: C, width: c_int, threshold: f32 };
-extern fn q35_graph_prepare_attention([*]const ClipRow, [*]const ConvCacheRow, F, c_int, c_int, c_int, f32, c_int, f32, c_int, ?F, ?F, usize, P) c_int;
-extern fn q35_graph_select_row(F, F, F, c_int, P) c_int;
-extern fn q35_graph_verify_rows(F, F, c_int, c_int, F, F, F, P) c_int;
-extern fn q35_graph_conv(F, F, C, C, c_int, c_int, c_int, c_int, ?F, usize, P) c_int;
-extern fn q35_graph_clip(F, C, c_int, c_int, f32, f32, c_int, F, c_int, P) c_int;
-extern fn q35_graph_rms_pair(F, F, F, c_int, f32, c_int, P) c_int;
-extern fn q35_graph_dual_project_update([*]const u8, [*]const u8, F, F, F, F, c_int, c_int, P) c_int;
-extern fn q35_graph_update(F, F, F, F, c_int, P) c_int;
-extern fn q35_graph_route(F, C, c_int, c_int, F, F, C, C, F, f32, c_int, P) c_int;
-extern fn q35_graph_situ(F, F, c_int, c_int, F, f32, f32, P) c_int;
-extern fn q35_graph_conv4_add(F, C, F, F, C, C, c_int, c_int, c_int, ?F, usize, P) c_int;
-extern fn q35_graph_weighted(F, F, C, c_int, c_int, c_int, c_int, P) c_int;
-extern fn q35_graph_softcap(F, c_int, f32, P) c_int;
-extern fn q35_graph_store(F, F, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
-extern fn q35_graph_relative(F, F, F, F, F, F, C, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
-extern fn q35_launch_argmax_buffered(F, c_int, F, F, c_int, P) c_int;
-extern fn q35_launch_argmax_batch(F, c_int, c_int, F, P) c_int;
-extern fn q35_launch_sample_init(*P, *P) c_int;
-extern fn q35_launch_sample(F, c_int, F, P, P) c_int;
-extern fn q35_launch_sample_plain(F, c_int, F, P, P) c_int;
-extern fn q35_launch_swiglu(F, F, c_int, P) c_int;
-extern fn q35_graph_rope(F, C, c_int, c_int, c_int, F, c_int, f32, f32, P) c_int;
-extern fn q35_graph_block_attn(F, F, F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
-extern fn q35_graph_gated_state(F, F, C, c_int, P) c_int;
-extern fn q35_graph_scatter(F, F, F, c_int, c_int, P) c_int;
+extern fn wk_graph_prepare_attention([*]const ClipRow, [*]const ConvCacheRow, F, c_int, c_int, c_int, f32, c_int, f32, c_int, ?F, ?F, usize, P) c_int;
+extern fn wk_graph_select_row(F, F, F, c_int, P) c_int;
+extern fn wk_graph_verify_rows(F, F, c_int, c_int, F, F, F, P) c_int;
+extern fn wk_graph_conv(F, F, C, C, c_int, c_int, c_int, c_int, ?F, usize, P) c_int;
+extern fn wk_graph_clip(F, C, c_int, c_int, f32, f32, c_int, F, c_int, P) c_int;
+extern fn wk_graph_rms_pair(F, F, F, c_int, f32, c_int, P) c_int;
+extern fn wk_graph_dual_project_update([*]const u8, [*]const u8, F, F, F, F, c_int, c_int, P) c_int;
+extern fn wk_graph_update(F, F, F, F, c_int, P) c_int;
+extern fn wk_graph_route(F, C, c_int, c_int, F, F, C, C, F, f32, c_int, P) c_int;
+extern fn wk_graph_situ(F, F, c_int, c_int, F, f32, f32, P) c_int;
+extern fn wk_graph_conv4_add(F, C, F, F, C, C, c_int, c_int, c_int, ?F, usize, P) c_int;
+extern fn wk_graph_weighted(F, F, C, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_graph_softcap(F, c_int, f32, P) c_int;
+extern fn wk_graph_store(F, F, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_graph_relative(F, F, F, F, F, F, C, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_launch_argmax_buffered(F, c_int, F, F, c_int, P) c_int;
+extern fn wk_launch_argmax_batch(F, c_int, c_int, F, P) c_int;
+extern fn wk_launch_sample_init(*P, *P) c_int;
+extern fn wk_launch_sample(F, c_int, F, P, P) c_int;
+extern fn wk_launch_sample_plain(F, c_int, F, P, P) c_int;
+extern fn wk_launch_swiglu(F, F, c_int, P) c_int;
+extern fn wk_graph_rope(F, C, c_int, c_int, c_int, F, c_int, f32, f32, P) c_int;
+extern fn wk_graph_block_attn(F, F, F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_graph_gated_state(F, F, C, c_int, P) c_int;
+extern fn wk_graph_scatter(F, F, F, c_int, c_int, P) c_int;
 pub fn ci(x: usize) c_int {
     return @intCast(x);
 }
@@ -95,9 +95,9 @@ fn check(rc: c_int) !void {
     }
 }
 extern fn ht_pool_keys(F, F, C, c_int, c_int, c_int, f32, f32, F, c_int, P) c_int;
-extern fn q35_launch_dequantize_row(c_int, F, F, c_int, P) c_int;
-extern fn q35_launch_init_tables(P) c_int;
-extern fn q35_launch_deinit_tables() void;
+extern fn wk_launch_dequantize_row(c_int, F, F, c_int, P) c_int;
+extern fn wk_launch_init_tables(P) c_int;
+extern fn wk_launch_deinit_tables() void;
 extern fn ht_pool_workspace(c_int, c_int, c_int) usize;
 extern fn ht_select_pools(F, F, F, F, c_int, c_int, c_int, c_int, c_int, F, c_int, ?F, P, P) c_int;
 extern fn ht_indexed_causal(F, F, F, F, F, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, ?F, c_int, P) c_int;
@@ -111,14 +111,14 @@ extern fn ht_signed_dot_gate(F, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_dilated_conv(F, F, F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn ht_rope_prefix(F, c_int, c_int, c_int, c_int, F, f32, P) c_int;
-extern fn q35_launch_scale_vec(F, f32, c_int, P) c_int;
-extern fn q35_launch_scaled_silu_split(F, F, ?F, c_int, c_int, f32, c_int, P) c_int;
-extern fn q35_launch_silu(F, c_int, P) c_int;
-extern fn q35_launch_l2norm_strided(F, c_int, c_int, c_int, f32, c_int, c_int, P) c_int;
-extern fn q35_launch_l2norm(F, c_int, c_int, f32, P) c_int;
-extern fn q35_launch_mul_sigmoid(F, F, c_int, P) c_int;
-extern fn q35_launch_gdn_gamma_rows(F, F, C, C, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
-extern fn q35_launch_attn_chunk_dyn(F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, f32, c_int, P) c_int;
+extern fn wk_launch_scale_vec(F, f32, c_int, P) c_int;
+extern fn wk_launch_scaled_silu_split(F, F, ?F, c_int, c_int, f32, c_int, P) c_int;
+extern fn wk_launch_silu(F, c_int, P) c_int;
+extern fn wk_launch_l2norm_strided(F, c_int, c_int, c_int, f32, c_int, c_int, P) c_int;
+extern fn wk_launch_l2norm(F, c_int, c_int, f32, P) c_int;
+extern fn wk_launch_mul_sigmoid(F, F, c_int, P) c_int;
+extern fn wk_launch_gdn_gamma_rows(F, F, C, C, F, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_launch_attn_chunk_dyn(F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, f32, c_int, P) c_int;
 const DenseKey = struct { gate_layout: bool = false, address: usize, rows: usize, cols: usize, kind: @FieldType(b.Matrix, "kind") };
 const DenseCache = struct {
     enabled: bool = false,
@@ -152,14 +152,14 @@ pub const Graph = struct {
         try check(cudaStreamCreateWithFlags(&g.stream, 1));
         g.ctl = try g.alloc(@sizeOf(b.GraphCtl) / 4);
         var ctl: P = @ptrCast(g.ctl.ptr);
-        try check(q35_launch_sample_init(&ctl, &g.sample_work));
+        try check(wk_launch_sample_init(&ctl, &g.sample_work));
         return g;
     }
     pub fn deinit(g: *Graph) void {
         if (g.stream != null) _ = cudaStreamSynchronize(g.stream);
         for (g.graphs.items) |v| _ = cudaGraphExecDestroy(v);
         g.endReadOnlyProjections();
-        if (g.dense != null) q35_dense_destroy(g.dense);
+        if (g.dense != null) wk_dense_destroy(g.dense);
         for (g.allocs.items) |v| _ = cudaFree(v);
         if (g.sample_work != null) _ = cudaFree(g.sample_work);
         if (g.stream != null) _ = cudaStreamDestroy(g.stream);
@@ -214,8 +214,8 @@ pub const Graph = struct {
     pub fn unpackIq4Nl(g: *Graph, dst: Vec, src: Vec) !void {
         const kind = @import("../../gguf.zig").TensorType.iq4_nl;
         std.debug.assert(dst.len % 32 == 0 and src.len * 4 >= dst.len / 32 * 18);
-        try check(q35_launch_init_tables(g.stream));
-        try check(q35_launch_dequantize_row(@intCast(@backingInt(kind)), src.ptr, dst.ptr, ci(dst.len), g.stream));
+        try check(wk_launch_init_tables(g.stream));
+        try check(wk_launch_dequantize_row(@intCast(@backingInt(kind)), src.ptr, dst.ptr, ci(dst.len), g.stream));
     }
     pub fn get(g: *Graph, dst: []u8, src: Vec) !void {
         try check(cudaMemcpyAsync(dst.ptr, @ptrCast(src.ptr), dst.len, 2, g.stream));
@@ -248,7 +248,7 @@ pub const Graph = struct {
     fn restoreDenseWorkspace(g: *Graph) void {
         if (!g.dense_cache.expanded_workspace) return;
         if (cublasSetWorkspace_v2(g.dense, g.dense_workspace.ptr, g.dense_workspace.len * 4) != 0) {
-            q35_dense_destroy(g.dense);
+            wk_dense_destroy(g.dense);
             g.dense = null;
         }
         g.dense_cache.expanded_workspace = false;
@@ -308,8 +308,8 @@ pub const Graph = struct {
         if (cache.entries.get(key)) |ptr| return ptr;
         if (slots > storage.len - cache.used) return null;
         const dst = storage[cache.used..].ptr;
-        try check(q35_dense_expand(m.device.?, pack_source orelse dst, rows * m.cols, capacity, @intCast(@backingInt(m.kind)), g.stream));
-        if (pack_source) |src| try check(q35_pack_gate_weights(src, dst, ci(rows / 4), g.stream));
+        try check(wk_dense_expand(m.device.?, pack_source orelse dst, rows * m.cols, capacity, @intCast(@backingInt(m.kind)), g.stream));
+        if (pack_source) |src| try check(wk_pack_gate_weights(src, dst, ci(rows / 4), g.stream));
         try cache.entries.put(g.a, key, dst);
         cache.used += slots;
         return dst;
@@ -333,7 +333,7 @@ pub const Graph = struct {
             defer if (parent != null) {
                 _ = cudaGraphDestroy(parent);
             };
-            if (slot.loop) try check(q35_graph_begin_loop(g.stream, &parent, &g.handle)) else try check(cudaStreamBeginCapture(g.stream, 2));
+            if (slot.loop) try check(wk_graph_begin_loop(g.stream, &parent, &g.handle)) else try check(cudaStreamBeginCapture(g.stream, 2));
             g.recording = true;
             var raw: P = null;
             build(ctx, g) catch |err| {
@@ -403,10 +403,10 @@ pub const Graph = struct {
         // 首次初始化 cuBLAS 的成本由长批次摊销，同一会话的短尾批次可复用句柄。
         // 多流输入会将同一词元展开为多行，冷启动门槛按实际词元数判断。
         const batch = @min(tokens, g.batch_tokens);
-        const dense_batch = batch >= 1024 or (batch == 896 and q35_gpu_cc() == 809) or (g.dense != null and tokens >= 128);
+        const dense_batch = batch >= 1024 or (batch == 896 and wk_gpu_cc() == 809) or (g.dense != null and tokens >= 128);
         // 长批窄投影直接输出 FP32，复用会话句柄可省去 K 切片的写回和归约。
         if (m.kind == .f32 and g.dense != null and tokens >= 128 and rows >= 128 and rows <= 512 and m.cols >= 1024 and split == rows) {
-            if (g.recording and q35_dense_project_f32(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens)) != 0)
+            if (g.recording and wk_dense_project_f32(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens)) != 0)
                 return error.CublasGemmFailed;
             return segments;
         }
@@ -417,11 +417,11 @@ pub const Graph = struct {
         };
         // 冷启动的短批次在对齐形状上直接用张量核，省去首次创建句柄的时间。
         const short_tile = !dense_batch and @min(tokens, g.batch_tokens) >= 128 and m.cols % 16 == 0 and rows % 16 == 0;
-        if ((dense_batch or short_tile) and dense_shape and q35_gpu_cc() >= 800) {
+        if ((dense_batch or short_tile) and dense_shape and wk_gpu_cc() >= 800) {
             if (dense_batch and g.dense == null) {
                 const workspace = try g.alloc(1024 * 1024);
                 g.dense_workspace = workspace;
-                const rc = q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4);
+                const rc = wk_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4);
                 if (rc != 0) {
                     std.log.err("cuBLAS 初始化失败，状态码 {d}", .{rc});
                     return error.CublasInitFailed;
@@ -449,15 +449,15 @@ pub const Graph = struct {
             if (g.recording) {
                 var expanded = cached;
                 if (padded != rows and expanded == null) {
-                    try check(q35_dense_expand(m.device.?, weights.?, rows * m.cols, padded * m.cols, @intCast(@backingInt(m.kind)), g.stream));
+                    try check(wk_dense_expand(m.device.?, weights.?, rows * m.cols, padded * m.cols, @intCast(@backingInt(m.kind)), g.stream));
                     expanded = weights;
                 }
                 const kind = if (expanded != null) .bf16 else m.kind;
                 const src: [*]const u8 = if (expanded) |ptr| @ptrCast(ptr) else m.device.?;
                 const rc = if (partials) |partial|
-                    q35_dense_split_project(g.dense, src, input.ptr, output.ptr, partial, ci(m.cols), ci(padded), ci(tokens), g.stream)
+                    wk_dense_split_project(g.dense, src, input.ptr, output.ptr, partial, ci(m.cols), ci(padded), ci(tokens), g.stream)
                 else
-                    q35_dense_project(g.dense, src, if (ready_input != null) null else x.ptr, output.ptr, ci(m.cols), ci(padded), ci(tokens), @intCast(@backingInt(kind)), ci(tile_rows), ci(if (direct_split) split else padded), input.ptr, weights, g.stream);
+                    wk_dense_project(g.dense, src, if (ready_input != null) null else x.ptr, output.ptr, ci(m.cols), ci(padded), ci(tokens), @intCast(@backingInt(kind)), ci(tile_rows), ci(if (direct_split) split else padded), input.ptr, weights, g.stream);
                 if (rc != 0) {
                     std.log.err("稠密投影失败，状态码 {d}", .{rc});
                     return error.CublasGemmFailed;
@@ -471,12 +471,12 @@ pub const Graph = struct {
             if (g.recording) {
                 const kind = @backingInt(m.kind);
                 if (tokens == 1) {
-                    try check(q35_graph_matvec(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, g.stream));
+                    try check(wk_graph_matvec(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, g.stream));
                 } else if (m.kind == .q8_0 and tokens <= 8 and m.cols >= 256) {
                     const group = [_]Q8Projection{.{ .weights = m.device.?, .input = x.ptr, .output = out.ptr, .rows = ci(rows) }};
-                    try check(q35_graph_q8_group(&group, 1, ci(m.cols), q.ptr, ci(tokens), g.stream));
+                    try check(wk_graph_q8_group(&group, 1, ci(m.cols), q.ptr, ci(tokens), g.stream));
                 } else {
-                    try check(q35_graph_matvec_rows(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, ci(tokens), g.stream));
+                    try check(wk_graph_matvec_rows(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, ci(tokens), g.stream));
                 }
             }
             g.cursor = mark;
@@ -507,7 +507,7 @@ pub const Graph = struct {
             defer g.cursor = mark;
             const bytes = std.mem.alignForward(usize, cols / 32 * 34, 8);
             const q = g.tmp(tokens * count * (bytes / 4));
-            if (g.recording) try check(q35_graph_q8_group(&group, ci(count), ci(cols), q.ptr, ci(tokens), g.stream));
+            if (g.recording) try check(wk_graph_q8_group(&group, ci(count), ci(cols), q.ptr, ci(tokens), g.stream));
         }
         return out;
     }
@@ -524,7 +524,7 @@ pub const Graph = struct {
             const gated = g.tmp(ids.len * gate.rows);
             const mark = g.cursor;
             const q = g.tmp(x.len / 256 * 73);
-            if (g.recording) try check(q35_selected_swiglu(gate.device.?, up.device.?, gate.bytes.len / gate.planes, x.ptr, q.ptr, gated.ptr, ci(gate.cols), ci(gate.rows), @intCast(@backingInt(gate.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
+            if (g.recording) try check(wk_selected_swiglu(gate.device.?, up.device.?, gate.bytes.len / gate.planes, x.ptr, q.ptr, gated.ptr, ci(gate.cols), ci(gate.rows), @intCast(@backingInt(gate.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
             g.cursor = mark;
             return try g.indexed(down, gated, ids, 1);
         }
@@ -536,8 +536,8 @@ pub const Graph = struct {
         const u = g.tmp(gt.len);
         const q = g.tmp(@max(x.len, gt.len) / 256 * 73);
         const kind: c_int = @intCast(@backingInt(gate.kind));
-        const scratch = g.tmp(@intCast(q35_expert_tile_ints(ci(ids.len), ci(gate.planes), kind)));
-        if (g.recording) try check(q35_grouped_swiglu(gate.device.?, up.device.?, down.device.?, gate.bytes.len / gate.planes, down.bytes.len / down.planes, x.ptr, out.ptr, ci(gate.cols), ci(gate.rows), ci(down.rows), ids.ptr, ci(ids.len), ci(repeat), ci(gate.planes), kind, @intCast(@backingInt(down.kind)), gt.ptr, u.ptr, q.ptr, scratch.ptr, g.stream));
+        const scratch = g.tmp(@intCast(wk_expert_tile_ints(ci(ids.len), ci(gate.planes), kind)));
+        if (g.recording) try check(wk_grouped_swiglu(gate.device.?, up.device.?, down.device.?, gate.bytes.len / gate.planes, down.bytes.len / down.planes, x.ptr, out.ptr, ci(gate.cols), ci(gate.rows), ci(down.rows), ids.ptr, ci(ids.len), ci(repeat), ci(gate.planes), kind, @intCast(@backingInt(down.kind)), gt.ptr, u.ptr, q.ptr, scratch.ptr, g.stream));
         return out;
     }
     pub fn indexed(g: *Graph, m: b.Matrix, x: Vec, ids: Vec, repeat: usize) !Vec {
@@ -555,12 +555,12 @@ pub const Graph = struct {
         const grouped_iq4 = m.kind == .iq4_nl and m.cols % 32 == 0;
         if ((grouped_iq or grouped_iq4 or (m.kind == .nvfp4 and m.cols % 64 == 0)) and ids.len >= 64 and m.rows % 64 == 0) {
             const kind: c_int = @intCast(@backingInt(m.kind));
-            const scratch = g.tmp(@intCast(q35_expert_tile_ints(ci(ids.len), ci(m.planes), kind)));
+            const scratch = g.tmp(@intCast(wk_expert_tile_ints(ci(ids.len), ci(m.planes), kind)));
             const q = if (grouped_iq) g.tmp(x.len / 256 * 73) else if (grouped_iq4) g.tmp((x.len / 32 * 34 + 3) / 4) else g.tmp(x.len / 2 + x.len / m.cols);
-            if (g.recording) try check(q35_grouped_experts(m.device.?, m.bytes.len / m.planes, x.ptr, out.ptr, ci(m.cols), ci(m.rows), ids.ptr, ci(ids.len), ci(repeat), ci(m.planes), kind, q.ptr, scratch.ptr, g.stream));
+            if (g.recording) try check(wk_grouped_experts(m.device.?, m.bytes.len / m.planes, x.ptr, out.ptr, ci(m.cols), ci(m.rows), ids.ptr, ci(ids.len), ci(repeat), ci(m.planes), kind, q.ptr, scratch.ptr, g.stream));
         } else {
             const q = g.tmp(x.len + 64);
-            if (g.recording) try check(q35_graph_indexed(m.device.?, m.bytes.len / m.planes, x.ptr, q.ptr, out.ptr, ci(m.cols), ci(m.rows), @intCast(@backingInt(m.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
+            if (g.recording) try check(wk_graph_indexed(m.device.?, m.bytes.len / m.planes, x.ptr, q.ptr, out.ptr, ci(m.cols), ci(m.rows), @intCast(@backingInt(m.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
         }
         g.cursor = mark;
         return out;
@@ -569,7 +569,7 @@ pub const Graph = struct {
         const out = g.tmp(m.cols);
         const mark = g.cursor;
         const scratch = g.tmp(m.cols);
-        if (g.recording) try check(q35_graph_gather(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), ctl.ptr, scratch.ptr, g.stream));
+        if (g.recording) try check(wk_graph_gather(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), ctl.ptr, scratch.ptr, g.stream));
         g.cursor = mark;
         return out;
     }
@@ -577,29 +577,29 @@ pub const Graph = struct {
         const out = g.tmp(tokens * m.cols);
         const mark = g.cursor;
         const offsets = g.tmp(tokens * ((m.cols + 31) / 32));
-        if (g.recording) try check(q35_graph_gather_prompt(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), ids.ptr, g.ctl.ptr, controls.ptr, ci(tokens), offsets.ptr, g.stream));
+        if (g.recording) try check(wk_graph_gather_prompt(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), ids.ptr, g.ctl.ptr, controls.ptr, ci(tokens), offsets.ptr, g.stream));
         g.cursor = mark;
         return out;
     }
     pub fn norm(g: *Graph, out: Vec, x: Vec, w: ?[]const f32, width: usize, eps: f32) !void {
         const dw = weight(w);
-        if (g.recording) try check(q35_launch_rmsnorm(out.ptr, x.ptr, dw, ci(x.len / width), ci(width), eps, g.stream));
+        if (g.recording) try check(wk_launch_rmsnorm(out.ptr, x.ptr, dw, ci(x.len / width), ci(width), eps, g.stream));
     }
     pub fn normMulSigmoid(g: *Graph, x: Vec, gate: Vec, w: []const f32, width: usize, eps: f32) !void {
         std.debug.assert(x.len == gate.len and w.len == width and x.len % width == 0);
         if (width == 128) {
-            if (g.recording) try check(q35_launch_rmsnorm_sigmoid128(x.ptr, gate.ptr, w.ptr, ci(x.len / width), eps, g.stream));
+            if (g.recording) try check(wk_launch_rmsnorm_sigmoid128(x.ptr, gate.ptr, w.ptr, ci(x.len / width), eps, g.stream));
         } else {
             try g.norm(x, x, w, width, eps);
             try g.mulSigmoid(x, gate);
         }
     }
     pub fn add(g: *Graph, out: Vec, x: Vec) !void {
-        if (g.recording) try check(q35_launch_add_resid(out.ptr, x.ptr, ci(x.len), g.stream));
+        if (g.recording) try check(wk_launch_add_resid(out.ptr, x.ptr, ci(x.len), g.stream));
     }
     pub fn addWeight(g: *Graph, x: Vec, w: []const f32) !void {
         const dw = weight(w);
-        if (g.recording) try check(q35_launch_add_resid(x.ptr, @constCast(dw.?), ci(x.len), g.stream));
+        if (g.recording) try check(wk_launch_add_resid(x.ptr, @constCast(dw.?), ci(x.len), g.stream));
     }
     pub fn mix(g: *Graph, states: []const Vec, q: []const f32, n: usize, tokens: usize) !Vec {
         const out = g.tmp(q.len * tokens);
@@ -614,7 +614,7 @@ pub const Graph = struct {
             std.debug.assert(x.len == width);
             if (contiguous) |v| try g.copy(v[j * width ..][0..width], x) else parts[j] = x.ptr;
         }
-        if (g.recording) try check(q35_graph_mix(if (contiguous) |v| v.ptr else null, &parts, weight(q), out.ptr, scores.ptr, ci(n), ci(states.len), ci(q.len / n), ci(tokens), g.stream));
+        if (g.recording) try check(wk_graph_mix(if (contiguous) |v| v.ptr else null, &parts, weight(q), out.ptr, scores.ptr, ci(n), ci(states.len), ci(q.len / n), ci(tokens), g.stream));
         return out;
     }
     fn historyRows(g: *Graph, hist: Vec) ?F {
@@ -624,7 +624,7 @@ pub const Graph = struct {
     pub fn conv(g: *Graph, x: Vec, hist: Vec, w: []const f32, dyn: ?Vec, taps: usize, heads: usize) !void {
         const dw = weight(w);
         if (!g.recording) return;
-        try check(q35_graph_conv(x.ptr, hist.ptr, dw, if (dyn) |v| v.ptr else null, ci(w.len / taps), ci(taps), ci(heads), ci(x.len / (w.len / taps)), g.historyRows(hist), if (g.history_trace) |t| t.history.len else 0, g.stream));
+        try check(wk_graph_conv(x.ptr, hist.ptr, dw, if (dyn) |v| v.ptr else null, ci(w.len / taps), ci(taps), ci(heads), ci(x.len / (w.len / taps)), g.historyRows(hist), if (g.history_trace) |t| t.history.len else 0, g.stream));
     }
     const AttentionInputs = struct {
         query: [2]Vec,
@@ -657,7 +657,7 @@ pub const Graph = struct {
                     .{ .input = p.query[0].ptr, .weights = weight(p.clip_weights[0]), .width = ci(p.head_width), .threshold = p.threshold },
                     .{ .input = p.query[1].ptr, .weights = weight(p.clip_weights[1]), .width = ci(p.relative_width), .threshold = p.relative_threshold },
                 };
-                try check(q35_graph_prepare_attention(&queries, &args, g.ctl.ptr, ci(p.slots), ci(p.query[0].len / p.head_width / p.tokens), ci(p.kv_heads), p.alpha, ci(p.floor), p.eps, ci(p.tokens), g.historyRows(p.history[0]), g.historyRows(p.history[1]), if (g.history_trace) |t| t.history.len else 0, g.stream));
+                try check(wk_graph_prepare_attention(&queries, &args, g.ctl.ptr, ci(p.slots), ci(p.query[0].len / p.head_width / p.tokens), ci(p.kv_heads), p.alpha, ci(p.floor), p.eps, ci(p.tokens), g.historyRows(p.history[0]), g.historyRows(p.history[1]), if (g.history_trace) |t| t.history.len else 0, g.stream));
             }
             return;
         }
@@ -670,37 +670,37 @@ pub const Graph = struct {
     }
     pub fn clip(g: *Graph, x: Vec, w: ?[]const f32, n: usize, th: f32, alpha: f32, floor: usize, tokens: usize) !void {
         const dw = weight(w);
-        if (g.recording) try check(q35_graph_clip(x.ptr, dw, ci(n), ci(x.len / n / tokens), th, alpha, ci(floor), g.ctl.ptr, ci(tokens), g.stream));
+        if (g.recording) try check(wk_graph_clip(x.ptr, dw, ci(n), ci(x.len / n / tokens), th, alpha, ci(floor), g.ctl.ptr, ci(tokens), g.stream));
     }
     pub fn normPair(g: *Graph, out: Vec, a: Vec, other: Vec, width: usize, eps: f32) !void {
         std.debug.assert(out.len == 2 * a.len and other.len == a.len);
-        if (g.recording) try check(q35_graph_rms_pair(out.ptr, a.ptr, other.ptr, ci(width), eps, ci(a.len / width), g.stream));
+        if (g.recording) try check(wk_graph_rms_pair(out.ptr, a.ptr, other.ptr, ci(width), eps, ci(a.len / width), g.stream));
     }
     pub fn projectUpdate(g: *Graph, dst: Vec, src: Vec, msg: Vec, gain: b.Matrix, forget: b.Matrix, code: Vec) !void {
         if (gain.kind == .f32 and forget.kind == .f32 and gain.cols == 64 and forget.cols == 64 and code.len <= 4 * 64 and code.len / 64 * gain.rows == dst.len and gain.rows == forget.rows) {
-            if (g.recording) try check(q35_graph_dual_project_update(gain.device.?, forget.device.?, code.ptr, src.ptr, msg.ptr, dst.ptr, ci(gain.rows), ci(code.len / 64), g.stream));
+            if (g.recording) try check(wk_graph_dual_project_update(gain.device.?, forget.device.?, code.ptr, src.ptr, msg.ptr, dst.ptr, ci(gain.rows), ci(code.len / 64), g.stream));
             return;
         }
         if (dst.ptr != src.ptr) try g.copy(dst, src);
         try g.update(dst, msg, try g.proj(gain, code, gain.rows), try g.proj(forget, code, forget.rows));
     }
     pub fn update(g: *Graph, x: Vec, msg: Vec, gain: Vec, forget: Vec) !void {
-        if (g.recording) try check(q35_graph_update(x.ptr, msg.ptr, gain.ptr, forget.ptr, ci(x.len), g.stream));
+        if (g.recording) try check(wk_graph_update(x.ptr, msg.ptr, gain.ptr, forget.ptr, ci(x.len), g.stream));
     }
     pub fn route(g: *Graph, x: Vec, bias: ?[]const f32, ids: Vec, ds: Vec, up: ?[]const f32, down: ?[]const f32, us: Vec, scale: f32, tokens: usize) !void {
         const db = weight(bias);
         const u = weight(up);
         const d = weight(down);
-        if (g.recording) try check(q35_graph_route(x.ptr, db, ci(x.len / tokens), ci(ids.len / tokens), ids.ptr, ds.ptr, u, d, us.ptr, scale, ci(tokens), g.stream));
+        if (g.recording) try check(wk_graph_route(x.ptr, db, ci(x.len / tokens), ci(ids.len / tokens), ids.ptr, ds.ptr, u, d, us.ptr, scale, ci(tokens), g.stream));
     }
     pub fn situ(g: *Graph, pair: Vec, w: Vec, beta: f32, limit: f32) !Vec {
         const out = g.tmp(pair.len / 2);
-        if (g.recording) try check(q35_graph_situ(pair.ptr, out.ptr, ci(out.len / w.len), ci(w.len), w.ptr, beta, limit, g.stream));
+        if (g.recording) try check(wk_graph_situ(pair.ptr, out.ptr, ci(out.len / w.len), ci(w.len), w.ptr, beta, limit, g.stream));
         return out;
     }
     pub fn convAdd(g: *Graph, out: Vec, x: Vec, scales: ?Vec, hist: Vec, w: []const f32, residual: ?Vec, taps: usize, tokens: usize) !void {
         if ((tokens == 1 or (tokens <= 8 and g.history_trace != null)) and taps == 4 and @intFromPtr(w.ptr) % 16 == 0) {
-            if (g.recording) try check(q35_graph_conv4_add(x.ptr, weight(scales), out.ptr, hist.ptr, weight(w), weight(residual), ci(out.len / tokens), if (scales) |v| ci(v.len / tokens) else 1, ci(tokens), g.historyRows(hist), if (g.history_trace) |t| t.history.len else 0, g.stream));
+            if (g.recording) try check(wk_graph_conv4_add(x.ptr, weight(scales), out.ptr, hist.ptr, weight(w), weight(residual), ci(out.len / tokens), if (scales) |v| ci(v.len / tokens) else 1, ci(tokens), g.historyRows(hist), if (g.history_trace) |t| t.history.len else 0, g.stream));
             return;
         }
         if (scales) |v| try g.weighted(out, x, v, tokens) else if (out.ptr != x.ptr) try g.copy(out, x);
@@ -708,7 +708,7 @@ pub const Graph = struct {
         if (residual) |v| try g.add(out, v);
     }
     pub fn weighted(g: *Graph, out: Vec, x: Vec, w: Vec, tokens: usize) !void {
-        if (g.recording) try check(q35_graph_weighted(x.ptr, out.ptr, w.ptr, ci(out.len / tokens), ci(w.len / tokens), ci(tokens), ci(w.len / tokens), g.stream));
+        if (g.recording) try check(wk_graph_weighted(x.ptr, out.ptr, w.ptr, ci(out.len / tokens), ci(w.len / tokens), ci(tokens), ci(w.len / tokens), g.stream));
     }
     pub fn persist(g: *Graph, dst: Vec, src: Vec) !void {
         std.debug.assert(dst.len == src.len);
@@ -721,7 +721,7 @@ pub const Graph = struct {
         const rows = input.len / m.cols;
         if (rows >= 1 and rows <= 2 and m.kind == .q8_0 and m.cols == 256 and streams == 4 and m.rows == streams * width) {
             const out = g.tmp(rows * width);
-            if (g.recording) try check(q35_project_q8_gate_mean(m.device.?, input.ptr, x.ptr, out.ptr, ci(width), ci(rows), g.stream));
+            if (g.recording) try check(wk_project_q8_gate_mean(m.device.?, input.ptr, x.ptr, out.ptr, ci(width), ci(rows), g.stream));
             return out;
         }
         if (!g.canFuseGate(m, rows, width, streams))
@@ -730,7 +730,7 @@ pub const Graph = struct {
     }
     fn canFuseGate(g: *Graph, m: b.Matrix, rows: usize, width: usize, streams: usize) bool {
         return g.batch_tokens != std.math.maxInt(usize) and rows >= 512 and rows % 64 == 0 and streams == 4 and width % 32 == 0 and m.rows == 4 * width and
-            m.cols == 256 and (m.kind == .q8_0 or m.kind == .q4_k or m.kind == .q6_k) and q35_gpu_cc() == 809;
+            m.cols == 256 and (m.kind == .q8_0 or m.kind == .q4_k or m.kind == .q6_k) and wk_gpu_cc() == 809;
     }
     pub fn canProjectNorm(g: *Graph, down: b.Matrix, up: b.Matrix, rows: usize, width: usize, streams: usize) bool {
         return g.canFuseGate(up, rows, width, streams) and width == 2048 and down.cols == 4 * width and
@@ -739,7 +739,7 @@ pub const Graph = struct {
     }
     pub fn projectNorm(g: *Graph, down: b.Matrix, x: Vec, w: []const f32, inv: Vec, eps: f32) !Vec {
         const input = g.tmp(x.len / 2);
-        if (g.recording) try check(q35_norm_to_bf16(x.ptr, w.ptr, inv.ptr, input.ptr, ci(inv.len / 4), eps, g.stream));
+        if (g.recording) try check(wk_norm_to_bf16(x.ptr, w.ptr, inv.ptr, input.ptr, ci(inv.len / 4), eps, g.stream));
         return (try g.projSegmentsWithInput(down, x, down.rows, down.rows, input))[0];
     }
     pub fn fusedGate(g: *Graph, m: b.Matrix, input: Vec, x: Vec, width: usize, norm_weights: ?[]const f32, inverse: ?Vec) !Vec {
@@ -754,10 +754,10 @@ pub const Graph = struct {
         const activation = g.tmp(input.len / 2);
         if (g.recording) {
             if (cache == null) {
-                try check(q35_dense_expand(m.device.?, expanded.ptr, expanded.len * 2, expanded.len * 2, @intCast(@backingInt(m.kind)), g.stream));
-                try check(q35_pack_gate_weights(expanded.ptr, fragments, ci(width), g.stream));
+                try check(wk_dense_expand(m.device.?, expanded.ptr, expanded.len * 2, expanded.len * 2, @intCast(@backingInt(m.kind)), g.stream));
+                try check(wk_pack_gate_weights(expanded.ptr, fragments, ci(width), g.stream));
             }
-            try check(q35_projected_sigmoid_mean(input.ptr, fragments, x.ptr, out.ptr, ci(rows), ci(width), activation.ptr, weight(norm_weights), if (inverse) |inv| inv.ptr else null, g.stream));
+            try check(wk_projected_sigmoid_mean(input.ptr, fragments, x.ptr, out.ptr, ci(rows), ci(width), activation.ptr, weight(norm_weights), if (inverse) |inv| inv.ptr else null, g.stream));
         }
         return out;
     }
@@ -798,10 +798,10 @@ pub const Graph = struct {
         return out;
     }
     pub fn scaleInPlace(g: *Graph, x: Vec, factor: f32) !void {
-        if (g.recording) try check(q35_launch_scale_vec(x.ptr, factor, ci(x.len), g.stream));
+        if (g.recording) try check(wk_launch_scale_vec(x.ptr, factor, ci(x.len), g.stream));
     }
     pub fn silu(g: *Graph, x: Vec) !void {
-        if (g.recording) try check(q35_launch_silu(x.ptr, ci(x.len), g.stream));
+        if (g.recording) try check(wk_launch_silu(x.ptr, ci(x.len), g.stream));
     }
     pub fn scaledSiluSplit(g: *Graph, x: Vec, width: usize, split: usize, scale: f32) ![2]Vec {
         std.debug.assert(split > 0 and split <= width and x.len % width == 0);
@@ -811,23 +811,23 @@ pub const Graph = struct {
         const tail = if (inplace) x[active.len..] else g.tmp(rows * (width - split));
         // 连续布局的尾段已在目标位置，设备只需处理激活部分。
         const stride = if (inplace) split else width;
-        if (g.recording) try check(q35_launch_scaled_silu_split(x.ptr, active.ptr, if (inplace) null else tail.ptr, ci(stride), ci(split), scale, ci(rows), g.stream));
+        if (g.recording) try check(wk_launch_scaled_silu_split(x.ptr, active.ptr, if (inplace) null else tail.ptr, ci(stride), ci(split), scale, ci(rows), g.stream));
         return .{ active, tail };
     }
     pub fn l2(g: *Graph, x: Vec, width: usize, eps: f32) !void {
-        if (g.recording) try check(q35_launch_l2norm(x.ptr, ci(x.len / width), ci(width), eps, g.stream));
+        if (g.recording) try check(wk_launch_l2norm(x.ptr, ci(x.len / width), ci(width), eps, g.stream));
     }
     pub fn l2Strided(g: *Graph, x: Vec, stride: usize, heads: usize, width: usize, eps: f32) !void {
         std.debug.assert(x.len % stride == 0 and heads * width <= stride);
-        if (g.recording) try check(q35_launch_l2norm_strided(x.ptr, 0, ci(heads), ci(width), eps, ci(x.len / stride), ci(stride), g.stream));
+        if (g.recording) try check(wk_launch_l2norm_strided(x.ptr, 0, ci(heads), ci(width), eps, ci(x.len / stride), ci(stride), g.stream));
     }
     pub fn mulSigmoid(g: *Graph, x: Vec, gate: Vec) !void {
-        if (g.recording) try check(q35_launch_mul_sigmoid(x.ptr, gate.ptr, ci(x.len), g.stream));
+        if (g.recording) try check(wk_launch_mul_sigmoid(x.ptr, gate.ptr, ci(x.len), g.stream));
     }
     pub fn decayRows(g: *Graph, alpha: Vec, beta: Vec, decay: []const f32, dt: []const f32) !Vec {
         const out = g.tmp(alpha.len);
         const n = ci(decay.len);
-        if (g.recording) try check(q35_launch_gdn_gamma_rows(alpha.ptr, beta.ptr, decay.ptr, dt.ptr, out.ptr, n, ci(alpha.len / decay.len), n, n, n, g.stream));
+        if (g.recording) try check(wk_launch_gdn_gamma_rows(alpha.ptr, beta.ptr, decay.ptr, dt.ptr, out.ptr, n, ci(alpha.len / decay.len), n, n, n, g.stream));
         return out;
     }
     pub fn deltaRows(g: *Graph, state: Vec, q: Vec, k: Vec, v: Vec, gamma: Vec, beta: Vec, snap: ?Vec, dim: usize, nk: usize, nv: usize) !Vec {
@@ -880,18 +880,18 @@ pub const Graph = struct {
     }
     pub fn causalAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, h: usize, kv: usize, hd: usize, kind: c_int) !Vec {
         const out = g.tmp(q.len);
-        if (g.recording) try check(q35_launch_attn_chunk_dyn(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, g.ctl.ptr, ci(q.len / h / hd), ci(h), ci(h / kv), ci(hd), ci(kv * hd), 1 / @sqrt(@as(f32, @floatFromInt(hd))), kind, g.stream));
+        if (g.recording) try check(wk_launch_attn_chunk_dyn(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, g.ctl.ptr, ci(q.len / h / hd), ci(h), ci(h / kv), ci(hd), ci(kv * hd), 1 / @sqrt(@as(f32, @floatFromInt(hd))), kind, g.stream));
         return out;
     }
     pub fn mixWeights(g: *Graph, out: Vec, x: Vec, w: []const f32, tokens: usize) !void {
         const dw = weight(w);
-        if (g.recording) try check(q35_graph_weighted(x.ptr, out.ptr, dw, ci(out.len / tokens), ci(w.len), ci(tokens), 0, g.stream));
+        if (g.recording) try check(wk_graph_weighted(x.ptr, out.ptr, dw, ci(out.len / tokens), ci(w.len), ci(tokens), 0, g.stream));
     }
     pub fn softcap(g: *Graph, x: Vec, cap: f32) !void {
-        if (g.recording) try check(q35_graph_softcap(x.ptr, ci(x.len), cap, g.stream));
+        if (g.recording) try check(wk_graph_softcap(x.ptr, ci(x.len), cap, g.stream));
     }
     pub fn store(g: *Graph, x: Vec, dst: Vec, rb: usize, kind: c_int, cap: usize, tokens: usize) !void {
-        if (g.recording) try check(q35_graph_store(x.ptr, dst.ptr, g.ctl.ptr, ci(x.len / tokens), ci(rb), kind, ci(cap), ci(tokens), g.stream));
+        if (g.recording) try check(wk_graph_store(x.ptr, dst.ptr, g.ctl.ptr, ci(x.len / tokens), ci(rb), kind, ci(cap), ci(tokens), g.stream));
     }
     pub fn relative(g: *Graph, k: Vec, v: Vec, q: Vec, rel: Vec, sink: Vec, gate: Vec, bias: []const f32, cap: usize, h: usize, kv: usize, hd: usize, rd: usize, kind: c_int, slots: usize, tokens: usize) !Vec {
         const out = g.tmp(tokens * h * hd);
@@ -899,7 +899,7 @@ pub const Graph = struct {
         const span = cap + @as(usize, if (kind == 0 and hd == 128 and rd == 16 and tokens >= 16) 15 else 0);
         const p = g.tmp(tokens * h * ((span + 31) / 32) * (hd + 2));
         const w = weight(bias);
-        if (g.recording) try check(q35_graph_relative(k.ptr, v.ptr, q.ptr, rel.ptr, sink.ptr, gate.ptr, w, out.ptr, p.ptr, g.ctl.ptr, ci(cap), ci(h), ci(kv), ci(hd), ci(rd), ci(bias.len / rd), kind, ci(slots), ci(tokens), g.stream));
+        if (g.recording) try check(wk_graph_relative(k.ptr, v.ptr, q.ptr, rel.ptr, sink.ptr, gate.ptr, w, out.ptr, p.ptr, g.ctl.ptr, ci(cap), ci(h), ci(kv), ci(hd), ci(rd), ci(bias.len / rd), kind, ci(slots), ci(tokens), g.stream));
         return out;
     }
     pub fn sample(g: *Graph, x: Vec, greedy: bool, plain_temperature: bool) !void {
@@ -907,14 +907,14 @@ pub const Graph = struct {
             if (greedy) {
                 try g.argmax(x, g.field("token_out"));
             } else if (plain_temperature) {
-                try check(q35_launch_sample_plain(x.ptr, ci(x.len), g.ctl.ptr, g.sample_work, g.stream));
+                try check(wk_launch_sample_plain(x.ptr, ci(x.len), g.ctl.ptr, g.sample_work, g.stream));
             } else {
-                try check(q35_launch_sample(x.ptr, ci(x.len), g.ctl.ptr, g.sample_work, g.stream));
+                try check(wk_launch_sample(x.ptr, ci(x.len), g.ctl.ptr, g.sample_work, g.stream));
             }
         }
     }
     pub fn selectRow(g: *Graph, out: Vec, rows: Vec, index: Vec) !void {
-        if (g.recording) try check(q35_graph_select_row(out.ptr, rows.ptr, index.ptr, ci(out.len), g.stream));
+        if (g.recording) try check(wk_graph_select_row(out.ptr, rows.ptr, index.ptr, ci(out.len), g.stream));
     }
     pub fn verifyRows(g: *Graph, logits: Vec, chain: Vec, eos: u32, accepted: Vec, row: Vec, greedy: bool) !void {
         const tokens = chain.len + 1;
@@ -929,15 +929,15 @@ pub const Graph = struct {
                 try g.copy(rng, g.field("rng_out_lo").ptr[0..2]);
                 try g.copy(saved[t * 2 ..][0..2], rng);
             }
-        } else if (g.recording) try check(q35_launch_argmax_batch(logits.ptr, ci(vocab), ci(tokens), samples.ptr, g.stream));
-        if (g.recording) try check(q35_graph_verify_rows(chain.ptr, samples.ptr, ci(chain.len), @intCast(eos), accepted.ptr, row.ptr, g.field("token_out").ptr, g.stream));
+        } else if (g.recording) try check(wk_launch_argmax_batch(logits.ptr, ci(vocab), ci(tokens), samples.ptr, g.stream));
+        if (g.recording) try check(wk_graph_verify_rows(chain.ptr, samples.ptr, ci(chain.len), @intCast(eos), accepted.ptr, row.ptr, g.field("token_out").ptr, g.stream));
         // 下一轮从首个失配行或奖励行继续，丢弃后续行的随机数消耗。
         if (states) |saved| try g.selectRow(rng, saved, row);
     }
     pub fn argmaxRows(g: *Graph, x: Vec, width: usize, out: Vec) !void {
         std.debug.assert(width > 0 and x.len == width * out.len);
         if (width <= 2048) {
-            if (g.recording) try check(q35_launch_argmax_batch(x.ptr, ci(width), ci(out.len), out.ptr, g.stream));
+            if (g.recording) try check(wk_launch_argmax_batch(x.ptr, ci(width), ci(out.len), out.ptr, g.stream));
             return;
         }
         const mark = g.cursor;
@@ -945,47 +945,47 @@ pub const Graph = struct {
         // 各行在同一流上顺序提交，一份部分最大值与下标缓冲可供所有行复用。
         const work = g.tmp(1024);
         if (g.recording) for (0..out.len) |r| {
-            try check(q35_launch_argmax_buffered(x[r * width ..].ptr, ci(width), out[r..].ptr, work.ptr, ci(work.len), g.stream));
+            try check(wk_launch_argmax_buffered(x[r * width ..].ptr, ci(width), out[r..].ptr, work.ptr, ci(work.len), g.stream));
         };
     }
     pub fn argmax(g: *Graph, x: Vec, out: Vec) !void {
-        if (g.recording) try check(q35_launch_argmax_batch(x.ptr, ci(x.len), 1, out.ptr, g.stream));
+        if (g.recording) try check(wk_launch_argmax_batch(x.ptr, ci(x.len), 1, out.ptr, g.stream));
     }
     pub fn field(g: *Graph, comptime name: []const u8) Vec {
         return g.ctl[@offsetOf(b.GraphCtl, name) / 4 ..][0..1];
     }
     pub fn swiglu(g: *Graph, x: Vec, up: Vec) !void {
-        if (g.recording) try check(q35_launch_swiglu(x.ptr, up.ptr, ci(x.len), g.stream));
+        if (g.recording) try check(wk_launch_swiglu(x.ptr, up.ptr, ci(x.len), g.stream));
     }
     pub fn rope(g: *Graph, x: Vec, w: []const f32, hd: usize, tokens: usize, offset: usize, base: f32, eps: f32) !void {
         const dw = weight(w);
-        if (g.recording) try check(q35_graph_rope(x.ptr, dw, ci(hd), ci(x.len / hd / tokens), ci(tokens), g.ctl.ptr, ci(offset), base, eps, g.stream));
+        if (g.recording) try check(wk_graph_rope(x.ptr, dw, ci(hd), ci(x.len / hd / tokens), ci(tokens), g.ctl.ptr, ci(offset), base, eps, g.stream));
     }
     pub fn scatter(g: *Graph, x: Vec, dst: Vec, width: usize) !void {
-        if (g.recording) try check(q35_graph_scatter(x.ptr, dst.ptr, g.ctl.ptr, ci(width), ci(x.len), g.stream));
+        if (g.recording) try check(wk_graph_scatter(x.ptr, dst.ptr, g.ctl.ptr, ci(width), ci(x.len), g.stream));
     }
     pub fn blockAttention(g: *Graph, q: Vec, k: Vec, v: Vec, ck: Vec, cv: Vec, cap: usize, window: usize, h: usize, kv: usize, hd: usize) !Vec {
         const out = g.tmp(q.len);
         const rows = q.len / (h * hd);
         const scores = g.tmp(rows * h * (cap + rows));
-        if (g.recording) try check(q35_graph_block_attn(q.ptr, k.ptr, v.ptr, ck.ptr, cv.ptr, out.ptr, scores.ptr, g.ctl.ptr, ci(cap), ci(window), ci(rows), ci(h), ci(kv), ci(hd), g.stream));
+        if (g.recording) try check(wk_graph_block_attn(q.ptr, k.ptr, v.ptr, ck.ptr, cv.ptr, out.ptr, scores.ptr, g.ctl.ptr, ci(cap), ci(window), ci(rows), ci(h), ci(kv), ci(hd), g.stream));
         return out;
     }
     pub fn gatedState(g: *Graph, x: Vec, j: Vec, w: []const f32) !void {
         const dw = weight(w);
-        if (g.recording) try check(q35_graph_gated_state(x.ptr, j.ptr, dw, ci(x.len), g.stream));
+        if (g.recording) try check(wk_graph_gated_state(x.ptr, j.ptr, dw, ci(x.len), g.stream));
     }
     pub fn verifyEnd(g: *Graph, count: Vec, chain: Vec, out: Vec, eos: u32) !void {
-        if (g.recording) try check(q35_graph_verify_end(g.handle, count.ptr, chain.ptr, ci(chain.len), out.ptr, g.field("token_out").ptr, @intCast(eos), g.stream));
+        if (g.recording) try check(wk_graph_verify_end(g.handle, count.ptr, chain.ptr, ci(chain.len), out.ptr, g.field("token_out").ptr, @intCast(eos), g.stream));
     }
 };
-extern fn q35_graph_advance(F, P) c_int;
-extern fn q35_graph_load_id(F, F, F, P) c_int;
+extern fn wk_graph_advance(F, P) c_int;
+extern fn wk_graph_load_id(F, F, F, P) c_int;
 pub fn advance(g: *Graph, field: Vec) !void {
-    if (g.recording) try check(q35_graph_advance(field.ptr, g.stream));
+    if (g.recording) try check(wk_graph_advance(field.ptr, g.stream));
 }
 pub fn loadId(g: *Graph, table: Vec, at: Vec, out: Vec) !void {
-    if (g.recording) try check(q35_graph_load_id(table.ptr, at.ptr, out.ptr, g.stream));
+    if (g.recording) try check(wk_graph_load_id(table.ptr, at.ptr, out.ptr, g.stream));
 }
 
 test "重放后设备路由、专家缩放、短卷积与门控读取新输入和旧历史" {
@@ -1031,14 +1031,14 @@ test "重放后设备路由、专家缩放、短卷积与门控读取新输入�
         var ids: [2]c_int = undefined;
         var down: [2]f32 = undefined;
         var up: [2]f32 = undefined;
-        b.host_ops.q35_host_sigmoid_topk(&sc, &Case.bias, 3, 2, &ids, &down, 8);
+        b.host_ops.wk_host_sigmoid_topk(&sc, &Case.bias, 3, 2, &ids, &down, 8);
         try std.testing.expectEqualSlices(c_int, &ids, &indices);
         for (ids, 0..) |id, i| {
             up[i] = Case.us[@intCast(id)];
             down[i] *= Case.ds[@intCast(id)];
         }
-        b.host_ops.q35_host_residual_short_conv(&input, &hist, &Case.weights, null, 2, 4, 1);
-        b.host_ops.q35_host_tanh_gated_update(&input, &up, &up, &down, 2);
+        b.host_ops.wk_host_residual_short_conv(&input, &hist, &Case.weights, null, 2, 4, 1);
+        b.host_ops.wk_host_tanh_gated_update(&input, &up, &up, &down, 2);
         for (input, got) |want, v| try std.testing.expectApproxEqAbs(want, v, 2e-6);
     }
 }
@@ -1122,7 +1122,7 @@ test "图内按头归一化、相对偏置与环形位置按 CPU 参照重放" {
         const at = (pos % Case.cap) * Case.rb;
         b.host_ops.storeKV(.f16, keys[at..][0..Case.rb], &k);
         b.host_ops.storeKV(.f16, values[at..][0..Case.rb], &v);
-        b.host_ops.q35_host_clip_head_norm(&input, null, Case.hd, Case.heads, 0.8, 1 + 0.2 * @log(@as(f32, @floatFromInt(pos + 1))));
+        b.host_ops.wk_host_clip_head_norm(&input, null, Case.hd, Case.heads, 0.8, 1 + 0.2 * @log(@as(f32, @floatFromInt(pos + 1))));
         var expected: [n]f32 = undefined;
         var actual: [n]f32 = undefined;
         try b.host_ops.relativeAttention(a, pos, Case.cap, .f16, Case.rb, Case.hd, &keys, &values, .{ .q = input[0..n], .rel = input[n..][0..4], .sink = input[n + 4 ..][0..2], .gate = input[n + 6 ..], .bias = &Case.bias, .kv = 1, .out = &expected });
@@ -1176,18 +1176,18 @@ test "残差混合与草稿块的旋转、双向注意力和 Markov 输出对拍
         var mixed: [4]f32 = undefined;
         var scores: [8]f32 = undefined;
         const states = [_][*]const f32{ &input, input[4..].ptr, input[8..].ptr };
-        ops.q35_host_softmax_mix(&mixed, &states, 3, &Case.query, 4, &scores);
+        ops.wk_host_softmax_mix(&mixed, &states, 3, &Case.query, 4, &scores);
         var got: [16]f32 = undefined;
         try g.get(std.mem.sliceAsBytes(got[0..4]), c.mixed);
         for (mixed, got[0..4]) |want, v| try std.testing.expectApproxEqAbs(want, v, 1e-6);
-        for (0..4) |h| ops.q35_host_rms_norm(q[h * 4 ..].ptr, q[h * 4 ..].ptr, &Case.normal, 4, 1e-5);
-        ops.q35_host_rope_neox(&q, 4, 4, @intCast(pos + 1), 10000);
+        for (0..4) |h| ops.wk_host_rms_norm(q[h * 4 ..].ptr, q[h * 4 ..].ptr, &Case.normal, 4, 1e-5);
+        ops.wk_host_rope_neox(&q, 4, 4, @intCast(pos + 1), 10000);
         const start = pos -| 1;
         var expected: [16]f32 = undefined;
-        for (0..2) |r| ops.q35_host_block_attention(expected[r * 8 ..].ptr, q[r * 8 ..].ptr, input[start * 4 ..].ptr, input[start * 4 ..].ptr, @intCast(pos - start), &input, input[8..].ptr, 2, 2, 1, 4, &scores);
+        for (0..2) |r| ops.wk_host_block_attention(expected[r * 8 ..].ptr, q[r * 8 ..].ptr, input[start * 4 ..].ptr, input[start * 4 ..].ptr, @intCast(pos - start), &input, input[8..].ptr, 2, 2, 1, 4, &scores);
         try g.get(std.mem.asBytes(&got), c.att);
         for (expected, got) |want, v| try std.testing.expectApproxEqAbs(want, v, 2e-6);
-        ops.q35_host_gated_state(&state, &joint, &Case.bias, 2);
+        ops.wk_host_gated_state(&state, &joint, &Case.bias, 2);
         try g.get(std.mem.sliceAsBytes(got[0..2]), c.state);
         for (state, got[0..2]) |want, v| try std.testing.expectApproxEqAbs(want, v, 1e-6);
         try g.get(std.mem.sliceAsBytes(got[0..6]), c.joint);
@@ -1322,9 +1322,9 @@ fn checkQ8Rows(comptime rows: usize, comptime blocks: usize, comptime tokens: us
     const x = try g.upload(std.mem.asBytes(&input));
     const out = try g.alloc(rows * tokens);
     const scratch = try g.alloc(input.len + 64);
-    try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, cols, rows, @backingInt(@import("../../gguf.zig").TensorType.q8_0), scratch.ptr, tokens, g.stream));
+    try check(wk_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, cols, rows, @backingInt(@import("../../gguf.zig").TensorType.q8_0), scratch.ptr, tokens, g.stream));
     const single = try g.alloc(rows - 1);
-    try check(q35_graph_matvec(@ptrCast(w.ptr), x.ptr, single.ptr, cols, rows - 1, @backingInt(@import("../../gguf.zig").TensorType.q8_0), scratch.ptr, g.stream));
+    try check(wk_graph_matvec(@ptrCast(w.ptr), x.ptr, single.ptr, cols, rows - 1, @backingInt(@import("../../gguf.zig").TensorType.q8_0), scratch.ptr, g.stream));
     var decoded: [rows - 1]f32 = undefined;
     try g.get(std.mem.asBytes(&decoded), single);
     var result: [tokens * rows]f32 = undefined;
@@ -1375,16 +1375,16 @@ fn checkGroupedNvfp4(comptime count: usize) !void {
     const x = try g.upload(std.mem.asBytes(&input));
     const ids = try g.alloc(count);
     const out = try g.alloc(count * rows);
-    const work = try g.alloc(@intCast(q35_expert_tile_ints(count, experts, nvfp4)));
+    const work = try g.alloc(@intCast(wk_expert_tile_ints(count, experts, nvfp4)));
     const packed_x = try g.alloc(input.len / 2 + count);
     for ([_]usize{ 1, 8 }) |repeat| {
         var route: [count]i32 = undefined;
         for (&route, 0..) |*v, i| v.* = @intCast(if (repeat == 1 and i % 2 == 0) 1 else (i * 7 + i / 8) % (experts - 1));
         try g.put(ids, std.mem.asBytes(&route));
         if (count == 8) {
-            try check(q35_graph_indexed(@ptrCast(w.ptr), stride, x.ptr, packed_x.ptr, out.ptr, cols, rows, nvfp4, ids.ptr, count, ci(repeat), g.stream));
+            try check(wk_graph_indexed(@ptrCast(w.ptr), stride, x.ptr, packed_x.ptr, out.ptr, cols, rows, nvfp4, ids.ptr, count, ci(repeat), g.stream));
         } else {
-            try check(q35_grouped_experts(@ptrCast(w.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, ci(repeat), experts, nvfp4, packed_x.ptr, work.ptr, g.stream));
+            try check(wk_grouped_experts(@ptrCast(w.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, ci(repeat), experts, nvfp4, packed_x.ptr, work.ptr, g.stream));
         }
         var got: [count * rows]f32 = undefined;
         try g.get(std.mem.asBytes(&got), out);
@@ -1417,7 +1417,7 @@ fn checkGroupedNvfp4(comptime count: usize) !void {
         @memset(&input, std.math.floatMax(f32));
         try g.put(w, &weights);
         try g.put(x, std.mem.asBytes(&input));
-        try check(q35_graph_indexed(@ptrCast(w.ptr), stride, x.ptr, packed_x.ptr, out.ptr, cols, rows, nvfp4, ids.ptr, count, 1, g.stream));
+        try check(wk_graph_indexed(@ptrCast(w.ptr), stride, x.ptr, packed_x.ptr, out.ptr, cols, rows, nvfp4, ids.ptr, count, 1, g.stream));
         var got: [count * rows]f32 = undefined;
         try g.get(std.mem.asBytes(&got), out);
         for (got) |v| try std.testing.expectEqual(@as(f32, 0), v);
@@ -1452,8 +1452,8 @@ fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize, comptime impul
     const count = repeat * tokens;
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
-    try check(q35_launch_init_tables(g.stream));
-    defer q35_launch_deinit_tables();
+    try check(wk_launch_init_tables(g.stream));
+    defer wk_launch_deinit_tables();
     var input: [tokens * cols]f32 = undefined;
     for (&input, 0..) |*v, i| {
         if (impulses) {
@@ -1480,7 +1480,7 @@ fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize, comptime impul
     const T = @import("../../gguf.zig").TensorType;
     inline for (.{ T.iq3_xxs, T.iq2_s, T.iq2_xxs, T.iq2_xs, T.iq4_nl, T.iq3_s, T.iq4_xs, T.q4_k }, .{ 98, 82, 66, 74, 144, 110, 136, 144 }) |kind, bytes| {
         if (impulses and kind != .iq3_xxs and kind != .iq3_s and kind != .iq4_xs and kind != .q4_k) continue;
-        const work = try g.alloc(@intCast(q35_expert_tile_ints(count, experts, @backingInt(kind))));
+        const work = try g.alloc(@intCast(wk_expert_tile_ints(count, experts, @backingInt(kind))));
         const stride = rows * (cols / 256) * bytes;
         const data = try std.testing.allocator.alloc(u8, experts * stride);
         defer std.testing.allocator.free(data);
@@ -1499,9 +1499,9 @@ fn checkGroupedIq(comptime tokens: usize, comptime blocks: usize, comptime impul
         }
         const weight = try g.upload(data);
         if (count == 8) {
-            try check(q35_graph_indexed(@ptrCast(weight.ptr), stride, x.ptr, qbuf.ptr, out.ptr, cols, rows, @backingInt(kind), ids.ptr, count, repeat, g.stream));
+            try check(wk_graph_indexed(@ptrCast(weight.ptr), stride, x.ptr, qbuf.ptr, out.ptr, cols, rows, @backingInt(kind), ids.ptr, count, repeat, g.stream));
         } else {
-            try check(q35_grouped_experts(@ptrCast(weight.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, repeat, experts, @backingInt(kind), qbuf.ptr, work.ptr, g.stream));
+            try check(wk_grouped_experts(@ptrCast(weight.ptr), stride, x.ptr, out.ptr, cols, rows, ids.ptr, count, repeat, experts, @backingInt(kind), qbuf.ptr, work.ptr, g.stream));
         }
         var got: [count * rows]f32 = undefined;
         try g.get(std.mem.asBytes(&got), out);
@@ -1559,7 +1559,7 @@ fn checkLargeKRows(comptime kind: @import("../../gguf.zig").TensorType) !void {
     const x = try g.upload(std.mem.sliceAsBytes(input));
     const out = try g.alloc(tokens * rows);
     const scratch = try g.alloc(tokens * 73);
-    try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, cols, rows, @backingInt(kind), scratch.ptr, tokens, g.stream));
+    try check(wk_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, cols, rows, @backingInt(kind), scratch.ptr, tokens, g.stream));
     var actual: [tokens * rows]f32 = undefined;
     try g.get(std.mem.asBytes(&actual), out);
     for (0..tokens) |t| for (&weights, 0..) |*weight, r| {
@@ -1571,7 +1571,7 @@ fn checkLargeKRows(comptime kind: @import("../../gguf.zig").TensorType) !void {
 }
 
 test "BF16 稠密投影录图与重放逐元素对拍，覆盖原生 BF16、三种量化、多行块和非零尾行" {
-    if (!@import("build_options").cuda_linked or q35_gpu_cc() < 800) return;
+    if (!@import("build_options").cuda_linked or wk_gpu_cc() < 800) return;
     try checkDenseGemm(.q8_0, 1025);
     try checkDenseGemm(.q6_k, 1025);
     try checkDenseGemm(.q4_k, 1025);
@@ -1607,13 +1607,13 @@ fn checkGroupedBf16(cols: usize, rows: usize, split: usize, tokens: usize) !void
     var g = try Graph.init(a);
     defer g.deinit();
     const workspace = try g.alloc(1024 * 1024);
-    try check(q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4));
+    try check(wk_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4));
     const matrix = try g.upload(std.mem.sliceAsBytes(weights));
     const src = try g.upload(std.mem.sliceAsBytes(x));
     const bf_input = try g.alloc(x.len / 2);
     const out = try g.alloc(rows * tokens);
     // 每行仅首尾两个系数非零，可逐元素检查整段、分组与短尾段的权重和输出地址。
-    try check(q35_dense_project(g.dense, @ptrCast(matrix.ptr), src.ptr, out.ptr, ci(cols), ci(rows), ci(tokens), @backingInt(@import("../../gguf.zig").TensorType.bf16), 4096, ci(split), bf_input.ptr, null, g.stream));
+    try check(wk_dense_project(g.dense, @ptrCast(matrix.ptr), src.ptr, out.ptr, ci(cols), ci(rows), ci(tokens), @backingInt(@import("../../gguf.zig").TensorType.bf16), 4096, ci(split), bf_input.ptr, null, g.stream));
     const got = try a.alloc(f32, out.len);
     defer a.free(got);
     try g.get(std.mem.sliceAsBytes(got), out);
@@ -1684,7 +1684,7 @@ fn checkDenseGemm(comptime kind: @import("../../gguf.zig").TensorType, comptime 
             // 较小权重块强制同一张图多次使用临时区，覆盖末块的输出跨距。
             const a = g.tmp(tokens * cols / 2);
             const w = g.tmp(112 * cols / 2);
-            if (g.recording and q35_dense_project(g.dense, c.m.device.?, c.x.ptr, c.split.ptr, cols, rows, tokens, @intCast(@backingInt(kind)), 112, 173, a.ptr, w.ptr, g.stream) != 0) return error.CublasGemmFailed;
+            if (g.recording and wk_dense_project(g.dense, c.m.device.?, c.x.ptr, c.split.ptr, cols, rows, tokens, @intCast(@backingInt(kind)), 112, 173, a.ptr, w.ptr, g.stream) != 0) return error.CublasGemmFailed;
         }
     };
     var g = try Graph.init(std.testing.allocator);
@@ -1795,7 +1795,7 @@ fn checkRelativeTile(comptime tokens: usize, comptime cap: usize, starts: []cons
     const pos = try g.alloc(1);
     for (starts) |start| {
         try g.put(pos, std.mem.asBytes(&start));
-        try check(q35_graph_relative(kbuf.ptr, vbuf.ptr, parts[0].ptr, parts[1].ptr, parts[2].ptr, parts[3].ptr, bias.ptr, out.ptr, partial.ptr, pos.ptr, cap, heads, kv, hd, rd, extent, 0, slots, tokens, g.stream));
+        try check(wk_graph_relative(kbuf.ptr, vbuf.ptr, parts[0].ptr, parts[1].ptr, parts[2].ptr, parts[3].ptr, bias.ptr, out.ptr, partial.ptr, pos.ptr, cap, heads, kv, hd, rd, extent, 0, slots, tokens, g.stream));
         var actual: [tokens * heads * hd]f32 = undefined;
         try g.get(std.mem.asBytes(&actual), out);
         for (0..tokens) |r| for (0..heads) |h| {
@@ -1841,12 +1841,12 @@ test "稠密批量投影的完整四行组和各长度尾组与单行归约一�
     const x = try g.upload(std.mem.asBytes(&inputs));
     const out = try g.alloc(rows * tokens);
     for ([_]usize{ 64, cols }) |width| {
-        for (0..tokens) |i| try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x[i * width ..].ptr, out[i * rows ..].ptr, ci(width), rows, kind, out.ptr, 1, g.stream));
+        for (0..tokens) |i| try check(wk_graph_matvec_rows(@ptrCast(w.ptr), x[i * width ..].ptr, out[i * rows ..].ptr, ci(width), rows, kind, out.ptr, 1, g.stream));
         var ref: [tokens * rows]f32 = undefined;
         try g.get(std.mem.asBytes(&ref), out);
         for (8..tokens + 1) |n| {
             try g.clear(out);
-            try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, ci(width), rows, kind, out.ptr, ci(n), g.stream));
+            try check(wk_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, ci(width), rows, kind, out.ptr, ci(n), g.stream));
             var got: [tokens * rows]f32 = undefined;
             try g.get(std.mem.asBytes(&got), out);
             try std.testing.expectEqualSlices(f32, ref[0 .. n * rows], got[0 .. n * rows]);
@@ -1876,7 +1876,7 @@ test "四抽头批量卷积与逐行参照一致，覆盖动态系数、尾通�
         var input: [tokens * n]f32 = undefined;
         for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * (if (dyn) @as(f32, 0.09) else @as(f32, 0.15)));
         try g.put(x, std.mem.asBytes(&input));
-        try check(q35_graph_conv(x.ptr, hist.ptr, dw.ptr, if (dyn) dd.ptr else null, n, 4, heads, tokens, null, 0, g.stream));
+        try check(wk_graph_conv(x.ptr, hist.ptr, dw.ptr, if (dyn) dd.ptr else null, n, 4, heads, tokens, null, 0, g.stream));
         for (0..tokens) |r| for (0..n) |c| {
             const raw = input[r * n + c];
             var sum = raw;
@@ -1913,7 +1913,7 @@ test "FP32 分块投影与双精度逐行点积一致，覆盖词元尾块和不
     const out = try g.alloc(rows * tokens);
     const tmp = try g.alloc(cols * tokens);
     for ([_]usize{ 64, cols }) |width| {
-        try check(q35_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, ci(width), rows, @backingInt(@import("../../gguf.zig").TensorType.f32), tmp.ptr, tokens, g.stream));
+        try check(wk_graph_matvec_rows(@ptrCast(w.ptr), x.ptr, out.ptr, ci(width), rows, @backingInt(@import("../../gguf.zig").TensorType.f32), tmp.ptr, tokens, g.stream));
         var got: [tokens * rows]f32 = undefined;
         try g.get(std.mem.asBytes(&got), out);
         for (0..tokens) |t| for (0..rows) |r| {
@@ -1944,7 +1944,7 @@ test "长批窄 FP32 投影保留低位尾数并覆盖词元尾行" {
     var g = try Graph.init(a);
     defer g.deinit();
     const workspace = try g.alloc(1024 * 1024);
-    try check(q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4));
+    try check(wk_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4));
     const bytes = std.mem.sliceAsBytes(weights);
     const w = try g.upload(bytes);
     const Case = struct {
@@ -1970,7 +1970,7 @@ test "长批窄 FP32 投影保留低位尾数并覆盖词元尾行" {
 test "Q8_0 批量激活量化与逐块结果逐字节一致，覆盖零块、半整数和尾子组" {
     if (!@import("build_options").cuda_linked) return;
     const Quant = struct {
-        extern fn q35_launch_quantize_q8_0(F, F, c_int, P) c_int;
+        extern fn wk_launch_quantize_q8_0(F, F, c_int, P) c_int;
     };
     var g = try Graph.init(std.testing.allocator);
     defer g.deinit();
@@ -1989,10 +1989,10 @@ test "Q8_0 批量激活量化与逐块结果逐字节一致，覆盖零块、半
     const x = try g.upload(std.mem.asBytes(&input));
     const batch = try g.alloc((blocks * 34 + 3) / 4);
     const single = try g.alloc(batch.len);
-    try check(Quant.q35_launch_quantize_q8_0(x.ptr, batch.ptr, blocks, g.stream));
+    try check(Quant.wk_launch_quantize_q8_0(x.ptr, batch.ptr, blocks, g.stream));
     for (0..3) |chunk| {
         const first = chunk * 512;
-        try check(Quant.q35_launch_quantize_q8_0(x[first * 32 ..].ptr, single[first * 34 / 4 ..].ptr, ci(@min(512, blocks - first)), g.stream));
+        try check(Quant.wk_launch_quantize_q8_0(x[first * 32 ..].ptr, single[first * 34 / 4 ..].ptr, ci(@min(512, blocks - first)), g.stream));
     }
     var actual: [blocks * 34]u8 = undefined;
     var expected: [actual.len]u8 = undefined;
@@ -2001,7 +2001,7 @@ test "Q8_0 批量激活量化与逐块结果逐字节一致，覆盖零块、半
     try std.testing.expectEqualSlices(u8, &expected, &actual);
     // 把同一批输入当作一条宽解码行，逐块核对分开存放的比例和量化字节。
     const result = try g.alloc(1);
-    try check(q35_graph_matvec(@ptrCast(single.ptr), x.ptr, result.ptr, blocks * 32, 1, @backingInt(@import("../../gguf.zig").TensorType.q8_0), batch.ptr, g.stream));
+    try check(wk_graph_matvec(@ptrCast(single.ptr), x.ptr, result.ptr, blocks * 32, 1, @backingInt(@import("../../gguf.zig").TensorType.q8_0), batch.ptr, g.stream));
     try g.get(&actual, batch);
     for (0..blocks) |i| {
         try std.testing.expectEqualSlices(u8, expected[i * 34 ..][0..2], actual[blocks * 32 + i * 2 ..][0..2]);
@@ -2023,7 +2023,7 @@ test "批量嵌入按图重放的位置读取重复和乱序词元，输出与�
         out: Vec,
         offsets: Vec,
         fn record(c: *@This(), g: *Graph) !void {
-            if (g.recording) try check(q35_graph_gather_prompt(@intCast(@backingInt(c.kind)), @ptrCast(c.table.ptr), c.out.ptr, cols, ci(c.bytes), c.prompt.ptr, g.ctl.ptr, c.controls.ptr, rows, c.offsets.ptr, g.stream));
+            if (g.recording) try check(wk_graph_gather_prompt(@intCast(@backingInt(c.kind)), @ptrCast(c.table.ptr), c.out.ptr, cols, ci(c.bytes), c.prompt.ptr, g.ctl.ptr, c.controls.ptr, rows, c.offsets.ptr, g.stream));
         }
     };
     var g = try Graph.init(std.testing.allocator);
@@ -2106,8 +2106,8 @@ test "连续多行的旋转与缓存写入在图重放时按新起点定位" {
         var expected: [got.len]f32 = @splat(0);
         for (0..Case.rows) |t| {
             const row = expected[(pos + t) * Case.width ..][0..Case.width];
-            for (0..Case.heads) |h| b.host_ops.q35_host_rms_norm(row[h * Case.hd ..].ptr, input[t * Case.width + h * Case.hd ..].ptr, &w, Case.hd, 1e-5);
-            b.host_ops.q35_host_rope_neox(row.ptr, Case.heads, Case.hd, @intCast(pos + t), 10000);
+            for (0..Case.heads) |h| b.host_ops.wk_host_rms_norm(row[h * Case.hd ..].ptr, input[t * Case.width + h * Case.hd ..].ptr, &w, Case.hd, 1e-5);
+            b.host_ops.wk_host_rope_neox(row.ptr, Case.heads, Case.hd, @intCast(pos + t), 10000);
         }
         try g.clear(c.cache);
         try g.put(c.input, std.mem.asBytes(&input));
@@ -2155,7 +2155,7 @@ test "残差混合在地址表边界两侧重放并与逐词元标量结果一�
                 for (0..queries) |k| {
                     var want: [width]f32 = undefined;
                     var scores: [33]f32 = undefined;
-                    b.host_ops.q35_host_softmax_mix(&want, &rows, ci(count), q[k * width ..].ptr, width, &scores);
+                    b.host_ops.wk_host_softmax_mix(&want, &rows, ci(count), q[k * width ..].ptr, width, &scores);
                     for (want, got[(k * tokens + t) * width ..][0..width]) |ref, actual| try std.testing.expectApproxEqAbs(ref, actual, 1e-6);
                 }
             }
@@ -2186,7 +2186,7 @@ test "单词元一百二十八专家的八路选择与标量排序和权重一�
     for ([_]bool{ false, true }) |scaled| {
         for (&scores, 0..) |*v, i| v.* = if (scaled) @as(f32, @floatFromInt((i * 7) % 11)) - 5 else 1;
         try g.put(x, std.mem.asBytes(&scores));
-        try check(q35_graph_route(x.ptr, if (scaled) db.ptr else null, 128, 8, ids.ptr, ds.ptr, if (scaled) du.ptr else null, if (scaled) dd.ptr else null, us.ptr, 8, 1, g.stream));
+        try check(wk_graph_route(x.ptr, if (scaled) db.ptr else null, 128, 8, ids.ptr, ds.ptr, if (scaled) du.ptr else null, if (scaled) dd.ptr else null, us.ptr, 8, 1, g.stream));
         var actual: [8]c_int = undefined;
         var up_result: [8]f32 = undefined;
         var down_result: [8]f32 = undefined;
@@ -2195,7 +2195,7 @@ test "单词元一百二十八专家的八路选择与标量排序和权重一�
         try g.get(std.mem.asBytes(&down_result), ds);
         var ref: [8]c_int = undefined;
         var weights: [8]f32 = undefined;
-        b.host_ops.q35_host_sigmoid_topk(&scores, if (scaled) &bias else null, 128, 8, &ref, &weights, 8);
+        b.host_ops.wk_host_sigmoid_topk(&scores, if (scaled) &bias else null, 128, 8, &ref, &weights, 8);
         try std.testing.expectEqualSlices(c_int, &ref, &actual);
         for (ref, 0..) |id, i| {
             try std.testing.expectEqual(if (scaled) up[@intCast(id)] else 1, up_result[i]);
@@ -2227,11 +2227,11 @@ test "双输入归一化及双投影门控与标量一致，覆盖输出别名�
     const src = try g.upload(std.mem.asBytes(&a));
     const msg = try g.upload(std.mem.asBytes(&m));
     const pair = try g.alloc(n * 2);
-    try check(q35_graph_rms_pair(pair.ptr, src.ptr, msg.ptr, n, 1e-6, 1, g.stream));
+    try check(wk_graph_rms_pair(pair.ptr, src.ptr, msg.ptr, n, 1e-6, 1, g.stream));
     var want: [2 * n]f32 = undefined;
     var got: [2 * n]f32 = undefined;
-    b.host_ops.q35_host_rms_norm(&want, &a, null, n, 1e-6);
-    b.host_ops.q35_host_rms_norm(want[n..].ptr, &m, null, n, 1e-6);
+    b.host_ops.wk_host_rms_norm(&want, &a, null, n, 1e-6);
+    b.host_ops.wk_host_rms_norm(want[n..].ptr, &m, null, n, 1e-6);
     try g.get(std.mem.asBytes(&got), pair);
     for (want, got) |ref, v| try std.testing.expectApproxEqAbs(ref, v, 2e-6);
     const wg = try g.upload(std.mem.asBytes(&gain));
@@ -2247,9 +2247,9 @@ test "双输入归一化及双投影门控与标量一致，覆盖输出别名�
             fv[r] += c * forget[r * rank + i];
         }
     }
-    b.host_ops.q35_host_tanh_gated_update(&a, &m, &gv, &fv, n);
+    b.host_ops.wk_host_tanh_gated_update(&a, &m, &gv, &fv, n);
     for ([_]Vec{ pair[0..n], src }) |dst| {
-        try check(q35_graph_dual_project_update(@ptrCast(wg.ptr), @ptrCast(wf.ptr), dv.ptr, src.ptr, msg.ptr, dst.ptr, n, 1, g.stream));
+        try check(wk_graph_dual_project_update(@ptrCast(wg.ptr), @ptrCast(wf.ptr), dv.ptr, src.ptr, msg.ptr, dst.ptr, n, 1, g.stream));
         try g.get(std.mem.sliceAsBytes(got[0..n]), dst);
         for (a, got[0..n]) |ref, v| try std.testing.expectApproxEqAbs(ref, v, 2e-6);
     }
@@ -2359,16 +2359,16 @@ test "单步注意力分别裁剪两组查询头并将卷积后的键值写入�
             for (x, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i + 11 * step + 3 * j)) * 0.12);
             try g.put(arg.input[0..width], std.mem.asBytes(x));
             arg.dynamic = if (step % 2 == 1) dynamic.ptr else null;
-            b.host_ops.q35_host_residual_short_conv(x, &hist[j], &weights[j], if (arg.dynamic == null) null else &dyn, width, 4, heads);
+            b.host_ops.wk_host_residual_short_conv(x, &hist[j], &weights[j], if (arg.dynamic == null) null else &dyn, width, 4, heads);
             if (j == 0) {
-                b.host_ops.q35_host_clip_head_norm(x, null, 128, heads, 1.5, 1);
+                b.host_ops.wk_host_clip_head_norm(x, null, 128, heads, 1.5, 1);
             } else for (0..heads) |h| {
-                b.host_ops.q35_host_rms_norm(x[h * 128 ..].ptr, x[h * 128 ..].ptr, null, 128, 1e-6);
+                b.host_ops.wk_host_rms_norm(x[h * 128 ..].ptr, x[h * 128 ..].ptr, null, 128, 1e-6);
             }
             for (x, expected[j][(pos % slots) * width ..][0..width]) |v, *dst| dst.* = @floatCast(v);
         }
         for (queries) |row| try g.put(row.input[0..@intCast(row.width * q_heads)], std.mem.sliceAsBytes(query_input[0..@intCast(row.width * q_heads)]));
-        try check(q35_graph_prepare_attention(&queries, &args, g.ctl.ptr, slots, q_heads, heads, 0.75, 4, 1e-6, 1, null, null, 0, g.stream));
+        try check(wk_graph_prepare_attention(&queries, &args, g.ctl.ptr, slots, q_heads, heads, 0.75, 4, 1e-6, 1, null, null, 0, g.stream));
         for (queries) |row| {
             var want = query_input;
             var got: @TypeOf(want) = undefined;
@@ -2443,7 +2443,7 @@ test "加权卷积与残差共用一个节点，重放时历史只保存原始�
                 @memcpy(&want, x[0..n]);
                 try g.put(c.output, std.mem.asBytes(&want));
             }
-            b.host_ops.q35_host_residual_short_conv(&want, &hist, &w, null, n, 4, 1);
+            b.host_ops.wk_host_residual_short_conv(&want, &hist, &w, null, n, 4, 1);
             try g.run(&slot, &c, Case.record);
             var got: [n]f32 = undefined;
             var got_hist: [3 * n]f32 = undefined;
@@ -2509,7 +2509,7 @@ test "验证前缀选择首拒、中拒、全收和 EOS 的卷积历史与目标
     const x = try g.upload(std.mem.asBytes(&inputs));
     const records = try g.alloc(18);
     const offset = records[1..];
-    try check(q35_graph_conv(x.ptr, history.ptr, w.ptr, null, 2, 3, 1, 3, offset.ptr, 6, g.stream));
+    try check(wk_graph_conv(x.ptr, history.ptr, w.ptr, null, 2, 3, 1, 3, offset.ptr, 6, g.stream));
     const samples = try g.upload(std.mem.asBytes(&[3]u32{ 7, 8, 9 }));
     const chain = try g.alloc(2);
     const result = try g.alloc(3);
@@ -2522,12 +2522,12 @@ test "验证前缀选择首拒、中拒、全收和 EOS 的卷积历史与目标
     };
     for (cases) |c| {
         try g.put(chain, std.mem.asBytes(&c.draft));
-        try check(q35_graph_verify_rows(chain.ptr, samples.ptr, 2, c.eos, result.ptr, result.ptr + 1, result.ptr + 2, g.stream));
+        try check(wk_graph_verify_rows(chain.ptr, samples.ptr, 2, c.eos, result.ptr, result.ptr + 1, result.ptr + 2, g.stream));
         var got: [3]u32 = undefined;
         try g.get(std.mem.asBytes(&got), result);
         try std.testing.expectEqualSlices(u32, &.{ c.kept, c.row, 7 + c.row }, &got);
         const committed = try g.alloc(6);
-        try check(q35_graph_select_row(committed.ptr, records.ptr, result.ptr + 1, 6, g.stream));
+        try check(wk_graph_select_row(committed.ptr, records.ptr, result.ptr + 1, 6, g.stream));
         var state: [4]f32 = undefined;
         try g.get(std.mem.asBytes(&state), committed[1..5]);
         try std.testing.expectEqualSlices(f32, &histories[c.row], &state);
@@ -2560,7 +2560,7 @@ test "短批门控和专家残差卷积逐行匹配标量并保存每行历史" 
     const dc = try g.upload(std.mem.asBytes(&code));
     const dm = try g.upload(std.mem.asBytes(&msg));
     const out = try g.upload(std.mem.asBytes(&src));
-    try check(q35_graph_dual_project_update(@ptrCast(dg.ptr), @ptrCast(df.ptr), dc.ptr, out.ptr, dm.ptr, out.ptr, width, tokens, g.stream));
+    try check(wk_graph_dual_project_update(@ptrCast(dg.ptr), @ptrCast(df.ptr), dc.ptr, out.ptr, dm.ptr, out.ptr, width, tokens, g.stream));
     var got: [tokens * width]f32 = undefined;
     try g.get(std.mem.asBytes(&got), out);
     for (0..tokens) |t| for (0..width) |j| {
@@ -2584,14 +2584,14 @@ test "短批门控和专家残差卷积逐行匹配标量并保存每行历史" 
     const dh = try g.upload(std.mem.asBytes(&hist));
     const stride = hist.len + 5;
     const traces = try g.alloc(stride * tokens);
-    try check(q35_graph_conv4_add(dx.ptr, ds.ptr, out.ptr, dh.ptr, dw.ptr, dm.ptr, width, count, tokens, traces.ptr, stride, g.stream));
+    try check(wk_graph_conv4_add(dx.ptr, ds.ptr, out.ptr, dh.ptr, dw.ptr, dm.ptr, width, count, tokens, traces.ptr, stride, g.stream));
     try g.get(std.mem.asBytes(&got), out);
     for (0..tokens) |t| {
         var row: [width]f32 = @splat(0);
         for (0..count) |j| for (&row, x[(t * count + j) * width ..][0..width]) |*v, expert| {
             v.* += expert * scales[t * count + j];
         };
-        b.host_ops.q35_host_residual_short_conv(&row, &hist, &weights, null, width, 4, 1);
+        b.host_ops.wk_host_residual_short_conv(&row, &hist, &weights, null, width, 4, 1);
         var saved: [hist.len]f32 = undefined;
         try g.get(std.mem.asBytes(&saved), traces[t * stride ..]);
         try std.testing.expectEqualSlices(f32, &hist, &saved);
@@ -2668,7 +2668,7 @@ fn checkPoolGemm(comptime cap: usize) !void {
     var g = try Graph.init(a);
     defer g.deinit();
     const workspace = try g.alloc(1024 * 1024);
-    try check(q35_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4));
+    try check(wk_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4));
     const q = try g.upload(std.mem.sliceAsBytes(queries));
     const k = try g.upload(std.mem.sliceAsBytes(keys));
     try g.put(g.ctl, std.mem.asBytes(&pos));
@@ -3231,8 +3231,8 @@ fn checkGroupedProjection(comptime dim: usize, comptime gate_kind: @import("../.
     const a = std.testing.allocator;
     var graph = try Graph.init(a);
     defer graph.deinit();
-    try check(q35_launch_init_tables(graph.stream));
-    defer q35_launch_deinit_tables();
+    try check(wk_launch_init_tables(graph.stream));
+    defer wk_launch_deinit_tables();
     const experts = 8;
     const repeat = 2;
     const kinds = [_]@TypeOf(down){ gate_kind, gate_kind, down };
@@ -3314,7 +3314,7 @@ test "短批 Q8 门控同时量化及投影与标量一致" {
     const res = try g.upload(std.mem.asBytes(&residual));
     const out = try g.alloc(2 * width);
     for (1..3) |rows| {
-        try check(q35_project_q8_gate_mean(@ptrCast(w.ptr), x.ptr, res.ptr, out.ptr, width, ci(rows), g.stream));
+        try check(wk_project_q8_gate_mean(@ptrCast(w.ptr), x.ptr, res.ptr, out.ptr, width, ci(rows), g.stream));
         var actual: [2 * width]f32 = undefined;
         try g.get(std.mem.sliceAsBytes(actual[0 .. rows * width]), out);
         for (actual[0 .. rows * width], 0..) |y, i| {
@@ -3375,7 +3375,7 @@ test "四流投影加权平均的缓存和直接展开均与逐通道标量一�
     defer a.free(result);
     for (0..4) |pass| {
         if (pass == 3) {
-            if (q35_gpu_cc() != 809) break;
+            if (wk_gpu_cc() != 809) break;
             c.norm = try g.upload(std.mem.sliceAsBytes(residual[0 .. 4 * width]));
             c.inv = try g.upload(std.mem.sliceAsBytes(input[0 .. 4 * rows]));
         }
@@ -3398,7 +3398,7 @@ test "四流投影加权平均的缓存和直接展开均与逐通道标量一�
 }
 
 test "四流归一化投影保留行比例且八份 K 切片与标量相符" {
-    if (!@import("build_options").cuda_linked or q35_gpu_cc() != 809) return;
+    if (!@import("build_options").cuda_linked or wk_gpu_cc() != 809) return;
     const tokens = 896;
     const width = 2048;
     const cols = width * 4;

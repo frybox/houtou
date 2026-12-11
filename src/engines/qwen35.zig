@@ -1090,7 +1090,7 @@ pub const Engine = struct {
         errdefer g.deinit();
 
         if (context_size) |size| {
-            // attn.cu 的 Q35_ATTN_MAX_ROWS 决定每个头的概率缓冲区跨距。
+            // attn.cu 的 WK_ATTN_MAX_ROWS 决定每个头的概率缓冲区跨距。
             if (backend_kind == .cuda and size > 8192) return error.CudaAttentionContextExceeds8192;
             if (size > (g.getUint("qwen35.context_length") orelse max_seq)) return error.ContextLengthExceeded;
         }
@@ -1484,7 +1484,7 @@ pub const Engine = struct {
         // path scales that way.
         //
         // Measured on 27B IQ3_XXS, 525-token prompt (tok/s, this kernel only
-        // needs Q35_MMQ_MAX_TOKENS >= K):
+        // needs WK_MMQ_MAX_TOKENS >= K):
         //     K =  128 -> 170.3   525 = 5 chunks, i.e. 51.7 GB of weight reads
         //     K =  256 -> 184.1
         //     K =  512 -> 187.3   525 = 2 chunks
@@ -2527,7 +2527,7 @@ pub const Engine = struct {
     /// prices the whole overhead at ~594 ms.
     ///
     /// CORRECTNESS: this is pure code motion, not an algorithm change.  The
-    /// device kernel is `q35_gdn_step_rows_kernel`'s body verbatim with the
+    /// device kernel is `wk_gdn_step_rows_kernel`'s body verbatim with the
     /// token index as a loop variable (same __fmul_rn/__fadd_rn pinning, same
     /// i-order, same two-pass structure), and the CPU oracle for the new slot
     /// is literally the old `rows` successive calls.  Every operand that used to
@@ -3252,7 +3252,7 @@ pub const Engine = struct {
             if (g.conv.len > 0) self.exec.copyRange(self.gctx, g.conv, sn.conv);
             g.conv_len = sn.conv_len;
             // state：verify 的内核在**每行跑完后**把整份状态写进快照槽 `t`
-            // （0 基，见 `q35_gdn_step_rows_chunk_kernel` 的 `slot t` 注释与
+            // （0 基，见 `wk_gdn_step_rows_chunk_kernel` 的 `slot t` 注释与
             // `vGdnStepRowsSnap` 的 `@memcpy`）。所以「跑完 `rows` 行之后」的
             // 状态在**槽 `rows-1`**，不是槽 `rows`。
             //

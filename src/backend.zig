@@ -461,7 +461,7 @@ pub const Exec = struct {
         ///
         /// PREFILL ONLY in practice: the decode path must keep issuing single-row
         /// `rope64` calls because the decode CUDA graph identifies and retargets
-        /// those nodes by host-stub address (see `q35_func_rope64`).  Prefill
+        /// those nodes by host-stub address (see `wk_func_rope64`).  Prefill
         /// never captures a graph, so the batch reading is free there.
         rope64Rows: *const fn (g: StepCtx, ctx: *anyopaque, x: Buf, pos: u32, base: f32, rows: usize, heads: usize, hd: usize) void,
         /// RoPE over `rotary_dim` of each head, for architectures that are not

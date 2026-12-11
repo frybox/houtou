@@ -47,14 +47,14 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
-#define Q35_GDN_THREADS 128
+#define WK_GDN_THREADS 128
 
 // One block per value head; thread j owns output column j of the 128x128 state.
 //
 // `d_state` is the [kd, vd] slice for this head. kd == vd == 128 for every
 // Qwen3.5 variant (asserted host-side), so the grid is (128) threads and each
 // thread walks its own column, both passes.
-__global__ void q35_gdn_step_kernel(
+__global__ void wk_gdn_step_kernel(
     float *__restrict__ d_state,
     const float *__restrict__ d_k,
     const float *__restrict__ d_v,
@@ -98,7 +98,7 @@ __global__ void q35_gdn_step_kernel(
 }
 
 // Batched form: one block per value head, same one-thread-per-column mapping
-// and the SAME accumulation statements as `q35_gdn_step_kernel` above (the
+// and the SAME accumulation statements as `wk_gdn_step_kernel` above (the
 // __fmul_rn/__fadd_rn pinning is repeated verbatim, not factored behind a
 // helper, so that a diff of the two bodies stays a line-by-line read).
 //
@@ -110,7 +110,7 @@ __global__ void q35_gdn_step_kernel(
 // `heads` blocks in parallel are race-free -- which is exactly why km/delta had
 // to stop being single shared vd-float buffers (heads blocks writing one slice
 // would be a silent wrong answer, not a crash).
-extern "C" __global__ void q35_gdn_step_rows_kernel(
+extern "C" __global__ void wk_gdn_step_rows_kernel(
     float *__restrict__ d_state, int state_stride,
     const float *__restrict__ d_k, int k_stride,
     const float *__restrict__ d_v, int v_stride,
@@ -166,12 +166,12 @@ extern "C" __global__ void q35_gdn_step_rows_kernel(
 //   softplus(x) = x > 20 ? x : log1p(exp(x))
 // and `sigmoid(x) = 1/(1+exp(-x))` exactly as `elementwise.sigmoid` spells it,
 // so the only divergence is expf/log1pf accuracy (see the note on
-// `q35_launch_gdn_gamma` below).
-__device__ __forceinline__ float q35_softplus(float x) {
+// `wk_launch_gdn_gamma` below).
+__device__ __forceinline__ float wk_softplus(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
-extern "C" __global__ void q35_gdn_gamma_kernel(
+extern "C" __global__ void wk_gdn_gamma_kernel(
     const float *__restrict__ d_a_raw,
     float *__restrict__ d_b_raw,
     const float *__restrict__ d_ssm_a,
@@ -183,11 +183,11 @@ extern "C" __global__ void q35_gdn_gamma_kernel(
     if (h >= nv) return;
     // sigmoid(b) written back into b_raw, exactly like the CPU version.
     d_b_raw[h] = 1.0f / (1.0f + expf(-d_b_raw[h]));
-    const float g = d_ssm_a[h] * q35_softplus(d_a_raw[h] + d_dt_bias[h]);
+    const float g = d_ssm_a[h] * wk_softplus(d_a_raw[h] + d_dt_bias[h]);
     d_gamma[h] = expf(g);
 }
 
-extern "C" int q35_launch_gdn_step(float *d_state, const float *d_k,
+extern "C" int wk_launch_gdn_step(float *d_state, const float *d_k,
                                    const float *d_v, const float *d_q,
                                    float *d_km, float *d_delta, float *d_out,
                                    float gamma, float beta, int vd,
@@ -200,12 +200,12 @@ extern "C" int q35_launch_gdn_step(float *d_state, const float *d_k,
         // not check.  Refuse rather than launch a kernel that would read OOB.
         return cudaErrorInvalidValue;
     }
-    q35_gdn_step_kernel<<<1, Q35_GDN_THREADS, 0, (cudaStream_t)stream>>>(
+    wk_gdn_step_kernel<<<1, WK_GDN_THREADS, 0, (cudaStream_t)stream>>>(
         d_state, d_k, d_v, d_q, d_km, d_delta, d_out, gamma, beta, vd);
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_gdn_step_rows(float *d_state, int state_stride,
+extern "C" int wk_launch_gdn_step_rows(float *d_state, int state_stride,
                                         const float *d_k, int k_stride,
                                         const float *d_v, int v_stride,
                                         const float *d_q, int q_stride,
@@ -225,7 +225,7 @@ extern "C" int q35_launch_gdn_step_rows(float *d_state, int state_stride,
     // The kv-head index the kernel computes must land inside the caller's row
     // array; nk > heads would make `h % nk` a head the caller never addressed.
     if (nk > heads) return cudaErrorInvalidValue;
-    q35_gdn_step_rows_kernel<<<heads, Q35_GDN_THREADS, 0, (cudaStream_t)stream>>>(
+    wk_gdn_step_rows_kernel<<<heads, WK_GDN_THREADS, 0, (cudaStream_t)stream>>>(
         d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride,
         d_km, d_delta, d_out, d_gamma, d_beta, nk, kd, vd);
     return (int)cudaGetLastError();
@@ -235,19 +235,19 @@ extern "C" int q35_launch_gdn_step_rows(float *d_state, int state_stride,
 // kernel instead of once per launch.
 //
 // The steps are sequential by construction (`state` is the recurrence), so this
-// buys no parallelism over `q35_gdn_step_rows_kernel` -- it buys the launch.
+// buys no parallelism over `wk_gdn_step_rows_kernel` -- it buys the launch.
 // A 525-token prefill used to issue 525 launches per GDN layer (10,500 total at
 // 48 layers); each ran ~4 us of work but the host could not submit them faster
 // than ~57 us apart, so 641 ms of a 1752 ms prefill was the host, not the GPU.
 // Removing the loop entirely (measurement only, wrong results) took prefill
 // 299 -> 453 tok/s, i.e. the whole overhead was ~594 ms.
 //
-// Everything below is `q35_gdn_step_rows_kernel`'s body verbatim -- same
+// Everything below is `wk_gdn_step_rows_kernel`'s body verbatim -- same
 // intrinsics, same i-order, same pass structure -- with the token index `t`
 // advancing every strided base by one row.  The only edits are the loop and the
 // per-row pointer bumps, which is what keeps the two versions comparable
 // line by line.
-__global__ void q35_gdn_step_rows_chunk_kernel(
+__global__ void wk_gdn_step_rows_chunk_kernel(
     float *__restrict__ d_state, int state_stride,
     const float *__restrict__ d_k, int k_stride,
     const float *__restrict__ d_v, int v_stride,
@@ -321,7 +321,7 @@ __global__ void q35_gdn_step_rows_chunk_kernel(
     }
 }
 
-extern "C" int q35_launch_gdn_step_rows_chunk(float *d_state, int state_stride,
+extern "C" int wk_launch_gdn_step_rows_chunk(float *d_state, int state_stride,
                                               const float *d_k, int k_stride,
                                               const float *d_v, int v_stride,
                                               const float *d_q, int q_stride,
@@ -340,7 +340,7 @@ extern "C" int q35_launch_gdn_step_rows_chunk(float *d_state, int state_stride,
     if (vd != 128 || kd != 128) return cudaErrorInvalidValue;
     if (nk <= 0) return cudaErrorInvalidValue;
     if (nk > heads) return cudaErrorInvalidValue;
-    q35_gdn_step_rows_chunk_kernel<<<heads, Q35_GDN_THREADS, 0, (cudaStream_t)stream>>>(
+    wk_gdn_step_rows_chunk_kernel<<<heads, WK_GDN_THREADS, 0, (cudaStream_t)stream>>>(
         d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride,
         d_km, km_stride, d_delta, delta_stride, d_out, out_stride,
         d_gamma, gamma_stride, d_beta, beta_stride, nullptr, 0, nk, kd, vd, rows);
@@ -349,7 +349,7 @@ extern "C" int q35_launch_gdn_step_rows_chunk(float *d_state, int state_stride,
 
 // 每个线程独立负责一列状态，把 128 个分量留在寄存器中，
 // 在处理短批次时逐行写出所需的前缀快照。
-__global__ void q35_gdn_verify_columns(
+__global__ void wk_gdn_verify_columns(
     float *__restrict__ d_state, int state_stride,
     const float *__restrict__ d_k, int k_stride,
     const float *__restrict__ d_v, int v_stride,
@@ -401,7 +401,7 @@ __global__ void q35_gdn_verify_columns(
 // （`d_snap` 是 `nsnap * heads * kd * vd`）。推测解码的回滚靠它把"重跑 rows
 // 行递推"换成"改一个索引"。`d_snap == nullptr` 或 `nsnap == 0` 时行为与上一个
 // launcher 完全一致。
-extern "C" int q35_launch_gdn_step_rows_snap(float *d_state, int state_stride,
+extern "C" int wk_launch_gdn_step_rows_snap(float *d_state, int state_stride,
                                              const float *d_k, int k_stride,
                                              const float *d_v, int v_stride,
                                              const float *d_q, int q_stride,
@@ -420,13 +420,13 @@ extern "C" int q35_launch_gdn_step_rows_snap(float *d_state, int state_stride,
     // 一个 warp 负责 32 列。短批次验证期间把各列保存在寄存器里，
     // 沿用普通解码的规约顺序，在每个前缀末尾直接写出快照。
     if (rows <= 4 && d_snap && nsnap > 0) {
-        q35_gdn_verify_columns<<<dim3(4, heads), 32, 0, (cudaStream_t)stream>>>(
+        wk_gdn_verify_columns<<<dim3(4, heads), 32, 0, (cudaStream_t)stream>>>(
             d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride,
             d_km, km_stride, d_delta, delta_stride, d_out, out_stride,
             d_gamma, gamma_stride, d_beta, beta_stride, d_snap, nsnap, nk, rows);
         return (int)cudaGetLastError();
     }
-    q35_gdn_step_rows_chunk_kernel<<<heads, Q35_GDN_THREADS, 0, (cudaStream_t)stream>>>(
+    wk_gdn_step_rows_chunk_kernel<<<heads, WK_GDN_THREADS, 0, (cudaStream_t)stream>>>(
         d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride,
         d_km, km_stride, d_delta, delta_stride, d_out, out_stride,
         d_gamma, gamma_stride, d_beta, beta_stride,
@@ -436,7 +436,7 @@ extern "C" int q35_launch_gdn_step_rows_snap(float *d_state, int state_stride,
     return (int)cudaGetLastError();
 }
 
-extern "C" int q35_launch_gdn_gamma(const float *d_a_raw, float *d_b_raw,
+extern "C" int wk_launch_gdn_gamma(const float *d_a_raw, float *d_b_raw,
                                     const float *d_ssm_a,
                                     const float *d_dt_bias, float *d_gamma,
                                     int nv, void *stream)
@@ -444,7 +444,7 @@ extern "C" int q35_launch_gdn_gamma(const float *d_a_raw, float *d_b_raw,
     if (nv <= 0) return (int)cudaSuccess;
     const int threads = 32;
     const int blocks = (nv + threads - 1) / threads;
-    q35_gdn_gamma_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+    wk_gdn_gamma_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
         d_a_raw, d_b_raw, d_ssm_a, d_dt_bias, d_gamma, nv);
     return (int)cudaGetLastError();
 }
@@ -454,7 +454,7 @@ extern "C" int q35_launch_gdn_gamma(const float *d_a_raw, float *d_b_raw,
 // `gamma_stride`-apart gamma row; `d_ssm_a`/`d_dt_bias` are per-head model
 // weights shared by every token.  Per token the arithmetic is identical to the
 // single-token launcher, so a prefill chunk replaces `tokens` launches.
-__global__ void q35_gdn_gamma_rows_kernel(
+__global__ void wk_gdn_gamma_rows_kernel(
     const float *__restrict__ d_a_raw, float *__restrict__ d_b_raw,
     const float *__restrict__ d_ssm_a, const float *__restrict__ d_dt_bias,
     float *__restrict__ d_gamma, int nv, int a_stride, int b_stride,
@@ -467,11 +467,11 @@ __global__ void q35_gdn_gamma_rows_kernel(
     const int b_off = t * b_stride + h;
     // sigmoid(b) written back into b_raw, exactly like the CPU version.
     d_b_raw[b_off] = 1.0f / (1.0f + expf(-d_b_raw[b_off]));
-    const float g = d_ssm_a[h] * q35_softplus(d_a_raw[a_off] + d_dt_bias[h]);
+    const float g = d_ssm_a[h] * wk_softplus(d_a_raw[a_off] + d_dt_bias[h]);
     d_gamma[t * gamma_stride + h] = expf(g);
 }
 
-extern "C" int q35_launch_gdn_gamma_rows(const float *d_a_raw, float *d_b_raw,
+extern "C" int wk_launch_gdn_gamma_rows(const float *d_a_raw, float *d_b_raw,
                                          const float *d_ssm_a,
                                          const float *d_dt_bias, float *d_gamma,
                                          int nv, int tokens, int a_stride,
@@ -483,7 +483,7 @@ extern "C" int q35_launch_gdn_gamma_rows(const float *d_a_raw, float *d_b_raw,
         return (int)cudaErrorInvalidValue;
     const int threads = 32;
     const dim3 blocks((unsigned)((nv + threads - 1) / threads), (unsigned)tokens);
-    q35_gdn_gamma_rows_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+    wk_gdn_gamma_rows_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
         d_a_raw, d_b_raw, d_ssm_a, d_dt_bias, d_gamma, nv, a_stride, b_stride,
         gamma_stride);
     return (int)cudaGetLastError();
@@ -492,7 +492,7 @@ extern "C" int q35_launch_gdn_gamma_rows(const float *d_a_raw, float *d_b_raw,
 // ===========================================================================
 // Chunked GDN state update via the WY / UT transform.
 //
-// WHY: `q35_gdn_step_rows_chunk_kernel` above carries the recurrence one token
+// WHY: `wk_gdn_step_rows_chunk_kernel` above carries the recurrence one token
 // at a time, so its two i-loops run 2*rows times per thread and its only
 // parallelism is (head, column) = 48 x 128 = 6144 threads.  On the 27B that is
 // 2.6% of the box's 233k thread slots, and the per-thread `acc` chain is a
@@ -533,7 +533,7 @@ extern "C" int q35_launch_gdn_gamma_rows(const float *d_a_raw, float *d_b_raw,
 //   1. an f64 reference of the block form against the literal per-token loop
 //      agrees to 1e-7 relative on state, km, delta and out for C = 8/16/32 at
 //      rows = 525;
-//   2. the kernel against `q35_launch_gdn_step_rows_chunk` on the device:
+//   2. the kernel against `wk_launch_gdn_step_rows_chunk` on the device:
 //      out 3.3e-07, state 1.6e-07, delta 6.9e-08, km 1.8e-06 relative.
 // The identity is exact because the decay factors telescope: gamma_r*g_{r-1} =
 // g_r and gamma_r*(g_{r-1}/g_u) = g_r/g_u.
@@ -549,13 +549,13 @@ extern "C" int q35_launch_gdn_gamma_rows(const float *d_a_raw, float *d_b_raw,
 // (products against S_prev are hoisted out of the t loop, and the solve order
 // is triangular).  That is the same trade llama.cpp makes; the CPU oracle in
 // src/engine.zig stays the per-token form, so the two implementations agree to
-// f32 rounding rather than to the last bit.  `q35_launch_gdn_step_rows_chunk`
+// f32 rounding rather than to the last bit.  `wk_launch_gdn_step_rows_chunk`
 // stays in the file as that reference.
-#define Q35_GDN_BLK 8       // tokens per block (C)
-#define Q35_GDN_V   64      // value columns per block
-#define Q35_GDN_WY_THREADS 1024
+#define WK_GDN_BLK 8       // tokens per block (C)
+#define WK_GDN_V   64      // value columns per block
+#define WK_GDN_WY_THREADS 1024
 
-__global__ __launch_bounds__(Q35_GDN_WY_THREADS) void q35_gdn_step_wy_kernel(
+__global__ __launch_bounds__(WK_GDN_WY_THREADS) void wk_gdn_step_wy_kernel(
     float *__restrict__ d_state, int state_stride,
     const float *__restrict__ d_k, int k_stride,
     const float *__restrict__ d_v, int v_stride,
@@ -567,7 +567,7 @@ __global__ __launch_bounds__(Q35_GDN_WY_THREADS) void q35_gdn_step_wy_kernel(
     const float *__restrict__ d_beta, int beta_stride,
     int nk, int kd, int vd, int rows)
 {
-    constexpr int C = Q35_GDN_BLK, V = Q35_GDN_V, THR = Q35_GDN_WY_THREADS;
+    constexpr int C = WK_GDN_BLK, V = WK_GDN_V, THR = WK_GDN_WY_THREADS;
     extern __shared__ float sh[];
     float *s_state = sh;                        // kd*V   this slice's state columns
     float *s_k     = s_state + (size_t)kd * V;  // C*kd
@@ -696,7 +696,7 @@ __global__ __launch_bounds__(Q35_GDN_WY_THREADS) void q35_gdn_step_wy_kernel(
 
 // 8 个线程共同持有一列递归状态，连续处理整块提示词。
 // K^T S 和 Q^T S 仅在组内规约，线程块之间无需交换状态。
-__global__ void q35_gdn_prefill_columns(
+__global__ void wk_gdn_prefill_columns(
     float *__restrict__ d_state, int state_stride,
     const float *__restrict__ d_k, int k_stride,
     const float *__restrict__ d_v, int v_stride,
@@ -754,7 +754,7 @@ __global__ void q35_gdn_prefill_columns(
     for (int i = 0; i < dims; ++i) col[(lane + i * lanes) * 128] = state[i];
 }
 
-extern "C" int q35_launch_gdn_step_wy(float *d_state, int state_stride,
+extern "C" int wk_launch_gdn_step_wy(float *d_state, int state_stride,
                                       const float *d_k, int k_stride,
                                       const float *d_v, int v_stride,
                                       const float *d_q, int q_stride,
@@ -768,12 +768,12 @@ extern "C" int q35_launch_gdn_step_wy(float *d_state, int state_stride,
 {
     if (kd == 128 && vd == 128 && nk > 0 && nk <= heads && heads > 0 && rows >= 32) {
         constexpr int threads = 128;
-        q35_gdn_prefill_columns<<<dim3(128 * 8 / threads, heads), threads, 0, (cudaStream_t)stream>>>(
+        wk_gdn_prefill_columns<<<dim3(128 * 8 / threads, heads), threads, 0, (cudaStream_t)stream>>>(
             d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, km_stride,
             d_delta, delta_stride, d_out, out_stride, d_gamma, gamma_stride, d_beta, beta_stride, nk, rows);
         return cudaGetLastError();
     }
-    constexpr int C = Q35_GDN_BLK, V = Q35_GDN_V;
+    constexpr int C = WK_GDN_BLK, V = WK_GDN_V;
     if (heads <= 0 || rows <= 0) return (int)cudaSuccess;
     // The kernel's fast path is the 128-wide k/q head this model family uses.
     if (kd != 128) return cudaErrorInvalidValue;
@@ -790,13 +790,13 @@ extern "C" int q35_launch_gdn_step_wy(float *d_state, int state_stride,
         // Dynamic shared above the 48 KB static limit needs the opt-in, and it
         // is per kernel instantiation, not per module.
         const cudaError_t st = cudaFuncSetAttribute(
-            (const void *)q35_gdn_step_wy_kernel,
+            (const void *)wk_gdn_step_wy_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shmem);
         if (st != cudaSuccess) { (void)cudaGetLastError(); return (int)st; }
         attr_done = true;
     }
     const int blocks = heads * (vd / V);
-    q35_gdn_step_wy_kernel<<<blocks, Q35_GDN_WY_THREADS, shmem, (cudaStream_t)stream>>>(
+    wk_gdn_step_wy_kernel<<<blocks, WK_GDN_WY_THREADS, shmem, (cudaStream_t)stream>>>(
         d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride,
         d_km, km_stride, d_delta, delta_stride, d_out, out_stride,
         d_gamma, gamma_stride, d_beta, beta_stride, nk, kd, vd, rows);
