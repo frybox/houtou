@@ -655,12 +655,15 @@ pub const Engine = struct {
         const free = backend.freeDeviceBytes();
         const reserve: usize = 1536 << 20;
         if (free <= reserve) return;
-        // 默认关闭：当前逐层 grouped 的发射/搬运开销在 10 个专家规模下
-        // 仍大于 CPU 批量任务；用 WUKONG_QWEN4_EXPERT_CACHE_MIB 显式开启。
-        const v = @import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_CACHE_MIB") orelse return;
-        const mib = std.fmt.parseInt(usize, v, 10) catch return;
-        if (mib == 0) return;
-        const budget = @min(free - reserve, mib << 20);
+        // 默认把余量做成热专家槽；显存更小的机器按实际余量缩小。
+        // WUKONG_QWEN4_EXPERT_CACHE_MIB=0 可关闭，正数则限上限。
+        var budget: usize = @min(free - reserve, 8 << 30);
+        if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_CACHE_MIB")) |v| {
+            const mib = std.fmt.parseInt(usize, v, 10) catch 0;
+            if (mib == 0) return;
+            const want: usize = mib << 20;
+            budget = @min(free - reserve, want);
+        }
         var per_slot: usize = 0;
         for (e.layers) |w| {
             per_slot += planeBytes(w.experts.a);
@@ -724,6 +727,9 @@ pub const Engine = struct {
             .scratch_ints = @intCast(scratch_ints),
             .max_count = max_count,
         };
+        if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROFILE")) |path| {
+            try e.fillFromProfile(a, path);
+        }
         std.debug.print("[qwen4exp] 热专家槽：每层 {d} 个，共 {d} 个，约 {d} MiB；命中 {d} 次后换入；scratch={d}\n", .{ slots, slots * e.layers.len, budget >> 20, promote_at, scratch_ints });
     }
 
@@ -739,6 +745,46 @@ pub const Engine = struct {
         const dp = planeBytes(w.down);
         try e.o.copyToDevice(c.down.device.? + slot * dp, w.down.bytes[expert * dp ..][0..dp]);
         c.slot_of[expert] = @intCast(slot);
+    }
+
+    /// 从 STRP v1 专家热度文件预填槽位（与 Strata 的 --expert-profile 同格式）。
+    /// 文件存在时不再用 prompt 校准，省掉请求内 8GB 的首次搬运。
+    fn fillFromProfile(e: *Engine, a: A, path: Bytes) !void {
+        const data = std.Io.Dir.cwd().readFileAlloc(e.io, path, a, .limited(64 << 20)) catch |err| {
+            std.debug.print("[qwen4exp] 读取专家 profile 失败 {s}: {s}，退回 prompt 校准\n", .{ path, @errorName(err) });
+            return;
+        };
+        if (data.len < 24 or !std.mem.eql(u8, data[0..4], "STRP")) {
+            std.debug.print("[qwen4exp] 专家 profile 头无效，退回 prompt 校准\n", .{});
+            return;
+        }
+        const version = std.mem.readInt(u32, data[4..8], .little);
+        const nl = std.mem.readInt(u32, data[8..12], .little);
+        const ne = std.mem.readInt(u32, data[12..16], .little);
+        const n_ranked = std.mem.readInt(u32, data[20..24], .little);
+        const layers_n: u32 = @intCast(e.layers.len);
+        const experts_n: u32 = @intCast(e.layers[0].experts.a.planes);
+        if (version != 1 or nl != layers_n or ne != experts_n) {
+            std.debug.print("[qwen4exp] 专家 profile 与模型不匹配，退回 prompt 校准\n", .{});
+            return;
+        }
+        const cache = &e.cache.?;
+        var filled: usize = 0;
+        const limit: usize = @min(@as(usize, n_ranked), (data.len - 24) / 4);
+        for (0..limit) |i| {
+            const off: usize = 24 + i * 4;
+            const l: usize = std.mem.readInt(u16, data[off..][0..2], .little);
+            const ex: usize = std.mem.readInt(u16, data[off + 2 ..][0..2], .little);
+            if (l >= e.layers.len or ex >= e.layers[0].experts.a.planes) continue;
+            const c = &cache.layers[l];
+            if (c.next >= c.gate.planes) continue;
+            const slot = c.next;
+            c.next += 1;
+            try e.promote(l, ex, slot);
+            filled += 1;
+        }
+        cache.calibrate = false;
+        std.debug.print("[qwen4exp] 从 profile 预填 {d} 个专家槽\n", .{filled});
     }
 
     /// 返回专家所在的设备槽；槽已满返回 null（该专家走 CPU）。
@@ -760,10 +806,15 @@ pub const Engine = struct {
     }
 
     /// 用预填充阶段统计的热度填满专家槽，然后关闭校准。
-    fn fillCache(e: *Engine, a: A) !void {
+    fn fillCache(e: *Engine, a: A, count: usize) !void {
         const cache = &(e.cache orelse return);
         if (!cache.calibrate) return;
         cache.calibrate = false;
+        // 极短生成不值得付预填成本，也不在解码中懒换入。
+        if (count < 8) {
+            cache.promote_at = std.math.maxInt(u16);
+            return;
+        }
         const ne = e.layers[0].experts.a.planes;
         const used = try a.alloc(bool, ne);
         @memset(used, false);
@@ -1115,7 +1166,7 @@ pub const Engine = struct {
             _ = step.reset(.retain_capacity);
             try e.forward(step.allocator(), state.layers, tokens[0 .. i + 1], state.ple_history, if (i + 1 == prompt.len) logits else null);
         }
-        try e.fillCache(a);
+        try e.fillCache(a, count);
         const mid = std.Io.Clock.Timestamp.now(e.io, .awake);
         var produced: usize = 0;
         var eos = false;
