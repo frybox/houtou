@@ -9,6 +9,9 @@ const Bytes = []const u8;
 const Matrix = backend.Matrix;
 const Sampler = @import("../sampler.zig").Sampler;
 extern fn f32_dot_f32(c_int, [*]const f32, [*]const f32) f32;
+extern fn wk_selected_swiglu(gate: [*]const u8, up: [*]const u8, stride: usize, x: [*]const f32, q: [*]u8, out: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: [*]const c_int, count: c_int, repeat: c_int, stream: ?*anyopaque) c_int;
+extern fn wk_grouped_experts(w: [*]const u8, stride: usize, x: [*]const f32, out: [*]f32, cols: c_int, rows: c_int, ids: [*]const c_int, count: c_int, repeat: c_int, experts: c_int, kind: c_int, q: [*]u8, scratch: [*]c_int, stream: ?*anyopaque) c_int;
+extern fn wk_expert_tile_ints(count: c_int, experts: c_int, kind: c_int) c_int;
 fn ci(x: usize) c_int {
     return @intCast(x);
 }
@@ -39,23 +42,134 @@ fn applyPle(res: [*]f32, key: [*]f32, value: [*]const f32, kn: [*]const f32, qn:
     }
 }
 
-fn applyRecurrent(out: [*]f32, qkv: [*]f32, z: [*]const f32, ba: [*]const f32, dt: [*]const f32, decay: [*]const f32, weights: [*]const f32, norm: [*]const f32, history: [*]f32, state: [*]f32, pos: usize, taps: usize, dim: usize, nk: usize, nv: usize, eps: f32) void {
+const AttnHead = struct {
+    out: [*]f32,
+    q: [*]const f32,
+    ck: [*]const f32,
+    cv: [*]const f32,
+    bk: [*]const f32,
+    bv: [*]const f32,
+    scores: [*]f32,
+    past: usize,
+    block: usize,
+    heads: usize,
+    kv: usize,
+    dim: usize,
+    fn run(p: *anyopaque, h: usize) void {
+        const s: *@This() = @ptrCast(@alignCast(p));
+        const n = s.past + s.block;
+        const stride = s.kv * s.dim;
+        const off = (h / (s.heads / s.kv)) * s.dim;
+        const sc = s.scores + h * n;
+        var peak: f32 = -std.math.inf(f32);
+        for (0..n) |t| {
+            const k = if (t < s.past) s.ck + t * stride else s.bk + (t - s.past) * stride;
+            sc[t] = f32_dot_f32(ci(s.dim), s.q + h * s.dim, k + off) / @sqrt(@as(f32, @floatFromInt(s.dim)));
+            peak = @max(peak, sc[t]);
+        }
+        var sum: f32 = 0;
+        for (0..n) |t| {
+            sc[t] = @exp(sc[t] - peak);
+            sum += sc[t];
+        }
+        const row = s.out + h * s.dim;
+        @memset(row[0..s.dim], 0);
+        for (0..n) |t| {
+            const v = if (t < s.past) s.cv + t * stride else s.bv + (t - s.past) * stride;
+            ops.wk_host_axpy(row, v + off, ci(s.dim), sc[t] / sum);
+        }
+    }
+};
+
+const GdnConv = struct {
+    out: [*]f32,
+    x: [*]const f32,
+    history: [*]f32,
+    w: [*]const f32,
+    width: usize,
+    offset: usize,
+    pos: usize,
+    taps: usize,
+    dilation: usize,
+    fn run(p: *anyopaque, i: usize) void {
+        const s: *@This() = @ptrCast(@alignCast(p));
+        const ch = s.offset + i;
+        const span = (s.taps - 1) * s.dilation;
+        const cur = s.x[i];
+        const wc = s.w + i * s.taps;
+        var acc = cur * wc[s.taps - 1];
+        if (span != 0) {
+            for (0..s.taps - 1) |j| acc += wc[j] * s.history[((s.pos + j * s.dilation) % span) * s.width + ch];
+            s.history[(s.pos % span) * s.width + ch] = cur;
+        }
+        s.out[i] = acc * sigmoid(acc);
+    }
+};
+
+const GdnHead = struct {
+    out: [*]f32,
+    qkv: [*]f32,
+    z: [*]const f32,
+    ba: [*]const f32,
+    dt: [*]const f32,
+    decay: [*]const f32,
+    norm: [*]const f32,
+    state: [*]f32,
+    gamma: [*]const f32,
+    beta: [*]const f32,
+    dim: usize,
+    nk: usize,
+    nv: usize,
+    eps: f32,
+    /// 一列 (head, j) 的递推：列与列之间完全独立。
+    fn column(p: *anyopaque, r: usize) void {
+        const s: *@This() = @ptrCast(@alignCast(p));
+        const h = r / s.dim;
+        const j = r % s.dim;
+        const kh = h % s.nk;
+        const g = s.gamma[h];
+        const b = s.beta[h];
+        const col = s.state + (h * s.dim + j) * s.dim;
+        const k = s.qkv + (s.nk + kh) * s.dim;
+        const q = s.qkv + kh * s.dim;
+        const v = s.qkv + (2 * s.nk + h) * s.dim;
+        const delta = b * (v[j] - g * f32_dot_f32(ci(s.dim), col, k));
+        for (0..s.dim) |i| col[i] = g * col[i] + delta * k[i];
+        s.out[h * s.dim + j] = f32_dot_f32(ci(s.dim), col, q) / @sqrt(@as(f32, @floatFromInt(s.dim)));
+    }
+    fn normGate(p: *anyopaque, h: usize) void {
+        const s: *@This() = @ptrCast(@alignCast(p));
+        const y = s.out + h * s.dim;
+        ops.wk_host_rms_norm(y, y, s.norm, ci(s.dim), s.eps);
+        ops.wk_host_mul_sigmoid(y, s.z + h * s.dim, ci(s.dim));
+    }
+};
+
+fn applyRecurrent(out: [*]f32, qkv: [*]f32, z: [*]const f32, ba: [*]const f32, dt: [*]const f32, decay: [*]const f32, weights: [*]const f32, norm: [*]const f32, history: [*]f32, state: [*]f32, pos: usize, taps: usize, dim: usize, nk: usize, nv: usize, eps: f32, pool: *backend.MatvecContext) void {
     const channels = ci((2 * nk + nv) * dim);
-    ops.wk_host_conv_silu(qkv, qkv, history, weights, channels, channels, 0, ci(pos), ci(taps), 1);
+    const tc = if (prof_on) nowNs() else 0;
+    var conv_ctx = GdnConv{ .out = qkv, .x = qkv, .history = history, .w = weights, .width = @intCast(channels), .offset = 0, .pos = pos, .taps = taps, .dilation = 1 };
+    pool.parallelMap(&conv_ctx, GdnConv.run, @intCast(channels));
+    if (prof_on) prof_conv_ns += nowNs() - tc;
     for (0..2 * nk) |h| {
         const x = qkv + h * dim;
         ops.wk_host_scale_copy(x, x, ci(dim), 1 / @sqrt(f32_dot_f32(ci(dim), x, x) + eps));
     }
     // 转换器按交错顺序存放值头，见 qwen4exp.cpp 的线性注意力路径。
+    // 递推的列之间独立，按 (head, column) 展平后交给线程池。
+    std.debug.assert(nv <= 128);
+    var gamma_buf: [128]f32 = undefined;
+    var beta_buf: [128]f32 = undefined;
     for (0..nv) |h| {
-        const kh = h % nk;
         const alpha = ba[nv + h] + dt[h];
-        const gamma = @exp(decay[h] * (@max(alpha, 0) + std.math.log1p(@exp(-@abs(alpha)))));
-        const y = out + h * dim;
-        ops.wk_host_delta_step(y, state + h * dim * dim, qkv + kh * dim, qkv + (nk + kh) * dim, qkv + (2 * nk + h) * dim, ci(dim), gamma, sigmoid(ba[h]));
-        ops.wk_host_rms_norm(y, y, norm, ci(dim), eps);
-        ops.wk_host_mul_sigmoid(y, z + h * dim, ci(dim));
+        gamma_buf[h] = @exp(decay[h] * (@max(alpha, 0) + std.math.log1p(@exp(-@abs(alpha)))));
+        beta_buf[h] = sigmoid(ba[h]);
     }
+    var ctx = GdnHead{ .out = out, .qkv = qkv, .z = z, .ba = ba, .dt = dt, .decay = decay, .norm = norm, .state = state, .gamma = &gamma_buf, .beta = &beta_buf, .dim = dim, .nk = nk, .nv = nv, .eps = eps };
+    const th = if (prof_on) nowNs() else 0;
+    pool.parallelMap(&ctx, GdnHead.column, nv * dim);
+    pool.parallelMap(&ctx, GdnHead.normGate, nv);
+    if (prof_on) prof_gdn_head_ns += nowNs() - th;
 }
 
 fn uint(g: *const gguf.File, comptime key: Bytes) !usize {
@@ -103,7 +217,32 @@ fn zeros(a: A, n: usize) ![]f32 {
     @memset(x, 0);
     return x;
 }
+var prof_on: bool = false;
+var prof_io: std.Io = undefined;
+var prof_dense_ns: u64 = 0;
+var prof_expert_ns: u64 = 0;
+var prof_expert_bytes: usize = 0;
+var prof_tokens: usize = 0;
+var prof_total_ns: u64 = 0;
+var prof_hc_ns: u64 = 0;
+var prof_hc_norm_ns: u64 = 0;
+var prof_hc_gate_ns: u64 = 0;
+var prof_mixer_ns: u64 = 0;
+var prof_gdn_ns: u64 = 0;
+var prof_conv_ns: u64 = 0;
+var prof_gdn_head_ns: u64 = 0;
+var prof_attn_ns: u64 = 0;
+var prof_ple_ns: u64 = 0;
+
+fn nowNs() u64 {
+    return @intCast(std.Io.Clock.Timestamp.now(prof_io, .awake).raw.nanoseconds);
+}
+
 fn projected(a: A, o: *backend.MatvecContext, m: Matrix, x: []const f32, plane: usize) ![]f32 {
+    const t = if (prof_on) nowNs() else 0;
+    defer if (prof_on) {
+        prof_dense_ns += nowNs() - t;
+    };
     const y = try a.alloc(f32, m.rows);
     try m.apply(o, y, x, plane);
     return y;
@@ -150,6 +289,20 @@ const Loader = struct {
         return .{ .a = try l.matrixHost(first ++ ".weight", n, p, planes), .b = try l.matrixHost(second ++ ".weight", n, q, planes), .split = p };
     }
 };
+const HcGate = struct {
+    y: [*]f32,
+    x: [*]const f32,
+    gate: [*]const f32,
+    n: usize,
+    streams: usize,
+    fn run(p: *anyopaque, i: usize) void {
+        const s: *@This() = @ptrCast(@alignCast(p));
+        var acc: f32 = 0;
+        for (0..s.streams) |k| acc += s.x[k * s.n + i] * sigmoid(s.gate[k * s.n + i]);
+        s.y[i] = acc / @as(f32, @floatFromInt(s.streams));
+    }
+};
+
 pub const Pair = struct {
     a: Matrix,
     b: ?Matrix = null,
@@ -164,6 +317,59 @@ pub const Pair = struct {
         return projected(a, o, p.a, x, plane);
     }
 };
+
+fn planeBytes(m: Matrix) usize {
+    return m.bytes.len / m.planes;
+}
+
+fn expertTileInts(count: usize, experts: usize, kind: c_int) usize {
+    if (comptime backend.cuda_built) return @intCast(@max(1, wk_expert_tile_ints(@intCast(count), @intCast(experts), kind)));
+    return 1;
+}
+
+/// 一个专家平面的设备视图：`base` 里按槽号紧凑排列。
+fn cacheView(m: Matrix, base: [*]u8, slots: usize) Matrix {
+    const plane = planeBytes(m);
+    return .{
+        .bytes = m.bytes[0 .. plane * slots],
+        .device = base,
+        .cols = m.cols,
+        .rows = m.rows,
+        .planes = slots,
+        .kind = m.kind,
+    };
+}
+
+const CacheLayer = struct {
+    gate: Matrix,
+    up: ?Matrix = null,
+    down: Matrix,
+    /// `expert -> 槽号`，-1 表示未驻留。
+    slot_of: []i16,
+    /// 路由命中计数：达到阈值才换入，避免把只出现一次的冷专家搬上卡。
+    heat: []u16,
+    next: usize = 0,
+};
+
+/// 热专家槽：VRAM 里按层保存最近/最热专家的 gate/up/down 平面。
+/// 槽满后新的专家不再换入，直接交给 CPU 计算（温专家）。
+const ExpertCache = struct {
+    layers: []CacheLayer,
+    /// 同一专家被路由多少次后才换入显存。
+    promote_at: u16 = 2,
+    /// 预填充阶段只统计热度、不换入；预填充结束后按热度一次性填槽。
+    calibrate: bool = true,
+    ids_host: []c_int,
+    ids_dev: [*]c_int,
+    x_dev: [*]f32,
+    x_cap: usize,
+    swiglu: [*]f32,
+    down_out: [*]f32,
+    q: [*]u8,
+    scratch: [*]c_int,
+    scratch_ints: usize,
+    max_count: usize,
+};
 pub const HC = struct {
     norm: []const f32,
     down: Pair,
@@ -176,16 +382,22 @@ pub const HC = struct {
         };
     }
     fn mix(h: HC, a: A, e: *Engine, res: []const f32) !struct { x: []f32, inject: []const f32 } {
+        const tn = if (prof_on) nowNs() else 0;
         const xn = try a.alloc(f32, res.len);
         for (0..e.hc) |s| {
             const i = s * e.d;
             rms(xn[i..][0..e.d], res[i..][0..e.d], h.norm[i..][0..e.d], e.eps);
         }
+        if (prof_on) prof_hc_norm_ns += nowNs() - tn;
         const lo = try h.down.apply(a, &e.o, xn, 0);
         ops.wk_host_silu_div(lo.ptr, ci(h.down.split), @floatFromInt(e.hc));
         const gates = try projected(a, &e.o, h.up, lo[0..h.down.split], 0);
         const x = try a.alloc(f32, e.d);
-        ops.wk_host_sigmoid_weighted_mean(x.ptr, xn.ptr, gates.ptr, ci(e.d), ci(e.hc));
+        const tg = if (prof_on) nowNs() else 0;
+        var gate_ctx = HcGate{ .y = x.ptr, .x = xn.ptr, .gate = gates.ptr, .n = e.d, .streams = e.hc };
+        const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else &e.o;
+        pool.parallelMap(&gate_ctx, HcGate.run, e.d);
+        if (prof_on) prof_hc_gate_ns += nowNs() - tg;
         return .{ .x = x, .inject = lo[h.down.split..] };
     }
 };
@@ -209,6 +421,7 @@ pub const Engine = struct {
     /// 专家留在主机时使用；稠密权重仍由 `o`（CUDA）计算。
     host_o: ?backend.MatvecContext = null,
     host_experts: bool = false,
+    cache: ?ExpertCache = null,
     sampler: Sampler,
     limit: usize,
     eos: u32,
@@ -240,6 +453,7 @@ pub const Engine = struct {
         e.nextn = null;
         e.host_o = null;
         e.host_experts = false;
+        e.cache = null;
         e.arena = .init(parent);
         errdefer e.arena.deinit();
         const a = e.arena.allocator();
@@ -327,10 +541,11 @@ pub const Engine = struct {
             hostExpertsFor(backend.freeDeviceBytes(), all_bytes, expert_bytes, ple_bytes)
         else
             false;
-        if (e.host_experts) {
+        if (kind == .cuda and backend.cuda_built) {
+            // 即使专家全部驻留，GDN/HC 的主机并行循环也需要一个 CPU 线程池。
             e.host_o = try backend.initCpuMatvec(a, io, threads, wide);
             errdefer if (e.host_o) |*h| h.deinit();
-            std.debug.print("[qwen4exp] 专家留在主机（显存不足），由 CPU 计算；稠密权重仍在设备\n", .{});
+            if (e.host_experts) std.debug.print("[qwen4exp] 专家留在主机（显存不足），由 CPU 计算；稠密权重仍在设备\n", .{});
         }
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");
@@ -433,7 +648,187 @@ pub const Engine = struct {
                 .conv = try l.vec("ple_conv1d.weight", wide * taps),
             };
         }
+        try e.initCache(a);
     }
+    fn initCache(e: *Engine, a: A) !void {
+        if (!e.host_experts or e.o != .cuda or !backend.cuda_built) return;
+        const free = backend.freeDeviceBytes();
+        const reserve: usize = 1536 << 20;
+        if (free <= reserve) return;
+        // 默认关闭：当前逐层 grouped 的发射/搬运开销在 10 个专家规模下
+        // 仍大于 CPU 批量任务；用 WUKONG_QWEN4_EXPERT_CACHE_MIB 显式开启。
+        const v = @import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_CACHE_MIB") orelse return;
+        const mib = std.fmt.parseInt(usize, v, 10) catch return;
+        if (mib == 0) return;
+        const budget = @min(free - reserve, mib << 20);
+        var per_slot: usize = 0;
+        for (e.layers) |w| {
+            per_slot += planeBytes(w.experts.a);
+            if (w.experts.b) |b| per_slot += planeBytes(b);
+            per_slot += planeBytes(w.down);
+        }
+        if (per_slot == 0) return;
+        const slots = @min(e.layers[0].experts.a.planes, budget / per_slot);
+        if (slots == 0) return;
+        const max_count: usize = 16;
+        var max_ff: usize = 0;
+        var max_cols: usize = e.d;
+        for (e.layers) |w| {
+            max_ff = @max(max_ff, w.experts.split);
+            max_cols = @max(max_cols, w.experts.a.cols);
+        }
+        var scratch_ints: usize = 1;
+        for (e.layers) |w| {
+            scratch_ints = @max(scratch_ints, expertTileInts(max_count, w.experts.a.planes, @intCast(@intFromEnum(w.experts.a.kind))));
+            if (w.experts.b) |b| scratch_ints = @max(scratch_ints, expertTileInts(max_count, b.planes, @intCast(@intFromEnum(b.kind))));
+            scratch_ints = @max(scratch_ints, expertTileInts(max_count, w.down.planes, @intCast(@intFromEnum(w.down.kind))));
+        }
+        const ids_host = try a.alloc(c_int, max_count);
+        const ids_dev: [*]c_int = @ptrCast(@alignCast(try e.o.allocDevice(max_count * @sizeOf(c_int))));
+        const x_dev: [*]f32 = @ptrCast(@alignCast(try e.o.allocDevice(max_cols * @sizeOf(f32))));
+        const swiglu: [*]f32 = @ptrCast(@alignCast(try e.o.allocDevice(max_count * max_ff * @sizeOf(f32))));
+        const down_out: [*]f32 = @ptrCast(@alignCast(try e.o.allocDevice(max_count * e.d * @sizeOf(f32))));
+        const q: [*]u8 = try e.o.allocDevice(64 << 10);
+        const scratch: [*]c_int = @ptrCast(@alignCast(try e.o.allocDevice(scratch_ints * @sizeOf(c_int))));
+        const cls = try a.alloc(CacheLayer, e.layers.len);
+        for (e.layers, cls) |w, *c| {
+            const gp = planeBytes(w.experts.a);
+            c.gate = cacheView(w.experts.a, try e.o.allocDevice(gp * slots), slots);
+            if (w.experts.b) |b| {
+                const up = planeBytes(b);
+                c.up = cacheView(b, try e.o.allocDevice(up * slots), slots);
+            }
+            const dp = planeBytes(w.down);
+            c.down = cacheView(w.down, try e.o.allocDevice(dp * slots), slots);
+            c.slot_of = try a.alloc(i16, w.experts.a.planes);
+            @memset(c.slot_of, -1);
+            c.heat = try a.alloc(u16, w.experts.a.planes);
+            @memset(c.heat, 0);
+            c.next = 0;
+        }
+        var promote_at: u16 = 2;
+        if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROMOTE")) |pv| {
+            promote_at = std.fmt.parseInt(u16, pv, 10) catch 2;
+        }
+        e.cache = .{
+            .layers = cls,
+            .promote_at = promote_at,
+            .ids_host = ids_host,
+            .ids_dev = ids_dev,
+            .x_dev = x_dev,
+            .x_cap = max_cols,
+            .swiglu = swiglu,
+            .down_out = down_out,
+            .q = q,
+            .scratch = scratch,
+            .scratch_ints = @intCast(scratch_ints),
+            .max_count = max_count,
+        };
+        std.debug.print("[qwen4exp] 热专家槽：每层 {d} 个，共 {d} 个，约 {d} MiB；命中 {d} 次后换入；scratch={d}\n", .{ slots, slots * e.layers.len, budget >> 20, promote_at, scratch_ints });
+    }
+
+    fn promote(e: *Engine, layer: usize, expert: usize, slot: usize) !void {
+        const c = &e.cache.?.layers[layer];
+        const w = e.layers[layer];
+        const gp = planeBytes(w.experts.a);
+        try e.o.copyToDevice(c.gate.device.? + slot * gp, w.experts.a.bytes[expert * gp ..][0..gp]);
+        if (w.experts.b) |b| {
+            const up = planeBytes(b);
+            try e.o.copyToDevice(c.up.?.device.? + slot * up, b.bytes[expert * up ..][0..up]);
+        }
+        const dp = planeBytes(w.down);
+        try e.o.copyToDevice(c.down.device.? + slot * dp, w.down.bytes[expert * dp ..][0..dp]);
+        c.slot_of[expert] = @intCast(slot);
+    }
+
+    /// 返回专家所在的设备槽；槽已满返回 null（该专家走 CPU）。
+    fn slotFor(e: *Engine, layer: usize, expert: usize) !?usize {
+        const c = &e.cache.?.layers[layer];
+        if (c.slot_of[expert] >= 0) return @intCast(c.slot_of[expert]);
+        const h = &c.heat[expert];
+        if (h.* < std.math.maxInt(u16)) h.* += 1;
+        // 预填充阶段只收集热度，预填充结束后由 fillCache 一次性填槽，
+        // 避免把只出现一两次的专家逐个搬上卡（实测会把 16 token 的
+        // 生成拖到 7 tok/s）。
+        if (e.cache.?.calibrate) return null;
+        if (h.* < e.cache.?.promote_at) return null;
+        if (c.next >= c.gate.planes) return null;
+        const slot = c.next;
+        c.next += 1;
+        try e.promote(layer, expert, slot);
+        return slot;
+    }
+
+    /// 用预填充阶段统计的热度填满专家槽，然后关闭校准。
+    fn fillCache(e: *Engine, a: A) !void {
+        const cache = &(e.cache orelse return);
+        if (!cache.calibrate) return;
+        cache.calibrate = false;
+        const ne = e.layers[0].experts.a.planes;
+        const used = try a.alloc(bool, ne);
+        @memset(used, false);
+        for (e.layers, 0..) |_, li| {
+            const c = &cache.layers[li];
+            if (c.next != 0) continue;
+            @memset(used, false);
+            while (c.next < c.gate.planes) {
+                var best: usize = ne;
+                var best_h: u16 = 0;
+                for (0..ne) |ex| {
+                    if (used[ex] or c.heat[ex] == 0) continue;
+                    if (best == ne or c.heat[ex] > best_h) {
+                        best = ex;
+                        best_h = c.heat[ex];
+                    }
+                }
+                if (best == ne) break;
+                used[best] = true;
+                const slot = c.next;
+                c.next += 1;
+                try e.promote(li, best, slot);
+            }
+        }
+    }
+
+    /// 热专家整层一次算完：gate/up+SwiGLU 一次发射，down 一次发射，
+    /// 只在两端各一次 H2D/D2H。当前 down 仅支持 IQ4_NL（其余类型由调用方
+    /// 退回逐专家路径）。
+    fn gpuResidentGrouped(e: *Engine, layer: usize, x: []const f32, slots: []const usize, out: []f32) !void {
+        if (comptime backend.cuda_built) return gpuResidentGroupedImpl(e, layer, x, slots, out);
+        return error.CudaNotBuilt;
+    }
+    fn gpuResidentGroupedImpl(e: *Engine, layer: usize, x: []const f32, slots: []const usize, out: []f32) !void {
+        const cache = &e.cache.?;
+        const c = &cache.layers[layer];
+        const w = e.layers[layer];
+        const count = slots.len;
+        if (count == 0 or count > cache.max_count) return error.InvalidConfig;
+        for (slots, 0..) |s, j| cache.ids_host[j] = @intCast(s);
+        e.o.copyToDevice(@ptrCast(cache.ids_dev), std.mem.sliceAsBytes(cache.ids_host[0..count])) catch |err| {
+            std.debug.print("[qwen4exp] 上传槽号失败 count={d} err={s}\n", .{ count, @errorName(err) });
+            return err;
+        };
+        try e.o.copyToDevice(@ptrCast(cache.x_dev), std.mem.sliceAsBytes(x));
+        const f = w.experts.split;
+        const stride = planeBytes(w.experts.a);
+        const row_bytes = w.experts.a.cols * gguf.blockBytes(w.experts.a.kind) / gguf.blockElems(w.experts.a.kind);
+        const gate = c.gate.device.?;
+        const up = if (c.up) |u| u.device.? else gate + f * row_bytes;
+        const kind: c_int = @intCast(@intFromEnum(w.experts.a.kind));
+        const rc0 = wk_selected_swiglu(gate, up, stride, cache.x_dev, cache.q, cache.swiglu, @intCast(w.experts.a.cols), @intCast(f), kind, cache.ids_dev, @intCast(count), @intCast(count), null);
+        if (rc0 != 0) {
+            std.debug.print("[qwen4exp] selected_swiglu rc={d} count={d} kind={d}\n", .{ rc0, count, kind });
+            return error.CudaMatvecFailed;
+        }
+        const dk: c_int = @intCast(@intFromEnum(w.down.kind));
+        const rc = wk_grouped_experts(c.down.device.?, planeBytes(w.down), cache.swiglu, cache.down_out, @intCast(w.down.cols), @intCast(w.down.rows), cache.ids_dev, @intCast(count), 1, @intCast(w.down.planes), dk, cache.q, cache.scratch, null);
+        if (rc != 0) {
+            std.debug.print("[qwen4exp] down grouped rc={d} count={d} kind={d}\n", .{ rc, count, dk });
+            return error.CudaMatvecFailed;
+        }
+        try e.o.copyFromDevice(std.mem.sliceAsBytes(out), @ptrCast(cache.down_out));
+    }
+
     pub fn deinit(e: *Engine) void {
         if (e.host_o) |*h| h.deinit();
         e.o.deinit();
@@ -494,13 +889,18 @@ pub const Engine = struct {
             @memcpy(gate[h * e.hd ..][0..e.hd], qg[(2 * h + 1) * e.hd ..][0..e.hd]);
         }
         const y = try a.alloc(f32, q.len);
-        ops.wk_host_block_attention(y.ptr, q.ptr, keys.ptr, values.ptr, ci(n), keys.ptr, values.ptr, 0, ci(e.heads), ci(e.kv), ci(e.hd), (try a.alloc(f32, n)).ptr);
+        const scores = try a.alloc(f32, e.heads * n);
+        var attn_ctx = AttnHead{ .out = y.ptr, .q = q.ptr, .ck = keys.ptr, .cv = values.ptr, .bk = keys.ptr, .bv = values.ptr, .scores = scores.ptr, .past = n, .block = 0, .heads = e.heads, .kv = e.kv, .dim = e.hd };
+        const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else &e.o;
+        pool.parallelMap(&attn_ctx, AttnHead.run, e.heads);
         ops.wk_host_mul_sigmoid(y.ptr, gate.ptr, ci(y.len));
         return projected(a, &e.o, w.out, y, 0);
     }
     fn forward(e: *Engine, session: A, state: []State, history: []const u32, ple_hist: []f32, logits: ?[]f32) !void {
         const pos = history.len - 1;
         const tok = history[pos];
+        if (prof_on) prof_tokens += 1;
+        const t_forward = if (prof_on) nowNs() else 0;
         if (tok >= e.embed.rows) return error.InvalidToken;
         const res = try session.alloc(f32, e.d * e.hc);
         e.embed.row(res[0..e.d], tok);
@@ -512,27 +912,44 @@ pub const Engine = struct {
             const a = work.allocator();
             if (e.ple) |p| {
                 if (i == p.layer) {
+                    const t_ple = if (prof_on) nowNs() else 0;
                     const emb = try a.alloc(f32, e.d);
                     const indices = try a.alloc(usize, p.sizes.len);
                     readPleRow(p, emb, indices, history);
                     const k = try projected(a, &e.o, p.key, emb, 0);
                     const v = try projected(a, &e.o, p.value, emb, 0);
                     applyPle(res.ptr, k.ptr, v.ptr, p.kn.ptr, p.qn.ptr, p.cn.ptr, p.conv.ptr, ple_hist.ptr, (try a.alloc(f32, e.d)).ptr, e.d, e.hc, p.taps, p.mul.len, pos, e.eps);
+                    if (prof_on) prof_ple_ns += nowNs() - t_ple;
                 }
             }
+            const t_hc0 = if (prof_on) nowNs() else 0;
             const pre = try w.pre.mix(a, e, res);
+            if (prof_on) prof_hc_ns += nowNs() - t_hc0;
+            const t_mix = if (prof_on) nowNs() else 0;
+            const host_pool = if (e.host_o) |*h| h else &e.o;
             const out = switch (w.mixer) {
                 .linear => |l| out: {
+                    const tg = if (prof_on) nowNs() else 0;
                     const qz = try l.qkvz.apply(a, &e.o, pre.x, 0);
                     const ba = try l.ba.apply(a, &e.o, pre.x, 0);
                     const y = try a.alloc(f32, e.nv * e.dim);
-                    applyRecurrent(y.ptr, qz.ptr, qz[l.qkvz.split..].ptr, ba.ptr, l.dt.ptr, l.decay.ptr, l.conv.ptr, l.norm.ptr, s.hist.ptr, s.delta.ptr, pos, e.taps, e.dim, e.nk, e.nv, e.eps);
-                    break :out try projected(a, &e.o, l.out, y, 0);
+                    applyRecurrent(y.ptr, qz.ptr, qz[l.qkvz.split..].ptr, ba.ptr, l.dt.ptr, l.decay.ptr, l.conv.ptr, l.norm.ptr, s.hist.ptr, s.delta.ptr, pos, e.taps, e.dim, e.nk, e.nv, e.eps, host_pool);
+                    const r = try projected(a, &e.o, l.out, y, 0);
+                    if (prof_on) prof_gdn_ns += nowNs() - tg;
+                    break :out r;
                 },
-                .attn => |at| try e.attention(a, at, s, pre.x, pos),
+                .attn => |at| blk: {
+                    const ta = if (prof_on) nowNs() else 0;
+                    const r = try e.attention(a, at, s, pre.x, pos);
+                    if (prof_on) prof_attn_ns += nowNs() - ta;
+                    break :blk r;
+                },
             };
+            if (prof_on) prof_mixer_ns += nowNs() - t_mix;
             inject(res.ptr, out.ptr, pre.inject.ptr, e.d, e.hc);
+            const t_hc1 = if (prof_on) nowNs() else 0;
             const post = try w.post.mix(a, e, res);
+            if (prof_on) prof_hc_ns += nowNs() - t_hc1;
             const x = post.x;
             const router = try projected(a, &e.o, w.router, x, 0);
             const ids = try a.alloc(c_int, e.top);
@@ -546,15 +963,91 @@ pub const Engine = struct {
             const shared_weight = 1 / (1 + @exp(-g));
             const mixed = try zeros(a, e.d);
             ops.wk_host_axpy(mixed.ptr, sum.ptr, ci(e.d), shared_weight);
-            // 主机专家走 CPU 上下文，其余（及全部驻留显存时）仍走设备。
-            const expert_ctx = if (e.host_experts) &e.host_o.? else &e.o;
-            for (ids, weights) |id, weight| {
+            const tex = if (prof_on) nowNs() else 0;
+            var expert_bytes: usize = 0;
+            if (e.host_experts) {
+                const count = ids.len;
+                const f = w.experts.split;
+                const gpu_slots = try a.alloc(usize, count);
+                const gpu_w = try a.alloc(f32, count);
+                const cpu_planes = try a.alloc(usize, count);
+                const cpu_w = try a.alloc(f32, count);
+                var ng: usize = 0;
+                var nc: usize = 0;
+                for (ids, weights) |id, weight| {
+                    const plane: usize = @intCast(id);
+                    if (e.cache != null) {
+                        if (try e.slotFor(i, plane)) |slot| {
+                            gpu_slots[ng] = slot;
+                            gpu_w[ng] = weight;
+                            ng += 1;
+                            continue;
+                        }
+                    }
+                    cpu_planes[nc] = plane;
+                    cpu_w[nc] = weight;
+                    nc += 1;
+                }
+                var blob = planeBytes(w.experts.a);
+                if (w.experts.b) |b| blob += planeBytes(b);
+                blob += planeBytes(w.down);
+                expert_bytes += (ng + nc) * blob;
+                // 热专家：IQ4_NL down 走整层两次发射；Q2_0 只有 3 层，
+                // 退回逐专家路径。
+                if (ng != 0) {
+                    const c = &e.cache.?.layers[i];
+                    if (w.down.kind == .iq4_nl) {
+                        const gpu_out = try a.alloc(f32, ng * e.d);
+                        try e.gpuResidentGrouped(i, x, gpu_slots[0..ng], gpu_out);
+                        for (gpu_w[0..ng], 0..) |weight, j| ops.wk_host_axpy(mixed.ptr, gpu_out[j * e.d ..].ptr, ci(e.d), weight * e.expert_scale);
+                    } else {
+                        const gpu_pair = Pair{ .a = c.gate, .b = c.up, .split = f };
+                        for (gpu_slots[0..ng], gpu_w[0..ng]) |slot, weight| {
+                            const pair = try gpu_pair.apply(a, &e.o, x, slot);
+                            ops.wk_host_swiglu(pair.ptr, pair[f..].ptr, ci(f));
+                            const y = try projected(a, &e.o, c.down, pair[0..f], slot);
+                            ops.wk_host_axpy(mixed.ptr, y.ptr, ci(e.d), weight * e.expert_scale);
+                        }
+                    }
+                }
+                // 温专家：CPU 批量算，三次 pool 任务覆盖整层。
+                if (nc != 0) {
+                    const host = &e.host_o.?;
+                    const shared = [_][]const f32{x};
+                    const down_out = try a.alloc(f32, nc * e.d);
+                    const xs = try a.alloc([]const f32, nc);
+                    const planes = cpu_planes[0..nc];
+                    if (w.experts.b) |up| {
+                        const gate = try a.alloc(f32, nc * f);
+                        const u = try a.alloc(f32, nc * f);
+                        host.matvecExperts2(w.experts.a, up, planes, x, gate, u);
+                        for (0..nc) |j| {
+                            ops.wk_host_swiglu(gate[j * f ..].ptr, u[j * f ..].ptr, ci(f));
+                            xs[j] = gate[j * f ..][0..f];
+                        }
+                    } else {
+                        const both = try a.alloc(f32, nc * 2 * f);
+                        host.matvecExperts(w.experts.a, planes, &shared, both);
+                        for (0..nc) |j| {
+                            const row = both[j * 2 * f ..][0 .. 2 * f];
+                            ops.wk_host_swiglu(row.ptr, row[f..].ptr, ci(f));
+                            xs[j] = row[0..f];
+                        }
+                    }
+                    host.matvecExperts(w.down, planes, xs, down_out);
+                    for (cpu_w[0..nc], 0..) |weight, j| ops.wk_host_axpy(mixed.ptr, down_out[j * e.d ..].ptr, ci(e.d), weight * e.expert_scale);
+                }
+            } else for (ids, weights) |id, weight| {
                 const plane: usize = @intCast(id);
-                const pair = try w.experts.apply(a, expert_ctx, x, plane);
+                const pair = try w.experts.apply(a, &e.o, x, plane);
                 const f = w.experts.split;
                 ops.wk_host_swiglu(pair.ptr, pair[f..].ptr, ci(f));
-                const y = try projected(a, expert_ctx, w.down, pair[0..f], plane);
+                const y = try projected(a, &e.o, w.down, pair[0..f], plane);
                 ops.wk_host_axpy(mixed.ptr, y.ptr, ci(e.d), weight * e.expert_scale);
+            }
+            if (prof_on) {
+                prof_expert_ns += nowNs() - tex;
+                prof_expert_bytes += expert_bytes;
             }
             inject(res.ptr, mixed.ptr, post.inject.ptr, e.d, e.hc);
         }
@@ -563,6 +1056,7 @@ pub const Engine = struct {
             const end = try e.final.mix(work.allocator(), e, res);
             try e.head.apply(&e.o, dst, end.x, 0);
         }
+        if (prof_on) prof_total_ns += nowNs() - t_forward;
     }
     fn initState(e: *Engine, mem: A, cap: usize) !struct { layers: []State, ple_history: []f32 } {
         const st = try mem.alloc(State, e.layers.len);
@@ -594,6 +1088,15 @@ pub const Engine = struct {
         if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
         const count = @min(n, e.limit - prompt.len);
         const cap = prompt.len + count;
+        prof_on = @import("../process_env.zig").get("WUKONG_QWEN4_PROF") != null;
+        if (prof_on) {
+            prof_io = e.io;
+            prof_dense_ns = 0;
+            prof_expert_ns = 0;
+            prof_expert_bytes = 0;
+            prof_tokens = 0;
+            prof_total_ns = 0;
+        }
         // 预算内走全因果注意力，超过预算时按查询选择已完成的池。
         if (backend.cuda_built and e.o == .cuda and !e.host_experts and e.budget <= 8192 and e.layers[0].router.rows <= 8192 and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_NO_BATCH") orelse "0", "1"))
             return CudaGraph.generate(e, a, prompt, count, n, progress, ctx, halt);
@@ -612,6 +1115,7 @@ pub const Engine = struct {
             _ = step.reset(.retain_capacity);
             try e.forward(step.allocator(), state.layers, tokens[0 .. i + 1], state.ple_history, if (i + 1 == prompt.len) logits else null);
         }
+        try e.fillCache(a);
         const mid = std.Io.Clock.Timestamp.now(e.io, .awake);
         var produced: usize = 0;
         var eos = false;
@@ -631,6 +1135,22 @@ pub const Engine = struct {
             }
         }
         const ms = @as(f64, @floatFromInt(mid.durationTo(std.Io.Clock.Timestamp.now(e.io, .awake)).raw.nanoseconds)) / 1e6;
+        if (prof_on) {
+            const dense_ms = @as(f64, @floatFromInt(prof_dense_ns)) / 1e6;
+            const expert_ms = @as(f64, @floatFromInt(prof_expert_ns)) / 1e6;
+            const gbs = if (prof_expert_ns != 0) @as(f64, @floatFromInt(prof_expert_bytes)) / @as(f64, @floatFromInt(prof_expert_ns)) else 0;
+            const hc_ms = @as(f64, @floatFromInt(prof_hc_ns)) / 1e6;
+            const hc_norm_ms = @as(f64, @floatFromInt(prof_hc_norm_ns)) / 1e6;
+            const hc_gate_ms = @as(f64, @floatFromInt(prof_hc_gate_ns)) / 1e6;
+            const mix_ms = @as(f64, @floatFromInt(prof_mixer_ns)) / 1e6;
+            const ple_ms = @as(f64, @floatFromInt(prof_ple_ns)) / 1e6;
+            const total_ns = @as(f64, @floatFromInt(prof_total_ns)) / 1e6;
+            const gdn_ms = @as(f64, @floatFromInt(prof_gdn_ns)) / 1e6;
+            const conv_ms = @as(f64, @floatFromInt(prof_conv_ns)) / 1e6;
+            const head_ms = @as(f64, @floatFromInt(prof_gdn_head_ns)) / 1e6;
+            const attn_ms = @as(f64, @floatFromInt(prof_attn_ns)) / 1e6;
+            std.debug.print("[qwen4exp-prof] forwards={d} fwd_total={d:.1}ms dense={d:.1}ms expert={d:.1}ms ({d:.1} GB/s) hc={d:.1}ms (norm={d:.1} gate={d:.1}) mixer={d:.1}ms (gdn={d:.1} conv={d:.1} heads={d:.1} attn={d:.1}) ple={d:.1}ms other={d:.1}ms\n", .{ prof_tokens, total_ns, dense_ms, expert_ms, gbs, hc_ms, hc_norm_ms, hc_gate_ms, mix_ms, gdn_ms, conv_ms, head_ms, attn_ms, ple_ms, total_ns - dense_ms - expert_ms - hc_ms - mix_ms - ple_ms });
+        }
         return .{
             .tokens = try a.dupe(u32, tokens[prompt.len..][0..produced]),
             .prefill_ms = @as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6,
@@ -1362,6 +1882,8 @@ test "PLE 门控与膨胀卷积保留不同词元的历史" {
     }
 }
 test "GDN 输出使用 sigmoid 门并按值头独立推进状态" {
+    var pool = try backend.MatvecContext.init(std.testing.allocator, std.testing.io, .cpu, 1, 1, 1);
+    defer pool.deinit();
     var hist: [1]f32 = undefined;
     var state = [_]f32{ 0.1, 0.2 };
     var reference = state;
@@ -1370,7 +1892,7 @@ test "GDN 输出使用 sigmoid 门并按值头独立推进状态" {
         var qkv = [_]f32{ 1, -1, 2, 3 };
         const z = [_]f32{ -2, 1 };
         var y: [2]f32 = undefined;
-        applyRecurrent(&y, &qkv, &z, &.{ 0, 0, 0, 0 }, &.{ 0, 0 }, &.{ -1, -1 }, &.{ 1, 1, 1, 1 }, &.{1}, &hist, &state, t, 1, 1, 1, 2, eps);
+        applyRecurrent(&y, &qkv, &z, &.{ 0, 0, 0, 0 }, &.{ 0, 0 }, &.{ -1, -1 }, &.{ 1, 1, 1, 1 }, &.{1}, &hist, &state, t, 1, 1, 1, 2, eps, &pool);
         const qr: f32 = 1 / (1 + @exp(@as(f32, -1)));
         const kr: f32 = -1 / (1 + @exp(@as(f32, 1)));
         const q = qr / @sqrt(qr * qr + eps);

@@ -2085,17 +2085,27 @@ pub const MatvecContext = struct {
     a: std.mem.Allocator,
     workers: ?*pool_mod.Pool,
     act: []u8,
+    /// 批量专家路径的激活暂存：最多 16 个专家，每个一份量化激活。
+    act_multi: []u8,
     pub fn init(a: std.mem.Allocator, io: std.Io, threads: usize, cols: usize) !MatvecContext {
         simd.init();
         const act = try a.alloc(u8, q8kScratchBytes(cols) + 34);
         errdefer a.free(act);
-        return .{ .a = a, .act = act, .workers = try pool_mod.init(io, a, if (threads == 0) 8 else threads) };
+        const max_act = @max(q8ScratchBytes(cols), q8kScratchBytes(cols));
+        const act_multi = try a.alloc(u8, 16 * max_act);
+        errdefer a.free(act_multi);
+        return .{ .a = a, .act = act, .act_multi = act_multi, .workers = try pool_mod.init(io, a, if (threads == 0) 8 else threads) };
     }
     pub fn deinit(o: *MatvecContext) void {
         if (o.workers) |w| pool_mod.deinit(w, o.a);
         o.a.free(o.act);
+        o.a.free(o.act_multi);
     }
 };
+pub fn parallelMap(o: *MatvecContext, ctx: *anyopaque, run: *const fn (*anyopaque, usize) void, count: usize) void {
+    if (count == 0) return;
+    pool_mod.parallel(o.workers, .{ .map = .{ .ctx = ctx, .run = run, .count = count } });
+}
 pub fn readWeightRow(m: backend.Matrix, dst: []f32, id: usize) void {
     if (m.kind == .iq4_nl and c_kernels.cpuHasAvx2() and c_kernels.cpuHasF16c()) {
         const blocks = m.cols / gguf.blockElems(.iq4_nl);
@@ -2185,8 +2195,164 @@ pub fn matvecPlane(o: *MatvecContext, m: backend.Matrix, dst: []f32, x: []const 
     pool_mod.parallel(o.workers, .{ .quantN = .{ .act_block = .b32, .out = dst.ptr, .data = data, .act = o.act.ptr, .act_len = o.act.len, .blk_bytes = gguf.blockBytes(m.kind), .blk_elems = gguf.blockElems(m.kind), .bpr = n / 256, .cols = n, .rows = rows, .k = 1, .dot32 = dot, .dot256 = undefined } });
 }
 
-pub fn mulMatVecId(o: *MatvecContext, m: backend.Matrix, ids: []const c_int, x: backend.Buf, y: backend.Buf) void {
-    const repeat = ids.len / (x.len / m.cols);
+fn matvecExpertsFallback(o: *MatvecContext, m: backend.Matrix, planes: []const usize, xs: []const []const f32, out: []f32) void {
+    const stride = m.bytes.len / m.planes;
+    for (planes, 0..) |p, i| matvecPlane(o, m, out[i * m.rows ..][0..m.rows], xs[if (xs.len == 1) 0 else i], p * stride);
+}
+
+/// 一个层里多个专家的同一种投影合并成一次 pool 任务。
+/// `xs.len == 1` 表示所有专家共用同一输入（gate/up）；否则每个专家一份。
+/// 输出按专家优先排列：`out[e * m.rows + r]`。
+pub fn matvecExperts(o: *MatvecContext, m: backend.Matrix, planes: []const usize, xs: []const []const f32, out: []f32) void {
+    const count = planes.len;
+    std.debug.assert(count > 0 and out.len == count * m.rows);
+    std.debug.assert(xs.len == 1 or xs.len == count);
+    const n = m.cols;
+    const family = actFamily(m.kind);
+    const use_b32 = family == .q8_0 and n % gguf.blockElems(m.kind) == 0;
+    const use_b256 = family == .q8_k and n % gguf.blockElems(m.kind) == 0;
+    const dot32: ?simd_api.Dot32 = if (use_b32) switch (m.kind) {
+        .q8_0 => simd.d32row.q8_0_q8_0,
+        .q4_0 => simd.d32row.q4_0_q8_0,
+        .q4_1 => simd.d32row.q4_1_q8_0,
+        .iq4_nl => simd.d32row.iq4_nl_q8_0,
+        .q5_0 => simd.d32row.q5_0_q8_0,
+        .q5_1 => simd.d32row.q5_1_q8_0,
+        .q1_0 => simd.d32row.q1_0_q8_0,
+        .q2_0 => simd.d32row.q2_0_q8_0,
+        .mxfp4 => simd.d32row.mxfp4_q8_0,
+        .nvfp4 => simd.d32row.nvfp4_q8_0,
+        .f16 => simd.d32row.f16_q8_0,
+        .bf16 => simd.d32row.bf16_q8_0,
+        else => null,
+    } else null;
+    const dot256: ?simd_api.Dot256 = if (use_b256) switch (m.kind) {
+        .q2_k => simd.d256.q2_k_q8_k,
+        .q3_k => simd.d256.q3_k_q8_k,
+        .q4_k => simd.d256.q4_k_q8_k,
+        .q5_k => simd.d256.q5_k_q8_k,
+        .q6_k => simd.d256.q6_k_q8_k,
+        .iq2_xxs => simd.diq.iq2_xxs_q8_k,
+        .iq2_xs => simd.diq.iq2_xs_q8_k,
+        .iq2_s => simd.diq.iq2_s_q8_k,
+        .iq3_xxs => simd.diq.iq3_xxs_q8_k,
+        .iq3_s => simd.diq.iq3_s_q8_k,
+        .iq1_s => simd.diq.iq1_s_q8_k,
+        .iq1_m => simd.diq.iq1_m_q8_k,
+        .iq4_xs => simd.diq.iq4_xs_q8_k,
+        else => null,
+    } else null;
+    if ((!use_b32 or dot32 == null) and (!use_b256 or dot256 == null)) {
+        matvecExpertsFallback(o, m, planes, xs, out);
+        return;
+    }
+    const act_len = if (use_b32) q8ScratchBytes(n) else q8kScratchBytes(n);
+    if (count * act_len > o.act_multi.len) {
+        matvecExpertsFallback(o, m, planes, xs, out);
+        return;
+    }
+    const shared = xs.len == 1;
+    const nact = if (shared) 1 else count;
+    for (0..nact) |i| {
+        const src = xs[if (shared) 0 else i];
+        const dst = o.act_multi[i * act_len ..][0..act_len];
+        if (use_b32) simd.actQ8_0(n, src.ptr, dst.ptr) else simd.actQ8_K(n, src.ptr, dst.ptr);
+    }
+    pool_mod.parallel(o.workers, .{ .quant_experts = .{
+        .act_block = if (use_b32) .b32 else .b256,
+        .out = out.ptr,
+        .data = m.bytes,
+        .planes = planes.ptr,
+        .stride = m.bytes.len / m.planes,
+        .act = o.act_multi.ptr,
+        .act_len = if (shared) 0 else act_len,
+        .blk_bytes = gguf.blockBytes(m.kind),
+        .blk_elems = gguf.blockElems(m.kind),
+        .bpr = n / gguf.rowBlockElems(m.kind),
+        .cols = n,
+        .rows = m.rows,
+        .count = count,
+        .dot32 = dot32 orelse undefined,
+        .dot256 = dot256 orelse undefined,
+    } });
+}
+
+pub fn matvecExperts2(o: *MatvecContext, m0: backend.Matrix, m1: backend.Matrix, planes: []const usize, x: []const f32, out0: []f32, out1: []f32) void {
+    const count = planes.len;
+    std.debug.assert(out0.len == count * m0.rows and out1.len == count * m1.rows);
+    if (m0.kind != m1.kind or m0.cols != m1.cols or m0.rows != m1.rows) {
+        const shared = [_][]const f32{x};
+        matvecExperts(o, m0, planes, &shared, out0);
+        matvecExperts(o, m1, planes, &shared, out1);
+        return;
+    }
+    const n = m0.cols;
+    const family = actFamily(m0.kind);
+    const use_b32 = family == .q8_0 and n % gguf.blockElems(m0.kind) == 0;
+    const use_b256 = family == .q8_k and n % gguf.blockElems(m0.kind) == 0;
+    const dot32: ?simd_api.Dot32 = if (use_b32) switch (m0.kind) {
+        .q8_0 => simd.d32row.q8_0_q8_0,
+        .q4_0 => simd.d32row.q4_0_q8_0,
+        .q4_1 => simd.d32row.q4_1_q8_0,
+        .iq4_nl => simd.d32row.iq4_nl_q8_0,
+        .q5_0 => simd.d32row.q5_0_q8_0,
+        .q5_1 => simd.d32row.q5_1_q8_0,
+        .q1_0 => simd.d32row.q1_0_q8_0,
+        .q2_0 => simd.d32row.q2_0_q8_0,
+        .mxfp4 => simd.d32row.mxfp4_q8_0,
+        .nvfp4 => simd.d32row.nvfp4_q8_0,
+        .f16 => simd.d32row.f16_q8_0,
+        .bf16 => simd.d32row.bf16_q8_0,
+        else => null,
+    } else null;
+    const dot256: ?simd_api.Dot256 = if (use_b256) switch (m0.kind) {
+        .q2_k => simd.d256.q2_k_q8_k,
+        .q3_k => simd.d256.q3_k_q8_k,
+        .q4_k => simd.d256.q4_k_q8_k,
+        .q5_k => simd.d256.q5_k_q8_k,
+        .q6_k => simd.d256.q6_k_q8_k,
+        .iq2_xxs => simd.diq.iq2_xxs_q8_k,
+        .iq2_xs => simd.diq.iq2_xs_q8_k,
+        .iq2_s => simd.diq.iq2_s_q8_k,
+        .iq3_xxs => simd.diq.iq3_xxs_q8_k,
+        .iq3_s => simd.diq.iq3_s_q8_k,
+        .iq1_s => simd.diq.iq1_s_q8_k,
+        .iq1_m => simd.diq.iq1_m_q8_k,
+        .iq4_xs => simd.diq.iq4_xs_q8_k,
+        else => null,
+    } else null;
+    const act_len = if (use_b32) q8ScratchBytes(n) else q8kScratchBytes(n);
+    const no_dot = (!use_b32 or dot32 == null) and (!use_b256 or dot256 == null);
+    if (no_dot or act_len > o.act_multi.len) {
+        const shared = [_][]const f32{x};
+        matvecExperts(o, m0, planes, &shared, out0);
+        matvecExperts(o, m1, planes, &shared, out1);
+        return;
+    }
+    const dst = o.act_multi[0..act_len];
+    if (use_b32) simd.actQ8_0(n, x.ptr, dst.ptr) else simd.actQ8_K(n, x.ptr, dst.ptr);
+    pool_mod.parallel(o.workers, .{ .quant_experts2 = .{
+        .act_block = if (use_b32) .b32 else .b256,
+        .out0 = out0.ptr,
+        .data0 = m0.bytes,
+        .stride0 = m0.bytes.len / m0.planes,
+        .out1 = out1.ptr,
+        .data1 = m1.bytes,
+        .stride1 = m1.bytes.len / m1.planes,
+        .planes = planes.ptr,
+        .act = o.act_multi.ptr,
+        .blk_bytes = gguf.blockBytes(m0.kind),
+        .blk_elems = gguf.blockElems(m0.kind),
+        .bpr = n / gguf.rowBlockElems(m0.kind),
+        .cols = n,
+        .rows = m0.rows,
+        .count = count,
+        .dot32 = dot32 orelse undefined,
+        .dot256 = dot256 orelse undefined,
+    } });
+}
+
+pub fn mulMatVecId(o: *MatvecContext, m: backend.Matrix, ids: []const c_int, x: backend.Buf, y: backend.Buf) void {    const repeat = ids.len / (x.len / m.cols);
     const stride = m.bytes.len / m.planes;
     for (ids, 0..) |id, slot| {
         const input = x.span(slot / repeat * m.cols, m.cols);
@@ -2207,8 +2373,37 @@ pub fn weightedSumRows(x: backend.Buf, y: backend.Buf, scales: []const f32, top:
     for (scales, 0..) |scale, i| @import("host_ops.zig").wk_host_axpy(y.ptr + i / top * width, x.ptr + i * width, @intCast(width), scale);
 }
 
-test "128 列 IQ4_NL 行读取最后一个物理块" {
-    var bytes: [2 * 4 * 18]u8 = @splat(0);
+test "专家双投影批量与两次单投影逐元素一致" {
+    const a = std.testing.allocator;
+    const cols = 640;
+    const rows = 4;
+    const planes = 3;
+    const blocks = cols / 64;
+    var bytes: [planes * rows * blocks * 18]u8 = undefined;
+    for (&bytes, 0..) |*v, i| v.* = @truncate(i * 29 + 7);
+    for (0..planes * rows * blocks) |b| {
+        bytes[b * 18] = 0x00;
+        bytes[b * 18 + 1] = 0x3c;
+    }
+    var x: [cols]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast((i * 17) % 101)) - 50);
+    const m = backend.Matrix{ .kind = .q2_0, .cols = cols, .rows = rows, .planes = planes, .bytes = &bytes };
+    var o = try MatvecContext.init(a, std.testing.io, 4, cols);
+    defer o.deinit();
+    const ids = [_]usize{ 2, 0, 1, 2 };
+    const shared = [_][]const f32{&x};
+    var single0: [ids.len * rows]f32 = undefined;
+    var single1: [ids.len * rows]f32 = undefined;
+    matvecExperts(&o, m, &ids, &shared, &single0);
+    matvecExperts(&o, m, &ids, &shared, &single1);
+    var both0: [ids.len * rows]f32 = undefined;
+    var both1: [ids.len * rows]f32 = undefined;
+    matvecExperts2(&o, m, m, &ids, &x, &both0, &both1);
+    try std.testing.expectEqualSlices(f32, &single0, &both0);
+    try std.testing.expectEqualSlices(f32, &single1, &both1);
+}
+
+test "128 列 IQ4_NL 行读取最后一个物理块" {    var bytes: [2 * 4 * 18]u8 = @splat(0);
     for (0..8) |i| {
         bytes[18 * i + 1] = 0x3c;
         @memset(bytes[18 * i + 2 ..][0..16], @as(u8, @intCast(i)) * 0x11);

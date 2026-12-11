@@ -1190,6 +1190,25 @@ pub const MatvecContext = union(Kind) {
             .cuda => |*c| if (cuda_built) try c.upload(data) else error.CudaNotBuilt,
         };
     }
+    /// 设备裸分配（专家槽），生命周期由 MatvecContext 统一释放。
+    pub fn allocDevice(o: *MatvecContext, n: usize) ![*]u8 {
+        return switch (o.*) {
+            .cpu => unreachable,
+            .cuda => |*c| if (cuda_built) try c.allocDevice(n) else error.CudaNotBuilt,
+        };
+    }
+    pub fn copyToDevice(o: *MatvecContext, dst: [*]u8, src: []const u8) !void {
+        switch (o.*) {
+            .cpu => unreachable,
+            .cuda => if (cuda_built) try cuda_ops.MatvecContext.copyToDevice(dst, src) else return error.CudaNotBuilt,
+        }
+    }
+    pub fn copyFromDevice(o: *MatvecContext, dst: []u8, src: [*]const u8) !void {
+        switch (o.*) {
+            .cpu => unreachable,
+            .cuda => if (cuda_built) try cuda_ops.MatvecContext.copyFromDevice(dst, src) else return error.CudaNotBuilt,
+        }
+    }
     pub fn workspace(o: *MatvecContext, a: std.mem.Allocator, n: usize) !Buf {
         return switch (o.*) {
             .cpu => Buf.wrap(try a.alloc(f32, n)),
@@ -1224,6 +1243,27 @@ pub const MatvecContext = union(Kind) {
         if (top == 0 or scales.len == 0 or scales.len > max_indexed_rows or scales.len % top != 0 or x.len % scales.len != 0 or y.len * top != x.len) return error.InvalidMatrixShape;
         if (o.* == .cuda and cuda_built) return cuda_ops.MatvecContext.weightedSumRows(x, y, scales, top);
         cpu_ops.weightedSumRows(x, y, scales, top);
+    }
+    /// 主机专家批量投影：一次 pool 任务算多个专家。仅 CPU 上下文有效。
+    pub fn matvecExperts(o: *MatvecContext, m: Matrix, planes: []const usize, xs: []const []const f32, out: []f32) void {
+        switch (o.*) {
+            .cpu => |*c| cpu_ops.matvecExperts(c, m, planes, xs, out),
+            .cuda => unreachable,
+        }
+    }
+    /// 两个同形状专家投影共用输入，合并成一次 pool 任务。
+    pub fn matvecExperts2(o: *MatvecContext, m0: Matrix, m1: Matrix, planes: []const usize, x: []const f32, out0: []f32, out1: []f32) void {
+        switch (o.*) {
+            .cpu => |*c| cpu_ops.matvecExperts2(c, m0, m1, planes, x, out0, out1),
+            .cuda => unreachable,
+        }
+    }
+    /// 用 CPU 线程池跑 count 个独立回调（GDN 按头并行）。
+    pub fn parallelMap(o: *MatvecContext, ctx: *anyopaque, run: *const fn (*anyopaque, usize) void, count: usize) void {
+        switch (o.*) {
+            .cpu => |*c| cpu_ops.parallelMap(c, ctx, run, count),
+            .cuda => unreachable,
+        }
     }
 };
 /// 初始化一个 CPU MatvecContext；用于“稠密在设备、专家在主机”的混合路径。

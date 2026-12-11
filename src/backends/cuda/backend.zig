@@ -8044,8 +8044,7 @@ pub const MatvecContext = struct {
         const dev = try o.allocDevice(data.len);
         if (cudaMemcpy(dev, data.ptr, data.len, 1) != 0) return error.CudaUploadFailed;
         return dev;
-    }
-    pub fn applyRows(o: *MatvecContext, w: [*]const u8, x: []const f32, dst: []f32, cols: usize, rows: usize, kind: c_int) !void {
+    }    pub fn applyRows(o: *MatvecContext, w: [*]const u8, x: []const f32, dst: []f32, cols: usize, rows: usize, kind: c_int) !void {
         var at: usize = 0;
         while (at < x.len / cols) {
             const n = @min(@as(usize, 4), x.len / cols - at);
@@ -8100,12 +8099,20 @@ pub const MatvecContext = struct {
         o.q = p;
         o.q_bytes = bytes;
     }
-    fn allocDevice(o: *MatvecContext, n: usize) ![*]u8 {
+    pub fn allocDevice(o: *MatvecContext, n: usize) ![*]u8 {
         var p: ?[*]u8 = null;
         if (cudaMalloc(&p, n) != 0) return error.CudaAllocationFailed;
         errdefer _ = cudaFree(p);
         try o.device.append(o.a, p.?);
         return p.?;
+    }
+    /// 把主机字节拷到已经分配好的设备区间（专家槽换入用）。
+    pub fn copyToDevice(dst: [*]u8, src: []const u8) !void {
+        if (cudaMemcpy(dst, src.ptr, src.len, 1) != 0) return error.CudaUploadFailed;
+    }
+    /// 设备区间拷回主机（批量专家结果）。
+    pub fn copyFromDevice(dst: []u8, src: [*]const u8) !void {
+        if (cudaMemcpy(dst.ptr, src, dst.len, 2) != 0) return error.CudaDownloadFailed;
     }
     pub fn deinit(o: *MatvecContext) void {
         if (o.q) |q| _ = cudaFree(q);

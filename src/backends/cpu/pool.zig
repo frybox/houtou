@@ -208,6 +208,58 @@ pub const Task = union(enum) {
         dot32: simd_api.Dot32,
         dot256: simd_api.Dot256,
     },
+    /// 一个层里多个专家的同一种投影（gate / up / down）合并成一次 pool
+    /// 任务：虚拟行 `r` 覆盖 `count * rows`，专家 `e = r / rows`、行
+    /// `rr = r % rows`，权重从 `data + e*stride` 起。`act_len == 0` 表示
+    /// 所有专家共用同一份量化激活（gate/up 的输入相同），否则每个专家
+    /// 在 `act + e*act_len` 有自己的一份（down 的输入各不相同）。
+    quant_experts: struct {
+        act_block: enum { b32, b256 },
+        out: [*]f32,
+        data: []const u8,
+        /// 每个专家在 `data` 里的平面号（长度 = count）。
+        planes: [*]const usize,
+        /// 一个专家平面的字节数。
+        stride: usize,
+        act: [*]const u8,
+        act_len: usize,
+        blk_bytes: usize,
+        blk_elems: usize,
+        bpr: usize,
+        cols: usize,
+        rows: usize,
+        count: usize,
+        dot32: simd_api.Dot32,
+        dot256: simd_api.Dot256,
+    },
+    /// 两个同形状专家投影（gate/up）合并成一次任务：虚拟行前一半是第一
+    /// 个张量，后一半是第二个；两者共用同一份量化输入。
+    quant_experts2: struct {
+        act_block: enum { b32, b256 },
+        out0: [*]f32,
+        data0: []const u8,
+        stride0: usize,
+        out1: [*]f32,
+        data1: []const u8,
+        stride1: usize,
+        planes: [*]const usize,
+        act: [*]const u8,
+        blk_bytes: usize,
+        blk_elems: usize,
+        bpr: usize,
+        cols: usize,
+        rows: usize,
+        count: usize,
+        dot32: simd_api.Dot32,
+        dot256: simd_api.Dot256,
+    },
+    /// 逐元素回调：`count` 个独立任务，主线程和 worker 一起领取。
+    /// 用于 GDN 这类按头独立、但每头工作很小的循环。
+    map: struct {
+        ctx: *anyopaque,
+        run: *const fn (*anyopaque, usize) void,
+        count: usize,
+    },
     /// Zig scalar per-block reference (`quant.rowDotXXX` against the f32
     /// activation): the oracle the SIMD kernels are checked against, and the
     /// fallback for IQ types that have no C dot.
@@ -281,6 +333,9 @@ pub const Pool = struct {
 fn rowsOf(t: Task) usize {
     return switch (t) {
         .quantN => |q| q.rows * q.k,
+        .quant_experts => |q| q.rows * q.count,
+        .quant_experts2 => |q| 2 * q.rows * q.count,
+        .map => |q| q.count,
         .quant_scalar => |q| q.rows * q.k,
         .f32 => |q| q.rows * q.k,
         .w16 => |q| q.rows * q.k,
@@ -290,8 +345,12 @@ fn rowsOf(t: Task) usize {
 /// Minimum virtual-row count worth splitting across the pool (same threshold
 /// as the serial path, applied to `rows * k`).
 fn minParallelRows(t: Task) usize {
-    _ = t;
-    return 256;
+    // 回调任务通常每个单元更重（一个 attention 头、一次 norm），
+    // 4 个单元就值得分给 worker；矩阵行仍按 256 行起并行。
+    return switch (t) {
+        .map => 4,
+        else => 256,
+    };
 }
 
 /// Compute rows [lo, hi) of a published task.  Row loop order within the chunk
@@ -334,6 +393,60 @@ fn runRows(t: Task, lo: usize, hi: usize) void {
                     q.out[tok * q.rows + rr] = q.dot256(n, wrow.ptr, q.act + tok * q.act_len);
                 }
             },
+        },
+        .quant_experts => |q| {
+            var r = lo;
+            while (r < hi) : (r += 1) {
+                const e = r / q.rows;
+                const rr = r % q.rows;
+                const plane = q.planes[e];
+                const wrow = q.data[plane * q.stride + rr * (q.cols * q.blk_bytes / q.blk_elems) ..];
+                const a = q.act + if (q.act_len == 0) 0 else e * q.act_len;
+                switch (q.act_block) {
+                    .b32 => {
+                        const rb = q.cols * q.blk_bytes / q.blk_elems;
+                        if (stat_on) _ = stat32.fetchAdd(@intCast(rb), .monotonic);
+                        q.out[e * q.rows + rr] = q.dot32(q.cols, wrow.ptr, a);
+                    },
+                    .b256 => {
+                        const rb = q.bpr * q.blk_bytes;
+                        if (stat_on) _ = stat256.fetchAdd(@intCast(rb), .monotonic);
+                        q.out[e * q.rows + rr] = q.dot256(q.cols, wrow.ptr, a);
+                    },
+                }
+            }
+        },
+        .quant_experts2 => |q| {
+            const seg = q.rows * q.count;
+            var r = lo;
+            while (r < hi) : (r += 1) {
+                const second = r >= seg;
+                const rr0 = r % seg;
+                const e = rr0 / q.rows;
+                const rr = rr0 % q.rows;
+                const plane = q.planes[e];
+                const data = if (second) q.data1 else q.data0;
+                const stride = if (second) q.stride1 else q.stride0;
+                const out = if (second) q.out1 else q.out0;
+                const wrow = data[plane * stride + rr * (q.cols * q.blk_bytes / q.blk_elems) ..];
+                const a = q.act;
+                switch (q.act_block) {
+                    .b32 => {
+                        const rb = q.cols * q.blk_bytes / q.blk_elems;
+                        if (stat_on) _ = stat32.fetchAdd(@intCast(rb), .monotonic);
+                        out[e * q.rows + rr] = q.dot32(q.cols, wrow.ptr, a);
+                    },
+                    .b256 => {
+                        const rb = q.bpr * q.blk_bytes;
+                        if (stat_on) _ = stat256.fetchAdd(@intCast(rb), .monotonic);
+                        out[e * q.rows + rr] = q.dot256(q.cols, wrow.ptr, a);
+                    },
+                }
+            }
+        },
+        .map => |q| {
+            var r = lo;
+            while (r < hi) : (r += 1) q.run(q.ctx, r);
         },
         .quant_scalar => |q| {
             var r = lo;

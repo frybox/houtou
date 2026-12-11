@@ -1666,6 +1666,7 @@ extern "C" int wk_selected_swiglu(const uint8_t *gate, const uint8_t *up, size_t
         WK_GATE(WK_TT_IQ3_S);
         WK_GATE(WK_TT_IQ4_XS);
         WK_GATE(WK_TT_Q4_K);
+        WK_GATE(WK_TT_IQ2_S);
 #undef WK_GATE
         default: return cudaErrorInvalidValue;
     }
