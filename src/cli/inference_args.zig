@@ -20,6 +20,7 @@ pub fn run(
                 "  -p  top-p / nucleus cutoff in (0,1); <=0 or >=1 = off (default)\n" ++
                 "  -s  PRNG seed for sampling (default 12345)\n" ++
                 "  --threads N  intra-op worker count (0 = default)\n" ++
+                "  --tokens-file FILE  comma or whitespace separated token IDs (run only)\n" ++
                 "  --dspark FILE  Inkling 2 Mini DSpark draft GGUF\n" ++
                 "  --draft-max N  maximum DSpark proposals per round (CUDA default 1, CPU default 2)\n" ++
                 "  --backend cpu|cuda  default: cuda in CUDA builds (WUKONG_BACKEND)\n" ++
@@ -54,6 +55,12 @@ pub fn run(
             if (i >= args.len) return error.MissingArgument;
             opts.load.context_size = try std.fmt.parseInt(u32, args[i], 10);
             if (opts.load.context_size.? == 0) return error.InvalidArgument;
+            continue;
+        }
+        if (opts.mode == .run and std.mem.eql(u8, args[i], "--tokens-file")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.tokens_file = args[i];
             continue;
         }
         if (std.mem.eql(u8, args[i], "--no-spec")) {

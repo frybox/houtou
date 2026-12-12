@@ -40,6 +40,7 @@ pub const Options = struct {
     load: houtou.engine.Options = .{},
     speculate: bool = true,
     timings: bool = false,
+    tokens_file: ?[]const u8 = null,
     projector: ?[]const u8 = null,
     host: []const u8 = "127.0.0.1",
     port: u16 = 8080,
@@ -130,7 +131,21 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
             };
         },
     };
-    const prompt = if (arch != .qwen3 and meta.getString("tokenizer.chat_template") != null) prompt: {
+    // token 文件用于与其他引擎逐 ID 对齐，不经过对话模板或再次分词。
+    const prompt = if (opts.tokens_file) |path| prompt: {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 << 20));
+        var ids: std.ArrayList(u32) = .empty;
+        var it = std.mem.tokenizeAny(u8, data, ", \t\r\n");
+        const vocab = meta.findKey("tokenizer.ggml.tokens") orelse return error.MissingConfig;
+        if (vocab.* != .array) return error.InvalidConfig;
+        while (it.next()) |item| {
+            const id = std.fmt.parseInt(u32, item, 10) catch return error.InvalidTokenId;
+            if (id >= vocab.array.count) return error.InvalidTokenId;
+            try ids.append(arena, id);
+        }
+        if (ids.items.len == 0) return error.EmptyPrompt;
+        break :prompt try ids.toOwnedSlice(arena);
+    } else if (arch != .qwen3 and meta.getString("tokenizer.chat_template") != null) prompt: {
         const context = try std.json.Stringify.valueAlloc(arena, .{ .messages = .{.{ .role = "user", .content = opts.text }}, .add_generation_prompt = true }, .{});
         var value = try std.json.parseFromSliceLeaky(std.json.Value, arena, context, .{});
         if (arch == .qwen35) try value.object.put(arena, "enable_thinking", .{ .bool = false });
