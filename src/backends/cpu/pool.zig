@@ -401,6 +401,7 @@ fn runRows(t: Task, lo: usize, hi: usize) void {
                 const rr = r % q.rows;
                 const plane = q.planes[e];
                 const wrow = q.data[plane * q.stride + rr * (q.cols * q.blk_bytes / q.blk_elems) ..];
+                @prefetch(wrow.ptr + q.cols * q.blk_bytes / q.blk_elems, .{ .rw = .read, .locality = 2, .cache = .data });
                 const a = q.act + if (q.act_len == 0) 0 else e * q.act_len;
                 switch (q.act_block) {
                     .b32 => {
@@ -430,6 +431,7 @@ fn runRows(t: Task, lo: usize, hi: usize) void {
                 const out = if (second) q.out1 else q.out0;
                 const wrow = data[plane * stride + rr * (q.cols * q.blk_bytes / q.blk_elems) ..];
                 const a = q.act;
+                @prefetch(wrow.ptr + q.cols * q.blk_bytes / q.blk_elems, .{ .rw = .read, .locality = 2, .cache = .data });
                 switch (q.act_block) {
                     .b32 => {
                         const rb = q.cols * q.blk_bytes / q.blk_elems;
