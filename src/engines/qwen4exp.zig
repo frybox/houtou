@@ -14,6 +14,7 @@ extern fn wk_grouped_experts(w: [*]const u8, stride: usize, x: [*]const f32, out
 extern fn wk_expert_tile_ints(count: c_int, experts: c_int, kind: c_int) c_int;
 extern fn wk_launch_gdn_step_rows(state: ?[*]f32, state_stride: c_int, k: ?[*]const f32, k_stride: c_int, v: ?[*]const f32, v_stride: c_int, q: ?[*]const f32, q_stride: c_int, km: ?[*]f32, delta: ?[*]f32, out: ?[*]f32, gamma: ?[*]const f32, beta: ?[*]const f32, heads: c_int, nk: c_int, kd: c_int, vd: c_int, stream: ?*anyopaque) c_int;
 extern fn wk_launch_hc_gate_v2(x: ?[*]const f32, gate: ?[*]const f32, y: ?[*]f32, d: c_int, streams: c_int, stream: ?*anyopaque) c_int;
+extern fn wk_launch_attn_decode(q: ?[*]const f32, gate: ?[*]const f32, k: ?[*]const f32, v: ?[*]const f32, att: ?[*]f32, out: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int;
 fn ci(x: usize) c_int {
     return @intCast(x);
 }
@@ -469,6 +470,12 @@ pub const Engine = struct {
     hc_xn_dev: ?[*]f32 = null,
     hc_gates_dev: ?[*]f32 = null,
     hc_y_dev: ?[*]f32 = null,
+    attn_k_dev: ?[*]f32 = null,
+    attn_v_dev: ?[*]f32 = null,
+    attn_q_dev: ?[*]f32 = null,
+    attn_gate_dev: ?[*]f32 = null,
+    attn_out_dev: ?[*]f32 = null,
+    attn_att_dev: ?[*]f32 = null,
     sampler: Sampler,
     limit: usize,
     eos: u32,
@@ -509,6 +516,12 @@ pub const Engine = struct {
         e.hc_xn_dev = null;
         e.hc_gates_dev = null;
         e.hc_y_dev = null;
+        e.attn_k_dev = null;
+        e.attn_v_dev = null;
+        e.attn_q_dev = null;
+        e.attn_gate_dev = null;
+        e.attn_out_dev = null;
+        e.attn_att_dev = null;
         e.arena = .init(parent);
         errdefer e.arena.deinit();
         const a = e.arena.allocator();
@@ -609,6 +622,14 @@ pub const Engine = struct {
             e.hc_xn_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.hc * e.d * @sizeOf(f32))));
             e.hc_gates_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.hc * e.d * @sizeOf(f32))));
             e.hc_y_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.d * @sizeOf(f32))));
+            const aw = e.kv * e.hd;
+            const aq = e.heads * e.hd;
+            e.attn_k_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.budget * aw * @sizeOf(f32))));
+            e.attn_v_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.budget * aw * @sizeOf(f32))));
+            e.attn_q_dev = @ptrCast(@alignCast(try e.o.allocDevice(aq * @sizeOf(f32))));
+            e.attn_gate_dev = @ptrCast(@alignCast(try e.o.allocDevice(aq * @sizeOf(f32))));
+            e.attn_out_dev = @ptrCast(@alignCast(try e.o.allocDevice(aq * @sizeOf(f32))));
+            e.attn_att_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.budget * @sizeOf(f32))));
         }
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");
@@ -1006,11 +1027,23 @@ pub const Engine = struct {
             @memcpy(gate[h * e.hd ..][0..e.hd], qg[(2 * h + 1) * e.hd ..][0..e.hd]);
         }
         const y = try a.alloc(f32, q.len);
-        const scores = try a.alloc(f32, e.heads * n);
-        var attn_ctx = AttnHead{ .out = y.ptr, .q = q.ptr, .ck = keys.ptr, .cv = values.ptr, .bk = keys.ptr, .bv = values.ptr, .scores = scores.ptr, .past = n, .block = 0, .heads = e.heads, .kv = e.kv, .dim = e.hd };
-        const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else &e.o;
-        pool.parallelMap(&attn_ctx, AttnHead.run, e.heads);
-        ops.wk_host_mul_sigmoid(y.ptr, gate.ptr, ci(y.len));
+        if (e.o == .cuda and e.attn_k_dev != null) {
+            if (comptime backend.cuda_built) {
+                try e.o.copyToDevice(@ptrCast(e.attn_k_dev.?), std.mem.sliceAsBytes(keys));
+                try e.o.copyToDevice(@ptrCast(e.attn_v_dev.?), std.mem.sliceAsBytes(values));
+                try e.o.copyToDevice(@ptrCast(e.attn_q_dev.?), std.mem.sliceAsBytes(q));
+                try e.o.copyToDevice(@ptrCast(e.attn_gate_dev.?), std.mem.sliceAsBytes(gate));
+                const rc = wk_launch_attn_decode(e.attn_q_dev.?, e.attn_gate_dev.?, e.attn_k_dev.?, e.attn_v_dev.?, e.attn_att_dev.?, e.attn_out_dev.?, @intCast(n - 1), ci(e.heads), ci(e.heads / e.kv), ci(e.hd), ci(width), 1 / @sqrt(@as(f32, @floatFromInt(e.hd))), -1, null);
+                if (rc != 0) return error.CudaMatvecFailed;
+                try e.o.copyFromDevice(std.mem.sliceAsBytes(y), @ptrCast(e.attn_out_dev.?));
+            } else return error.CudaNotBuilt;
+        } else {
+            const scores = try a.alloc(f32, e.heads * n);
+            var attn_ctx = AttnHead{ .out = y.ptr, .q = q.ptr, .ck = keys.ptr, .cv = values.ptr, .bk = keys.ptr, .bv = values.ptr, .scores = scores.ptr, .past = n, .block = 0, .heads = e.heads, .kv = e.kv, .dim = e.hd };
+            const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else &e.o;
+            pool.parallelMap(&attn_ctx, AttnHead.run, e.heads);
+            ops.wk_host_mul_sigmoid(y.ptr, gate.ptr, ci(y.len));
+        }
         return projected(a, &e.o, w.out, y, 0);
     }
     fn forward(e: *Engine, session: A, state: []State, history: []const u32, ple_hist: []f32, logits: ?[]f32) !void {
