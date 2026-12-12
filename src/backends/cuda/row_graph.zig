@@ -360,6 +360,17 @@ pub const Graph = struct {
         }
         try check(cudaGraphLaunch(slot.exec, g.stream));
     }
+    pub fn isRecording(g: *const Graph) bool {
+        return g.recording;
+    }
+    /// 直接调用原生 launcher 时使用图自己的流，保证与 putAsync/内核的先后顺序。
+    pub fn rawStream(g: *const Graph) P {
+        return g.stream;
+    }
+    /// 诊断用：临时区游标、峰值与已分配容量。
+    pub fn debugSizes(g: *const Graph) [3]usize {
+        return .{ g.cursor, g.peak, if (g.scratch) |s| s.len else 0 };
+    }
     pub fn tmp(g: *Graph, n: usize) Vec {
         const at = g.cursor;
         g.cursor += std.mem.alignForward(usize, n, 32);
