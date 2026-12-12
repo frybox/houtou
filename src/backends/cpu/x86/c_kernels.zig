@@ -24,6 +24,7 @@ extern fn cpu_get_features_string() [*:0]const u8;
 extern fn iq2_xxs_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn iq2_xs_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn iq2_s_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
+extern fn iq2_s_q8_k_multi(n: c_int, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: c_int) void;
 extern fn iq3_xxs_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn iq3_s_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn iq1_s_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
@@ -119,6 +120,11 @@ pub fn dotIq2XsQ8K(n: usize, vx: [*]const u8, vy: [*]const u8) callconv(.c) f32 
 }
 
 /// Compute dot product of IQ2_S quantized vector with Q8_K quantized vector.
+/// 多 token 共用 IQ2_S 权重行；调用方负责运行时 ISA 检查。
+pub fn dotIq2SMulti(n: usize, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: usize) void {
+    iq2_s_q8_k_multi(@intCast(n), vx, inputs, out, @intCast(count));
+}
+
 pub fn dotIq2SQ8K(n: usize, vx: [*]const u8, vy: [*]const u8) callconv(.c) f32 {
     return iq2_s_q8_k(@intCast(n), vx, vy);
 }

@@ -1263,10 +1263,24 @@ pub const MatvecContext = union(Kind) {
             .cuda => unreachable,
         }
     }
+    /// 按相同专家的连续区间批量计算，复用权重行。
+    pub fn matvecExpertsGrouped(o: *MatvecContext, m: Matrix, planes: []const usize, xs: []const []const f32, out: []f32, groups: ?[]const usize) void {
+        switch (o.*) {
+            .cpu => |*c| cpu_ops.matvecExpertsGrouped(c, m, planes, xs, out, groups),
+            .cuda => unreachable,
+        }
+    }
     /// 两个同形状专家投影共用输入，合并成一次 pool 任务。
     pub fn matvecExperts2(o: *MatvecContext, m0: Matrix, m1: Matrix, planes: []const usize, x: []const f32, out0: []f32, out1: []f32) void {
         switch (o.*) {
             .cpu => |*c| cpu_ops.matvecExperts2(c, m0, m1, planes, x, out0, out1),
+            .cuda => unreachable,
+        }
+    }
+    /// 跨 token 批量计算两个专家投影，每个输入只量化一次。
+    pub fn matvecExperts2Batch(o: *MatvecContext, m0: Matrix, m1: Matrix, planes: []const usize, token_rows: []const usize, x: []const f32, out0: []f32, out1: []f32, groups: ?[]const usize) void {
+        switch (o.*) {
+            .cpu => |*c| cpu_ops.matvecExperts2Batch(c, m0, m1, planes, token_rows, x, out0, out1, groups),
             .cuda => unreachable,
         }
     }

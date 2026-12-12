@@ -31,6 +31,12 @@ extern "C" {
 #define WK_API_QK_K 256
 #define WK_API_Q8_K_BLOCK_BYTES 292
 
+// 按掩码选择整行；非零的行取 src，其余保留 dst。
+int wk_launch_masked_rows(float *dst, const float *src, const int *mask, int width, int rows, void *stream);
+// 按路由位置收集 token 激活并散射专家输出。
+int wk_launch_gather_routed_rows(float *dst, const float *src, const int *positions, int width, int rows, int top, void *stream);
+int wk_launch_scatter_routed_rows(float *dst, const float *src, const int *positions, int width, int rows, void *stream);
+
 // --- device capability probe (src/backends/cuda/kernels/caps.cu) -------------------
 // The CUDA-side mirror of src/backends/cpu/x86/cpu_caps.c: probed once on first
 // use, every later call is a cached read.  cc is major*100 + minor (809 ==

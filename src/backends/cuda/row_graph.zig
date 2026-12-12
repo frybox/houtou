@@ -107,6 +107,9 @@ extern fn ht_sigmoid_mean(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_weighted_gated_add_four(F, F, F, F, F, F, c_int, c_int, P) c_int;
 extern fn ht_gated_add(F, F, F, c_int, c_int, c_int, f32, f32, P) c_int;
 extern fn ht_topk_softmax(F, F, F, c_int, c_int, c_int, f32, P) c_int;
+extern fn wk_launch_masked_rows(F, F, F, c_int, c_int, P) c_int;
+extern fn wk_launch_gather_routed_rows(F, F, F, c_int, c_int, c_int, P) c_int;
+extern fn wk_launch_scatter_routed_rows(F, F, F, c_int, c_int, P) c_int;
 extern fn ht_signed_dot_gate(F, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_dilated_conv(F, F, F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
@@ -204,6 +207,10 @@ pub const Graph = struct {
     /// 同一 CUDA stream 上的后续节点会自然等待这次 H2D，控制块无需主机同步。
     pub fn putAsync(g: *Graph, dst: Vec, bytes: []const u8) !void {
         try check(cudaMemcpyAsync(@ptrCast(dst.ptr), bytes.ptr, bytes.len, 1, g.stream));
+    }
+    /// 专家权重按字节上传，与后续专家计算在同一条流上保持顺序。
+    pub fn putBytesAsync(g: *Graph, dst: [*]u8, bytes: []const u8) !void {
+        try check(cudaMemcpyAsync(dst, bytes.ptr, bytes.len, 1, g.stream));
     }
     /// 更新常驻控制块中的 token id，后续同一 stream 的 gather 会读取新值。
     pub fn setToken(g: *Graph, row: usize, token: u32) !void {
@@ -706,6 +713,21 @@ pub const Graph = struct {
         if (scales) |v| try g.weighted(out, x, v, tokens) else if (out.ptr != x.ptr) try g.copy(out, x);
         try g.conv(out, hist, w, null, taps, 1);
         if (residual) |v| try g.add(out, v);
+    }
+    /// 根据 token/top-k 路由位置收集输入，positions 在主机侧保证有效。
+    pub fn gatherRoutedRows(g: *Graph, dst: Vec, src: Vec, positions: Vec, width: usize, top: usize) !void {
+        std.debug.assert(dst.len == positions.len * width and src.len % width == 0 and top > 0);
+        if (g.recording) try check(wk_launch_gather_routed_rows(dst.ptr, src.ptr, positions.ptr, ci(width), ci(positions.len), ci(top), g.stream));
+    }
+    /// 按互不重复的路由位置散射专家输出。
+    pub fn scatterRoutedRows(g: *Graph, dst: Vec, src: Vec, positions: Vec, width: usize) !void {
+        std.debug.assert(src.len == positions.len * width and dst.len % width == 0);
+        if (g.recording) try check(wk_launch_scatter_routed_rows(dst.ptr, src.ptr, positions.ptr, ci(width), ci(positions.len), g.stream));
+    }
+    /// 掩码非零的行取设备来源，其余行保留已有数据。
+    pub fn maskedRows(g: *Graph, dst: Vec, src: Vec, mask: Vec, width: usize) !void {
+        std.debug.assert(dst.len == src.len and mask.len * width == dst.len);
+        if (g.recording) try check(wk_launch_masked_rows(dst.ptr, src.ptr, mask.ptr, ci(width), ci(mask.len), g.stream));
     }
     pub fn weighted(g: *Graph, out: Vec, x: Vec, w: Vec, tokens: usize) !void {
         if (g.recording) try check(wk_graph_weighted(x.ptr, out.ptr, w.ptr, ci(out.len / tokens), ci(w.len / tokens), ci(tokens), ci(w.len / tokens), g.stream));

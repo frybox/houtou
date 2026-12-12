@@ -2204,6 +2204,12 @@ fn matvecExpertsFallback(o: *MatvecContext, m: backend.Matrix, planes: []const u
 /// `xs.len == 1` 表示所有专家共用同一输入（gate/up）；否则每个专家一份。
 /// 输出按专家优先排列：`out[e * m.rows + r]`。
 pub fn matvecExperts(o: *MatvecContext, m: backend.Matrix, planes: []const usize, xs: []const []const f32, out: []f32) void {
+    matvecExpertsImpl(o, m, planes, xs, out, null);
+}
+pub fn matvecExpertsGrouped(o: *MatvecContext, m: backend.Matrix, planes: []const usize, xs: []const []const f32, out: []f32, groups: ?[]const usize) void {
+    matvecExpertsImpl(o, m, planes, xs, out, groups);
+}
+fn matvecExpertsImpl(o: *MatvecContext, m: backend.Matrix, planes: []const usize, xs: []const []const f32, out: []f32, groups: ?[]const usize) void {
     const count = planes.len;
     std.debug.assert(count > 0 and out.len == count * m.rows);
     std.debug.assert(xs.len == 1 or xs.len == count);
@@ -2248,8 +2254,12 @@ pub fn matvecExperts(o: *MatvecContext, m: backend.Matrix, planes: []const usize
     }
     const act_len = if (use_b32) q8ScratchBytes(n) else q8kScratchBytes(n);
     if (count * act_len > o.act_multi.len) {
-        matvecExpertsFallback(o, m, planes, xs, out);
-        return;
+        const replacement = o.a.alloc(u8, count * act_len) catch {
+            matvecExpertsFallback(o, m, planes, xs, out);
+            return;
+        };
+        o.a.free(o.act_multi);
+        o.act_multi = replacement;
     }
     const shared = xs.len == 1;
     const nact = if (shared) 1 else count;
@@ -2266,6 +2276,8 @@ pub fn matvecExperts(o: *MatvecContext, m: backend.Matrix, planes: []const usize
         .stride = m.bytes.len / m.planes,
         .act = o.act_multi.ptr,
         .act_len = if (shared) 0 else act_len,
+        .groups = if (groups) |g| g.ptr else null,
+        .group_count = if (groups) |g| g.len - 1 else 0,
         .blk_bytes = gguf.blockBytes(m.kind),
         .blk_elems = gguf.blockElems(m.kind),
         .bpr = n / gguf.rowBlockElems(m.kind),
@@ -2352,6 +2364,114 @@ pub fn matvecExperts2(o: *MatvecContext, m0: backend.Matrix, m1: backend.Matrix,
     } });
 }
 
+
+fn matvecExperts2BatchFallback(o: *MatvecContext, m0: backend.Matrix, m1: backend.Matrix, planes: []const usize, token_rows: []const usize, x: []const f32, out0: []f32, out1: []f32) void {
+    for (planes, token_rows, 0..) |plane, token, j| {
+        const one = [_]usize{plane};
+        matvecExperts2(o, m0, m1, &one, x[token * m0.cols ..][0..m0.cols], out0[j * m0.rows ..][0..m0.rows], out1[j * m1.rows ..][0..m1.rows]);
+    }
+}
+
+// 每个 token 的激活量化一次，整层所有冷专家的 gate/up 共用一次线程池任务。
+pub fn matvecExperts2Batch(o: *MatvecContext, m0: backend.Matrix, m1: backend.Matrix, planes: []const usize, token_rows: []const usize, x: []const f32, out0: []f32, out1: []f32, groups: ?[]const usize) void {
+    const count = planes.len;
+    std.debug.assert(token_rows.len == count and x.len % m0.cols == 0);
+    std.debug.assert(out0.len == count * m0.rows and out1.len == count * m1.rows);
+    if (m0.kind != m1.kind or m0.cols != m1.cols or m0.rows != m1.rows) {
+        for (planes, token_rows, 0..) |plane, token, j| {
+            const one = [_]usize{plane};
+            matvecExperts2(o, m0, m1, &one, x[token * m0.cols ..][0..m0.cols], out0[j * m0.rows ..][0..m0.rows], out1[j * m1.rows ..][0..m1.rows]);
+        }
+        return;
+    }
+    const n = m0.cols;
+    const family = actFamily(m0.kind);
+    const use_b32 = family == .q8_0 and n % gguf.blockElems(m0.kind) == 0;
+    const use_b256 = family == .q8_k and n % gguf.blockElems(m0.kind) == 0;
+    const dot32: ?simd_api.Dot32 = if (use_b32) switch (m0.kind) {
+        .q8_0 => simd.d32row.q8_0_q8_0,
+        .q4_0 => simd.d32row.q4_0_q8_0,
+        .q4_1 => simd.d32row.q4_1_q8_0,
+        .iq4_nl => simd.d32row.iq4_nl_q8_0,
+        .q5_0 => simd.d32row.q5_0_q8_0,
+        .q5_1 => simd.d32row.q5_1_q8_0,
+        .q1_0 => simd.d32row.q1_0_q8_0,
+        .q2_0 => simd.d32row.q2_0_q8_0,
+        .mxfp4 => simd.d32row.mxfp4_q8_0,
+        .nvfp4 => simd.d32row.nvfp4_q8_0,
+        .f16 => simd.d32row.f16_q8_0,
+        .bf16 => simd.d32row.bf16_q8_0,
+        else => null,
+    } else null;
+    const dot256: ?simd_api.Dot256 = if (use_b256) switch (m0.kind) {
+        .q2_k => simd.d256.q2_k_q8_k,
+        .q3_k => simd.d256.q3_k_q8_k,
+        .q4_k => simd.d256.q4_k_q8_k,
+        .q5_k => simd.d256.q5_k_q8_k,
+        .q6_k => simd.d256.q6_k_q8_k,
+        .iq2_xxs => simd.diq.iq2_xxs_q8_k,
+        .iq2_xs => simd.diq.iq2_xs_q8_k,
+        .iq2_s => simd.diq.iq2_s_q8_k,
+        .iq3_xxs => simd.diq.iq3_xxs_q8_k,
+        .iq3_s => simd.diq.iq3_s_q8_k,
+        .iq1_s => simd.diq.iq1_s_q8_k,
+        .iq1_m => simd.diq.iq1_m_q8_k,
+        .iq4_xs => simd.diq.iq4_xs_q8_k,
+        else => null,
+    } else null;
+    const act_len = if (use_b32) q8ScratchBytes(n) else q8kScratchBytes(n);
+    const no_dot = (!use_b32 or dot32 == null) and (!use_b256 or dot256 == null);
+    const input_count = x.len / n;
+    const required = std.math.mul(usize, input_count, act_len) catch {
+        matvecExperts2BatchFallback(o, m0, m1, planes, token_rows, x, out0, out1);
+        return;
+    };
+    if (!no_dot and required > o.act_multi.len) {
+        const replacement = o.a.alloc(u8, required) catch {
+            matvecExperts2BatchFallback(o, m0, m1, planes, token_rows, x, out0, out1);
+            return;
+        };
+        o.a.free(o.act_multi);
+        o.act_multi = replacement;
+    }
+    if (no_dot) {
+        for (planes, token_rows, 0..) |plane, token, j| {
+            const one = [_]usize{plane};
+            matvecExperts2(o, m0, m1, &one, x[token * m0.cols ..][0..m0.cols], out0[j * m0.rows ..][0..m0.rows], out1[j * m1.rows ..][0..m1.rows]);
+        }
+        return;
+    }
+    for (0..input_count) |i| {
+        const dst = o.act_multi[i * act_len ..][0..act_len];
+        const input = x[i * n ..][0..n];
+        if (use_b32) simd.actQ8_0(n, input.ptr, dst.ptr) else simd.actQ8_K(n, input.ptr, dst.ptr);
+    }
+    pool_mod.parallel(o.workers, .{ .quant_experts2 = .{
+        .act_block = if (use_b32) .b32 else .b256,
+        .out0 = out0.ptr,
+        .data0 = m0.bytes,
+        .stride0 = m0.bytes.len / m0.planes,
+        .out1 = out1.ptr,
+        .data1 = m1.bytes,
+        .stride1 = m1.bytes.len / m1.planes,
+        .planes = planes.ptr,
+        .act = o.act_multi.ptr,
+        .act_rows = token_rows.ptr,
+        .act_len = act_len,
+        .groups = if (groups) |g| g.ptr else null,
+        .group_count = if (groups) |g| g.len - 1 else 0,
+        .iq2s_multi = groups != null and m0.kind == .iq2_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ2S_MULTI") orelse "0", "1")),
+        .blk_bytes = gguf.blockBytes(m0.kind),
+        .blk_elems = gguf.blockElems(m0.kind),
+        .bpr = n / gguf.rowBlockElems(m0.kind),
+        .cols = n,
+        .rows = m0.rows,
+        .count = count,
+        .dot32 = dot32 orelse undefined,
+        .dot256 = dot256 orelse undefined,
+    } });
+}
+
 pub fn mulMatVecId(o: *MatvecContext, m: backend.Matrix, ids: []const c_int, x: backend.Buf, y: backend.Buf) void {    const repeat = ids.len / (x.len / m.cols);
     const stride = m.bytes.len / m.planes;
     for (ids, 0..) |id, slot| {
@@ -2401,6 +2521,106 @@ test "专家双投影批量与两次单投影逐元素一致" {
     matvecExperts2(&o, m, m, &ids, &x, &both0, &both1);
     try std.testing.expectEqualSlices(f32, &single0, &both0);
     try std.testing.expectEqualSlices(f32, &single1, &both1);
+}
+
+test "跨 token 专家双投影和大批次逐项等于原路径" {
+    const a = std.testing.allocator;
+    const cols = 640;
+    const rows = 4;
+    const experts = 3;
+    const tokens = 20;
+    const routes = 30;
+    const blocks = cols / 64;
+    var bytes: [experts * rows * blocks * 18]u8 = undefined;
+    for (&bytes, 0..) |*v, i| v.* = @truncate(i * 29 + 7);
+    for (0..experts * rows * blocks) |j| { bytes[j * 18] = 0; bytes[j * 18 + 1] = 0x3c; }
+    var inputs: [tokens * cols]f32 = undefined;
+    for (&inputs, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast((i * 17) % 101)) - 50);
+    var ids: [routes]usize = undefined;
+    var token_rows: [routes]usize = undefined;
+    var xs: [routes][]const f32 = undefined;
+    for (0..routes) |i| { ids[i] = i / 10; token_rows[i] = (i * 11) % tokens; xs[i] = inputs[token_rows[i] * cols ..][0..cols]; }
+    const m = backend.Matrix{ .kind = .q2_0, .cols = cols, .rows = rows, .planes = experts, .bytes = &bytes };
+    var o = try MatvecContext.init(a, std.testing.io, 4, cols);
+    defer o.deinit();
+    var gate: [routes * rows]f32 = undefined;
+    var up: [routes * rows]f32 = undefined;
+    var down: [routes * rows]f32 = undefined;
+    matvecExperts2Batch(&o, m, m, &ids, &token_rows, &inputs, &gate, &up, &.{ 0, 10, 20, 30 });
+    matvecExpertsGrouped(&o, m, &ids, &xs, &down, &.{ 0, 10, 20, 30 });
+    for (0..routes) |i| {
+        const one = [_]usize{ids[i]};
+        var ref_gate: [rows]f32 = undefined;
+        var ref_up: [rows]f32 = undefined;
+        matvecExperts2(&o, m, m, &one, xs[i], &ref_gate, &ref_up);
+        try std.testing.expectEqualSlices(f32, &ref_gate, gate[i * rows ..][0..rows]);
+        try std.testing.expectEqualSlices(f32, &ref_up, up[i * rows ..][0..rows]);
+        try std.testing.expectEqualSlices(f32, &ref_gate, down[i * rows ..][0..rows]);
+    }
+}
+
+test "跨 token IQ3 专家使用 Q8_K 激活与逐项计算一致" {
+    const a = std.testing.allocator;
+    const cols = 256;
+    const rows = 4;
+    const experts = 3;
+    const tokens = 20;
+    const routes = 30;
+    const file = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "testdata/udtest/IQ3_XXS.bin", a, .limited(64 << 10));
+    defer a.free(file);
+    const bytes = file[0 .. experts * rows * gguf.blockBytes(.iq3_xxs)];
+    const m = backend.Matrix{ .kind = .iq3_xxs, .cols = cols, .rows = rows, .planes = experts, .bytes = bytes };
+    var inputs: [tokens * cols]f32 = undefined;
+    for (&inputs, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast((i * 17) % 101)) - 50);
+    var ids: [routes]usize = undefined;
+    var token_rows: [routes]usize = undefined;
+    for (0..routes) |i| { ids[i] = i / 10; token_rows[i] = (i * 11) % tokens; }
+    var o = try MatvecContext.init(a, std.testing.io, 4, cols);
+    defer o.deinit();
+    var gate: [routes * rows]f32 = undefined;
+    var up: [routes * rows]f32 = undefined;
+    matvecExperts2Batch(&o, m, m, &ids, &token_rows, &inputs, &gate, &up, &.{ 0, 10, 20, 30 });
+    for (0..routes) |i| {
+        const one = [_]usize{ids[i]};
+        var ref_gate: [rows]f32 = undefined;
+        var ref_up: [rows]f32 = undefined;
+        matvecExperts2(&o, m, m, &one, inputs[token_rows[i] * cols ..][0..cols], &ref_gate, &ref_up);
+        try std.testing.expectEqualSlices(f32, &ref_gate, gate[i * rows ..][0..rows]);
+        try std.testing.expectEqualSlices(f32, &ref_up, up[i * rows ..][0..rows]);
+    }
+}
+
+test "IQ2_S 多 token 共享解码与逐项计算一致" {
+    const a = std.testing.allocator;
+    const cols = 2560;
+    const rows = 4;
+    const experts = 3;
+    const tokens = 20;
+    const routes = 30;
+    const blocks = cols / 256;
+    const block_bytes = comptime gguf.blockBytes(.iq2_s);
+    var bytes: [experts * rows * blocks * block_bytes]u8 = undefined;
+    for (&bytes, 0..) |*v, i| v.* = @truncate(i * 29 + 7);
+    for (0..experts * rows * blocks) |j| { bytes[j * block_bytes] = 0; bytes[j * block_bytes + 1] = 0x3c; }
+    const m = backend.Matrix{ .kind = .iq2_s, .cols = cols, .rows = rows, .planes = experts, .bytes = &bytes };
+    var inputs: [tokens * cols]f32 = undefined;
+    for (&inputs, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast((i * 17) % 101)) - 50);
+    var ids: [routes]usize = undefined;
+    var token_rows: [routes]usize = undefined;
+    for (0..routes) |i| { ids[i] = i / 10; token_rows[i] = (i * 11) % tokens; }
+    var o = try MatvecContext.init(a, std.testing.io, 4, cols);
+    defer o.deinit();
+    var gate: [routes * rows]f32 = undefined;
+    var up: [routes * rows]f32 = undefined;
+    matvecExperts2Batch(&o, m, m, &ids, &token_rows, &inputs, &gate, &up, &.{ 0, 10, 20, 30 });
+    for (0..routes) |i| {
+        const one = [_]usize{ids[i]};
+        var ref_gate: [rows]f32 = undefined;
+        var ref_up: [rows]f32 = undefined;
+        matvecExperts2(&o, m, m, &one, inputs[token_rows[i] * cols ..][0..cols], &ref_gate, &ref_up);
+        try std.testing.expectEqualSlices(f32, &ref_gate, gate[i * rows ..][0..rows]);
+        try std.testing.expectEqualSlices(f32, &ref_up, up[i * rows ..][0..rows]);
+    }
 }
 
 test "128 列 IQ4_NL 行读取最后一个物理块" {    var bytes: [2 * 4 * 18]u8 = @splat(0);

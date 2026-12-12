@@ -1614,6 +1614,71 @@ float iq2_s_q8_k(int n, const void* vx, const void* vy) {
     return 0.125f * sumf;
 }
 
+// 多 token 共用一行 IQ2_S 权重；按四个激活为一组，只解码一次网格、符号与比例。
+// 每个 token 保持与 iq2_s_q8_k_avx2_impl 相同的累加顺序，便于逐位对拍。
+#if defined(__AVX2__)
+__attribute__((target("avx2,fma")))
+static void iq2_s_q8_k_multi_avx2(int n, const block_iq2_s *x, const void *const *inputs, float *out, int count) {
+    const uint8_t mb1[32] = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3};
+    const uint8_t mb2[32] = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
+    const __m256i mask1 = _mm256_loadu_si256((const __m256i*)mb1);
+    const __m256i mask2 = _mm256_loadu_si256((const __m256i*)mb2);
+    const __m128i m4 = _mm_set1_epi8(15), m1 = _mm_set1_epi8(1);
+    for (int base = 0; base < count; base += 4) {
+        const int nt = count - base < 4 ? count - base : 4;
+        __m256 acc[4];
+        for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+        for (int i = 0; i < n / QK_K; ++i) {
+            const uint8_t *qs = x[i].qs, *qh = x[i].qh;
+            const uint8_t *signs = x[i].qs + QK_K/8;
+            uint64_t scales; memcpy(&scales, x[i].scales, sizeof(scales));
+            const __m128i s8 = _mm_add_epi8(_mm_slli_epi16(_mm_and_si128(_mm_set_epi64x(scales >> 4, scales), m4), 1), m1);
+            const __m256i s16 = _mm256_cvtepi8_epi16(s8);
+            __m256i sum1[4], sum2[4];
+            for (int t = 0; t < nt; ++t) { sum1[t] = _mm256_setzero_si256(); sum2[t] = _mm256_setzero_si256(); }
+            for (int ib = 0; ib < QK_K/32; ib += 2) {
+                const __m256i w1 = _mm256_set_epi64x(iq2s_grid[qs[3] | ((qh[ib] << 2) & 0x300)], iq2s_grid[qs[2] | ((qh[ib] << 4) & 0x300)], iq2s_grid[qs[1] | ((qh[ib] << 6) & 0x300)], iq2s_grid[qs[0] | ((qh[ib] << 8) & 0x300)]);
+                const __m256i w2 = _mm256_set_epi64x(iq2s_grid[qs[7] | ((qh[ib+1] << 2) & 0x300)], iq2s_grid[qs[6] | ((qh[ib+1] << 4) & 0x300)], iq2s_grid[qs[5] | ((qh[ib+1] << 6) & 0x300)], iq2s_grid[qs[4] | ((qh[ib+1] << 8) & 0x300)]);
+                uint32_t sg1, sg2; memcpy(&sg1, signs, 4); memcpy(&sg2, signs + 4, 4);
+                const __m256i sign1 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int)sg1), mask1), mask2), mask2);
+                const __m256i sign2 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int)sg2), mask1), mask2), mask2);
+                const __m256i sc1 = _mm256_shuffle_epi8(s16, k_scale_shuffle_k4(ib));
+                const __m256i sc2 = _mm256_shuffle_epi8(s16, k_scale_shuffle_k4(ib + 1));
+                for (int t = 0; t < nt; ++t) {
+                    const block_q8_K *y = (const block_q8_K *)inputs[base + t];
+                    const int8_t *q8 = y[i].qs + ib * 32;
+                    const __m256i a1 = _mm256_loadu_si256((const __m256i*)q8);
+                    const __m256i a2 = _mm256_loadu_si256((const __m256i*)(q8 + 32));
+                    const __m256i q1 = _mm256_sub_epi8(_mm256_xor_si256(sign1, a1), sign1);
+                    const __m256i q2 = _mm256_sub_epi8(_mm256_xor_si256(sign2, a2), sign2);
+                    sum1[t] = _mm256_add_epi32(sum1[t], _mm256_madd_epi16(_mm256_maddubs_epi16(w1, q1), sc1));
+                    sum2[t] = _mm256_add_epi32(sum2[t], _mm256_madd_epi16(_mm256_maddubs_epi16(w2, q2), sc2));
+                }
+                qs += 8; signs += 8;
+            }
+            const float wd = fp16_to_fp32(x[i].d);
+            for (int t = 0; t < nt; ++t) {
+                const block_q8_K *y = (const block_q8_K *)inputs[base + t];
+                const float d = wd * y[i].d;
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sum1[t], sum2[t])), acc[t]);
+            }
+        }
+        for (int t = 0; t < nt; ++t) out[base + t] = 0.125f * hsum_float_8_avx(acc[t]);
+    }
+}
+#endif
+
+// 无 AVX2/FMA 时逐 token 调用语义完整的原实现。
+void iq2_s_q8_k_multi(int n, const void *weights, const void *const *inputs, float *out, int count) {
+#if defined(__AVX2__)
+    if (count > 1 && cpu_has_avx2() && cpu_has_fma()) {
+        iq2_s_q8_k_multi_avx2(n, (const block_iq2_s *)weights, inputs, out, count);
+        return;
+    }
+#endif
+    for (int i = 0; i < count; ++i) out[i] = iq2_s_q8_k(n, weights, inputs[i]);
+}
+
 /* ============================================================================
  * IQ3_S implementation - AVX2
  * ============================================================================ */

@@ -21,6 +21,7 @@ const std = @import("std");
 const Io = std.Io;
 const simd_api = @import("x86/simd_api.zig");
 const simd = @import("x86/simd_dispatch.zig");
+const c_kernels = @import("x86/c_kernels.zig");
 
 const RowDotScalar = *const fn (row: []const u8, x: []const f32) f32;
 
@@ -223,6 +224,9 @@ pub const Task = union(enum) {
         stride: usize,
         act: [*]const u8,
         act_len: usize,
+        // 非空时按专家分组，同一权重行连续用于多个 token。
+        groups: ?[*]const usize = null,
+        group_count: usize = 0,
         blk_bytes: usize,
         blk_elems: usize,
         bpr: usize,
@@ -244,6 +248,13 @@ pub const Task = union(enum) {
         stride1: usize,
         planes: [*]const usize,
         act: [*]const u8,
+        // 可选的专家到 token 输入映射；为空时所有专家共用一个输入。
+        act_rows: ?[*]const usize = null,
+        act_len: usize = 0,
+        groups: ?[*]const usize = null,
+        group_count: usize = 0,
+        // 仅在 IQ2_S、AVX2/FMA 和分组输入同时满足时启用。
+        iq2s_multi: bool = false,
         blk_bytes: usize,
         blk_elems: usize,
         bpr: usize,
@@ -333,8 +344,8 @@ pub const Pool = struct {
 fn rowsOf(t: Task) usize {
     return switch (t) {
         .quantN => |q| q.rows * q.k,
-        .quant_experts => |q| q.rows * q.count,
-        .quant_experts2 => |q| 2 * q.rows * q.count,
+        .quant_experts => |q| q.rows * (if (q.groups != null) q.group_count else q.count),
+        .quant_experts2 => |q| 2 * q.rows * (if (q.groups != null) q.group_count else q.count),
         .map => |q| q.count,
         .quant_scalar => |q| q.rows * q.k,
         .f32 => |q| q.rows * q.k,
@@ -397,52 +408,74 @@ fn runRows(t: Task, lo: usize, hi: usize) void {
         .quant_experts => |q| {
             var r = lo;
             while (r < hi) : (r += 1) {
-                const e = r / q.rows;
+                const group = r / q.rows;
                 const rr = r % q.rows;
-                const plane = q.planes[e];
+                const first = if (q.groups) |groups| groups[group] else group;
+                const last = if (q.groups) |groups| groups[group + 1] else group + 1;
+                const plane = q.planes[first];
                 const wrow = q.data[plane * q.stride + rr * (q.cols * q.blk_bytes / q.blk_elems) ..];
                 @prefetch(wrow.ptr + q.cols * q.blk_bytes / q.blk_elems, .{ .rw = .read, .locality = 2, .cache = .data });
-                const a = q.act + if (q.act_len == 0) 0 else e * q.act_len;
-                switch (q.act_block) {
-                    .b32 => {
-                        const rb = q.cols * q.blk_bytes / q.blk_elems;
-                        if (stat_on) _ = stat32.fetchAdd(@intCast(rb), .monotonic);
-                        q.out[e * q.rows + rr] = q.dot32(q.cols, wrow.ptr, a);
-                    },
-                    .b256 => {
-                        const rb = q.bpr * q.blk_bytes;
-                        if (stat_on) _ = stat256.fetchAdd(@intCast(rb), .monotonic);
-                        q.out[e * q.rows + rr] = q.dot256(q.cols, wrow.ptr, a);
-                    },
+                for (first..last) |e| {
+                    const activation = q.act + if (q.act_len == 0) 0 else e * q.act_len;
+                    switch (q.act_block) {
+                        .b32 => {
+                            const rb = q.cols * q.blk_bytes / q.blk_elems;
+                            if (stat_on) _ = stat32.fetchAdd(@intCast(rb), .monotonic);
+                            q.out[e * q.rows + rr] = q.dot32(q.cols, wrow.ptr, activation);
+                        },
+                        .b256 => {
+                            const rb = q.bpr * q.blk_bytes;
+                            if (stat_on) _ = stat256.fetchAdd(@intCast(rb), .monotonic);
+                            q.out[e * q.rows + rr] = q.dot256(q.cols, wrow.ptr, activation);
+                        },
+                    }
                 }
             }
         },
         .quant_experts2 => |q| {
-            const seg = q.rows * q.count;
+            const seg = q.rows * (if (q.groups != null) q.group_count else q.count);
             var r = lo;
             while (r < hi) : (r += 1) {
                 const second = r >= seg;
                 const rr0 = r % seg;
-                const e = rr0 / q.rows;
+                const group = rr0 / q.rows;
                 const rr = rr0 % q.rows;
-                const plane = q.planes[e];
+                const first = if (q.groups) |groups| groups[group] else group;
+                const last = if (q.groups) |groups| groups[group + 1] else group + 1;
+                const plane = q.planes[first];
                 const data = if (second) q.data1 else q.data0;
                 const stride = if (second) q.stride1 else q.stride0;
                 const out = if (second) q.out1 else q.out0;
                 const wrow = data[plane * stride + rr * (q.cols * q.blk_bytes / q.blk_elems) ..];
-                const a = q.act;
                 @prefetch(wrow.ptr + q.cols * q.blk_bytes / q.blk_elems, .{ .rw = .read, .locality = 2, .cache = .data });
-                switch (q.act_block) {
-                    .b32 => {
-                        const rb = q.cols * q.blk_bytes / q.blk_elems;
-                        if (stat_on) _ = stat32.fetchAdd(@intCast(rb), .monotonic);
-                        out[e * q.rows + rr] = q.dot32(q.cols, wrow.ptr, a);
-                    },
-                    .b256 => {
-                        const rb = q.bpr * q.blk_bytes;
-                        if (stat_on) _ = stat256.fetchAdd(@intCast(rb), .monotonic);
-                        out[e * q.rows + rr] = q.dot256(q.cols, wrow.ptr, a);
-                    },
+                if (q.iq2s_multi and last - first > 1 and q.act_rows != null) {
+                    var e = first;
+                    while (e < last) {
+                        const n = @min(4, last - e);
+                        var activations: [4][*]const u8 = undefined;
+                        var values: [4]f32 = undefined;
+                        for (0..n) |j| activations[j] = q.act + q.act_rows.?[e + j] * q.act_len;
+                        c_kernels.dotIq2SMulti(q.cols, wrow.ptr, &activations, &values, n);
+                        for (0..n) |j| out[(e + j) * q.rows + rr] = values[j];
+                        if (stat_on) _ = stat256.fetchAdd(@intCast(n * q.bpr * q.blk_bytes), .monotonic);
+                        e += n;
+                    }
+                    continue;
+                }
+                for (first..last) |e| {
+                    const activation = q.act + if (q.act_rows) |rows| rows[e] * q.act_len else 0;
+                    switch (q.act_block) {
+                        .b32 => {
+                            const rb = q.cols * q.blk_bytes / q.blk_elems;
+                            if (stat_on) _ = stat32.fetchAdd(@intCast(rb), .monotonic);
+                            out[e * q.rows + rr] = q.dot32(q.cols, wrow.ptr, activation);
+                        },
+                        .b256 => {
+                            const rb = q.bpr * q.blk_bytes;
+                            if (stat_on) _ = stat256.fetchAdd(@intCast(rb), .monotonic);
+                            out[e * q.rows + rr] = q.dot256(q.cols, wrow.ptr, activation);
+                        },
+                    }
                 }
             }
         },

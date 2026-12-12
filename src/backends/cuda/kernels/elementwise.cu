@@ -812,3 +812,37 @@ extern "C" int wk_graph_select_row(float *out, const float *rows, const int *ind
     select_row<<<(width + 255) / 256, 256, 0, stream>>>(out, rows, index, width);
     return cudaGetLastError();
 }
+
+// 掩码非零时从设备来源覆盖整行，否则保留主机计算结果。
+static __global__ void wk_masked_rows(float *dst, const float *src, const int *mask, int width, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total && mask[i / width] != 0) dst[i] = src[i];
+}
+extern "C" int wk_launch_masked_rows(float *dst, const float *src, const int *mask, int width, int rows, void *stream) {
+    if (width <= 0 || rows <= 0) return (int)cudaErrorInvalidValue;
+    const int total = width * rows;
+    wk_masked_rows<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dst, src, mask, width, total);
+    return (int)cudaGetLastError();
+}
+
+// 按路由位置从 token 行收集激活，再将计算结果散射回路由顺序。
+static __global__ void wk_gather_routed_rows(float *dst, const float *src, const int *positions, int width, int total, int top) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) dst[i] = src[(size_t)(positions[i / width] / top) * width + i % width];
+}
+static __global__ void wk_scatter_routed_rows(float *dst, const float *src, const int *positions, int width, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) dst[(size_t)positions[i / width] * width + i % width] = src[i];
+}
+extern "C" int wk_launch_gather_routed_rows(float *dst, const float *src, const int *positions, int width, int rows, int top, void *stream) {
+    if (width <= 0 || rows <= 0 || top <= 0) return (int)cudaErrorInvalidValue;
+    const int total = width * rows;
+    wk_gather_routed_rows<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dst, src, positions, width, total, top);
+    return (int)cudaGetLastError();
+}
+extern "C" int wk_launch_scatter_routed_rows(float *dst, const float *src, const int *positions, int width, int rows, void *stream) {
+    if (width <= 0 || rows <= 0) return (int)cudaErrorInvalidValue;
+    const int total = width * rows;
+    wk_scatter_routed_rows<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dst, src, positions, width, total);
+    return (int)cudaGetLastError();
+}
