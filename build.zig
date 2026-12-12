@@ -53,11 +53,18 @@ fn kernelTarget(b: *std.Build, isa: KernelIsa) std.Build.ResolvedTarget {
     });
 }
 
-/// Locates `nvcc` the same way the Makefile does -- through PATH, never a
-/// hardcoded /usr/local/cuda/bin.  Returns null when the toolkit is absent so
-/// `-Dcuda=true` on a CUDA-less host fails with a readable message instead of
-/// an inscrutable "file not found".
+/// 先看 `CUDA_HOME`，再按 Makefile 的约定搜索 PATH；不写死任何安装路径。
+/// 先看 `CUDA_HOME` 是因为 PATH 里可能同时存在发行版自带的旧 nvcc
+/// （本机 `/usr/bin/nvcc` 是 CUDA 12.0，缺 `cudaGraphConditionalHandle`）。
+/// 找不到工具链时返回 null，让 `-Dcuda=true` 在一台没有 CUDA 的机器上
+/// 直接给出可读的提示，避免只报“file not found”。
 fn findNvcc(b: *std.Build) ?[]const u8 {
+    if (b.graph.environ_map.get("CUDA_HOME")) |home| {
+        const candidate = std.fs.path.join(b.allocator, &.{ home, "bin", "nvcc" }) catch null;
+        if (candidate) |path| {
+            if (std.Io.Dir.cwd().access(b.graph.io, path, .{})) |_| return path else |_| {}
+        }
+    }
     const path_env = b.graph.environ_map.get("PATH") orelse return null;
     var it = std.mem.splitScalar(u8, path_env, ':');
     while (it.next()) |dir| {
