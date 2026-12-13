@@ -20,6 +20,7 @@ extern fn cudaHostAlloc(ptr: *?*anyopaque, size: usize, flags: c_uint) c_int;
 extern fn cudaEventCreateWithFlags(event: *?*anyopaque, flags: c_uint) c_int;
 extern fn cudaEventRecord(event: ?*anyopaque, stream: ?*anyopaque) c_int;
 extern fn cudaEventSynchronize(event: ?*anyopaque) c_int;
+extern fn cudaEventQuery(event: ?*anyopaque) c_int;
 extern fn wk_launch_gdn_step_rows(state: ?[*]f32, state_stride: c_int, k: ?[*]const f32, k_stride: c_int, v: ?[*]const f32, v_stride: c_int, q: ?[*]const f32, q_stride: c_int, km: ?[*]f32, delta: ?[*]f32, out: ?[*]f32, gamma: ?[*]const f32, beta: ?[*]const f32, heads: c_int, nk: c_int, kd: c_int, vd: c_int, stream: ?*anyopaque) c_int;
 extern fn wk_launch_hc_gate_v2(x: ?[*]const f32, gate: ?[*]const f32, y: ?[*]f32, d: c_int, streams: c_int, stream: ?*anyopaque) c_int;
 extern fn wk_launch_attn_decode(q: ?[*]const f32, gate: ?[*]const f32, k: ?[*]const f32, v: ?[*]const f32, att: ?[*]f32, out: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int;
@@ -404,6 +405,10 @@ const CacheLayer = struct {
     slot_of: []i16,
     /// 路由命中计数：达到阈值才换入，避免把只出现一次的冷专家搬上卡。
     heat: []u16,
+    /// `槽号 -> 专家`，用于自适应换出时找到受害者。
+    slot_expert: []i16,
+    /// `槽号 -> 最近一次被路由的 token 序号`，越小越该换出。
+    slot_age: []u32,
     // 常驻槽之后预留给批量预填充临时使用的槽。
     resident_capacity: usize,
     next: usize = 0,
@@ -499,9 +504,15 @@ pub const Engine = struct {
     stage_down_stride: usize = 0,
     stage_slot_bytes: usize = 0,
     stage_slots: usize = 0,
+    /// 解码自适应换槽：每 token 的预算与 token 序号。
+    adapt_swaps: u16 = 8,
+    adapt_at: u16 = 3,
+    adapt_left: u16 = 0,
+    tick: u32 = 0,
     /// 双缓冲锁页暂存区与各自的完成事件。
     stage_pin: ?[]u8 = null,
-    stage_pin_events: [2]?*anyopaque = .{ null, null },
+    stage_pin_events: [8]?*anyopaque = .{ null, null, null, null, null, null, null, null },
+    pin_cursor: u3 = 0,
     /// GDN 设备递推的常驻 scratch（CUDA 时分配）。
     gdn_qkv_dev: ?[*]f32 = null,
     gdn_out_dev: ?[*]f32 = null,
@@ -558,8 +569,11 @@ pub const Engine = struct {
         e.stage_down_stride = 0;
         e.stage_slot_bytes = 0;
         e.stage_slots = 0;
+        e.adapt_left = 0;
+        e.tick = 0;
         e.stage_pin = null;
-        e.stage_pin_events = .{ null, null };
+        e.stage_pin_events = @splat(null);
+        e.pin_cursor = 0;
         e.gdn_qkv_dev = null;
         e.gdn_out_dev = null;
         e.gdn_km_dev = null;
@@ -821,8 +835,8 @@ pub const Engine = struct {
         if (free <= reserve or need > free - reserve) return;
         const base = try e.o.allocDevice(slot_bytes * slots);
         var pin_ptr: ?*anyopaque = null;
-        if (cudaHostAlloc(&pin_ptr, slot_bytes * 2, 0) != 0 or pin_ptr == null) return;
-        var events = [2]?*anyopaque{ null, null };
+        if (cudaHostAlloc(&pin_ptr, slot_bytes * 8, 0) != 0 or pin_ptr == null) return;
+        var events = [8]?*anyopaque{ null, null, null, null, null, null, null, null };
         for (&events) |*ev| {
             var created: ?*anyopaque = null;
             if (cudaEventCreateWithFlags(&created, 2) != 0) return;
@@ -837,7 +851,7 @@ pub const Engine = struct {
         e.stage_down_stride = down_stride;
         e.stage_slot_bytes = slot_bytes;
         e.stage_slots = slots;
-        e.stage_pin = @as([*]u8, @ptrCast(pin_ptr.?))[0 .. slot_bytes * 2];
+        e.stage_pin = @as([*]u8, @ptrCast(pin_ptr.?))[0 .. slot_bytes * 8];
         e.stage_pin_events = events;
         std.debug.print("[qwen4exp] 预填充专家波次槽 {d} 个，约 {d} MiB，槽跨距 {d}\n", .{ slots, need >> 20, slot_bytes });
     }
@@ -906,6 +920,10 @@ pub const Engine = struct {
             @memset(c.slot_of, -1);
             c.heat = try a.alloc(u16, w.experts.a.planes);
             @memset(c.heat, 0);
+            c.slot_expert = try a.alloc(i16, total_slots);
+            @memset(c.slot_expert, -1);
+            c.slot_age = try a.alloc(u32, total_slots);
+            @memset(c.slot_age, 0);
             c.resident_capacity = slots;
             c.next = 0;
         }
@@ -913,6 +931,14 @@ pub const Engine = struct {
         if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROMOTE")) |pv| {
             promote_at = std.fmt.parseInt(u16, pv, 10) catch 2;
         }
+        e.adapt_swaps = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_SWAPS")) |v|
+            (std.fmt.parseInt(u16, v, 10) catch 8)
+        else
+            8;
+        e.adapt_at = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_AT")) |v|
+            (std.fmt.parseInt(u16, v, 10) catch 3)
+        else
+            3;
         e.cache = .{
             .layers = cls,
             .promote_at = promote_at,
@@ -945,6 +971,10 @@ pub const Engine = struct {
         const dp = planeBytes(w.down);
         try e.o.copyToDevice(c.down.device.? + slot * dp, w.down.bytes[expert * dp ..][0..dp]);
         c.slot_of[expert] = @intCast(slot);
+        if (slot < c.slot_expert.len) {
+            c.slot_expert[slot] = @intCast(expert);
+            c.slot_age[slot] = e.tick;
+        }
     }
 
     /// 从 STRP v1 专家热度文件预填槽位（与 Strata 的 --expert-profile 同格式）。
@@ -1945,6 +1975,70 @@ const CudaGraph = struct {
                 else => false,
             };
         }
+    /// 解码期的自适应换槽：槽满时按最近最少使用换出一个常驻专家，
+    /// 把新专家的权重异步拷进该槽。调用方保证受害者槽本 token 未被路由。
+    fn adaptSlot(s: *Session, g: *G, w: Layer, layer_id: usize, expert: usize) !?usize {
+        const e = s.e;
+        if (e.adapt_left == 0 or e.adapt_swaps == 0) return null;
+        const c = &(e.cache orelse return null).layers[layer_id];
+        var slot: usize = undefined;
+        if (c.next < c.resident_capacity) {
+            slot = c.next;
+            c.next += 1;
+        } else {
+            if (c.resident_capacity == 0) return null;
+            var victim: usize = 0;
+            var oldest: u32 = std.math.maxInt(u32);
+            for (0..c.resident_capacity) |sidx| {
+                if (c.slot_age[sidx] < oldest) {
+                    oldest = c.slot_age[sidx];
+                    victim = sidx;
+                }
+            }
+            // 本 token 用过的槽 age 已被抬到 tick，正常不会成为受害者；
+            // 真遇到全用过时宁可放弃换入也不破坏本层已映射的行。
+            if (oldest == e.tick) return null;
+            if (c.slot_expert[victim] >= 0) c.slot_of[@intCast(c.slot_expert[victim])] = -1;
+            slot = victim;
+        }
+        const gp = planeBytes(w.experts.a);
+        const up = w.experts.b orelse return null;
+        const ub = planeBytes(up);
+        const dp = planeBytes(w.down);
+        const total = gp + ub + dp;
+        const sb = e.stage_slot_bytes;
+        if (e.stage_pin) |pin| if (sb != 0 and pin.len >= 8 * sb and total <= sb) {
+            const idx = e.pin_cursor;
+            if (e.stage_pin_events[idx]) |ev| {
+                // 拷进锁页缓冲前先看这块缓冲上一次的上传是否完成；没完成就
+                // 放弃这次换入，绝不为了换槽把 GPU 流水排空。
+                if (cudaEventQuery(ev) != 0) return null;
+            }
+            e.pin_cursor = @intCast((@as(usize, idx) + 1) % 8);
+            const at = @as(usize, idx) * sb;
+            @memcpy(pin[at..][0..gp], w.experts.a.bytes[expert * gp ..][0..gp]);
+            @memcpy(pin[at + gp ..][0..ub], up.bytes[expert * ub ..][0..ub]);
+            @memcpy(pin[at + gp + ub ..][0..dp], w.down.bytes[expert * dp ..][0..dp]);
+            try g.putBytesAsync(c.gate.device.? + slot * gp, pin[at..][0..gp]);
+            try g.putBytesAsync(c.up.?.device.? + slot * ub, pin[at + gp ..][0..ub]);
+            try g.putBytesAsync(c.down.device.? + slot * dp, pin[at + gp + ub ..][0..dp]);
+            _ = cudaEventRecord(e.stage_pin_events[idx], g.rawStream());
+            c.slot_of[expert] = @intCast(slot);
+            c.slot_expert[slot] = @intCast(expert);
+            c.slot_age[slot] = e.tick;
+            e.adapt_left -= 1;
+            return slot;
+        };
+        try g.putBytesAsync(c.gate.device.? + slot * gp, w.experts.a.bytes[expert * gp ..][0..gp]);
+        try g.putBytesAsync(c.up.?.device.? + slot * ub, up.bytes[expert * ub ..][0..ub]);
+        try g.putBytesAsync(c.down.device.? + slot * dp, w.down.bytes[expert * dp ..][0..dp]);
+        c.slot_of[expert] = @intCast(slot);
+        c.slot_expert[slot] = @intCast(expert);
+        c.slot_age[slot] = e.tick;
+        e.adapt_left -= 1;
+        return slot;
+    }
+
         fn expertKindsSupported(w: Layer) bool {
             const gate_ok = switch (w.experts.a.kind) {
                 .iq3_xxs, .iq3_s, .iq4_xs, .q4_k, .iq2_s => true,
@@ -2049,7 +2143,7 @@ const CudaGraph = struct {
                 };
                 for (routes, 0..) |route, j| {
                     if (route < 0 or @as(usize, @intCast(route)) >= w.experts.a.planes) return error.InvalidExpert;
-                    const slot = if (c) |layer_cache| blk: {
+                    var slot: i16 = if (c) |layer_cache| blk: {
                         // 设备批量路径不经过 slotFor，热专家槽由这里的路由直方图决定：
                         // 预填充只累计热度，生成前统一 fillCache；生成中命中足够多次
                         // 且还有空槽时懒换入。
@@ -2065,6 +2159,19 @@ const CudaGraph = struct {
                         }
                         break :blk lc.slot_of[expert];
                     } else -1;
+                    if (slot < 0) {
+                        if (c) |lc| {
+                            // 槽已满时按 LRU 换入反复出现的专家。本 token 用过的槽
+                            // slot_age 已被抬到 tick，不会被选中。
+                            const expert: usize = @intCast(route);
+                            if (!e.cache.?.calibrate and lc.heat[expert] >= e.adapt_at) {
+                                if (try s.adaptSlot(g, w, layer_id, expert)) |fresh| slot = @intCast(fresh);
+                            }
+                        }
+                    }
+                    if (slot >= 0) {
+                        if (c) |lc| lc.slot_age[@intCast(slot)] = e.tick;
+                    }
                     if (compact) {
                         if (slot >= 0) {
                             slots[hot_count] = slot;
@@ -2499,6 +2606,10 @@ const CudaGraph = struct {
         }
         fn run(s: *Session, g: *G, phase: Phase, pos: usize, n: usize) !void {
             if (prof_on and phase == .decode) cg_frames += 1;
+            if (phase == .decode) {
+                s.e.tick +%= 1;
+                s.e.adapt_left = s.e.adapt_swaps;
+            }
             const state = s.e.sampler.state;
             const ctl = backend.GraphCtl{
                 .pos = @intCast(pos),
