@@ -1721,7 +1721,7 @@ const CudaGraph = struct {
                 var batch_ptr: ?*anyopaque = null;
                 if (cudaHostAlloc(&batch_ptr, capacity * d * 4, 0) == 0 and batch_ptr != null)
                     pin_batch = @as([*]f32, @ptrCast(@alignCast(batch_ptr.?)))[0 .. capacity * d];
-                const bytes = (counts + d + counts * d * 2 + counts + counts) * 4;
+                const bytes = (counts + d + counts * d * 3 + counts + counts) * 4;
                 var ptr: ?*anyopaque = null;
                 if (cudaHostAlloc(&ptr, bytes, 0) == 0 and ptr != null) {
                     const raw: [*]u8 = @ptrCast(ptr.?);
@@ -1732,8 +1732,8 @@ const CudaGraph = struct {
                     off += d * 4;
                     pin_result = @as([*]f32, @ptrCast(@alignCast(raw + off)))[0 .. counts * d];
                     off += counts * d * 4;
-                    pin_cpu = @as([*]f32, @ptrCast(@alignCast(raw + off)))[0 .. counts * d];
-                    off += counts * d * 4;
+                    pin_cpu = @as([*]f32, @ptrCast(@alignCast(raw + off)))[0 .. counts * d * 2];
+                    off += counts * d * 2 * 4;
                     pin_mask = @as([*]u32, @ptrCast(@alignCast(raw + off)))[0..counts];
                     off += counts * 4;
                     pin_slots = @as([*]c_int, @ptrCast(@alignCast(raw + off)))[0..counts];
@@ -2090,7 +2090,9 @@ const CudaGraph = struct {
             defer if (g.recording and !pinned) a.free(host_inputs);
             const result: []f32 = if (!g.recording or device_merge) &.{} else if (pinned) s.pin_result.?[0 .. count * d] else try a.alloc(f32, count * d);
             defer if (g.recording and !device_merge and !pinned) a.free(result);
-            const cpu_result: []f32 = if (!g.recording) &.{} else if (pinned) s.pin_cpu.?[0 .. count * d] else try a.alloc(f32, count * d);
+            // 双缓冲：本层的 CPU 结果上传与下一层的计算重叠，换到另一半时
+            // 上上层那次拷贝早已被流消费完。
+            const cpu_result: []f32 = if (!g.recording) &.{} else if (pinned) s.pin_cpu.?[(layer_id & 1) * count * d ..][0 .. count * d] else try a.alloc(f32, count * d);
             defer if (g.recording and !pinned) a.free(cpu_result);
             const host_mask: []u32 = if (!g.recording or !device_merge or compact) &.{} else if (pinned) s.pin_mask.?[0..count] else try a.alloc(u32, count);
             defer if (g.recording and device_merge and !compact and !pinned) a.free(host_mask);
@@ -2260,7 +2262,10 @@ const CudaGraph = struct {
                     // 全部路由都在常驻槽里：结果本来就在设备上，直接搬回输出。
                     try g.copy(out, gpu_values orelse return error.InvalidConfig);
                 } else {
-                    try g.put(out, std.mem.sliceAsBytes(cpu_result));
+                    // 锁页双缓冲时用 putAsync：上传由同一条流排在 maskedRows
+                    // 之前，不需要在这里排空整层 GPU 流水；否则只能同步上传，
+                    // 因为普通堆缓冲在函数返回后就会被释放。
+                    if (pinned) try g.putAsync(out, std.mem.sliceAsBytes(cpu_result)) else try g.put(out, std.mem.sliceAsBytes(cpu_result));
                     if (gpu_values) |v| {
                         if (compact) try g.scatterRoutedRows(out, v, device_positions[0..hot_count], d) else try g.maskedRows(out, v, device_mask, d);
                     }
