@@ -1048,6 +1048,53 @@ pub const Engine = struct {
         if (routed != 0) std.debug.print("[qwen4exp] 热专家槽覆盖预填充路由 {d:.1}%（{d}/{d}）\n", .{ 100.0 * @as(f64, @floatFromInt(covered)) / @as(f64, @floatFromInt(routed)), covered, routed });
     }
 
+    /// 把当前常驻槽按热度导出成 STRP v1，下一次用
+    /// `WUKONG_QWEN4_EXPERT_PROFILE` 在加载阶段预填，与 Strata 的
+    /// `--expert-profile` 同一用途：预填充之前就把热门专家放进显存。
+    fn saveProfile(e: *Engine, path: []const u8) !void {
+        const cache = e.cache orelse return;
+        if (cache.calibrate) return;
+        const ne = e.layers[0].experts.a.planes;
+        const a = std.heap.page_allocator;
+        var cap: usize = 0;
+        for (cache.layers) |c| cap += c.resident_capacity;
+        const data = try a.alloc(u8, 24 + cap * 4);
+        defer a.free(data);
+        @memset(data, 0);
+        @memcpy(data[0..4], "STRP");
+        std.mem.writeInt(u32, data[4..8], 1, .little);
+        std.mem.writeInt(u32, data[8..12], @intCast(e.layers.len), .little);
+        std.mem.writeInt(u32, data[12..16], @intCast(ne), .little);
+        const used = try a.alloc(bool, ne);
+        defer a.free(used);
+        var off: usize = 24;
+        var ranked: usize = 0;
+        for (cache.layers, 0..) |c, li| {
+            @memset(used, false);
+            var k: usize = 0;
+            while (k < c.resident_capacity) : (k += 1) {
+                var best: usize = ne;
+                var best_h: u16 = 0;
+                for (0..ne) |ex| {
+                    if (used[ex] or c.heat[ex] == 0) continue;
+                    if (best == ne or c.heat[ex] > best_h) {
+                        best = ex;
+                        best_h = c.heat[ex];
+                    }
+                }
+                if (best == ne) break;
+                used[best] = true;
+                std.mem.writeInt(u16, data[off..][0..2], @intCast(li), .little);
+                std.mem.writeInt(u16, data[off + 2 ..][0..2], @intCast(best), .little);
+                off += 4;
+                ranked += 1;
+            }
+        }
+        std.mem.writeInt(u32, data[20..24], @intCast(ranked), .little);
+        try std.Io.Dir.cwd().writeFile(e.io, .{ .sub_path = path, .data = data[0..off] });
+        std.debug.print("[qwen4exp] 已保存专家 profile：{d} 项 -> {s}\n", .{ ranked, path });
+    }
+
     /// 热专家整层一次算完：gate/up+SwiGLU 一次发射，down 一次发射，
     /// 只在两端各一次 H2D/D2H。当前 down 仅支持 IQ4_NL（其余类型由调用方
     /// 退回逐专家路径）。
@@ -1498,8 +1545,18 @@ const CudaGraph = struct {
             std.fmt.parseInt(usize, value, 10) catch return error.InvalidBatchSize
         else if (prompt_len >= 8192 and e.hc == 4 and e.d == 2048)
             rg.preferredLongBatch()
-        else
-            1024;
+        else if (prompt_len < 2048)
+            1024
+        else blk: {
+            // 大块预填充让同一专家在批内被更多路由复用，4K 提示从
+            // 4×1024 提到单批 4096 实测 176 -> 260 tok/s。上限按剩余
+            // 显存收缩，避免小显存机器把路由缓冲放大到 OOM。
+            const per_token = @max(1, e.top * e.d * @sizeOf(f32) * 6);
+            const free = backend.freeDeviceBytes();
+            const reserve: usize = 2 << 30;
+            const fit = if (free > reserve) (free - reserve) / per_token else 1024;
+            break :blk @min(@min(prompt_len, 4096), @max(@as(usize, 1024), fit));
+        };
         if (limit == 0 or limit > max_batch) return error.InvalidBatchSize;
         return @min(prompt_len, limit);
     }
@@ -1600,6 +1657,8 @@ const CudaGraph = struct {
         pin_cpu: ?[]f32 = null,
         pin_mask: ?[]u32 = null,
         pin_slots: ?[]c_int = null,
+        /// 多行预填充的主机输入缓冲（锁页），每批一次 D2H。
+        pin_batch: ?[]f32 = null,
         cap: usize,
         rows: usize = 1,
         phase: Phase = .prompt,
@@ -1626,8 +1685,12 @@ const CudaGraph = struct {
             var pin_cpu: ?[]f32 = null;
             var pin_mask: ?[]u32 = null;
             var pin_slots: ?[]c_int = null;
+            var pin_batch: ?[]f32 = null;
             if (e.host_experts and e.o == .cuda and backend.cuda_built) {
                 const d = e.d;
+                var batch_ptr: ?*anyopaque = null;
+                if (cudaHostAlloc(&batch_ptr, capacity * d * 4, 0) == 0 and batch_ptr != null)
+                    pin_batch = @as([*]f32, @ptrCast(@alignCast(batch_ptr.?)))[0 .. capacity * d];
                 const bytes = (counts + d + counts * d * 2 + counts + counts) * 4;
                 var ptr: ?*anyopaque = null;
                 if (cudaHostAlloc(&ptr, bytes, 0) == 0 and ptr != null) {
@@ -1703,6 +1766,7 @@ const CudaGraph = struct {
                 .pin_cpu = pin_cpu,
                 .pin_mask = pin_mask,
                 .pin_slots = pin_slots,
+                .pin_batch = pin_batch,
                 .cap = cap,
             };
         }
@@ -1832,7 +1896,7 @@ const CudaGraph = struct {
                 group_count += 1;
             };
             groups[group_count] = cold;
-            const reuse = @import("builtin").is_test or std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_CPU_REUSE") orelse "0", "1");
+            const reuse = @import("builtin").is_test or std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_CPU_REUSE") orelse "1", "1");
             const group_rows: ?[]const usize = if (reuse) groups[0 .. group_count + 1] else null;
             const positions = try a.alloc(usize, cold);
             defer a.free(positions);
@@ -2166,8 +2230,9 @@ const CudaGraph = struct {
             const c: ?*CacheLayer = if (e.cache) |*expert_cache| &expert_cache.layers[layer_id] else null;
             const routes = try a.alloc(c_int, count);
             defer a.free(routes);
-            const host_inputs = try a.alloc(f32, n * d);
-            defer a.free(host_inputs);
+            const pinned_inputs = s.pin_batch != null and s.pin_batch.?.len >= n * d;
+            const host_inputs = if (pinned_inputs) s.pin_batch.?[0 .. n * d] else try a.alloc(f32, n * d);
+            defer if (!pinned_inputs) a.free(host_inputs);
             const cpu_result = try a.alloc(f32, count * d);
             defer a.free(cpu_result);
             const done = try a.alloc(bool, count);
@@ -2184,7 +2249,6 @@ const CudaGraph = struct {
             defer a.free(wave_of);
             const tg = if (prof_on) nowNs() else 0;
             try g.get(std.mem.sliceAsBytes(routes), ids);
-            try g.get(std.mem.sliceAsBytes(host_inputs), x);
             if (tg != 0) cgw_get_ns += nowNs() - tg;
             @memset(done, false);
             // 常驻热专家：一次收集，不做输入打包，重复次数等于 top-k。
@@ -2282,6 +2346,7 @@ const CudaGraph = struct {
                 cpu_rows += 1;
             };
             if (cpu_rows != 0) {
+                try g.get(std.mem.sliceAsBytes(host_inputs), x);
                 const tc = if (prof_on) nowNs() else 0;
                 try s.cpuExpertsBatch(w, null, routes, host_inputs, cpu_result, done, cpu_pos);
                 if (tc != 0) cgw_cpu_ns += nowNs() - tc;
@@ -2592,6 +2657,7 @@ const CudaGraph = struct {
         const fill_default: []const u8 = if (count >= 32) "1" else "0";
         if (std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_FILL_CACHE") orelse fill_default, "1"))
             try e.fillCache(a, prompt.len);
+        if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROFILE_SAVE")) |path| try e.saveProfile(path);
         var next = if (count > 0) try s.token(&g) else blk: {
             try g.sync();
             break :blk @as(u32, 0);
