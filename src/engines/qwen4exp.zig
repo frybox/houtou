@@ -12,6 +12,8 @@ extern fn f32_dot_f32(c_int, [*]const f32, [*]const f32) f32;
 extern fn wk_selected_swiglu(gate: [*]const u8, up: [*]const u8, stride: usize, x: [*]const f32, q: [*]u8, out: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: [*]const c_int, count: c_int, repeat: c_int, stream: ?*anyopaque) c_int;
 extern fn wk_grouped_experts(w: [*]const u8, stride: usize, x: [*]const f32, out: [*]f32, cols: c_int, rows: c_int, ids: [*]const c_int, count: c_int, repeat: c_int, experts: c_int, kind: c_int, q: [*]u8, scratch: [*]c_int, stream: ?*anyopaque) c_int;
 extern fn wk_expert_tile_ints(count: c_int, experts: c_int, kind: c_int) c_int;
+// 没有 grouped 模板的量化类型（Q2_0 down）走通用逐槽点积内核。
+extern fn wk_graph_indexed(w: [*]const u8, stride: usize, x: [*]f32, q: [*]f32, out: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: [*]f32, count: c_int, repeat: c_int, stream: ?*anyopaque) c_int;
 // 页锁存的主机暂存区：专家权重来自 mmap（可分页），直接 putBytesAsync 只有
 // 2 GB/s 量级；先拷进锁页缓冲再异步上传，双缓冲可把主机拷贝与 PCIe 重叠。
 extern fn cudaHostAlloc(ptr: *?*anyopaque, size: usize, flags: c_uint) c_int;
@@ -1873,13 +1875,19 @@ const CudaGraph = struct {
         }
         // 实验性混合执行：设备路由后在主机区分驻留和未驻留专家。
         // 驻留专家先排队到 GPU，CPU 同时处理其余专家，最后合并输出。
+        fn downGroupedSupported(kind: gguf.TensorType) bool {
+            return switch (kind) {
+                .iq4_nl, .iq3_xxs, .iq3_s, .iq4_xs, .q4_k, .iq2_s, .iq2_xxs, .iq2_xs => true,
+                else => false,
+            };
+        }
         fn expertKindsSupported(w: Layer) bool {
             const gate_ok = switch (w.experts.a.kind) {
                 .iq3_xxs, .iq3_s, .iq4_xs, .q4_k, .iq2_s => true,
                 else => false,
             };
             const down_ok = switch (w.down.kind) {
-                .iq4_nl, .iq3_xxs, .iq3_s, .iq4_xs, .q4_k, .iq2_s, .iq2_xxs, .iq2_xs => true,
+                .iq4_nl, .iq3_xxs, .iq3_s, .iq4_xs, .q4_k, .iq2_s, .iq2_xxs, .iq2_xs, .q2_0 => true,
                 else => false,
             };
             return gate_ok and down_ok;
@@ -2118,7 +2126,12 @@ const CudaGraph = struct {
                 const rc = wk_selected_swiglu(gate_w.device.?, up_w.device.?, gate_stride, packed_in.ptr, @ptrCast(q_gu.ptr), swiglu.ptr, ci(gate_w.cols), ci(gate_w.rows), kind, @ptrCast(ids_dev.ptr), ci(wc), 1, g.rawStream());
                 if (rc != 0) return error.CudaMatvecFailed;
                 const dk: c_int = @intCast(@intFromEnum(down_w.kind));
-                const rc2 = wk_grouped_experts(down_w.device.?, down_stride, swiglu.ptr, value.ptr, ci(down_w.cols), ci(down_w.rows), @ptrCast(ids_dev.ptr), ci(wc), 1, ci(down_w.planes), dk, @ptrCast(q_down.ptr), @ptrCast(scratch.ptr), g.rawStream());
+                const rc2 = if (downGroupedSupported(down_w.kind))
+                    wk_grouped_experts(down_w.device.?, down_stride, swiglu.ptr, value.ptr, ci(down_w.cols), ci(down_w.rows), @ptrCast(ids_dev.ptr), ci(wc), 1, ci(down_w.planes), dk, @ptrCast(q_down.ptr), @ptrCast(scratch.ptr), g.rawStream())
+                else
+                    // Q2_0 没有 grouped 模板：通用 selected_dot 内核同样按槽号取行，
+                    // 量化缓冲和输出布局与 grouped 路径一致。
+                    wk_graph_indexed(down_w.device.?, down_stride, swiglu.ptr, q_down.ptr, value.ptr, ci(down_w.cols), ci(down_w.rows), dk, @ptrCast(ids_dev.ptr), ci(wc), 1, g.rawStream());
                 if (rc2 != 0) return error.CudaMatvecFailed;
                 try g.scatterRoutedRows(out, value[0 .. wc * down_w.rows], pos_dev[0..wc], d);
             }
