@@ -84,6 +84,10 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         return error.UnsupportedArchitecture;
     }
     if (arch == .qwen4exp and opts.projector != null) return error.UnsupportedImageInput;
+    if (opts.load.max_vram != null and (arch != .qwen4exp or opts.load.backend_kind != .cuda or !houtou.backend.cuda_built)) {
+        try err_out.writeAll("error: --max-vram requires Qwen4exp with the CUDA backend\n");
+        return error.UnsupportedVramLimit;
+    }
     var load = opts.load;
     load.mtp = (arch == .qwen35 or arch == .qwen4exp) and opts.speculate and !std.mem.eql(u8, houtou.process_env.get("WUKONG_SPEC_MTP") orelse "1", "0");
     if (!opts.speculate and (load.draft_path != null or load.draft_max != null)) {

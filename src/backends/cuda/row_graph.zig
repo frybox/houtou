@@ -40,9 +40,7 @@ extern fn cudaGraphDestroy(P) c_int;
 extern fn cudaGraphInstantiateWithFlags(*P, P, u64) c_int;
 extern fn cudaGraphExecDestroy(P) c_int;
 extern fn cudaGraphLaunch(P, P) c_int;
-extern fn cudaMalloc(*P, usize) c_int;
-extern fn cudaMemGetInfo(*usize, *usize) c_int;
-extern fn cudaGetLastError() c_int;
+const vram = @import("vram.zig");
 extern fn cudaFree(P) c_int;
 extern fn cudaMemcpyAsync(P, ?*const anyopaque, usize, c_int, P) c_int;
 extern fn cudaMemsetAsync(P, c_int, usize, P) c_int;
@@ -139,7 +137,8 @@ const DenseCache = struct {
 pub const Graph = struct {
     a: std.mem.Allocator,
     stream: P = null,
-    allocs: std.ArrayList(P) = .empty,
+    allocs: std.ArrayList([]u8) = .empty,
+    vram_budget: ?*vram.Budget = null,
     graphs: std.ArrayList(P) = .empty,
     recording: bool = false,
     base: F = undefined,
@@ -156,7 +155,10 @@ pub const Graph = struct {
     batch_tokens: usize = std.math.maxInt(usize),
     short_attention_splits: usize = 0,
     pub fn init(a: std.mem.Allocator) !Graph {
-        var g = Graph{ .a = a };
+        return initWithBudget(a, null);
+    }
+    pub fn initWithBudget(a: std.mem.Allocator, budget: ?*vram.Budget) !Graph {
+        var g = Graph{ .a = a, .vram_budget = budget };
         errdefer g.deinit();
         try check(cudaStreamCreateWithFlags(&g.stream, 1));
         g.ctl = try g.alloc(@sizeOf(b.GraphCtl) / 4);
@@ -169,25 +171,21 @@ pub const Graph = struct {
         for (g.graphs.items) |v| _ = cudaGraphExecDestroy(v);
         g.endReadOnlyProjections();
         if (g.dense != null) wk_dense_destroy(g.dense);
-        for (g.allocs.items) |v| _ = cudaFree(v);
+        for (g.allocs.items) |memory| vram.free(g.vram_budget, memory);
         if (g.sample_work != null) _ = cudaFree(g.sample_work);
         if (g.stream != null) _ = cudaStreamDestroy(g.stream);
         g.allocs.deinit(g.a);
         g.graphs.deinit(g.a);
     }
     pub fn alloc(g: *Graph, n: usize) !Vec {
-        var p: P = null;
-        var rc = cudaMalloc(&p, n * 4);
-        if (rc == 2 and g.dense_cache.storage != null) {
-            _ = cudaGetLastError();
+        const p = vram.alloc(g.vram_budget, n * 4) catch |err| retry: {
+            if (g.dense_cache.storage == null or (err != error.CudaOutOfMemory and err != error.VramLimitExceeded)) return err;
             g.endReadOnlyProjections();
-            rc = cudaMalloc(&p, n * 4);
-        }
-        if (rc == 2) return error.CudaOutOfMemory;
-        try check(rc);
-        errdefer _ = cudaFree(p);
+            break :retry try vram.alloc(g.vram_budget, n * 4);
+        };
+        errdefer vram.free(g.vram_budget, p);
         try g.allocs.append(g.a, p);
-        return @as(F, @ptrCast(@alignCast(p.?)))[0..n];
+        return @as(F, @ptrCast(@alignCast(p.ptr)))[0..n];
     }
     pub fn upload(g: *Graph, bytes: []const u8) !Vec {
         const v = try g.alloc((bytes.len + 3) / 4);
@@ -268,38 +266,37 @@ pub const Graph = struct {
     }
     pub fn endReadOnlyProjections(g: *Graph) void {
         g.restoreDenseWorkspace();
-        if (g.dense_cache.storage) |v| _ = cudaFree(@ptrCast(v.ptr));
+        if (g.dense_cache.storage) |v| vram.free(g.vram_budget, std.mem.sliceAsBytes(v));
         g.dense_cache.entries.deinit(g.a);
         g.dense_cache = .{};
     }
     fn reserveDenseCache(g: *Graph) !void {
         const cache = &g.dense_cache;
         if (!cache.enabled or cache.storage != null or cache.requested == 0) return;
-        var free: usize = 0;
-        var total: usize = 0;
-        try check(cudaMemGetInfo(&free, &total));
         // 先分配必需的临时区，再从剩余显存中取最多一半；后续扩容优先于权重缓存。
-        const budget = free / 2;
-        const bytes = @min(cache.requested, budget);
+        const budget = vram.available(g.vram_budget) / 2;
+        const bytes = @min(cache.requested, budget) & ~@as(usize, 3);
         // 896 行的稠密投影可用更大的 cuBLAS 工作区。只用缓存预算的余量，权重优先。
         const workspace_bytes = 32 * 1024 * 1024;
         const expand = g.dense != null and g.batch_tokens == 896 and preferredLongBatch() == 896 and budget - bytes >= workspace_bytes;
-        var ptr: P = null;
-        var extra: usize = if (expand) workspace_bytes else 0;
-        var rc = if (bytes >= 256) cudaMalloc(&ptr, bytes + extra) else @as(c_int, 2);
-        if (rc == 2 and extra != 0) {
-            _ = cudaGetLastError();
-            extra = 0;
-            rc = cudaMalloc(&ptr, bytes);
-        }
-        if (rc == 2) {
-            if (bytes >= 256) _ = cudaGetLastError();
+        if (bytes < 256) {
             cache.enabled = false;
             return;
         }
-        try check(rc);
-        cache.storage = @as(F, @ptrCast(@alignCast(ptr.?)))[0 .. (bytes + extra) / 4];
-        if (extra != 0 and cublasSetWorkspace_v2(g.dense, ptr, extra) == 0) {
+        var extra: usize = if (expand) workspace_bytes else 0;
+        const storage = vram.alloc(g.vram_budget, bytes + extra) catch |err| retry: {
+            if (err != error.CudaOutOfMemory and err != error.VramLimitExceeded) return err;
+            if (extra != 0) {
+                extra = 0;
+                if (vram.alloc(g.vram_budget, bytes)) |result| break :retry result else |second| {
+                    if (second != error.CudaOutOfMemory and second != error.VramLimitExceeded) return second;
+                }
+            }
+            cache.enabled = false;
+            return;
+        };
+        cache.storage = @as(F, @ptrCast(@alignCast(storage.ptr)))[0 .. storage.len / 4];
+        if (extra != 0 and cublasSetWorkspace_v2(g.dense, @ptrCast(storage.ptr), extra) == 0) {
             cache.expanded_workspace = true;
             cache.used = extra / 4;
         }

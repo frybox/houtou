@@ -249,18 +249,10 @@ fn fillRecurrent(ratios: []const u64, out: []u64) void {
     std.debug.assert(out.len == ratios.len);
     for (out, ratios) |*v, ratio| v.* = @intFromBool(ratio == 0);
 }
-/// 专家张量（gate/up 可能合并成一个 fused 张量）。
-fn isExpertTensor(name: Bytes) bool {
-    return std.mem.endsWith(u8, name, ".ffn_gate_exps.weight") or
-        std.mem.endsWith(u8, name, ".ffn_up_exps.weight") or
-        std.mem.endsWith(u8, name, ".ffn_gate_up_exps.weight") or
-        std.mem.endsWith(u8, name, ".ffn_down_exps.weight");
-}
 /// 显存是否放得下“全部稠密权重 + 全部路由专家”。放不下时专家留在主机。
-fn hostExpertsFor(free: usize, all_bytes: usize, expert_bytes: usize, ple_bytes: usize) bool {
-    const dense = all_bytes -| expert_bytes -| ple_bytes;
+fn fitsResidentExperts(available: usize, weight_bytes: usize) bool {
     const reserve: usize = 1536 << 20;
-    return free < dense + expert_bytes + reserve;
+    return weight_bytes <= available -| reserve;
 }
 fn zeros(a: A, n: usize) ![]f32 {
     const x = try a.alloc(f32, n);
@@ -516,7 +508,7 @@ pub const Engine = struct {
     o: backend.MatvecContext,
     /// 专家留在主机时使用；稠密权重仍由 `o`（CUDA）计算。
     host_o: ?backend.MatvecContext = null,
-    host_experts: bool = false,
+    vram_budget: ?*backend.VramBudget = null,
     low_vram: bool = false,
     cache: ?ExpertCache = null,
     /// 预填充专家波次上传槽：整层复用同一份设备缓冲，不占热专家槽预算。
@@ -585,9 +577,14 @@ pub const Engine = struct {
     ple: ?Ple,
     nextn: ?struct { layer: Layer, proj: Matrix, enorm: []const f32, hnorm: []const f32, final: HC } = null,
     pub fn load(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool) !void {
+        return e.loadWithVram(parent, path, io, threads, kind, kt, want_mtp, null);
+    }
+
+    pub fn loadWithVram(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize) !void {
+        if (max_vram != null and (kind != .cuda or !backend.cuda_built)) return error.UnsupportedVramLimit;
         e.nextn = null;
         e.host_o = null;
-        e.host_experts = false;
+        e.vram_budget = null;
         e.low_vram = false;
         e.cache = null;
         e.stage_base = null;
@@ -689,39 +686,34 @@ pub const Engine = struct {
         const vocab = tokens.array.count;
         const wide = e.hc * e.d;
         const conv = (2 * e.nk + e.nv) * e.dim;
-        e.o = try backend.MatvecContext.init(a, io, kind, threads, @max(wide, conv, ff, sf, e.nv * e.dim, e.heads * e.hd), @max(vocab, conv + e.nv * e.dim, wide, ne, 2 * ff));
+        const cuda = kind == .cuda and backend.cuda_built;
+        if (max_vram) |limit| {
+            if (limit <= backend.VramBudget.runtime_reserve) return error.VramLimitExceeded;
+            e.vram_budget = try a.create(backend.VramBudget);
+            e.vram_budget.?.* = .{ .limit = limit };
+        }
+        e.o = try backend.MatvecContext.initWithBudget(a, io, kind, threads, @max(wide, conv, ff, sf, e.nv * e.dim, e.heads * e.hd), @max(vocab, conv + e.nv * e.dim, wide, ne, 2 * ff), e.vram_budget);
         errdefer e.o.deinit();
-        // 专家大于显存余量时留在主机，由 CPU 计算；稠密权重仍上设备。
-        // 显式开关 `WUKONG_QWEN4_EXPERT_HOST=0|1` 覆盖自动判断。
-        var all_bytes: usize = 0;
-        var expert_bytes: usize = 0;
-        var ple_bytes: usize = 0;
+        var weight_bytes: usize = 0;
         for (files) |*f| for (f.tensors) |t| {
-            all_bytes += t.nbytes;
-            if (isExpertTensor(t.name)) expert_bytes += t.nbytes else if (std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) ple_bytes += t.nbytes;
+            if (!std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) weight_bytes += t.nbytes;
         };
-        const available_vram = if (kind == .cuda and backend.cuda_built) backend.freeDeviceBytes() else 0;
-        e.low_vram = available_vram != 0 and available_vram <= (8 << 30);
-        const expert_mode = @import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_HOST") orelse "auto";
-        e.host_experts = if (std.mem.eql(u8, expert_mode, "1"))
-            true
-        else if (std.mem.eql(u8, expert_mode, "0"))
-            false
-        else if (kind == .cuda and backend.cuda_built)
-            hostExpertsFor(available_vram, all_bytes, expert_bytes, ple_bytes)
-        else
-            false;
+        const available = if (cuda) e.availableVram() else 0;
+        e.low_vram = cuda and available <= (8 << 30);
+        const offload = cuda and !fitsResidentExperts(available, weight_bytes);
+        if (cuda) std.debug.print("[qwen4exp] CUDA 可用预算 {d} MiB，路由专家{s}\n", .{
+            available >> 20, if (offload) "使用 CPU/GPU 混合放置" else "全部驻留显卡",
+        });
         if (kind == .cuda and backend.cuda_built) {
             // 即使专家全部驻留，GDN/HC 的主机并行循环也需要一个 CPU 线程池。
             // 专家卸载到 CPU 时需要更高的内存并行度；仅自动模式选取最多 32 个线程，
             // 显式 --threads 始终优先。其他执行路径继续沿用原来的默认值。
-            const host_threads = if (e.host_experts and threads == 0)
+            const host_threads = if (offload and threads == 0)
                 @min(std.Thread.getCpuCount() catch 8, 32)
             else
                 threads;
             e.host_o = try backend.initCpuMatvec(a, io, host_threads, wide);
             errdefer if (e.host_o) |*h| h.deinit();
-            if (e.host_experts) std.debug.print("[qwen4exp] 专家留在主机（显存不足），由 CPU 计算；稠密权重仍在设备\n", .{});
             e.gdn_qkv_dev = @ptrCast(@alignCast(try e.o.allocDevice(conv * @sizeOf(f32))));
             e.gdn_out_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
             e.gdn_km_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
@@ -742,13 +734,13 @@ pub const Engine = struct {
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");
         // 小显存下从主机读取命中的词嵌入行，把整表省下的显存给热专家。
-        const upload_embed = kind == .cuda and backend.cuda_built and !(e.host_experts and e.low_vram);
+        const upload_embed = kind == .cuda and backend.cuda_built and !(offload and e.low_vram);
         e.embed = try Matrix.load(&e.o, em.g, em.t, e.d, vocab, 1, upload_embed);
         if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
         e.head = try l.matrix(if (try l.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, vocab, 1);
         e.final = try HC.load(l, "output_hc", e.d, e.hc, rank, true);
         const trunk = all - mtp;
-        const use_mtp = want_mtp and kind == .cuda and mtp == 1 and !e.host_experts;
+        const use_mtp = want_mtp and kind == .cuda and mtp == 1 and !offload;
         const layers = try a.alloc(Layer, trunk + @intFromBool(use_mtp));
         e.layers = layers[0..trunk];
         for (layers, 0..) |*w, i| {
@@ -757,11 +749,11 @@ pub const Engine = struct {
             w.pre = try HC.load(l, "hc_attn", e.d, e.hc, rank, false);
             w.post = try HC.load(l, "hc_ffn", e.d, e.hc, rank, false);
             w.router = try l.matrix("ffn_gate_inp.weight", e.d, ne, 1);
-            w.experts = if (e.host_experts)
+            w.experts = if (offload)
                 try l.pairHost("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne)
             else
                 try l.pair("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne);
-            w.down = if (e.host_experts) try l.matrixHost("ffn_down_exps.weight", ff, e.d, ne) else try l.matrix("ffn_down_exps.weight", ff, e.d, ne);
+            w.down = if (offload) try l.matrixHost("ffn_down_exps.weight", ff, e.d, ne) else try l.matrix("ffn_down_exps.weight", ff, e.d, ne);
             w.shared_gate = try l.vec("ffn_gate_inp_shexp.weight", e.d);
             w.sg = try l.matrix("ffn_gate_shexp.weight", e.d, sf, 1);
             w.su = try l.matrix("ffn_up_shexp.weight", e.d, sf, 1);
@@ -841,7 +833,7 @@ pub const Engine = struct {
                 .conv = try l.vec("ple_conv1d.weight", wide * taps),
             };
         }
-        if (e.host_experts and e.o == .cuda and backend.cuda_built) {
+        if (offload) {
             try e.pinExpertMappings(a);
             e.prompt_cache = std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_PROMPT_CACHE") orelse "0", "1");
         }
@@ -852,7 +844,9 @@ pub const Engine = struct {
                 if (e.suffix_ngram > CudaGraph.max_suffix_match) return error.InvalidSuffixLength;
             }
         }
+        errdefer e.deinitStage();
         try e.initCache(a);
+        if (offload and e.cache == null) std.debug.print("[qwen4exp] 热专家槽：0\n", .{});
     }
 
     fn pinExpertMappings(e: *Engine, a: A) !void {
@@ -1002,11 +996,18 @@ pub const Engine = struct {
         return e.expertMatrixPinned(w.experts.a) and e.expertMatrixPinned(up) and e.expertMatrixPinned(w.down);
     }
 
+    fn availableVram(e: *const Engine) usize {
+        return backend.availableDeviceBytes(e.vram_budget);
+    }
+
+    fn expertsOffloaded(e: *const Engine) bool {
+        return e.o == .cuda and e.layers[0].experts.a.device == null;
+    }
+
     /// 预填充波次使用的专家上传槽。整层复用同一份缓冲，所以显存开销只有
     /// 一层的槽数；与热专家缓存分开，避免把热槽预算挪走。UD 量化逐层类型
     /// 不同，槽跨距按全部层的最大平面取，层内视图再按自己的类型解释。
-    fn initStage(e: *Engine, a: A) !void {
-        _ = a;
+    fn initStage(e: *Engine, reserve: usize) !void {
         if (e.layers.len == 0) return;
         const default_slots: usize = if (e.low_vram) 32 else 128;
         const requested = if (@import("../process_env.zig").get("WUKONG_QWEN4_STAGE_SLOTS")) |v|
@@ -1014,7 +1015,6 @@ pub const Engine = struct {
         else
             default_slots;
         if (requested == 0) return;
-        const slots = @min(requested, e.layers[0].experts.a.planes);
         var gate_stride: usize = 0;
         var up_stride: usize = 0;
         var down_stride: usize = 0;
@@ -1026,19 +1026,26 @@ pub const Engine = struct {
             down_stride = @max(down_stride, planeBytes(lw.down));
         }
         const slot_bytes = gate_stride + up_stride + down_stride;
-        const need = slots * slot_bytes;
-        const free = backend.freeDeviceBytes();
-        const reserve: usize = 512 << 20;
-        if (free <= reserve or need > free - reserve) return;
-        const base = try e.o.allocDevice(slot_bytes * slots);
+        if (slot_bytes == 0) return;
+        const slots = @min(requested, e.layers[0].experts.a.planes, (e.availableVram() -| reserve) / slot_bytes);
+        if (slots == 0) return;
         var pin_ptr: ?*anyopaque = null;
         if (cudaHostAlloc(&pin_ptr, slot_bytes * 8, 0) != 0 or pin_ptr == null) return;
         var events = [8]?*anyopaque{ null, null, null, null, null, null, null, null };
-        for (&events) |*ev| {
-            var created: ?*anyopaque = null;
-            if (cudaEventCreateWithFlags(&created, 2) != 0) return;
-            ev.* = created;
-        }
+        var ready = false;
+        defer if (!ready) {
+            for (events) |ev| if (ev != null) {
+                _ = cudaEventDestroy(ev);
+            };
+            _ = cudaFreeHost(pin_ptr);
+        };
+        for (&events) |*ev| if (cudaEventCreateWithFlags(ev, 2) != 0) return;
+        const need = slots * slot_bytes;
+        const base = e.o.allocDevice(need) catch |err| switch (err) {
+            error.VramLimitExceeded, error.CudaOutOfMemory => return,
+            else => return err,
+        };
+        ready = true;
         e.stage_base = @ptrCast(base);
         e.stage_gate_dev = @ptrCast(base);
         e.stage_up_dev = @ptrCast(base + gate_stride);
@@ -1053,10 +1060,16 @@ pub const Engine = struct {
         std.debug.print("[qwen4exp] 预填充专家波次槽 {d} 个，约 {d} MiB，槽跨距 {d}\n", .{ slots, need >> 20, slot_bytes });
     }
 
+    fn deinitStage(e: *Engine) void {
+        if (comptime !backend.cuda_built) return;
+        for (e.stage_pin_events) |ev| if (ev != null) {
+            _ = cudaEventDestroy(ev);
+        };
+        if (e.stage_pin) |pin| _ = cudaFreeHost(pin.ptr);
+    }
+
     fn initCache(e: *Engine, a: A) !void {
-        if (!e.host_experts or e.o != .cuda or !backend.cuda_built) return;
-        try e.initStage(a);
-        const free = backend.freeDeviceBytes();
+        if (!backend.cuda_built or !e.expertsOffloaded()) return;
         const reserve_mib: usize = if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_RESERVE_MIB")) |value|
             std.fmt.parseInt(usize, value, 10) catch return error.InvalidExpertCacheReserve
         else if (e.low_vram)
@@ -1064,15 +1077,17 @@ pub const Engine = struct {
         else
             1536;
         const reserve = std.math.mul(usize, @max(256, reserve_mib), 1 << 20) catch return error.InvalidExpertCacheReserve;
+        try e.initStage(reserve);
+        const free = e.availableVram();
         if (free <= reserve) return;
         // 默认把余量做成热专家槽；显存更小的机器按实际余量缩小。
         // WUKONG_QWEN4_EXPERT_CACHE_MIB=0 可关闭，正数则限上限。
-        var budget: usize = @min(free - reserve, 8 << 30);
+        var budget = free - reserve;
         if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_CACHE_MIB")) |v| {
             const mib = std.fmt.parseInt(usize, v, 10) catch 0;
             if (mib == 0) return;
-            const want: usize = mib << 20;
-            budget = @min(free - reserve, want);
+            const want = std.math.mul(usize, mib, 1 << 20) catch return error.InvalidExpertCacheReserve;
+            budget = @min(budget, want);
         }
         var per_slot: usize = 0;
         for (e.layers) |w| {
@@ -1373,6 +1388,7 @@ pub const Engine = struct {
     pub fn deinit(e: *Engine) void {
         if (e.host_o) |*h| h.deinit();
         e.o.deinit();
+        e.deinitStage();
         if (backend.cuda_built) e.unpinExpertMappings();
         for (e.maps) |*m| m.destroy(e.io);
         e.arena.deinit();
@@ -1530,7 +1546,7 @@ pub const Engine = struct {
             ops.wk_host_axpy(mixed.ptr, sum.ptr, ci(e.d), shared_weight);
             const tex = if (prof_on) nowNs() else 0;
             var expert_bytes: usize = 0;
-            if (e.host_experts) {
+            if (e.o == .cuda and w.experts.a.device == null) {
                 const count = ids.len;
                 const f = w.experts.split;
                 const gpu_slots = try a.alloc(usize, count);
@@ -1630,8 +1646,9 @@ pub const Engine = struct {
     }
     fn initState(e: *Engine, mem: A, cap: usize) !struct { layers: []State, ple_history: []f32 } {
         const st = try mem.alloc(State, e.layers.len);
+        @memset(st, .{});
+        errdefer e.deinitState(st);
         for (st, e.layers) |*s, w| {
-            s.* = .{};
             switch (w.mixer) {
                 .linear => {
                     s.hist = try zeros(mem, (e.taps - 1) * (2 * e.nk + e.nv) * e.dim);
@@ -1680,7 +1697,7 @@ pub const Engine = struct {
         // 宿主专家模型（24 GB 卡上的 Flash-Next）默认走设备批量前向：
         // 逐 token 的主机前向无法复用量化激活，预填充会慢一个数量级。
         const hybrid_ok = e.nextn != null or !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_HYBRID_BATCH") orelse "1", "0");
-        if (backend.cuda_built and e.o == .cuda and (!e.host_experts or hybrid_ok) and e.budget <= 8192 and e.layers[0].router.rows <= 8192 and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_NO_BATCH") orelse "0", "1"))
+        if (backend.cuda_built and e.o == .cuda and (!e.expertsOffloaded() or hybrid_ok) and e.budget <= 8192 and e.layers[0].router.rows <= 8192 and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_NO_BATCH") orelse "0", "1"))
             return CudaGraph.generate(e, a, prompt, count, n, progress, ctx, halt);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
@@ -1804,7 +1821,7 @@ const CudaGraph = struct {
     fn prefillBatch(e: *Engine, prompt_len: usize) !usize {
         const limit = if (@import("../process_env.zig").get("WUKONG_QWEN4_BATCH_K")) |value|
             std.fmt.parseInt(usize, value, 10) catch return error.InvalidBatchSize
-        else if (e.host_experts and e.low_vram)
+        else if (e.expertsOffloaded() and e.low_vram)
             // 专家路由的设备暂存按批宽增长，小显存时优先给 KV 和热槽留余量。
             128
         else if (prompt_len >= 8192 and e.hc == 4 and e.d == 2048)
@@ -1816,7 +1833,7 @@ const CudaGraph = struct {
             // 4×1024 提到单批 4096 实测 176 -> 260 tok/s。上限按剩余
             // 显存收缩，避免小显存机器把路由缓冲放大到 OOM。
             const per_token = @max(1, e.top * e.d * @sizeOf(f32) * 6);
-            const free = backend.freeDeviceBytes();
+            const free = e.availableVram();
             const reserve: usize = 2 << 30;
             const fit = if (free > reserve) (free - reserve) / per_token else 1024;
             break :blk @min(@min(prompt_len, 4096), @max(@as(usize, 1024), fit));
@@ -2010,7 +2027,8 @@ const CudaGraph = struct {
             var pin_mask: ?[]u32 = null;
             var pin_slots: ?[]c_int = null;
             var pin_batch: ?[]f32 = null;
-            if (e.host_experts and e.o == .cuda and backend.cuda_built) {
+            errdefer releasePinned(pin_routes, pin_batch);
+            if (backend.cuda_built and e.expertsOffloaded()) {
                 const d = e.d;
                 var batch_ptr: ?*anyopaque = null;
                 if (cudaHostAlloc(&batch_ptr, capacity * d * 4, 0) == 0 and batch_ptr != null)
@@ -2094,6 +2112,17 @@ const CudaGraph = struct {
                 .cap = cap,
             };
         }
+        fn releasePinned(routes: ?[]c_int, batch: ?[]f32) void {
+            if (routes) |r| _ = cudaFreeHost(r.ptr);
+            if (batch) |b| _ = cudaFreeHost(b.ptr);
+        }
+
+        fn deinit(s: *Session, g: *G) void {
+            if (s.pin_routes == null and s.pin_batch == null) return;
+            g.sync() catch {};
+            releasePinned(s.pin_routes, s.pin_batch);
+        }
+
         fn norm(s: *Session, g: *G, x: V, w: []const f32, d: usize) !V {
             const y = g.tmp(x.len);
             try g.streamNorm(y, x, w, d, s.e.eps);
@@ -2985,7 +3014,7 @@ const CudaGraph = struct {
             const weights = g.tmp(ids.len);
             try g.topkSoftmax(logits, ids, weights, e.top, e.expert_scale);
             const value = blk: {
-                if (e.host_experts) {
+                if (e.o == .cuda and w.experts.a.device == null) {
                     const te = if (prof_on and g.isRecording() and s.rows == 1) nowNs() else 0;
                     const v = try s.hybridExperts(g, w, layer_id, x, ids);
                     if (te != 0) {
@@ -3153,7 +3182,7 @@ const CudaGraph = struct {
             s.phase = phase;
             s.rows = n;
             // 长提示只运行少数几个批次，直接提交可省去数千个节点的录制和实例化成本。
-            if (s.e.host_experts or (n >= 128 and (phase == .last or phase == .prompt or phase == .catch_up))) {
+            if (s.e.expertsOffloaded() or (n >= 128 and (phase == .last or phase == .prompt or phase == .catch_up))) {
                 // 直发批次只需给末行之前完整的池打分。可重放图的位置由设备控制块决定。
                 s.pool_end = s.position + n;
                 defer s.pool_end = null;
@@ -3237,7 +3266,7 @@ const CudaGraph = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const mem = arena.allocator();
-        var g = try G.init(mem);
+        var g = try G.initWithBudget(mem, e.vram_budget);
         defer g.deinit();
         const cap = prompt.len + count;
         cg_pre_ns = 0;
@@ -3253,6 +3282,7 @@ const CudaGraph = struct {
         cgw_merge_ns = 0;
         const batch = try prefillBatch(e, prompt.len);
         var s = try Session.init(e, mem, &g, cap, batch);
+        defer s.deinit(&g);
         s.short_prefill = prompt.len >= 2 and prompt.len <= short_prefill_limit and e.pinned_expert_ranges.len != 0 and
             e.stage_gate_dev != null and shortPrefillEnabled();
         if (s.short_prefill) {
@@ -3293,11 +3323,9 @@ const CudaGraph = struct {
             }
         }
         g.endReadOnlyProjections();
-        // 预填充累计的路由热度在这里一次性换入热专家。换入要搬满整个缓存预算
-        // （默认 8 GiB），在页锁存之前按 2 GB/s 级别阻塞预填充，所以默认只按需
         // 长生成和小显存的混合模式在预填充后填入热专家，单词元基准默认跳过。
         // WUKONG_QWEN4_FILL_CACHE=0/1 可覆盖默认值。
-        const fill_default: []const u8 = if (count >= 32 or (e.host_experts and e.low_vram and count > 1)) "1" else "0";
+        const fill_default: []const u8 = if (count >= 32 or (e.expertsOffloaded() and e.low_vram and count > 1)) "1" else "0";
         if (std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_FILL_CACHE") orelse fill_default, "1"))
             try e.fillCache(a, prompt.len);
         if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROFILE_SAVE")) |path| try e.saveProfile(path);
@@ -3417,10 +3445,11 @@ const CudaGraph = struct {
 
     // 交替录制和重放不同批宽，逐次检查末行的完整分布，覆盖池边界和 PLE 历史。
     fn checkFixture(e: *Engine, a: A, tokens: []const u32, gold: []const u8, widths: []const usize, prompt_batches: usize, short_prefill: bool) !usize {
-        var g = try G.init(a);
+        var g = try G.initWithBudget(a, e.vram_budget);
         defer g.deinit();
         e.sampler = Sampler.init(.{ .temperature = 1 });
         var s = try Session.init(e, a, &g, tokens.len, tokens.len);
+        defer s.deinit(&g);
         s.short_prefill = short_prefill;
         s.fixture_logits = try g.alloc(e.head.rows);
         const emb = try a.alloc(f32, tokens.len * e.d);
@@ -3659,22 +3688,14 @@ test "压缩比例推导递推层与显式数组一致" {
     try std.testing.expectEqual(@as(u64, 1), out[2]);
 }
 
-test "专家张量名判定覆盖融合与分离布局" {
-    try std.testing.expect(isExpertTensor("blk.0.ffn_gate_exps.weight"));
-    try std.testing.expect(isExpertTensor("blk.0.ffn_up_exps.weight"));
-    try std.testing.expect(isExpertTensor("blk.0.ffn_gate_up_exps.weight"));
-    try std.testing.expect(isExpertTensor("blk.0.ffn_down_exps.weight"));
-    try std.testing.expect(!isExpertTensor("blk.0.ffn_gate_shexp.weight"));
-    try std.testing.expect(!isExpertTensor("blk.0.ffn_gate_inp.weight"));
-}
-
 test "24GB 卡上 35B 专家驻留设备，Flash-Next 专家留在主机" {
     const gib = 1 << 30;
     const free_24gb = 22 * gib;
     // 35B：28.7GB 文件，专家约 12.7GB，PLE 11.5GB，稠密约 4.5GB。
-    try std.testing.expect(!hostExpertsFor(free_24gb, 28_700_000_000, 12_700_000_000, 11_500_000_000));
+    try std.testing.expect(fitsResidentExperts(free_24gb, 28_700_000_000 - 11_500_000_000));
+    try std.testing.expect(!fitsResidentExperts(6_000_000_000, 28_700_000_000 - 11_500_000_000));
     // Flash-Next：83.6GB 文件，专家约 51GB，PLE 28.8GB，稠密约 3.8GB。
-    try std.testing.expect(hostExpertsFor(free_24gb, 83_600_000_000, 51_000_000_000, 28_800_000_000));
+    try std.testing.expect(!fitsResidentExperts(free_24gb, 83_600_000_000 - 28_800_000_000));
 }
 
 test "双分片主干逐位置对拍 llama.cpp 的全词表 logits，覆盖 QSA 预算和 PLE 历史" {
@@ -3716,7 +3737,11 @@ test "双分片主干逐位置对拍 llama.cpp 的全词表 logits，覆盖 QSA 
         }
         if (backend.cuda_built and kind == .cuda) {
             // 在原有逐 token 对照之后单独检查混合 CPU 专家路径。
-            e.host_experts = true;
+            for (e.layers) |*w| {
+                w.experts.a.device = null;
+                if (w.experts.b) |*up| up.device = null;
+                w.down.device = null;
+            }
             _ = try CudaGraph.checkFixture(&e, a, &tokens, gold, &.{ 1, 2, 3, 2, 2 }, 0, false);
             _ = try CudaGraph.checkFixture(&e, a, &tokens, gold, &.{ 2, 2, 1, 3, 2 }, 2, false);
             // 每层只预热一个专家，覆盖一批内 GPU 命中与 CPU 未命中的合并。
@@ -3733,7 +3758,6 @@ test "双分片主干逐位置对拍 llama.cpp 的全词表 logits，覆盖 QSA 
                 try std.testing.expectEqual(@as(i16, 0), layer_cache.slot_of[0]);
                 for (layer_cache.slot_of[1..]) |slot| try std.testing.expectEqual(@as(i16, -1), slot);
             }
-            e.host_experts = false;
         }
     }
 }

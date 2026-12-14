@@ -3,6 +3,24 @@ const Io = std.Io;
 const houtou = @import("houtou");
 const inference = @import("inference.zig");
 
+fn parseVram(value: []const u8) !usize {
+    const digits = std.mem.indexOfNone(u8, value, "0123456789") orelse value.len;
+    const units = [_]struct { name: []const u8, bytes: usize }{
+        .{ .name = "B", .bytes = 1 },
+        .{ .name = "MB", .bytes = 1_000_000 },
+        .{ .name = "GB", .bytes = 1_000_000_000 },
+        .{ .name = "MiB", .bytes = 1 << 20 },
+        .{ .name = "GiB", .bytes = 1 << 30 },
+    };
+    const size = std.fmt.parseInt(usize, value[0..digits], 10) catch return error.InvalidVramLimit;
+    if (size == 0) return error.InvalidVramLimit;
+    for (units) |unit| {
+        if (std.ascii.eqlIgnoreCase(value[digits..], unit.name))
+            return std.math.mul(usize, size, unit.bytes) catch error.InvalidVramLimit;
+    }
+    return error.InvalidVramLimit;
+}
+
 pub fn run(
     arena: std.mem.Allocator,
     io: Io,
@@ -23,6 +41,7 @@ pub fn run(
                 "  --tokens-file FILE  comma or whitespace separated token IDs (run only)\n" ++
                 "  --dspark FILE  Inkling 2 Mini DSpark draft GGUF\n" ++
                 "  --draft-max N  maximum DSpark proposals per round (CUDA default 1, CPU default 2)\n" ++
+                "  --max-vram SIZE  Qwen4exp CUDA VRAM limit, e.g. 6GB or 6GiB\n" ++
                 "  --backend cpu|cuda  default: cuda in CUDA builds (WUKONG_BACKEND)\n" ++
                 "  --no-spec  disable automatic DSpark/MTP (WUKONG_SPEC=0)\n" ++
                 "  --kv-type f32|f16|q8_0|q4_0  KV cache format for the\n" ++
@@ -61,6 +80,16 @@ pub fn run(
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.tokens_file = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--max-vram")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.load.max_vram = parseVram(args[i]) catch {
+                try err_out.print("error: --max-vram expects a positive integer with B, MB, GB, MiB, or GiB, got '{s}'\n", .{args[i]});
+                try err_out.flush();
+                return error.InvalidArgument;
+            };
             continue;
         }
         if (std.mem.eql(u8, args[i], "--no-spec")) {

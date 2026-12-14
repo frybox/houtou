@@ -193,6 +193,18 @@ export WUKONG_QWEN4_EXPERT_RESERVE_MIB=384
 export WUKONG_QWEN4_STAGE_SLOTS=64
 ```
 
+### Qwen4exp CUDA 显存预算
+
+Qwen4exp 按模型加载时的 CUDA 空闲显存和推理预留量选择专家放置。显存足够时整组路由专家驻留显卡。需要卸载时，冷专家留在主机，显卡上的热专家槽按稠密权重、上传暂存和推理预留之后的余量计算。预填充和生成时按权重的实际位置分流。
+
+`run`、`chat`、`serve` 可用 `--max-vram` 进一步限制 Qwen4exp 的 CUDA 显存。模型权重、专家缓存、KV 和 CUDA 图暂存共享预算，CUDA 运行时另有预留。预算过小导致必需分配放不下时返回 `VramLimitExceeded`。
+
+```sh
+zig-out/bin/houtou run "$model" '请用一句话回答，2加2等于几？' -n 64 --max-vram 6GB
+```
+
+`6GB` 等于 6,000,000,000 字节，`6GiB` 等于 6,442,450,944 字节。启动日志会打印自动放置结果和每层热专家槽数。
+
 ### RTX 2060 Max-Q 等 6 GiB 图灵卡
 
 Linux 上的图灵卡用 `sm_75` 构建。Makefile 接收 `CUDA_ARCH=sm_75`。未指定时，CUDA 构建仍默认使用 `sm_89`。

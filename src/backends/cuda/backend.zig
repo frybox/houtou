@@ -7988,23 +7988,20 @@ pub const vtable = backend.Exec.VTable{
 
 extern fn cudaMemset([*]u8, c_int, usize) c_int;
 extern fn cudaStreamSynchronize(?*anyopaque) c_int;
-extern fn cudaMalloc(*?[*]u8, usize) c_int;
-extern fn cudaFree(?[*]u8) c_int;
 extern fn cudaMemcpy([*]u8, [*]const u8, usize, c_int) c_int;
-extern fn cudaMemGetInfo(*usize, *usize) c_int;
+const vram = @import("vram.zig");
 
-/// 设备当前空闲字节；查询失败返回 0，调用方按“没有余量”处理。
+/// 设备当前空闲字节，查询失败返回 0。
 pub fn freeDeviceBytes() usize {
-    var free: usize = 0;
-    var total: usize = 0;
-    if (cudaMemGetInfo(&free, &total) != 0) return 0;
-    return free;
+    return vram.available(null);
 }
+
 const RowIndices = extern struct { values: [backend.max_indexed_rows]c_int };
 const RowScales = extern struct { values: [backend.max_indexed_rows]f32 };
 pub const MatvecContext = struct {
     a: std.mem.Allocator,
-    device: std.ArrayList([*]u8) = .empty,
+    device: std.ArrayList([]u8) = .empty,
+    vram_budget: ?*vram.Budget = null,
     x: [*]u8 = undefined,
     q: ?[*]u8 = null,
     y: [*]u8 = undefined,
@@ -8012,7 +8009,10 @@ pub const MatvecContext = struct {
     q_bytes: usize = 0,
     work_len: usize = 0,
     pub fn init(a: std.mem.Allocator, cols: usize, rows: usize) !MatvecContext {
-        var o = MatvecContext{ .a = a };
+        return initWithBudget(a, cols, rows, null);
+    }
+    pub fn initWithBudget(a: std.mem.Allocator, cols: usize, rows: usize, budget: ?*vram.Budget) !MatvecContext {
+        var o = MatvecContext{ .a = a, .vram_budget = budget };
         errdefer o.deinit();
         if (Launch.init_tables(null) != 0) return error.CudaInitFailed;
         o.x = try o.allocDevice(4 * cols * 4);
@@ -8073,10 +8073,9 @@ pub const MatvecContext = struct {
     }
     pub fn workspace(o: *MatvecContext, n: usize) !backend.Buf {
         if (n > o.work_len) {
-            var p: ?[*]u8 = null;
-            if (cudaMalloc(&p, n * 4) != 0) return error.CudaAllocationFailed;
-            if (o.work) |old| _ = cudaFree(old);
-            o.work = p;
+            const p = try vram.alloc(o.vram_budget, n * 4);
+            if (o.work) |old| vram.free(o.vram_budget, old[0 .. o.work_len * 4]);
+            o.work = p.ptr;
             o.work_len = n;
         }
         return .{ .ptr = @ptrCast(@alignCast(o.work.?)), .len = n };
@@ -8102,18 +8101,16 @@ pub const MatvecContext = struct {
     }
     fn reserveQuant(o: *MatvecContext, bytes: usize) !void {
         if (bytes <= o.q_bytes) return;
-        var p: ?[*]u8 = null;
-        if (cudaMalloc(&p, bytes) != 0) return error.CudaAllocationFailed;
-        if (o.q) |old| _ = cudaFree(old);
-        o.q = p;
+        const p = try vram.alloc(o.vram_budget, bytes);
+        if (o.q) |old| vram.free(o.vram_budget, old[0..o.q_bytes]);
+        o.q = p.ptr;
         o.q_bytes = bytes;
     }
     pub fn allocDevice(o: *MatvecContext, n: usize) ![*]u8 {
-        var p: ?[*]u8 = null;
-        if (cudaMalloc(&p, n) != 0) return error.CudaAllocationFailed;
-        errdefer _ = cudaFree(p);
-        try o.device.append(o.a, p.?);
-        return p.?;
+        const memory = try vram.alloc(o.vram_budget, n);
+        errdefer vram.free(o.vram_budget, memory);
+        try o.device.append(o.a, memory);
+        return memory.ptr;
     }
     /// 把主机字节拷到已经分配好的设备区间（专家槽换入用）。
     pub fn copyToDevice(dst: [*]u8, src: []const u8) !void {
@@ -8126,22 +8123,19 @@ pub const MatvecContext = struct {
     /// 释放一个通过 `allocDevice` 申请的区间，并从生命周期表里移除。
     pub fn freeDevice(o: *MatvecContext, p: [*]u8) void {
         for (o.device.items, 0..) |q, i| {
-            if (q == p) {
-                _ = o.device.orderedRemove(i);
-                break;
+            if (q.ptr == p) {
+                vram.free(o.vram_budget, o.device.orderedRemove(i));
+                return;
             }
         }
-        _ = cudaFree(p);
     }
     pub fn zeroDevice(p: [*]u8, n: usize) !void {
         if (cudaMemset(p, 0, n) != 0) return error.CudaLaunchFailed;
     }
     pub fn deinit(o: *MatvecContext) void {
-        if (o.q) |q| _ = cudaFree(q);
-        if (o.work) |ptr| _ = cudaFree(ptr);
-        for (o.device.items) |p| {
-            _ = cudaFree(p);
-        }
+        if (o.q) |q| vram.free(o.vram_budget, q[0..o.q_bytes]);
+        if (o.work) |ptr| vram.free(o.vram_budget, ptr[0 .. o.work_len * 4]);
+        for (o.device.items) |memory| vram.free(o.vram_budget, memory);
         o.device.deinit(o.a);
     }
 };

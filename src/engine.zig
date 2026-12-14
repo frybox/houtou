@@ -31,6 +31,7 @@ pub const Options = struct {
     context_size: ?u32 = null,
     threads: usize = 0,
     backend_kind: backend.Kind = .cpu,
+    max_vram: ?usize = null,
     kv_type: backend.KvType = .f16,
     sampling: Sampler.Config = .{ .seed = 12345 },
     mtp: bool = false,
@@ -46,6 +47,7 @@ pub const Engine = union(Architecture) {
 
     // Qwen3.5 在加载时登记回调，因此始终在调用者提供的最终地址上初始化。
     pub fn load(self: *Engine, arch: Architecture, arena: std.mem.Allocator, io: std.Io, path: []const u8, opts: Options) !void {
+        if (opts.max_vram != null and (arch != .qwen4exp or opts.backend_kind != .cuda or !backend.cuda_built)) return error.UnsupportedVramLimit;
         if (opts.draft_max != null and opts.draft_path == null) return error.DraftPathRequired;
         if (opts.draft_path != null and arch != .inkling2_loop) return error.UnsupportedDraftArchitecture;
         switch (arch) {
@@ -56,7 +58,7 @@ pub const Engine = union(Architecture) {
             },
             .qwen4exp => {
                 self.* = .{ .qwen4exp = undefined };
-                try self.qwen4exp.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp);
+                try self.qwen4exp.loadWithVram(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp, opts.max_vram);
                 errdefer self.qwen4exp.deinit();
                 if (opts.context_size) |size| {
                     if (size > self.qwen4exp.limit) return error.ContextLengthExceeded;

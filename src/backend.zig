@@ -1166,9 +1166,12 @@ pub const MatvecContext = union(Kind) {
     cpu: cpu_ops.MatvecContext,
     cuda: cuda_ops.MatvecContext,
     pub fn init(a: std.mem.Allocator, io: std.Io, kind: Kind, threads: usize, cols: usize, rows: usize) !MatvecContext {
+        return initWithBudget(a, io, kind, threads, cols, rows, null);
+    }
+    pub fn initWithBudget(a: std.mem.Allocator, io: std.Io, kind: Kind, threads: usize, cols: usize, rows: usize, budget: ?*VramBudget) !MatvecContext {
         return switch (kind) {
             .cpu => .{ .cpu = try cpu_ops.MatvecContext.init(a, io, threads, cols) },
-            .cuda => if (cuda_built) .{ .cuda = try cuda_ops.MatvecContext.init(a, cols, rows) } else error.CudaNotBuilt,
+            .cuda => if (cuda_built) .{ .cuda = try cuda_ops.MatvecContext.initWithBudget(a, cols, rows, budget) } else error.CudaNotBuilt,
         };
     }
     pub fn deinit(o: *MatvecContext) void {
@@ -1306,10 +1309,16 @@ pub const MatvecContext = union(Kind) {
 pub fn initCpuMatvec(a: std.mem.Allocator, io: std.Io, threads: usize, cols: usize) !MatvecContext {
     return .{ .cpu = try cpu_ops.MatvecContext.init(a, io, threads, cols) };
 }
-/// 设备空闲字节；CPU 构建或查询失败返回 0。
+const cuda_vram = @import("backends/cuda/vram.zig");
+pub const VramBudget = cuda_vram.Budget;
+/// 设备空闲字节，CPU 构建或查询失败返回 0。
 pub fn freeDeviceBytes() usize {
+    return availableDeviceBytes(null);
+}
+/// 实际空闲显存和应用预算余量的较小值。
+pub fn availableDeviceBytes(budget: ?*const VramBudget) usize {
     if (comptime !cuda_built) return 0;
-    return cuda_ops.freeDeviceBytes();
+    return cuda_vram.available(budget);
 }
 pub const Matrix = struct {
     bytes: []const u8,
