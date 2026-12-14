@@ -1,4 +1,6 @@
 const std = @import("std");
+const windows = @import("builtin").os.tag == .windows;
+const Library = if (windows) @import("../windows_library.zig").Library else std.DynLib;
 
 // 编解码器只在启用视觉时加载；借用的像素在 loader 释放前有效。
 const Handle = *anyopaque;
@@ -25,10 +27,11 @@ fn checkSize(loader: Handle, w: c_int, h: c_int, limit: *Limit) callconv(.c) voi
     }
 }
 pub const Decoder = struct {
-    lib: std.DynLib,
+    lib: Library,
     api: Api,
     pub fn init() !Decoder {
-        var lib = std.DynLib.open("libgdk_pixbuf-2.0.so.0") catch return error.ImageCodecUnavailable;
+        const filename = if (windows) "libgdk_pixbuf-2.0-0.dll" else "libgdk_pixbuf-2.0.so.0";
+        var lib = Library.open(filename) catch return error.ImageCodecUnavailable;
         errdefer lib.close();
         var api: Api = undefined;
         inline for (@typeInfo(Api).@"struct".field_names) |name| @field(api, name) = lib.lookup(@TypeOf(@field(api, name)), name) orelse return error.ImageCodecUnavailable;

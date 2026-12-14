@@ -729,7 +729,10 @@ static bool wk_mmq_enabled() {
 extern "C" int wk_launch_mul_mat_vec_tile(const void *d_w, const void *d_xq,
                                            float *d_out, int rows, int cols,
                                            int tokens, int ttype, void *stream)
-    __attribute__((weak));
+#ifndef _WIN32
+    __attribute__((weak))
+#endif
+    ;
 
 // ---------------------------------------------------------------------------
 // Warp-per-row block shape: ONE decision, picked once, from the GPU.

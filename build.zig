@@ -40,14 +40,12 @@ const KernelIsa = enum {
     }
 };
 
-/// Builds the target query for one kernel translation unit: x86-64 baseline CPU
-/// model plus that unit's ISA features, for this host's OS/ABI.
-fn kernelTarget(b: *std.Build, isa: KernelIsa) std.Build.ResolvedTarget {
-    const host = b.graph.host.result;
+/// 每个 SIMD 编译单元继承程序的目标系统和 ABI，单独指定所需指令集。
+fn kernelTarget(b: *std.Build, target: std.Target, isa: KernelIsa) std.Build.ResolvedTarget {
     return b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
-        .os_tag = host.os.tag,
-        .abi = host.abi,
+        .os_tag = target.os.tag,
+        .abi = target.abi,
         .cpu_model = .baseline,
         .cpu_features_add = isa.features(),
     });
@@ -58,18 +56,22 @@ fn kernelTarget(b: *std.Build, isa: KernelIsa) std.Build.ResolvedTarget {
 /// （本机 `/usr/bin/nvcc` 是 CUDA 12.0，缺 `cudaGraphConditionalHandle`）。
 /// 找不到工具链时返回 null，让 `-Dcuda=true` 在一台没有 CUDA 的机器上
 /// 直接给出可读的提示，避免只报“file not found”。
-fn findNvcc(b: *std.Build) ?[]const u8 {
-    if (b.graph.environ_map.get("CUDA_HOME")) |home| {
-        const candidate = std.fs.path.join(b.allocator, &.{ home, "bin", "nvcc" }) catch null;
-        if (candidate) |path| {
-            if (std.Io.Dir.cwd().access(b.graph.io, path, .{})) |_| return path else |_| {}
-        }
+fn findNvcc(b: *std.Build, toolkit: ?[]const u8) ?[]const u8 {
+    if (b.graph.environ_map.get("CUDACXX")) |path| {
+        std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch return null;
+        return path;
+    }
+    const windows = b.graph.host.result.os.tag == .windows;
+    const filename = if (windows) "nvcc.exe" else "nvcc";
+    if (toolkit) |home| {
+        const candidate = b.pathJoin(&.{ home, "bin", filename });
+        if (std.Io.Dir.cwd().access(b.graph.io, candidate, .{})) |_| return candidate else |_| {}
     }
     const path_env = b.graph.environ_map.get("PATH") orelse return null;
-    var it = std.mem.splitScalar(u8, path_env, ':');
+    var it = std.mem.splitScalar(u8, path_env, if (windows) ';' else ':');
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
-        const candidate = std.fs.path.join(b.allocator, &.{ dir, "nvcc" }) catch continue;
+        const candidate = b.pathJoin(&.{ dir, filename });
         std.Io.Dir.cwd().access(b.graph.io, candidate, .{}) catch continue;
         return candidate;
     }
@@ -310,7 +312,7 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 // The ISA comes from this unit's own target; the user's
                 // `-Dcpu` only affects the Zig code and the final link.
-                .target = kernelTarget(b, unit.isa),
+                .target = kernelTarget(b, target.result, unit.isa),
                 .optimize = optimize,
                 .link_libc = true,
             }),
@@ -399,11 +401,18 @@ pub fn build(b: *std.Build) void {
     // value both injects `cuda_linked` into the Zig code and gates the nvcc
     // objects on the link line, so the two can never disagree.
     if (cuda_enabled) {
-        const nvcc = findNvcc(b) orelse {
+        const windows = target.result.os.tag == .windows;
+        const toolkit = b.graph.environ_map.get("CUDA_HOME") orelse b.graph.environ_map.get("CUDA_PATH");
+        if (windows and target.result.abi != .msvc) @panic("Windows CUDA requires -Dtarget=x86_64-windows-msvc");
+        if (windows and b.graph.host.result.os.tag != .windows and b.graph.environ_map.get("CUDACXX") == null)
+            @panic("Windows CUDA needs Windows nvcc; use a Windows build host or supply a Windows nvcc wrapper via CUDACXX");
+        const nvcc = findNvcc(b, toolkit) orelse {
             std.debug.print("error: -Dcuda=true but nvcc was not found on PATH\n", .{});
             @panic("nvcc not found; install the CUDA toolkit or build without -Dcuda");
         };
         const cuda_dir = "src/backends/cuda/kernels";
+        const nvcc_host_flags = if (windows) "/MD,/bigobj" else "-fPIC";
+        const object_ext = if (windows) ".obj" else ".o";
 
     // ---------------------------------------------------------------------------
     // The explicit compute graph's kernel table (src/backends/cuda/kernels/xd.cu)
@@ -428,12 +437,15 @@ pub fn build(b: *std.Build) void {
         // `xd_cpu.cpp` is `xd.cu` with `WK_XD_NO_KERNELS` defined (see the
         // file): same table source, kernel half switched off, and a `.cpp`
         // extension so Zig's C++ front end (not its CUDA path) compiles it.
-        const xd_host = b.addSystemCommand(&.{ b.graph.zig_exe, "c++", "-std=c++17", "-O2", "-c", "-I" });
+        const xd_host = if (windows)
+            b.addSystemCommand(&.{ nvcc, "--x", "c++", "--std=c++17", "-O2", "-c", "-Xcompiler", nvcc_host_flags, "-I" })
+        else
+            b.addSystemCommand(&.{ b.graph.zig_exe, "c++", "-std=c++17", "-O2", "-c", "-I" });
         xd_host.has_side_effects = false;
         xd_host.addDirectoryArg(b.path(cuda_dir));
         xd_host.addFileArg(b.path(b.fmt("{s}/xd_cpu.cpp", .{cuda_dir})));
         xd_host.addArg("-o");
-        const xd_obj = xd_host.addOutputFileArg("xd_cpu.o");
+        const xd_obj = xd_host.addOutputFileArg(b.fmt("xd_cpu{s}", .{object_ext}));
         xd_host.addFileInput(b.path(b.fmt("{s}/xd.cu", .{cuda_dir})));
         xd_host.addFileInput(b.path(b.fmt("{s}/xd.h", .{cuda_dir})));
         mod.addObjectFile(xd_obj);
@@ -501,14 +513,14 @@ pub fn build(b: *std.Build) void {
         for (cuda_sources) |src| {
             // -I points at src/backends/cuda/kernels so the sibling `common.cuh`,
             // `vecdotq.cuh`, `iq_tables.cuh` and `api.h` includes resolve.
-            const step = b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-rdc=true", "-c", "-Xcompiler", "-fPIC" });
+            const step = b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-rdc=true", "-c", "-Xcompiler", nvcc_host_flags });
             step.has_side_effects = false;
             if (cuda_turing) step.addArg("-DWK_CUDA_TURING");
             step.addArg("-I");
             step.addDirectoryArg(b.path(cuda_dir));
             step.addFileArg(b.path(b.fmt("{s}/{s}", .{ cuda_dir, src })));
             step.addArg("-o");
-            const obj = step.addOutputFileArg(b.fmt("{s}.o", .{src[0 .. src.len - 3]}));
+            const obj = step.addOutputFileArg(b.fmt("{s}{s}", .{ src[0 .. src.len - 3], object_ext }));
             // Inputs that are NOT on the command line: headers and siblings.
             // `addDirectoryArg` only sets the include search path, so without
             // these the nvcc step would not be invalidated by a .cuh edit (the
@@ -530,7 +542,7 @@ pub fn build(b: *std.Build) void {
             check.addDirectoryArg(b.path(cuda_dir));
             check.addFileArg(b.path(b.fmt("{s}/{s}", .{ cuda_dir, src })));
             check.addArg("-o");
-            _ = check.addOutputFileArg(b.fmt("check-{s}.o", .{src[0 .. src.len - 3]}));
+            _ = check.addOutputFileArg(b.fmt("check-{s}{s}", .{ src[0 .. src.len - 3], object_ext }));
             for (cuda_files) |p| check.addFileInput(b.path(p));
             cuda_check_step.dependOn(&check.step);
         }
@@ -540,13 +552,13 @@ pub fn build(b: *std.Build) void {
         // kernels) into `mod` above.  `-DQ35_XD_NO_KERNELS` is NOT passed, so
         // this object holds the real launches.
         {
-            const step = b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-rdc=true", "-c", "-Xcompiler", "-fPIC" });
+            const step = b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-rdc=true", "-c", "-Xcompiler", nvcc_host_flags });
             step.has_side_effects = false;
             step.addArg("-I");
             step.addDirectoryArg(b.path(cuda_dir));
             step.addFileArg(b.path(b.fmt("{s}/xd.cu", .{cuda_dir})));
             step.addArg("-o");
-            const obj = step.addOutputFileArg("xd_kernels.o");
+            const obj = step.addOutputFileArg(b.fmt("xd_kernels{s}", .{object_ext}));
             for (cuda_files) |p| step.addFileInput(b.path(p));
             objs = b.allocator.realloc(objs, objs.len + 1) catch @panic("oom");
             objs[objs.len - 1] = obj;
@@ -561,8 +573,8 @@ pub fn build(b: *std.Build) void {
         //
         // -Xcompiler -fPIC for the same reason as stage 1: this object is also
         // fed to Zig's linker.
-        const dlink = b.addSystemCommand(&.{ nvcc, cuda_arch, "-rdc=true", "-dlink", "-Xcompiler", "-fPIC", "-o" });
-        const dlink_obj = dlink.addOutputFileArg("cuda-kernels.dlink.o");
+        const dlink = b.addSystemCommand(&.{ nvcc, cuda_arch, "-rdc=true", "-dlink", "-Xcompiler", nvcc_host_flags, "-o" });
+        const dlink_obj = dlink.addOutputFileArg(b.fmt("cuda-kernels.dlink{s}", .{object_ext}));
         // Every stage-1 object, in `cuda_sources` order, and only those: nvcc
         // takes the object list, not the header dependencies (the .cu inputs
         // already chain through stage 1).
@@ -591,12 +603,15 @@ pub fn build(b: *std.Build) void {
         // binaries and the tok executable) links.  This way exactly one object
         // exists and only the -Dcuda=true executable gets it.
         {
-            const step = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-std=c11", "-O2", "-c", "-I" });
+            const step = if (windows)
+                b.addSystemCommand(&.{ nvcc, "--x", "c", "-O2", "-c", "-Xcompiler", nvcc_host_flags, "-I" })
+            else
+                b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-std=c11", "-O2", "-c", "-I" });
             step.has_side_effects = false;
             step.addDirectoryArg(b.path(cuda_dir));
             step.addFileArg(b.path(b.fmt("{s}/iq_tables_host.c", .{cuda_dir})));
             step.addArg("-o");
-            const host_obj = step.addOutputFileArg("iq_tables_host.o");
+            const host_obj = step.addOutputFileArg(b.fmt("iq_tables_host{s}", .{object_ext}));
             // Same dependency discipline as stage 1: the .inc it expands and the
             // .cuh it may include are not on the command line.
             for (cuda_files) |p| step.addFileInput(b.path(p));
@@ -629,22 +644,25 @@ pub fn build(b: *std.Build) void {
         // all `extern "C"`.  Nothing else in the graph pulls it in -- the Zig
         // half is C-ABI only -- so the link fails with "undefined symbol:
         // __cxa_guard_abort" without it.
-        exe.root_module.linkSystemLibrary("cublas", .{});
-        test_mod.linkSystemLibrary("cublas", .{});
-        exe.root_module.linkSystemLibrary("cudart", .{});
-        exe.root_module.linkSystemLibrary("c++", .{});
-        test_mod.linkSystemLibrary("cudart", .{});
-        test_mod.linkSystemLibrary("c++", .{});
         const nvcc_bin_dir = std.fs.path.dirname(nvcc) orelse ".";
-        const toolkit_dir = std.fs.path.dirname(nvcc_bin_dir) orelse nvcc_bin_dir;
+        const toolkit_dir = toolkit orelse std.fs.path.dirname(nvcc_bin_dir) orelse nvcc_bin_dir;
         const lib64_dir = b.pathJoin(&.{ toolkit_dir, "lib64" });
-        if (std.Io.Dir.cwd().access(b.graph.io, lib64_dir, .{})) |_| {
-            exe.root_module.addLibraryPath(.{ .cwd_relative = lib64_dir });
-            test_mod.addLibraryPath(.{ .cwd_relative = lib64_dir });
-        } else |_| {
-            const libdir = b.pathJoin(&.{ toolkit_dir, "lib" });
-            exe.root_module.addLibraryPath(.{ .cwd_relative = libdir });
-            test_mod.addLibraryPath(.{ .cwd_relative = libdir });
+        const libraries = if (windows)
+            b.pathJoin(&.{ toolkit_dir, "lib", "x64" })
+        else if (std.Io.Dir.cwd().access(b.graph.io, lib64_dir, .{})) |_|
+            lib64_dir
+        else |_|
+            b.pathJoin(&.{ toolkit_dir, "lib" });
+        for ([_]*std.Build.Module{ exe.root_module, test_mod }) |module| {
+            module.addLibraryPath(.{ .cwd_relative = libraries });
+            module.linkSystemLibrary("cublas", .{});
+            module.linkSystemLibrary("cudart", .{});
+            if (windows) {
+                module.linkSystemLibrary("msvcrt", .{});
+                module.linkSystemLibrary("msvcprt", .{});
+            } else {
+                module.linkSystemLibrary("c++", .{});
+            }
         }
         // A DT_NEEDED on libcudart.so is deliberate: the executable is the only
         // artifact now, so "contains CUDA kernels" and "needs cudart" are the

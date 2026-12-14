@@ -29,6 +29,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const windows = builtin.os.tag == .windows;
+const WindowsLibrary = @import("../../windows_library.zig").Library;
 
 /// Numeric mirrors of the cudart enums the backend reads.  Kept numeric so no
 /// cuda_runtime_api.h is needed on the Zig side (and so the ABI stays whatever
@@ -194,7 +196,7 @@ pub const getenv = @import("../../process_env.zig").get;
 pub const min_cc: u32 = if (@import("build_options").cuda_turing) 75 else 89;
 
 const dl = struct {
-    extern fn dlopen(path: ?[*:0]const u8, mode: std.c.RTLD) ?*anyopaque;
+    extern fn dlopen(path: ?[*:0]const u8, mode: if (windows) c_int else std.c.RTLD) ?*anyopaque;
     extern fn dlsym(handle: ?*anyopaque, sym: [*:0]const u8) ?*anyopaque;
     extern fn dlclose(handle: ?*anyopaque) c_int;
     extern fn dlerror() ?[*:0]u8;
@@ -204,7 +206,7 @@ const dl = struct {
 /// against its import library (`libcudart_static`-style stubs in the CUDA
 /// objects, resolved through the global scope).  RTLD_NOW resolves everything up
 /// front so a broken library fails at open time, not mid-run.
-const rtld_global_now = std.c.RTLD{ .GLOBAL = true, .NOW = true };
+const rtld_global_now = if (windows) {} else std.c.RTLD{ .GLOBAL = true, .NOW = true };
 
 pub const Lib = struct {
     handle: ?*anyopaque,
@@ -342,7 +344,13 @@ pub const Lib = struct {
     /// Close the library handle (process exit would do it too; explicit is
     /// better for leak checkers).
     pub fn close(self: *Lib) void {
-        _ = dl.dlclose(self.handle);
+        const handle = self.handle orelse return;
+        if (windows) {
+            var lib: WindowsLibrary = .{ .handle = handle };
+            lib.close();
+        } else {
+            _ = dl.dlclose(handle);
+        }
         self.handle = null;
     }
 
@@ -414,7 +422,12 @@ pub fn open(out: *Open, want_bytes: usize) OpenError!void {
     const mbuf: *[512]u8 = &out.missing_buf;
     const bind = struct {
         fn f(l: *Lib, comptime T: type, comptime sym: [:0]const u8, miss: *[512]u8, len: *usize) ?T {
-            if (dl.dlsym(l.handle, sym.ptr)) |p| return @ptrCast(@alignCast(p));
+            if (windows) {
+                const lib: WindowsLibrary = .{ .handle = l.handle.? };
+                if (lib.lookup(T, sym)) |p| return p;
+            } else if (dl.dlsym(l.handle, sym.ptr)) |p| {
+                return @ptrCast(@alignCast(p));
+            }
             const rest = miss[len.*..];
             if (rest.len > sym.len + 1) {
                 @memcpy(rest[0..sym.len], sym);
@@ -515,6 +528,13 @@ fn loadLibrary() OpenError!*anyopaque {
         return tryOpen(p) orelse error.LibraryNotFound;
     }
 
+    if (windows) {
+        for ([_][]const u8{ "cudart64_13.dll", "cudart64_12.dll" }) |name| {
+            if (tryOpen(name)) |handle| return handle;
+        }
+        return error.LibraryNotFound;
+    }
+
     // 2. Plain sonames -- the loader applies its own search path
     //    (LD_LIBRARY_PATH, ld.so.cache).
     const sonames = [_][]const u8{
@@ -557,6 +577,10 @@ fn tryOpen(path: []const u8) ?*anyopaque {
 }
 
 fn openLib(path: [:0]const u8) ?*anyopaque {
+    if (windows) {
+        const lib = WindowsLibrary.open(path) catch return null;
+        return lib.handle;
+    }
     return dl.dlopen(path.ptr, rtld_global_now);
 }
 
