@@ -2102,9 +2102,9 @@ pub const MatvecContext = struct {
         o.a.free(o.act_multi);
     }
 };
-pub fn parallelMap(o: *MatvecContext, ctx: *anyopaque, run: *const fn (*anyopaque, usize) void, count: usize) void {
+pub fn parallelMap(o: *MatvecContext, ctx: *anyopaque, run: *const fn (*anyopaque, usize) void, count: usize, min_chunk: usize) void {
     if (count == 0) return;
-    pool_mod.parallel(o.workers, .{ .map = .{ .ctx = ctx, .run = run, .count = count } });
+    pool_mod.parallel(o.workers, .{ .map = .{ .ctx = ctx, .run = run, .count = count, .min_chunk = min_chunk } });
 }
 pub fn readWeightRow(m: backend.Matrix, dst: []f32, id: usize) void {
     if (m.kind == .iq4_nl and c_kernels.cpuHasAvx2() and c_kernels.cpuHasF16c()) {

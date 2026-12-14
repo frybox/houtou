@@ -270,6 +270,7 @@ pub const Task = union(enum) {
         ctx: *anyopaque,
         run: *const fn (*anyopaque, usize) void,
         count: usize,
+        min_chunk: usize = 16,
     },
     /// Zig scalar per-block reference (`quant.rowDotXXX` against the f32
     /// activation): the oracle the SIMD kernels are checked against, and the
@@ -637,7 +638,11 @@ pub fn parallel(pool: ?*Pool, t: Task) void {
     // chunk: aim for ~4 chunks per thread, bounded to keep atomics cheap
     const per: usize = 4 * p.n;
     var chunk = rows / per;
-    if (chunk < 16) chunk = 16;
+    const min_chunk = switch (t) {
+        .map => |task| task.min_chunk,
+        else => 16,
+    };
+    chunk = @max(chunk, min_chunk);
     if (chunk > 256) chunk = 256;
     const chunks = (rows + chunk - 1) / chunk;
 

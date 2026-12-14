@@ -169,3 +169,26 @@ zig-out/bin/houtou serve "$model" --model qwen4 --port 8080
 CUDA 预填充每块默认最多 1024 个 token，短提示和最后一块按实际长度运行。`WUKONG_QWEN4_BATCH_K` 可将每块上限设为 1 至 4096，例如显存紧张时可用 `WUKONG_QWEN4_BATCH_K=256`。该设置只控制提示词批宽。
 
 CUDA 在设备上执行循环状态更新、稀疏注意力、专家路由、投影和贪心取样。温度大于零时，主机从目标行的 logits 采样。PLE 表通过主机 mmap 按需读取，每个 token 只上传命中的行。带 NextN 头的权重默认每轮提出一个草稿，主干批量验证两行。`--no-spec` 可切换到普通解码。CPU 路径支持普通文本生成。思考强度通过模型模板的 `reasoning_effort` 字段选择 `off`、`low`、`high` 或 `xhigh`。
+
+Flash-Next 的专家权重留在主机时，可为 CUDA 直传设置锁页预算。下面的示例在 RTX 4090 D 上为 UD-IQ3_XXS 注册最多 48 GiB 的只读 GGUF 专家映射，并为显存专家缓存设定 12 GiB 预算。启动时会打印实际注册量，超出预算或未注册的层仍用原有暂存上传路径。
+
+```sh
+export WUKONG_QWEN4_PIN_EXPERTS_MIB=49152
+export WUKONG_QWEN4_EXPERT_CACHE_MIB=12288
+export WUKONG_QWEN4_PROMPT_CACHE=1
+export WUKONG_QWEN4_SUFFIX_DRAFT=3
+```
+
+`WUKONG_QWEN4_PROMPT_CACHE=1` 根据末批提示词的路由更新已注册层的显存专家槽。对 CUDA 上没有 NextN 草稿头的模型，`WUKONG_QWEN4_SUFFIX_DRAFT=3` 在贪心解码中查找至少 3 个词元相同的历史后缀，再由主干批量验证其后续词元。使用 `--no-spec` 可关闭推测解码。
+
+在 Linux CUDA 上，256 个 token 以内的提示可启用短批预填充。短批模式把专家权重装入连续主机区并请求透明大页，通过独立 CUDA 流上传冷专家，同时计算已经在显存和 CPU 上的专家。主机区需要能容纳全部专家权重，空间不足时会使用 GGUF 映射。
+
+下面是在 24 GiB RTX 4090 D 上测试 128 token 的配置。显存预留和波次槽数按短提示设置。测试长提示时使用前面的 12 GiB 配置。
+
+```sh
+export WUKONG_QWEN4_SHORT_PREFILL=1
+export WUKONG_QWEN4_PIN_EXPERTS_MIB=49152
+export WUKONG_QWEN4_EXPERT_CACHE_MIB=19000
+export WUKONG_QWEN4_EXPERT_RESERVE_MIB=384
+export WUKONG_QWEN4_STAGE_SLOTS=64
+```

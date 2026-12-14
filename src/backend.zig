@@ -1293,8 +1293,11 @@ pub const MatvecContext = union(Kind) {
     }
     /// 用 CPU 线程池跑 count 个独立回调（GDN 按头并行）。
     pub fn parallelMap(o: *MatvecContext, ctx: *anyopaque, run: *const fn (*anyopaque, usize) void, count: usize) void {
+        o.parallelMapWithMinChunk(ctx, run, count, 16);
+    }
+    pub fn parallelMapWithMinChunk(o: *MatvecContext, ctx: *anyopaque, run: *const fn (*anyopaque, usize) void, count: usize, min_chunk: usize) void {
         switch (o.*) {
-            .cpu => |*c| cpu_ops.parallelMap(c, ctx, run, count),
+            .cpu => |*c| cpu_ops.parallelMap(c, ctx, run, count, @max(1, min_chunk)),
             .cuda => unreachable,
         }
     }

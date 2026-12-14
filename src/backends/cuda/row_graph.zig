@@ -149,6 +149,7 @@ pub const Graph = struct {
     dense_workspace: Vec = &.{},
     dense_cache: DenseCache = .{},
     batch_tokens: usize = std.math.maxInt(usize),
+    short_attention_splits: usize = 0,
     pub fn init(a: std.mem.Allocator) !Graph {
         var g = Graph{ .a = a };
         errdefer g.deinit();
@@ -901,12 +902,16 @@ pub const Graph = struct {
         // tensor-core 内核（16 头 × 2 KV）一个块只处理 1 行，分片数按行数取：总块数落在 150~700 之间最快
         // （每 SM 驻留 2 块，约 1~3 波；再多的分片只会多写 partial 与多跑归并）。
         const mma = kind == 0 and hd == 256 and h == 16 and kv == 2;
-        const splits: usize = if (ids.len == 0)
+        const regular_splits: usize = if (ids.len == 0)
             if (mma and ratio == 1) @min(@as(usize, 24), @max(@as(usize, 2), 768 / rows)) else 1
         else if (mma and ratio == 4)
             @min(@as(usize, 33), @max(@as(usize, 2), 768 / rows))
         else
             @max(2, std.math.divCeil(usize, budget + ratio - 1, slice) catch unreachable);
+        const splits = if (mma and g.short_attention_splits != 0 and rows >= 32 and budget <= 256 and ratio == 1 and ids.len == 0)
+            @min(regular_splits, g.short_attention_splits)
+        else
+            regular_splits;
         const partial = if (splits > 1) g.tmp(rows * h * splits * (hd + 2)).ptr else null;
         if (g.recording) try check(ht_indexed_causal(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, if (ids.len != 0) ids.ptr else null, g.ctl.ptr, ci(h), ci(kv), ci(hd), ci(ratio), ci(budget), kind, ci(rows), partial, ci(splits), g.stream));
         return out;
