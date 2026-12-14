@@ -235,7 +235,7 @@ __global__ void k_max_partial(const float *__restrict__ x, int n,
     s[tid] = best;
     __syncthreads();
     for (int t = kThreads >> 1; t > 0; t >>= 1) {
-        if (tid < t and s[tid + t] > s[tid]) s[tid] = s[tid + t];
+        if (tid < t && s[tid + t] > s[tid]) s[tid] = s[tid + t];
         __syncthreads();
     }
     if (tid == 0) pm[blockIdx.x] = s[0];
@@ -252,7 +252,7 @@ __global__ void k_max_final(const float *__restrict__ pm, int m,
     s[tid] = best;
     __syncthreads();
     for (int t = kThreads >> 1; t > 0; t >>= 1) {
-        if (tid < t and s[tid + t] > s[tid]) s[tid] = s[tid + t];
+        if (tid < t && s[tid + t] > s[tid]) s[tid] = s[tid + t];
         __syncthreads();
     }
     if (tid == 0) *out_max = s[0];
@@ -301,7 +301,7 @@ __global__ void k_hist_clear(int *__restrict__ hist, int count) {
 // top-k is off -- microseconds, and it keeps the graph shape constant.
 __global__ void k_plan(int *__restrict__ ctl, int n, int *candidate_count) {
     *candidate_count = 0;
-    if (blockIdx.x != 0 or threadIdx.x != 0) return;
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
     const float temperature = ctlF(ctl, CTL_TEMPERATURE);
     const int top_k = ctl[CTL_TOP_K];
     const float top_p = ctlF(ctl, CTL_TOP_P);
@@ -389,7 +389,7 @@ __global__ void k_compact_ids(const float *x, int n, const int *ctl, int *count,
 
 __global__ void k_top_p(const float *__restrict__ x, int n,
                         const float *__restrict__ d_max, int *__restrict__ ctl, const int *count, int *ids) {
-    if (blockIdx.x != 0 or threadIdx.x != 0) return;
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
     const int plan = ctl[CTL_FLAGS];
     const int greedy = plan & 1;
     const int use_k = (plan >> 1) & 1;
@@ -502,7 +502,7 @@ __global__ void k_ordered_draw(const float *x, const float *weights, int n, cons
 __global__ void k_mass_sum(const float *__restrict__ x, int n,
                            const float *__restrict__ d_max, const int *__restrict__ ctl,
                            double *__restrict__ out_sum) {
-    if (blockIdx.x != 0 or threadIdx.x != 0) return;
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
     const float maxv = d_max[0];
     const float temperature = ctlF(ctl, CTL_TEMPERATURE);
     const float thresh = ctlF(ctl, CTL_THRESH);
@@ -523,7 +523,7 @@ __global__ void k_mass_sum(const float *__restrict__ x, int n,
 // the advanced state written back into the control block so the next token
 // continues the same stream.
 __global__ void k_coin(int *__restrict__ ctl, float *__restrict__ out_coin) {
-    if (blockIdx.x != 0 or threadIdx.x != 0) return;
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
     // Greedy consumes no randomness: advancing the stream there would make the
     // token sequence depend on the temperature schedule, which the CPU sampler
     // does not do either.
@@ -545,7 +545,7 @@ __global__ void k_draw(const float *__restrict__ x, int n,
                        const float *__restrict__ d_max, const int *__restrict__ ctl,
                        const double *__restrict__ d_sum, const float *__restrict__ d_coin,
                        int *__restrict__ out_tok) {
-    if (blockIdx.x != 0 or threadIdx.x != 0) return;
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
     const float maxv = d_max[0];
     const float temperature = ctlF(ctl, CTL_TEMPERATURE);
     const float thresh = ctlF(ctl, CTL_THRESH);
@@ -597,7 +597,7 @@ __global__ void k_amax_partial(const float *__restrict__ x, int n,
         if (tid < t) {
             const float v = sv[tid + t];
             const int i = si[tid + t];
-            if (v > sv[tid] or (v == sv[tid] and i < si[tid])) { sv[tid] = v; si[tid] = i; }
+            if (v > sv[tid] || (v == sv[tid] && i < si[tid])) { sv[tid] = v; si[tid] = i; }
         }
         __syncthreads();
     }
@@ -614,7 +614,7 @@ __global__ void k_amax_final(const float *__restrict__ pv, const int *__restrict
     for (int i = tid; i < m; i += blockDim.x) {
         const float v = pv[i];
         const int idx = pi[i];
-        if (v > best or (v == best and idx < best_i)) { best = v; best_i = idx; }
+        if (v > best || (v == best && idx < best_i)) { best = v; best_i = idx; }
     }
     sv[tid] = best;
     si[tid] = best_i;
@@ -623,7 +623,7 @@ __global__ void k_amax_final(const float *__restrict__ pv, const int *__restrict
         if (tid < t) {
             const float v = sv[tid + t];
             const int i = si[tid + t];
-            if (v > sv[tid] or (v == sv[tid] and i < si[tid])) { sv[tid] = v; si[tid] = i; }
+            if (v > sv[tid] || (v == sv[tid] && i < si[tid])) { sv[tid] = v; si[tid] = i; }
         }
         __syncthreads();
     }
@@ -949,7 +949,11 @@ extern "C" int wk_graph_begin_loop(cudaStream_t stream,cudaGraph_t *parent,cudaG
     cudaGraphNodeParams params{};params.type=cudaGraphNodeTypeConditional;
     params.conditional.handle=*handle;params.conditional.type=cudaGraphCondTypeWhile;params.conditional.size=1;
     cudaGraphNode_t loop;
+#if CUDART_VERSION >= 13000
     if(!rc)rc=cudaGraphAddNode(&loop,*parent,nullptr,nullptr,0,&params);
+#else
+    if(!rc)rc=cudaGraphAddNode(&loop,*parent,nullptr,0,&params);
+#endif
     if(!rc)rc=cudaStreamBeginCaptureToGraph(stream,params.conditional.phGraph_out[0],nullptr,nullptr,0,cudaStreamCaptureModeRelaxed);
     if(rc){cudaGraphDestroy(*parent);*parent=nullptr;}return rc;
 }

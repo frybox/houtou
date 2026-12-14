@@ -38,6 +38,7 @@
 #ifndef WK_CUDA_VECDOTQ_CUH
 #define WK_CUDA_VECDOTQ_CUH
 
+#include <cstring>
 #include "common.cuh"
 #include "iq_tables.cuh"
 
@@ -227,7 +228,7 @@ WK_DEV int wk_dot_i8_local(const signed char *w, const signed char *a, int len) 
     for (int i = 0; i < n4; i += 4) {
         // `w` is local: plain tracked reads, so no barrier is needed on it.
         int aw;
-        __builtin_memcpy(&aw, w + i, 4);
+        memcpy(&aw, w + i, 4);
         // `a` is the q8_K activation stream -- real global memory, so it keeps
         // the asm loader (and its clobber) for the same reason as
         // `wk_dot_i8`: a byte-chain read here is four `ld.global.u8`.

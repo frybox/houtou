@@ -351,6 +351,9 @@ pub fn build(b: *std.Build) void {
     // don't need and to put everything under a single module.
     const exe = b.addExecutable(.{
         .name = "houtou",
+        // Windows CUDA 对象由 nvcc 按 /MD 生成，显式链接 msvcrt/msvcprt；
+        // Zig 默认给 msvc 目标加的是静态 CRT（libcmt/libucrt），两者混用会报重复符号。
+        .linkage = if (cuda_enabled and target.result.os.tag == .windows) .dynamic else null,
         .root_module = b.createModule(.{
             // b.createModule defines a new module just like b.addModule but,
             // unlike b.addModule, it does not expose the module to consumers of

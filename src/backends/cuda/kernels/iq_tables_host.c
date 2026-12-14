@@ -88,10 +88,9 @@ static const wk_host_table kHostTables[] = {
 
 /* The order of `kHostTables` IS the device pointer order: a mismatch is a
  * silent wrong table, so pin the count to the shared list at compile time. */
-_Static_assert(sizeof(kHostTables) / sizeof(kHostTables[0]) ==
-                   (unsigned long long)WK_HOST_TABLE_COUNT,
-               "iq_tables_host.c: the descriptor table does not cover every table "
-               "of iq_tables_list.inc");
+/* MSVC 的 C 编译器默认不开启 C11 的 _Static_assert，改用负长度数组做同一检查。 */
+typedef char wk_host_tables_count_check[
+    sizeof(kHostTables) / sizeof(kHostTables[0]) == (unsigned long long)WK_HOST_TABLE_COUNT ? 1 : -1];
 
 void wk_host_tables(const wk_host_table **out, int *count)
 {

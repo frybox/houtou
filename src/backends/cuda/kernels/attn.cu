@@ -57,6 +57,7 @@
 #include <cuda_fp16.h>
 #include <math_constants.h>
 #include <mma.h>
+#include <cstring>
 #include "xd.h"  // XD_CTL_*: the per-step control block
 
 // Upper bound for the dynamic shared-memory scratch (`scores`, 1 float per
@@ -220,7 +221,7 @@ __device__ __forceinline__ void wk_kv_dequant4(const unsigned char *blk, int ele
         // (the block stride is 64 B, so the base IS aligned, but `elem` +2
         // offsets it by 2 B); `memcpy` keeps the same codegen without the UB.
         unsigned short h4[4];
-        __builtin_memcpy(h4, blk + 2 * elem, sizeof(h4));
+        memcpy(h4, blk + 2 * elem, sizeof(h4));
         const float2 a = __half22float2(*(const half2 *)&h4[0]);
         const float2 b = __half22float2(*(const half2 *)&h4[2]);
         out[0] = a.x;
@@ -234,7 +235,7 @@ __device__ __forceinline__ void wk_kv_dequant4(const unsigned char *blk, int ele
     if (kind == 1) {
         // 4 int8 at a time: one 32-bit load, then four signed byte -> float.
         int v;
-        __builtin_memcpy(&v, blk + 2 + elem, sizeof(v));
+        memcpy(&v, blk + 2 + elem, sizeof(v));
         const char *c = (const char *)&v;
         out[0] = __fmul_rn(d, (float)c[0]);
         out[1] = __fmul_rn(d, (float)c[1]);
@@ -248,7 +249,7 @@ __device__ __forceinline__ void wk_kv_dequant4(const unsigned char *blk, int ele
     const int half_sel = elem / 16;
     const int base = 2 + (elem % 16);
     unsigned v;
-    __builtin_memcpy(&v, blk + base, 4);
+    memcpy(&v, blk + base, 4);
     v = (v >> (4 * half_sel)) & 0x0F0F0F0Fu;
     out[0] = __fmul_rn(d, (float)((int)(v & 0xFFu) - 8));
     out[1] = __fmul_rn(d, (float)((int)((v >> 8) & 0xFFu) - 8));
@@ -285,7 +286,7 @@ __device__ __forceinline__ int wk_kv_dot32_q8(const unsigned char *blk, const in
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             int u;
-            __builtin_memcpy(&u, blk + 2 + 4 * i, sizeof(u));
+            memcpy(&u, blk + 2 + 4 * i, sizeof(u));
             sumi = wk_dp4a(u, q8[i], sumi);
         }
         return sumi;
@@ -299,7 +300,7 @@ __device__ __forceinline__ int wk_kv_dot32_q8(const unsigned char *blk, const in
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         int w;
-        __builtin_memcpy(&w, blk + 2 + 4 * i, sizeof(w));
+        memcpy(&w, blk + 2 + 4 * i, sizeof(w));
         const int lo = w & 0x0F0F0F0F;
         const int hi = (w >> 4) & 0x0F0F0F0F;
         sumi4 = wk_dp4a(hi, q8[4 + i], wk_dp4a(lo, q8[i], sumi4));
