@@ -192,3 +192,17 @@ export WUKONG_QWEN4_EXPERT_CACHE_MIB=19000
 export WUKONG_QWEN4_EXPERT_RESERVE_MIB=384
 export WUKONG_QWEN4_STAGE_SLOTS=64
 ```
+
+### RTX 2060 Max-Q 等 6 GiB 图灵卡
+
+Linux 上的图灵卡用 `sm_75` 构建。Makefile 接收 `CUDA_ARCH=sm_75`。未指定时，CUDA 构建仍默认使用 `sm_89`。
+
+```sh
+export CUDA_HOME=/usr/local/cuda
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+zig build -Dcuda=true -Dcuda-arch=sm_75 -Doptimize=ReleaseFast
+model=/path/to/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+zig-out/bin/houtou run "$model" '用一句话介绍杭州。' -n 64
+```
+
+显存不足以全驻留时，Qwen4 自动把路由专家映射到主机，并在设备上保留稠密主干和一部分热专家。小显存模式按需读取词嵌入，默认用 128 行预填充批宽和 32 个上传槽，并为推理暂存预留 1 GiB 显存。启动日志会打印各层热槽容量，生成多个词元时，引擎会按提示词的实际路由热度填槽。两片 GGUF 需要在同一目录。冷专家的速度受主机内存和模型盘读取速度影响。

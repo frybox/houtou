@@ -1210,6 +1210,7 @@ static __global__ void group_expert_slots(const int *ids, int count, int *tile_c
     if (total % Width && tid >= total % Width && tid < Width) tiles[first + total / Width].slots[tid] = -1;
 }
 
+#ifndef WK_CUDA_TURING
 // NVFP4 权重在 TF32 中可精确表示；激活保留 FP32 指数，按 TF32 精度舍入。
 // 一个 warp 计算 16 个权重行 × 8 个路由槽，分组后解码的权重由这八列共用。
 static __device__ void grouped_nvfp4_tf32(const unsigned char *weights, size_t stride, const float *x,
@@ -1382,6 +1383,8 @@ static __global__ void grouped_nvfp4(const unsigned char *weights, size_t stride
         }
     }
 }
+#endif
+
 // ggml-quants.c 的 dequantize_row_q4_K：每组 32 个值共享 scale 和 min。
 struct WKGroupedQ4K {
     static constexpr int block_bytes = 144, out_scale_den = 1;
@@ -1868,9 +1871,12 @@ extern "C" int wk_grouped_experts(const unsigned char *w, size_t stride, const f
     const int width = expert_tile_width(count, experts, type);
     int err = make_expert_tiles(ids, count, experts, width, scratch, stream);
     if (err) return err;
-    auto *wide_tiles = reinterpret_cast<ExpertSlots<16> *>(scratch + 1);
     const dim3 grid(rows / 16, min(count, count / width + experts));
     if (type == WK_TT_NVFP4) {
+#ifdef WK_CUDA_TURING
+        return cudaErrorNotSupported;
+#else
+        auto *wide_tiles = reinterpret_cast<ExpertSlots<16> *>(scratch + 1);
         const int tokens = count / repeat;
         auto packed = reinterpret_cast<__half *>(q);
         auto restore = reinterpret_cast<float *>(packed + (size_t)tokens * cols);
@@ -1881,6 +1887,7 @@ extern "C" int wk_grouped_experts(const unsigned char *w, size_t stride, const f
             grouped_nvfp4<2><<<grid, 128, 0, stream>>>(w, stride, x, out, rows, cols, repeat, scratch, wide_tiles, packed, restore);
         else
             grouped_nvfp4<1><<<grid, 128, 0, stream>>>(w, stride, x, out, rows, cols, repeat, scratch, tiles, packed, restore);
+#endif
     } else if (type == WK_TT_IQ4_NL) {
         const int tokens = count / repeat;
         int rc = wk_launch_quantize_q8_0(x, q, tokens * (cols / 32), stream);

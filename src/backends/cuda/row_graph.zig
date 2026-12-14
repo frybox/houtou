@@ -9,11 +9,16 @@ pub const Slot = struct { exec: P = null, loop: bool = false };
 extern fn wk_graph_begin_loop(P, *P, *u64) c_int;
 extern fn wk_graph_verify_end(u64, F, F, c_int, F, F, c_int, P) c_int;
 extern fn wk_gpu_cc() c_int;
+
+fn kernelComputeCapability() c_int {
+    if (@import("build_options").cuda_turing) return @min(705, wk_gpu_cc());
+    return wk_gpu_cc();
+}
 extern fn wk_gpu_sm_count() c_int;
 
 pub fn preferredLongBatch() usize {
     // 4090 D 的 114 个 SM 在 896 行批宽下能更快完成四流投影。
-    return if (wk_gpu_cc() == 809 and wk_gpu_sm_count() == 114) 896 else 1024;
+    return if (kernelComputeCapability() == 809 and wk_gpu_sm_count() == 114) 896 else 1024;
 }
 extern fn wk_dense_create(*P, P, F, usize) c_int;
 extern fn wk_dense_destroy(P) void;
@@ -422,7 +427,7 @@ pub const Graph = struct {
         // 首次初始化 cuBLAS 的成本由长批次摊销，同一会话的短尾批次可复用句柄。
         // 多流输入会将同一词元展开为多行，冷启动门槛按实际词元数判断。
         const batch = @min(tokens, g.batch_tokens);
-        const dense_batch = batch >= 1024 or (batch == 896 and wk_gpu_cc() == 809) or (g.dense != null and tokens >= 128);
+        const dense_batch = batch >= 1024 or (batch == 896 and kernelComputeCapability() == 809) or (g.dense != null and tokens >= 128);
         // 长批窄投影直接输出 FP32，复用会话句柄可省去 K 切片的写回和归约。
         if (m.kind == .f32 and g.dense != null and tokens >= 128 and rows >= 128 and rows <= 512 and m.cols >= 1024 and split == rows) {
             if (g.recording and wk_dense_project_f32(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens)) != 0)
@@ -436,7 +441,7 @@ pub const Graph = struct {
         };
         // 冷启动的短批次在对齐形状上直接用张量核，省去首次创建句柄的时间。
         const short_tile = !dense_batch and @min(tokens, g.batch_tokens) >= 128 and m.cols % 16 == 0 and rows % 16 == 0;
-        if ((dense_batch or short_tile) and dense_shape and wk_gpu_cc() >= 800) {
+        if ((dense_batch or short_tile) and dense_shape and kernelComputeCapability() >= 800) {
             if (dense_batch and g.dense == null) {
                 const workspace = try g.alloc(1024 * 1024);
                 g.dense_workspace = workspace;
@@ -572,7 +577,7 @@ pub const Graph = struct {
             else => false,
         };
         const grouped_iq4 = m.kind == .iq4_nl and m.cols % 32 == 0;
-        if ((grouped_iq or grouped_iq4 or (m.kind == .nvfp4 and m.cols % 64 == 0)) and ids.len >= 64 and m.rows % 64 == 0) {
+        if ((grouped_iq or grouped_iq4 or (m.kind == .nvfp4 and m.cols % 64 == 0 and kernelComputeCapability() >= 800)) and ids.len >= 64 and m.rows % 64 == 0) {
             const kind: c_int = @intCast(@backingInt(m.kind));
             const scratch = g.tmp(@intCast(wk_expert_tile_ints(ci(ids.len), ci(m.planes), kind)));
             const q = if (grouped_iq) g.tmp(x.len / 256 * 73) else if (grouped_iq4) g.tmp((x.len / 32 * 34 + 3) / 4) else g.tmp(x.len / 2 + x.len / m.cols);
@@ -764,7 +769,7 @@ pub const Graph = struct {
     }
     fn canFuseGate(g: *Graph, m: b.Matrix, rows: usize, width: usize, streams: usize) bool {
         return g.batch_tokens != std.math.maxInt(usize) and rows >= 512 and rows % 64 == 0 and streams == 4 and width % 32 == 0 and m.rows == 4 * width and
-            m.cols == 256 and (m.kind == .q8_0 or m.kind == .q4_k or m.kind == .q6_k) and wk_gpu_cc() == 809;
+            m.cols == 256 and (m.kind == .q8_0 or m.kind == .q4_k or m.kind == .q6_k) and kernelComputeCapability() == 809;
     }
     pub fn canProjectNorm(g: *Graph, down: b.Matrix, up: b.Matrix, rows: usize, width: usize, streams: usize) bool {
         return g.canFuseGate(up, rows, width, streams) and width == 2048 and down.cols == 4 * width and
@@ -901,7 +906,7 @@ pub const Graph = struct {
         const slice: usize = if (rows >= 128 and kind == 0 and hd == 256 and ratio == 4 and h % kv == 0 and (h / kv) % 4 == 0) 512 else 64;
         // tensor-core 内核（16 头 × 2 KV）一个块只处理 1 行，分片数按行数取：总块数落在 150~700 之间最快
         // （每 SM 驻留 2 块，约 1~3 波；再多的分片只会多写 partial 与多跑归并）。
-        const mma = kind == 0 and hd == 256 and h == 16 and kv == 2;
+        const mma = kind == 0 and hd == 256 and h == 16 and kv == 2 and kernelComputeCapability() >= 800;
         const regular_splits: usize = if (ids.len == 0)
             if (mma and ratio == 1) @min(@as(usize, 24), @max(@as(usize, 2), 768 / rows)) else 1
         else if (mma and ratio == 4)
@@ -1380,7 +1385,7 @@ fn checkQ8Rows(comptime rows: usize, comptime blocks: usize, comptime tokens: us
 }
 
 test "NVFP4 专家分组与标量点积一致，重用缓冲覆盖稀疏专家及不满八行的尾块" {
-    if (!@import("build_options").cuda_linked) return;
+    if (!@import("build_options").cuda_linked or kernelComputeCapability() < 800) return;
     try checkGroupedNvfp4(8);
     try checkGroupedNvfp4(72);
     try checkGroupedNvfp4(184);
@@ -1609,7 +1614,7 @@ fn checkLargeKRows(comptime kind: @import("../../gguf.zig").TensorType) !void {
 }
 
 test "BF16 稠密投影录图与重放逐元素对拍，覆盖原生 BF16、三种量化、多行块和非零尾行" {
-    if (!@import("build_options").cuda_linked or wk_gpu_cc() < 800) return;
+    if (!@import("build_options").cuda_linked or kernelComputeCapability() < 800) return;
     try checkDenseGemm(.q8_0, 1025);
     try checkDenseGemm(.q6_k, 1025);
     try checkDenseGemm(.q4_k, 1025);
@@ -1618,7 +1623,7 @@ test "BF16 稠密投影录图与重放逐元素对拍，覆盖原生 BF16、三�
 }
 
 test "宽 BF16 投影按输出通道分组时保留词元跨距、分段和尾块" {
-    if (!@import("build_options").cuda_linked) return;
+    if (!@import("build_options").cuda_linked or kernelComputeCapability() < 800) return;
     try checkGroupedBf16(256, 8200, 4104, 513);
     try checkGroupedBf16(2048, 8200, 8192, 1024);
     try checkGroupedBf16(512, 2048, 2048, 1024);
@@ -3389,7 +3394,11 @@ test "四流投影加权平均的缓存和直接展开均与逐通道标量一�
     };
     const input = try a.alloc(f32, rows * rank);
     defer a.free(input);
-    for (input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i + i / rank) % 31)) - 15)) / 16;
+    // 每个激活块的峰值是 127/64，让 Q8 回退和 BF16 张量核共享同一组精确输入。
+    for (input, 0..) |*v, i| {
+        const sample: i32 = if (i % 32 == 0) 127 else @as(i32, @intCast((i + i / rank) % 31)) - 15;
+        v.* = @as(f32, @floatFromInt(sample)) / 64;
+    }
     const residual = try a.alloc(f32, rows * 4 * width);
     defer a.free(residual);
     for (residual, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 101)) / 32;
@@ -3413,7 +3422,7 @@ test "四流投影加权平均的缓存和直接展开均与逐通道标量一�
     defer a.free(result);
     for (0..4) |pass| {
         if (pass == 3) {
-            if (wk_gpu_cc() != 809) break;
+            if (kernelComputeCapability() != 809) break;
             c.norm = try g.upload(std.mem.sliceAsBytes(residual[0 .. 4 * width]));
             c.inv = try g.upload(std.mem.sliceAsBytes(input[0 .. 4 * rows]));
         }
@@ -3436,7 +3445,7 @@ test "四流投影加权平均的缓存和直接展开均与逐通道标量一�
 }
 
 test "四流归一化投影保留行比例且八份 K 切片与标量相符" {
-    if (!@import("build_options").cuda_linked or wk_gpu_cc() != 809) return;
+    if (!@import("build_options").cuda_linked or kernelComputeCapability() != 809) return;
     const tokens = 896;
     const width = 2048;
     const cols = width * 4;

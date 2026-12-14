@@ -517,6 +517,7 @@ pub const Engine = struct {
     /// 专家留在主机时使用；稠密权重仍由 `o`（CUDA）计算。
     host_o: ?backend.MatvecContext = null,
     host_experts: bool = false,
+    low_vram: bool = false,
     cache: ?ExpertCache = null,
     /// 预填充专家波次上传槽：整层复用同一份设备缓冲，不占热专家槽预算。
     stage_base: ?[*]u8 = null,
@@ -587,6 +588,7 @@ pub const Engine = struct {
         e.nextn = null;
         e.host_o = null;
         e.host_experts = false;
+        e.low_vram = false;
         e.cache = null;
         e.stage_base = null;
         e.stage_gate_dev = null;
@@ -698,13 +700,15 @@ pub const Engine = struct {
             all_bytes += t.nbytes;
             if (isExpertTensor(t.name)) expert_bytes += t.nbytes else if (std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) ple_bytes += t.nbytes;
         };
+        const available_vram = if (kind == .cuda and backend.cuda_built) backend.freeDeviceBytes() else 0;
+        e.low_vram = available_vram != 0 and available_vram <= (8 << 30);
         const expert_mode = @import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_HOST") orelse "auto";
         e.host_experts = if (std.mem.eql(u8, expert_mode, "1"))
             true
         else if (std.mem.eql(u8, expert_mode, "0"))
             false
         else if (kind == .cuda and backend.cuda_built)
-            hostExpertsFor(backend.freeDeviceBytes(), all_bytes, expert_bytes, ple_bytes)
+            hostExpertsFor(available_vram, all_bytes, expert_bytes, ple_bytes)
         else
             false;
         if (kind == .cuda and backend.cuda_built) {
@@ -737,7 +741,8 @@ pub const Engine = struct {
         }
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");
-        const upload_embed = kind == .cuda and backend.cuda_built;
+        // 小显存下从主机读取命中的词嵌入行，把整表省下的显存给热专家。
+        const upload_embed = kind == .cuda and backend.cuda_built and !(e.host_experts and e.low_vram);
         e.embed = try Matrix.load(&e.o, em.g, em.t, e.d, vocab, 1, upload_embed);
         if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
         e.head = try l.matrix(if (try l.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, vocab, 1);
@@ -1003,10 +1008,11 @@ pub const Engine = struct {
     fn initStage(e: *Engine, a: A) !void {
         _ = a;
         if (e.layers.len == 0) return;
+        const default_slots: usize = if (e.low_vram) 32 else 128;
         const requested = if (@import("../process_env.zig").get("WUKONG_QWEN4_STAGE_SLOTS")) |v|
-            (std.fmt.parseInt(usize, v, 10) catch 128)
+            std.fmt.parseInt(usize, v, 10) catch default_slots
         else
-            128;
+            default_slots;
         if (requested == 0) return;
         const slots = @min(requested, e.layers[0].experts.a.planes);
         var gate_stride: usize = 0;
@@ -1051,8 +1057,10 @@ pub const Engine = struct {
         if (!e.host_experts or e.o != .cuda or !backend.cuda_built) return;
         try e.initStage(a);
         const free = backend.freeDeviceBytes();
-        const reserve_mib = if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_RESERVE_MIB")) |value|
+        const reserve_mib: usize = if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_RESERVE_MIB")) |value|
             std.fmt.parseInt(usize, value, 10) catch return error.InvalidExpertCacheReserve
+        else if (e.low_vram)
+            1024
         else
             1536;
         const reserve = std.math.mul(usize, @max(256, reserve_mib), 1 << 20) catch return error.InvalidExpertCacheReserve;
@@ -1796,6 +1804,9 @@ const CudaGraph = struct {
     fn prefillBatch(e: *Engine, prompt_len: usize) !usize {
         const limit = if (@import("../process_env.zig").get("WUKONG_QWEN4_BATCH_K")) |value|
             std.fmt.parseInt(usize, value, 10) catch return error.InvalidBatchSize
+        else if (e.host_experts and e.low_vram)
+            // 专家路由的设备暂存按批宽增长，小显存时优先给 KV 和热槽留余量。
+            128
         else if (prompt_len >= 8192 and e.hc == 4 and e.d == 2048)
             rg.preferredLongBatch()
         else if (prompt_len < 2048)
@@ -3284,10 +3295,9 @@ const CudaGraph = struct {
         g.endReadOnlyProjections();
         // 预填充累计的路由热度在这里一次性换入热专家。换入要搬满整个缓存预算
         // （默认 8 GiB），在页锁存之前按 2 GB/s 级别阻塞预填充，所以默认只按需
-        // 懒换入；显式 WUKONG_QWEN4_FILL_CACHE=1 才在预填充后一次填满。
-        // 生成长度足够时预付一次 8 GiB 换入是划算的；--n 1 的纯预填基准
-        // 不应为它付钱。WUKONG_QWEN4_FILL_CACHE=0/1 可强制。
-        const fill_default: []const u8 = if (count >= 32) "1" else "0";
+        // 长生成和小显存的混合模式在预填充后填入热专家，单词元基准默认跳过。
+        // WUKONG_QWEN4_FILL_CACHE=0/1 可覆盖默认值。
+        const fill_default: []const u8 = if (count >= 32 or (e.host_experts and e.low_vram and count > 1)) "1" else "0";
         if (std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_FILL_CACHE") orelse fill_default, "1"))
             try e.fillCache(a, prompt.len);
         if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROFILE_SAVE")) |path| try e.saveProfile(path);

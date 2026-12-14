@@ -1760,6 +1760,7 @@ extern "C" int wk_relative_attention(const unsigned char *k, const unsigned char
     return cudaGetLastError();
 }
 
+#ifndef WK_CUDA_TURING
 // 每个 warp 搬一行 128 维 KV，每个 lane 连读四个半精度值。
 // 环形下标从当前片的起始槽递增，避免为每一行重复计算取模。
 static __device__ __forceinline__ void load_relative_kv(const __half *src, float (*cache)[136],
@@ -1866,11 +1867,14 @@ static __global__ void relative_attention_tile(const __half *keys, const __half 
     }
 }
 
+#endif
+
 extern "C" int wk_graph_relative(const unsigned char *k,const unsigned char *v,
         const float *q,const float *rel,const float *sink,const float *gate,
         const float *bias,float *out,float *partial,const int *pos,int cap,int h,int kv,int hd,int rd,int extent,int kind,int slots,int tokens,cudaStream_t s){
     const RelativeInputs inputs{q, rel, sink, gate, h * hd, h * rd, h};
     int splits=(cap+31)/32;
+#ifndef WK_CUDA_TURING
     if (kind == 0 && hd == 128 && rd == 16 && tokens >= 16) {
         splits = (cap + 15 + 31) / 32;
         relative_attention_tile<<<dim3(h,splits,(tokens+15)/16),128,0,s>>>(
@@ -1878,7 +1882,9 @@ extern "C" int wk_graph_relative(const unsigned char *k,const unsigned char *v,
         int rc = cudaGetLastError();
         if (rc) return rc;
         relative_attention_merge<true><<<dim3(h,tokens),128,0,s>>>(partial,inputs,out,h,hd,splits,pos,cap);
-    } else {
+    } else
+#endif
+    {
         if (kind == 0 && hd == 128 && rd == 16) {
             relative_decode_f16<<<dim3(h,splits,tokens),128,0,s>>>((const __half *)k,(const __half *)v,inputs,bias,partial,pos,cap,h,kv,extent,slots);
             int rc = cudaGetLastError();
@@ -2060,6 +2066,7 @@ static __global__ void indexed_half256(const float *q, const half2 *k, const hal
     }
     for (int r = 0; r < Heads; ++r) reinterpret_cast<float2 *>(out + r * stride)[tid] = sum[r];
 }
+#ifndef WK_CUDA_TURING
 // ---- 稀疏注意力的 tensor-core 版本（h = 16 个查询头、kv = 2、dim = 256、fp16 KV）----
 // 一个 block 处理 1 个查询行 × 16 个头 × 一个分片内的连续一段位置，按 PT 个位置一个 tile 做在线 softmax
 // （flash-attention 形式），QK 与 PV 都用 mma.sync.m16n8k16.f16：
@@ -2341,6 +2348,8 @@ static int launch_indexed_mma(const float *q, const half2 *k, const half2 *v, fl
     indexed_mma<PT><<<dim3(1, splits, rows), 256, bytes, st>>>(q, k, v, partial, ids, pos, h, kv, budget);
     return cudaGetLastError();
 }
+#endif
+
 extern "C" int ht_indexed_causal(const float *q, const float *gate, const float *k, const float *v,
                                  float *out, const int *ids, const int *pos, int h, int kv, int dim,
                                  int ratio, int budget, int kind, int rows, float *partial, int splits,
@@ -2349,6 +2358,7 @@ extern "C" int ht_indexed_causal(const float *q, const float *gate, const float 
         const int slice = (budget + ratio - 1 + splits - 1) / splits;
         const bool half256 = kind == 0 && dim == 256 && ratio == 4 && ids;
         const bool grouped = rows > 1 && h % kv == 0 && (h / kv) % 4 == 0;
+#ifndef WK_CUDA_TURING
         // 16 个查询头 × 2 个 KV 头：走 tensor-core 内核（分片数由 Zig 侧按行数选定，与这里无关）。
         // 完整因果前缀按物理行读取，可复用同一组 Tensor Core 分片和归并。
         const bool dense256 = kind == 0 && dim == 256 && ratio == 1 && !ids;
@@ -2357,7 +2367,9 @@ extern "C" int ht_indexed_causal(const float *q, const float *gate, const float 
         } else if (half256 && h == 16 && kv == 2) {
             int rc = launch_indexed_mma<16>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget, splits, rows, st);
             if (rc) return rc;
-        } else if (half256 && grouped && slice > 64 && slice <= 512) {
+        } else
+#endif
+        if (half256 && grouped && slice > 64 && slice <= 512) {
             indexed_half256<4, 512><<<dim3(h / 4, splits, rows), 128, 0, st>>>(
                 q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
         } else if (half256 && slice <= 64) {

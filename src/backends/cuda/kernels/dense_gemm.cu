@@ -69,6 +69,7 @@ static __global__ void dense_weights(const unsigned char *w, __nv_bfloat162 *dst
     }
 }
 
+#ifndef WK_CUDA_TURING
 // 每块计算 64×64 个输出。四个 warp 共用输入和权重的 K 分片，
 // 两个操作数各载入一个片段后，可在四次 MMA 中复用。
 static __global__ void short_bf16_gemm(const __nv_bfloat16 *input, const __nv_bfloat16 *weights,
@@ -115,6 +116,8 @@ static __global__ void short_bf16_gemm(const __nv_bfloat16 *input, const __nv_bf
     }
 }
 
+#endif
+
 // 展开结果与投影的 BF16 输入布局相同，直发批次可在权重只读期间复用。
 extern "C" int wk_dense_expand(const unsigned char *w, __nv_bfloat16 *weights, size_t count, size_t capacity,
                                 int kind, cudaStream_t stream) {
@@ -132,6 +135,9 @@ extern "C" int wk_dense_expand(const unsigned char *w, __nv_bfloat16 *weights, s
 extern "C" int wk_dense_project(cublasHandle_t handle, const unsigned char *w, const float *x, float *out,
                                  int cols, int rows, int tokens, int kind, int tile, int split, __nv_bfloat16 *input,
                                  __nv_bfloat16 *weights, cudaStream_t stream) {
+#ifdef WK_CUDA_TURING
+    return cudaErrorNotSupported;
+#else
     const size_t n = (size_t)tokens * cols;
     if (x && n % 4 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0 && reinterpret_cast<uintptr_t>(input) % 8 == 0) {
         dense_input4<<<(n + 1023) / 1024, 256, 0, stream>>>(reinterpret_cast<const float4 *>(x),
@@ -184,6 +190,7 @@ extern "C" int wk_dense_project(cublasHandle_t handle, const unsigned char *w, c
         r += nr;
     }
     return 0;
+#endif
 }
 
 // 按 mma.m16n8k16 的片段布局存储只读权重；四个流的同一组通道相邻。
@@ -200,6 +207,7 @@ extern "C" int wk_pack_gate_weights(const void *src, void *dst, int width, cudaS
     return cudaGetLastError();
 }
 
+#ifndef WK_CUDA_TURING
 static __device__ __forceinline__ unsigned gate_pair(const float *src) {
     const float2 x = *reinterpret_cast<const float2 *>(src);
     const __nv_bfloat162 v = __floats2bfloat162_rn(x.x, x.y);
@@ -260,8 +268,13 @@ static __global__ void projected_sigmoid_mean(const uint4 *input, const uint2 *w
         }
     }
 }
+#endif
+
 extern "C" int wk_projected_sigmoid_mean(const float *input, const void *weights, const float *x, float *out,
                                          int rows, int width, void *tmp, const float *norm, const float *inverse, cudaStream_t stream) {
+#ifdef WK_CUDA_TURING
+    return cudaErrorNotSupported;
+#else
     auto *a = static_cast<uint4 *>(tmp);
     pack_gate_input<<<rows/8, 256, 0, stream>>>(input, a);
     const auto rc = cudaGetLastError();
@@ -271,6 +284,7 @@ extern "C" int wk_projected_sigmoid_mean(const float *input, const void *weights
     if (norm) projected_sigmoid_mean<true><<<grid, 128, 0, stream>>>(a, w, x, out, width, norm, inverse);
     else projected_sigmoid_mean<false><<<grid, 128, 0, stream>>>(a, w, x, out, width, nullptr, nullptr);
     return cudaGetLastError();
+#endif
 }
 
 // 每行 128 个线程的平方和顺序与 stream_norm 相同。保留倒均方根供后续门控使用，

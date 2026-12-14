@@ -4,6 +4,10 @@
 
 ZIG ?= $(or $(shell command -v zig),/home/wisedu/software/zig-x86_64-linux-0.17.0/zig)
 NVCC ?= nvcc
+CUDA_ARCH ?=
+CUDA_ARCH_FLAG := $(if $(CUDA_ARCH),-Dcuda-arch=$(CUDA_ARCH))
+CUDA_TEST_ARCH := $(or $(CUDA_ARCH),native)
+CUDA_TEST_ARCH_FLAGS := -arch=$(CUDA_TEST_ARCH) $(if $(filter sm_75 compute_75,$(CUDA_ARCH)),-DWK_CUDA_TURING)
 CACHE_DIR := /mnt/tmp/qwen35-cache
 ZIGCACHE := --cache-dir $(CACHE_DIR)
 KERNELS := src/backends/cuda/kernels
@@ -25,10 +29,10 @@ cpufast:
 	$(ZIG) build -Doptimize=ReleaseFast $(ZIGCACHE)
 
 cuda:
-	$(ZIG) build -Dcuda=true -Doptimize=ReleaseFast $(ZIGCACHE)
+	$(ZIG) build -Dcuda=true $(CUDA_ARCH_FLAG) -Doptimize=ReleaseFast $(ZIGCACHE)
 
 cuda-check:
-	$(ZIG) build -Dcuda=true cuda-check $(ZIGCACHE) --summary all
+	$(ZIG) build -Dcuda=true $(CUDA_ARCH_FLAG) cuda-check $(ZIGCACHE) --summary all
 
 # Zig 0.17 的测试结果以 Build Summary 和退出码为准。
 test:
@@ -40,14 +44,14 @@ test-cuda-small test-cuda-prefill:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	$(ZIG) build-obj $(ZIGCACHE) -O ReleaseFast -fPIC --dep houtou -Mroot=tools/verify_cuda_small_ref.zig -Mhoutou=src/root.zig -femit-bin="$$tmp/ref.o"; \
 	$(CC) -c $(KERNELS)/iq_tables_host.c -o "$$tmp/host.o"; \
-	$(NVCC) -arch=native -rdc=true -O3 -std=c++17 -I$(KERNELS) tools/verify_cuda_small.cu $(PREFILL_TEST_FLAGS) \
+	$(NVCC) $(CUDA_TEST_ARCH_FLAGS) -rdc=true -O3 -std=c++17 -I$(KERNELS) tools/verify_cuda_small.cu $(PREFILL_TEST_FLAGS) \
 	  $(KERNELS)/mmvq_small.cu $(KERNELS)/iq_tables.cu "$$tmp/ref.o" "$$tmp/host.o" -o "$$tmp/verify"; \
 	"$$tmp/verify"
 
 .PHONY: test-cuda-mtp
 test-cuda-mtp:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	$(NVCC) -arch=native -O3 -std=c++17 -I$(KERNELS) tools/verify_cuda_mtp.cu \
+	$(NVCC) $(CUDA_TEST_ARCH_FLAGS) -O3 -std=c++17 -I$(KERNELS) tools/verify_cuda_mtp.cu \
 	  $(KERNELS)/gdn.cu $(KERNELS)/attn.cu $(KERNELS)/elementwise.cu -o "$$tmp/verify"; \
 	"$$tmp/verify"
 

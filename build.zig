@@ -76,13 +76,6 @@ fn findNvcc(b: *std.Build) ?[]const u8 {
     return null;
 }
 
-/// The device code target.  Fixed rather than `-arch=native`: the build has to
-/// be reproducible, and docs/cuda-backend-brief.md §4 pins sm_89 (the 4090D on
-/// this box).  Both the per-.cu compile (stage 1) and the device link (stage 2,
-/// `nvcc -dlink`) use it, so the two stages can never disagree about what
-/// SASS/PTX the executable ends up carrying.
-const cuda_arch = "-arch=sm_89";
-
 /// The .cu files that make up the CUDA backend.
 ///
 /// Why an explicit list instead of globbing the directory: `b.path()` needs a
@@ -212,7 +205,11 @@ pub fn build(b: *std.Build) void {
     // actually compiles and links the nvcc objects, so "the bit is true" and
     // "the objects are on the link line" cannot drift apart.
     const cuda_enabled = b.option(bool, "cuda", "Build the CUDA backend kernels (requires nvcc on PATH)") orelse false;
+    const cuda_target = b.option([]const u8, "cuda-arch", "nvcc GPU architecture (default sm_89; use sm_75 for Turing)") orelse "sm_89";
+    const cuda_arch = b.fmt("-arch={s}", .{cuda_target});
+    const cuda_turing = std.mem.eql(u8, cuda_target, "sm_75") or std.mem.eql(u8, cuda_target, "compute_75");
     const build_options = b.addOptions();
+    build_options.addOption(bool, "cuda_turing", cuda_turing);
     build_options.addOption(bool, "cuda_linked", cuda_enabled);
 
     // This creates a module, which represents a collection of source files alongside
@@ -506,6 +503,7 @@ pub fn build(b: *std.Build) void {
             // `vecdotq.cuh`, `iq_tables.cuh` and `api.h` includes resolve.
             const step = b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-rdc=true", "-c", "-Xcompiler", "-fPIC" });
             step.has_side_effects = false;
+            if (cuda_turing) step.addArg("-DWK_CUDA_TURING");
             step.addArg("-I");
             step.addDirectoryArg(b.path(cuda_dir));
             step.addFileArg(b.path(b.fmt("{s}/{s}", .{ cuda_dir, src })));
@@ -525,8 +523,10 @@ pub fn build(b: *std.Build) void {
             // cuda-check: same flags, but `-c` into a scratch output and no
             // link, so it isolates "source does not compile" from "does not
             // link".  Reuses cuda-check only to keep its inputs in the cache.
-            const check = b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-c", "-I" });
+            const check = b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-c" });
             check.has_side_effects = false;
+            if (cuda_turing) check.addArg("-DWK_CUDA_TURING");
+            check.addArg("-I");
             check.addDirectoryArg(b.path(cuda_dir));
             check.addFileArg(b.path(b.fmt("{s}/{s}", .{ cuda_dir, src })));
             check.addArg("-o");
