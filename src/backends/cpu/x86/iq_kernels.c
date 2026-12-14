@@ -17,6 +17,14 @@
 #include <immintrin.h>
 #endif
 
+// 缓存 WUKONG_IQ_FORCE_SCALAR 的检查结果：这些点积入口按行调用，
+// 每行 getenv 在 Windows CRT 上会争用锁，把 MoE 推理拖慢一个数量级。
+static int iq_force_scalar(void) {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("WUKONG_IQ_FORCE_SCALAR") != NULL;
+    return cached;
+}
+
 /* CPU feature probes live in cpu_caps.c (shared, probed once at load */
 /* time); this file includes cpu_caps.h. Do not re-implement cpuid here. */
 
@@ -651,7 +659,7 @@ float iq3_xxs_q8_k(int n, const void* vx, const void* vy) {
     // oracle. Purpose: validate the scalar path on AVX2 hosts and A/B the two
     // paths. Named distinctly from the other debug switches so it never
     // collides with them.
-    if (getenv("WUKONG_IQ_FORCE_SCALAR") != NULL) {
+    if (iq_force_scalar()) {
         return iq3_xxs_q8_k_scalar_impl(n, x, y);
     }
 
@@ -875,7 +883,7 @@ float iq2_xs_q8_k(int n, const void* vx, const void* vy) {
     // oracle for IQ2_XS/IQ3_S. Purpose: validate the scalar path on AVX2
     // hosts and A/B the two paths (see test/numcheck). Named distinctly from
     // the other debug switches so it never collides with them.
-    if (getenv("WUKONG_IQ_FORCE_SCALAR") != NULL) {
+    if (iq_force_scalar()) {
         return iq2_xs_q8_k_scalar_impl(n, x, y);
     }
 
@@ -1006,7 +1014,7 @@ float iq4_xs_q8_k(int n, const void* vx, const void* vy) {
     const block_q8_K* y = (const block_q8_K*)vy;
 
     // WUKONG_IQ_FORCE_SCALAR: same hook as iq3_xxs_q8_k (see there).
-    if (getenv("WUKONG_IQ_FORCE_SCALAR") != NULL) {
+    if (iq_force_scalar()) {
         return iq4_xs_q8_k_scalar_impl(n, x, y);
     }
 
@@ -1842,7 +1850,7 @@ float iq3_s_q8_k(int n, const void* vx, const void* vy) {
     const block_q8_K* y = (const block_q8_K*)vy;
 
     // WUKONG_IQ_FORCE_SCALAR: same hook as iq2_xs_q8_k (see there).
-    if (getenv("WUKONG_IQ_FORCE_SCALAR") != NULL) {
+    if (iq_force_scalar()) {
         return iq3_s_q8_k_scalar_impl(n, x, y);
     }
 
