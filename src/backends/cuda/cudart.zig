@@ -191,7 +191,7 @@ pub const getenv = @import("../../process_env.zig").get;
 /// `-arch=sm_89` bakes sm_89 SASS into the object; a pre-8.9 device would fall
 /// back to PTX JIT (or fail), so the backend checks explicitly instead of
 /// silently running a mismatched binary.
-pub const min_cc: u32 = 89;
+pub const min_cc: u32 = if (@import("build_options").cuda_turing) 75 else 89;
 
 const dl = struct {
     extern fn dlopen(path: ?[*:0]const u8, mode: std.c.RTLD) ?*anyopaque;
