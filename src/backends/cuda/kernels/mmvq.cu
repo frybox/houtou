@@ -1597,6 +1597,73 @@ __global__ static void selected_dot_iq(const uint8_t *weights, size_t stride, co
         out[slot * rows + row] = sum;
     }
 }
+// 列宽只覆盖少数 256 元素块时，旧内核每个 row 只用 blocks*split 个 lane，
+// 剩余 lane 整段空转（如 cols=512 的 down 投影：IQ3 只用到 16/32 lane，
+// IQ4_XS/Q4_K 只用到 8/32 lane）。这里把多条 row 铺进同一个 warp：
+// 每条 row 占 per_row = blocks*split 个 lane，一个 warp 恰好放 R=32/per_row 条，
+// 归约用同宽度子组 shuffle，与旧全 warp 归约的加法树一致。
+template<int TYPE, bool Fuse, int R, class Indices>
+__global__ static void selected_dot_iq_rows(const uint8_t *weights, size_t stride, const uint8_t *q,
+                                            float *out, int cols, int rows, Indices ids, int repeat,
+                                            const uint8_t *up = nullptr) {
+    const int slot = blockIdx.y;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const auto info = wk_quant_info(TYPE);
+    const int blocks = cols / 256;
+    const int split = wk_split_units(TYPE);
+    const int per_row = blocks * split;
+    const int row_in_warp = lane / per_row;
+    const int sub = lane % per_row;
+    const int blk = sub / split, part = sub % split;
+    const int row = (blockIdx.x * 4 + warp) * R + row_in_warp;
+    const bool live = row < rows;
+    const uint8_t *a = q + (size_t)(slot / repeat) * blocks * info.act_bytes;
+    float sum = 0, up_sum = 0;
+    if (live) {
+        const uint8_t *w = weights + stride * ids.id[slot] + (size_t)row * blocks * info.block_bytes;
+        const uint8_t *wb = w + blk * info.block_bytes, *ab = a + blk * info.act_bytes;
+        sum = selected_part<TYPE>(wb, ab, part);
+        if constexpr (Fuse) {
+            const uint8_t *uw = up + stride * ids.id[slot] + (size_t)row * blocks * info.block_bytes + blk * info.block_bytes;
+            up_sum = selected_part<TYPE>(uw, ab, part);
+        }
+    }
+    // 全 warp 必须一起执行 shuffle；宽度 per_row 的子组互相独立。
+#pragma unroll
+    for (int d = per_row / 2; d; d >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, d, per_row);
+        if constexpr (Fuse) up_sum += __shfl_down_sync(0xffffffffu, up_sum, d, per_row);
+    }
+    if (live && sub == 0) {
+        if constexpr (Fuse) sum = __fmul_rn(__fdiv_rn(sum, __fadd_rn(1.f, expf(-sum))), up_sum);
+        out[slot * rows + row] = sum;
+    }
+}
+// 返回每条 warp 铺几条 row；0 表示列宽太长，走逐 block 循环的旧内核。
+static int selected_rows_per_warp(int type, int cols) {
+    if (cols <= 0 || cols % 256) return 0;
+    const int split = wk_split_units(type);
+    const int per_row = (cols / 256) * split;
+    if (split == 0 || per_row <= 0 || per_row >= 32 || 32 % per_row) return 0;
+    return 32 / per_row;
+}
+template<int TYPE, bool Fuse, class Indices>
+static void launch_selected_rows(const uint8_t *w, size_t stride, const uint8_t *q, float *out,
+                                 int cols, int rows, Indices ids, int count, int repeat,
+                                 int rpw, const uint8_t *up, cudaStream_t stream) {
+#define WK_SEL_R(R) \
+    if (rpw == (R)) { \
+        const dim3 grid((rows + 4 * (R) - 1) / (4 * (R)), count); \
+        selected_dot_iq_rows<TYPE, Fuse, R><<<grid, 128, 0, stream>>>(w, stride, q, out, cols, rows, ids, repeat, up); \
+        return; \
+    }
+    WK_SEL_R(2)
+    WK_SEL_R(4)
+    WK_SEL_R(8)
+#undef WK_SEL_R
+    const dim3 grid((rows + 3) / 4, count);
+    selected_dot_iq<TYPE, Fuse><<<grid, 128, 0, stream>>>(w, stride, q, out, cols, rows, ids, repeat, up);
+}
 static int quant_rows(const float *x, uint8_t *q, int cols, int tokens, int type, cudaStream_t stream = nullptr) {
     int unit = wk_quant_act_block_elems(type);
     if (!unit)
@@ -1655,8 +1722,12 @@ static int indexed_rows(const uint8_t *w, size_t stride, const float *x,
         selected_nvfp4<<<grid, 128, 0, stream>>>(w, stride, x, out, cols, rows, ids, repeat);
         return cudaGetLastError();
     }
+    const int rpw = selected_rows_per_warp(type, cols);
     switch (type) {
-#define WK_SELECTED_IQ(T) case T: selected_dot_iq<T><<<grid, 128, 0, stream>>>(w, stride, q, out, cols, rows, ids, repeat); break
+#define WK_SELECTED_IQ(T) case T: \
+        if (rpw >= 2) launch_selected_rows<T, false>(w, stride, q, out, cols, rows, ids, count, repeat, rpw, nullptr, stream); \
+        else selected_dot_iq<T><<<grid, 128, 0, stream>>>(w, stride, q, out, cols, rows, ids, repeat); \
+        break
         WK_SELECTED_IQ(WK_TT_IQ3_S);
         WK_SELECTED_IQ(WK_TT_IQ4_XS);
         WK_SELECTED_IQ(WK_TT_Q4_K);
@@ -1687,8 +1758,12 @@ extern "C" int wk_selected_swiglu(const uint8_t *gate, const uint8_t *up, size_t
     if (rc) return rc;
     const dim3 grid((rows + 3) / 4, count);
     const DeviceIndices index{ids};
+    const int rpw = selected_rows_per_warp(type, cols);
     switch (type) {
-#define WK_GATE(T) case T: selected_dot_iq<T, true><<<grid, 128, 0, stream>>>(gate, stride, q, out, cols, rows, index, repeat, up); break
+#define WK_GATE(T) case T: \
+        if (rpw >= 2) launch_selected_rows<T, true>(gate, stride, q, out, cols, rows, index, count, repeat, rpw, up, stream); \
+        else selected_dot_iq<T, true><<<grid, 128, 0, stream>>>(gate, stride, q, out, cols, rows, index, repeat, up); \
+        break
         WK_GATE(WK_TT_IQ3_XXS);
         WK_GATE(WK_TT_IQ3_S);
         WK_GATE(WK_TT_IQ4_XS);
@@ -1806,6 +1881,133 @@ static __device__ __forceinline__ void quantize_q8_plane(const float *x, unsigne
     const float z = v * (peak > 0 ? 1.f / scale : 0.f);
     out[(size_t)b * 32 + lane] = (unsigned char)max(-128, min(127, (int)(z + (z >= 0 ? 0.5f : -0.5f))));
     if (!lane) wk_store_scale(out + (size_t)blocks * 32 + 2 * b, scale);
+}
+// 行内前段先乘 scale 再做 SiLU，随后按 32 元素块量化成 q8_0，直接写进供
+// 门控投影读取的紧凑布局；尾段（inject 通道）原样拷贝。每个 token 一个 block，
+// 八个 warp 各负责一块，省掉先写 f32 再在投影 kernel 里重复量化的两次访存。
+static __global__ void k_scaled_silu_q8(const float *x, unsigned char *q, float *tail, int width, int split,
+                                        int qstride, float scale) {
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int blocks = split / 32;
+    for (int b = warp; b < blocks; b += blockDim.x / 32) {
+        const int j = b * 32 + lane;
+        const float z = __fmul_rn(x[(size_t)row * width + j], scale);
+        const float act = __fdiv_rn(z, __fadd_rn(1.f, expf(-z)));
+        float peak = fabsf(act);
+        for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+        const float sc = peak > 0 ? peak / 127.f : 1.f;
+        const float qv = act * (peak > 0 ? 1.f / sc : 0.f);
+        q[(size_t)row * qstride + b * 32 + lane] =
+            (unsigned char)max(-128, min(127, (int)(qv + (qv >= 0 ? 0.5f : -0.5f))));
+        if (!lane) wk_store_scale(q + (size_t)row * qstride + split + 2 * b, sc);
+    }
+    const int tailw = width - split;
+    for (int j = split + threadIdx.x; j < width; j += blockDim.x)
+        tail[(size_t)row * tailw + j - split] = x[(size_t)row * width + j];
+}
+extern "C" int wk_launch_scaled_silu_q8(const float *x, unsigned char *q, float *tail, int width, int split,
+                                        int qstride, float scale, int rows, cudaStream_t stream) {
+    if (width <= 0 || rows <= 0 || split <= 0 || split > width || split % 32 || split > 256 ||
+        qstride < split + split / 16 || tail == nullptr)
+        return cudaErrorInvalidValue;
+    k_scaled_silu_q8<<<rows, 256, 0, stream>>>(x, q, tail, width, split, qstride, scale);
+    return cudaGetLastError();
+}
+// 与 q8_gate_mean 相同，但输入已经是上一步写好的 q8_0 紧凑布局，省去每个
+// block 重复量化输入和第一次 __syncthreads()。
+template<int Tokens>
+static __global__ void q8_gate_mean_q8(const unsigned char *weights, const unsigned char *q,
+                                       const float *x, float *out, int width, int qstride) {
+    constexpr int Channels = 2;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int s = warp / Channels, c = warp % Channels, j = blockIdx.x * Channels + c;
+    const bool live = j < width;
+    const int b = lane / 4, part = lane % 4;
+    const unsigned char *w = weights + ((size_t)s * width + (live ? j : 0)) * 272 + 34 * b;
+    const unsigned lo = wk_ld_u32(w + 2 + part * 8), hi = wk_ld_u32(w + 6 + part * 8);
+    const float dw = wk_f16_at(w, 0);
+    __shared__ float gates[Tokens][4][Channels];
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        const unsigned char *a = q + (size_t)t * qstride;
+        const uint2 v = reinterpret_cast<const uint2 *>(a)[lane];
+        int dot = wk_dp4a(hi, v.y, wk_dp4a(lo, v.x, 0));
+        dot += __shfl_down_sync(~0u, dot, 2, 4);
+        dot += __shfl_down_sync(~0u, dot, 1, 4);
+        float sum = dw * wk_f16_at(a + 256, 2 * b) * dot;
+        for (int d = 16; d >= 4; d >>= 1) sum += __shfl_down_sync(~0u, sum, d);
+        if (!lane) gates[t][s][c] = 1.f / (1.f + expf(-sum));
+    }
+    __syncthreads();
+    if (threadIdx.x < Channels && blockIdx.x * Channels + threadIdx.x < width) {
+        const int channel = blockIdx.x * Channels + threadIdx.x;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            float sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sum = fmaf(x[((size_t)t * 4 + i) * width + channel], gates[t][i][threadIdx.x], sum);
+            out[t * width + channel] = sum * .25f;
+        }
+    }
+}
+extern "C" int wk_project_q8_gate_mean_q8(const unsigned char *w, const unsigned char *q, const float *x,
+                                          float *out, int width, int qstride, int tokens, cudaStream_t stream) {
+    if (width <= 0 || qstride < 272) return cudaErrorInvalidValue;
+    const int blocks = (width + 1) / 2;
+    if (tokens == 1) q8_gate_mean_q8<1><<<blocks, 256, 0, stream>>>(w, q, x, out, width, qstride);
+    else if (tokens == 2) q8_gate_mean_q8<2><<<blocks, 256, 0, stream>>>(w, q, x, out, width, qstride);
+    else return cudaErrorInvalidValue;
+    return cudaGetLastError();
+}
+// 路由 f32 投影与 shared 专家标量门共用同一输入行：合进一次发射，
+// 最后一行读 gate 权重并写 gout；逐行循环与归约顺序与 packed_rows 相同。
+template<int Tokens, int Warps>
+static __global__ void router_gate_f32(const float *router, const float *gate, const float *x,
+                                       float *out, float *gout, int cols, int rows) {
+    const int row = blockIdx.x;
+    const bool is_gate = row >= rows;
+    const int ridx = is_gate ? 0 : row;
+    const float *wr = is_gate ? gate : router + (size_t)ridx * cols;
+    const int vectors = cols / 4;
+    const float4 *wv = reinterpret_cast<const float4 *>(wr);
+    float4 accv[Tokens] = {};
+    for (int c4 = threadIdx.x; c4 < vectors; c4 += 32 * Warps) {
+        const float4 w = wv[c4];
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const float4 xv = reinterpret_cast<const float4 *>(x + (size_t)t * cols)[c4];
+            accv[t].x = fmaf(w.x, xv.x, accv[t].x);
+            accv[t].y = fmaf(w.y, xv.y, accv[t].y);
+            accv[t].z = fmaf(w.z, xv.z, accv[t].z);
+            accv[t].w = fmaf(w.w, xv.w, accv[t].w);
+        }
+    }
+    __shared__ float partial[Tokens][Warps];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        float acc = (accv[t].x + accv[t].y) + (accv[t].z + accv[t].w);
+        for (int d = 16; d; d /= 2) acc += __shfl_down_sync(0xffffffff, acc, d);
+        if (!lane) partial[t][warp] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x < Tokens) {
+        float sum = 0;
+#pragma unroll
+        for (int w = 0; w < Warps; ++w) sum += partial[threadIdx.x][w];
+        if (is_gate) gout[threadIdx.x] = sum;
+        else out[(size_t)threadIdx.x * rows + ridx] = sum;
+    }
+}
+extern "C" int wk_project_f32_router_gate(const float *router, const float *gate, const float *x,
+                                          float *out, float *gout, int cols, int rows, int tokens,
+                                          cudaStream_t stream) {
+    if (cols <= 0 || cols % 4 || rows <= 0 || tokens < 1 || tokens > 2) return cudaErrorInvalidValue;
+    if ((((uintptr_t)router | (uintptr_t)gate | (uintptr_t)x) & 15) != 0) return cudaErrorInvalidValue;
+    if (tokens == 1) router_gate_f32<1, 8><<<rows + 1, 256, 0, stream>>>(router, gate, x, out, gout, cols, rows);
+    else router_gate_f32<2, 8><<<rows + 1, 256, 0, stream>>>(router, gate, x, out, gout, cols, rows);
+    return cudaGetLastError();
 }
 // 八个量化块恰好铺满一个 warp；每条流使用相邻两个 warp，分别计算两个通道的门。
 template<int Tokens>

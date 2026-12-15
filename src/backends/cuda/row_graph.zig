@@ -28,6 +28,21 @@ extern fn wk_pack_gate_weights(F, F, c_int, P) c_int;
 extern fn wk_norm_to_bf16(F, C, F, F, c_int, f32, P) c_int;
 extern fn wk_project_q8_gate_mean([*]const u8, F, F, F, c_int, c_int, P) c_int;
 extern fn wk_project_q8_gate_mean_cols([*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
+extern fn wk_project_q8_gate_mean_q8([*]const u8, [*]const u8, F, F, c_int, c_int, c_int, P) c_int;
+extern fn wk_launch_scaled_silu_q8(F, [*]u8, F, c_int, c_int, c_int, f32, c_int, P) c_int;
+extern fn wk_project_f32_router_gate(F, F, F, F, F, c_int, c_int, c_int, P) c_int;
+extern fn wk_q8_pack([*]const u8, [*]u8, c_int, c_int, P) c_int;
+extern fn wk_graph_q8_packed([*]const u8, F, F, c_int, c_int, [*]u8, c_int, P) c_int;
+extern fn wk_graph_q8_packed_group([*]const Q8Projection, c_int, c_int, F, c_int, P) c_int;
+extern fn wk_graph_q8_packed_pretok([*]const u8, [*]const u8, F, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_project_q8_gate_mean_packed([*]const u8, [*]const u8, F, F, c_int, c_int, P) c_int;
+extern fn wk_stream_norm_q8(F, C, F, [*]u8, c_int, c_int, f32, c_int, P) c_int;
+extern fn wk_swiglu_q8(F, F, [*]u8, c_int, c_int, c_int, P) c_int;
+extern fn wk_norm_mul_sigmoid_q8(F, F, C, c_int, c_int, [*]u8, f32, P) c_int;
+extern fn ht_split_rows(F, F, F, c_int, c_int, c_int, P) c_int;
+extern fn ht_split_interleaved(F, F, F, c_int, c_int, c_int, P) c_int;
+extern fn wk_stream_norm_q8_inject(F, C, C, C, F, [*]u8, c_int, c_int, f32, f32, f32, c_int, P) c_int;
+extern fn ht_dilated_conv_verify(F, F, F, ?F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn wk_projected_sigmoid_mean(F, F, F, F, c_int, c_int, F, C, ?F, P) c_int;
 extern fn wk_dense_split_project(P, [*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_dense_project_f32(P, [*]const u8, F, F, c_int, c_int, c_int) c_int;
@@ -123,7 +138,7 @@ extern fn wk_launch_gather_routed_rows(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_launch_scatter_routed_rows(F, F, F, c_int, c_int, P) c_int;
 extern fn ht_signed_dot_gate(F, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_dilated_conv(F, F, F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
-extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, ?F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn ht_rope_prefix(F, c_int, c_int, c_int, c_int, F, f32, P) c_int;
 extern fn wk_launch_scale_vec(F, f32, c_int, P) c_int;
 extern fn wk_launch_scaled_silu_split(F, F, ?F, c_int, c_int, f32, c_int, P) c_int;
@@ -163,6 +178,17 @@ pub const Graph = struct {
     dense: P = null,
     dense_workspace: Vec = &.{},
     dense_cache: DenseCache = .{},
+    /// 原始 q8_0 权重设备指针 -> 重排后的紧凑权重缓冲（f32 元素指针）。
+    q8_packed: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    q8_pack_disabled: bool = false,
+    q8_pack_pending: bool = false,
+    /// 并行分支流与事件；仅在捕获图的期间使用。
+    par_stream: P = null,
+    fork_event: P = null,
+    join_event: P = null,
+    active_stream: ?P = null,
+    /// 并行分支期间禁止临时区游标回退，避免两个流复用同一段 scratch。
+    keep_temps: bool = false,
     batch_tokens: usize = std.math.maxInt(usize),
     short_attention_splits: usize = 0,
     /// 直发路径固定形状的临时区计划，避免每个 token 重走一遍测量 build。
@@ -177,8 +203,11 @@ pub const Graph = struct {
         errdefer g.deinit();
         try check(cudaStreamCreateWithFlags(&g.stream, 1));
         try check(cudaStreamCreateWithFlags(&g.copy_stream, 1));
+        try check(cudaStreamCreateWithFlags(&g.par_stream, 1));
         try check(cudaEventCreateWithFlags(&g.copy_event, 2));
         try check(cudaEventCreateWithFlags(&g.route_event, 2));
+        try check(cudaEventCreateWithFlags(&g.fork_event, 2));
+        try check(cudaEventCreateWithFlags(&g.join_event, 2));
         g.ctl = try g.alloc(@sizeOf(b.GraphCtl) / 4);
         var ctl: P = @ptrCast(g.ctl.ptr);
         try check(wk_launch_sample_init(&ctl, &g.sample_work));
@@ -190,8 +219,14 @@ pub const Graph = struct {
             _ = cudaStreamSynchronize(g.copy_stream);
             _ = cudaStreamDestroy(g.copy_stream);
         }
+        if (g.par_stream != null) {
+            _ = cudaStreamSynchronize(g.par_stream);
+            _ = cudaStreamDestroy(g.par_stream);
+        }
         if (g.copy_event != null) _ = cudaEventDestroy(g.copy_event);
         if (g.route_event != null) _ = cudaEventDestroy(g.route_event);
+        if (g.fork_event != null) _ = cudaEventDestroy(g.fork_event);
+        if (g.join_event != null) _ = cudaEventDestroy(g.join_event);
         for (g.graphs.items) |v| _ = cudaGraphExecDestroy(v);
         g.endReadOnlyProjections();
         if (g.dense != null) wk_dense_destroy(g.dense);
@@ -199,6 +234,7 @@ pub const Graph = struct {
         if (g.sample_work != null) _ = cudaFree(g.sample_work);
         if (g.stream != null) _ = cudaStreamDestroy(g.stream);
         g.allocs.deinit(g.a);
+        g.q8_packed.deinit(g.a);
         g.graphs.deinit(g.a);
     }
     pub fn alloc(g: *Graph, n: usize) !Vec {
@@ -216,6 +252,61 @@ pub const Graph = struct {
         // 图使用非阻塞流；沿同一条流上传并等待，调用方随后即可复用主机缓冲。
         try g.put(v, bytes);
         return v;
+    }
+    /// 查询/准备稠密 q8_0 权重的紧凑重排副本。首次在 prepare 阶段触发重排，
+    /// 录制阶段只查表；内存不足或形状不满足时返回 null 并回退原始布局。
+    pub fn canPackQ8(g: *Graph, m: b.Matrix) bool {
+        return g.q8PackedFor(m) != null;
+    }
+    pub fn q8PackedFor(g: *Graph, m: b.Matrix) ?F {
+        if (g.q8_pack_disabled or m.kind != .q8_0 or m.planes != 1 or
+            m.cols < 256 or m.cols % 256 != 0 or m.rows == 0) return null;
+        const raw = m.device orelse return null;
+        const key = @intFromPtr(raw);
+        if (g.q8_packed.get(key)) |p| return @as(F, @ptrFromInt(p));
+        if (g.recording) return null;
+        const blocks = m.cols / 32;
+        const rowbytes = m.cols + 2 * blocks;
+        const bytes = m.rows * rowbytes;
+        const buf = g.alloc((bytes + 3) / 4) catch {
+            g.q8_pack_disabled = true;
+            return null;
+        };
+        if (wk_q8_pack(raw, @ptrCast(buf.ptr), ci(m.cols), ci(m.rows), g.stream) != 0) {
+            g.q8_pack_disabled = true;
+            return null;
+        }
+        g.q8_packed.put(g.a, key, @intFromPtr(buf.ptr)) catch {
+            g.q8_pack_disabled = true;
+            return null;
+        };
+        g.q8_pack_pending = true;
+        return buf.ptr;
+    }
+    fn flushQ8Packs(g: *Graph) !void {
+        if (!g.q8_pack_pending) return;
+        try check(cudaStreamSynchronize(g.stream));
+        g.q8_pack_pending = false;
+    }
+    fn cur(g: *Graph) P {
+        return g.active_stream orelse g.stream;
+    }
+    /// 在捕获图中开一个并行分支：主流行记 fork 事件，分支流等待后切到 par_stream。
+    pub fn parallelFork(g: *Graph) !void {
+        g.active_stream = g.par_stream;
+        if (!g.recording) return;
+        try check(cudaEventRecord(g.fork_event, g.stream));
+        try check(cudaStreamWaitEvent(g.par_stream, g.fork_event, 0));
+    }
+    pub fn parallelToMain(g: *Graph) void {
+        g.active_stream = null;
+    }
+    /// 主流行在分支流之后等待 join 事件，两个分支重新汇合。
+    pub fn parallelJoin(g: *Graph) !void {
+        g.active_stream = null;
+        if (!g.recording) return;
+        try check(cudaEventRecord(g.join_event, g.par_stream));
+        try check(cudaStreamWaitEvent(g.stream, g.join_event, 0));
     }
     pub fn concatWeights(g: *Graph, parts: []const []const f32) !Vec {
         var size: usize = 0;
@@ -416,6 +507,7 @@ pub const Graph = struct {
             // 捕获的 cuBLAS 节点会保留工作区指针，录制前切回会话常驻缓冲。
             g.restoreDenseWorkspace();
             try g.prepare(ctx, build);
+            try g.flushQ8Packs();
             var parent: P = null;
             defer if (parent != null) {
                 _ = cudaGraphDestroy(parent);
@@ -512,6 +604,8 @@ pub const Graph = struct {
         std.debug.assert(split > 0 and split <= rows);
         const tokens = x.len / m.cols;
         std.debug.assert(x.len == tokens * m.cols and tokens > 0);
+        const packed_q8 = if ((tokens == 1 or tokens == 2) and m.planes == 1 and m.kind == .q8_0 and
+            m.cols >= 256 and m.cols % 256 == 0) g.q8PackedFor(m) else null;
         // $WUKONG_MVLIST：只在实际录制的那一轮打印，重放不执行主机代码，
         // 所以每个节点恰好一行，用来统计每 token 的权重流量与重复读取。
         if (g.recording) {
@@ -585,13 +679,15 @@ pub const Graph = struct {
                 }
             }
             if (padded != rows) try g.copyRows(out, rows, output, padded, rows, tokens);
-            g.cursor = mark;
+            if (!g.keep_temps) g.cursor = mark;
             if (direct_split) return segments;
         } else {
             const q = g.tmp(x.len + 64);
             if (g.recording) {
                 const kind = @backingInt(m.kind);
-                if (tokens == 1) {
+                if (packed_q8) |pk| {
+                    try check(wk_graph_q8_packed(@ptrCast(pk), x.ptr, out.ptr, ci(m.cols), ci(rows), @ptrCast(q.ptr), ci(tokens), g.stream));
+                } else if (tokens == 1) {
                     try check(wk_graph_matvec(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, g.stream));
                 } else if (m.kind == .q8_0 and tokens <= 8 and m.cols >= 256) {
                     const group = [_]Q8Projection{.{ .weights = m.device.?, .input = x.ptr, .output = out.ptr, .rows = ci(rows) }};
@@ -600,13 +696,12 @@ pub const Graph = struct {
                     try check(wk_graph_matvec_rows(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, ci(tokens), g.stream));
                 }
             }
-            g.cursor = mark;
+            if (!g.keep_temps) g.cursor = mark;
         }
         if (split == rows or tokens == 1) return segments;
         const left = g.tmp(tokens * split);
         const right = g.tmp(tokens * (rows - split));
-        try g.copyRows(left, split, out, rows, split, tokens);
-        try g.copyRows(right, rows - split, out[split..], rows, rows - split, tokens);
+        if (g.recording) try check(ht_split_rows(out.ptr, left.ptr, right.ptr, ci(rows), ci(split), ci(tokens), g.stream));
         return .{ left, right };
     }
     pub fn projections(g: *Graph, comptime n: usize, matrices: [n]b.Matrix, inputs: [n]Vec) ![n]Vec {
@@ -644,21 +739,33 @@ pub const Graph = struct {
             }
         }
         var group: [6]Q8Projection = undefined;
+        var packed_ptrs: [6]?F = @splat(null);
+        var all_packed = tokens == 1 or tokens == 2;
         var count: usize = 0;
         for (matrices, inputs, &out, 0..) |m, x, *dst, i| {
             if (done[i]) continue;
             if (m.kind == .q8_0 and tokens < 16 and x.len == tokens * cols and m.cols == cols and cols >= 256) {
                 dst.* = g.tmp(tokens * m.rows);
+                const pk = if (tokens == 1 or tokens == 2) g.q8PackedFor(m) else null;
+                if (pk == null) all_packed = false;
+                packed_ptrs[count] = pk;
                 if (g.recording) group[count] = .{ .weights = m.device.?, .input = x.ptr, .output = dst.ptr, .rows = ci(m.rows) };
                 count += 1;
             } else dst.* = try g.proj(m, x, m.rows);
         }
         if (count != 0) {
             const mark = g.cursor;
-            defer g.cursor = mark;
+            defer { if (!g.keep_temps) g.cursor = mark; }
             const bytes = std.mem.alignForward(usize, cols / 32 * 34, 8);
             const q = g.tmp(tokens * count * (bytes / 4));
-            if (g.recording) try check(wk_graph_q8_group(&group, ci(count), ci(cols), q.ptr, ci(tokens), g.stream));
+            if (g.recording) {
+                if (all_packed) {
+                    for (0..count) |k| group[k].weights = @ptrCast(packed_ptrs[k].?);
+                    try check(wk_graph_q8_packed_group(&group, ci(count), ci(cols), q.ptr, ci(tokens), g.cur()));
+                } else {
+                    try check(wk_graph_q8_group(&group, ci(count), ci(cols), q.ptr, ci(tokens), g.cur()));
+                }
+            }
         }
         return out;
     }
@@ -683,7 +790,7 @@ pub const Graph = struct {
             const mark = g.cursor;
             const q = g.tmp(x.len / 256 * 73);
             if (g.recording) try check(wk_selected_swiglu(gate.device.?, up.device.?, gate.bytes.len / gate.planes, x.ptr, q.ptr, gated.ptr, ci(gate.cols), ci(gate.rows), @intCast(@backingInt(gate.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
-            g.cursor = mark;
+            if (!g.keep_temps) g.cursor = mark;
             return try g.indexed(down, gated, ids, 1);
         }
         // 分组路径受 wk_grouped_swiglu 的限制：gate/down 都须是 launch_grouped_iq
@@ -700,7 +807,7 @@ pub const Graph = struct {
         if (ids.len < 64 or ids.len / gate.planes < 4) return null;
         const out = g.tmp(ids.len * down.rows);
         const mark = g.cursor;
-        defer g.cursor = mark;
+        defer { if (!g.keep_temps) g.cursor = mark; }
         const gt = g.tmp(ids.len * gate.rows);
         const u = g.tmp(gt.len);
         const q = g.tmp(@max(x.len, gt.len) / 256 * 73);
@@ -731,7 +838,7 @@ pub const Graph = struct {
             const q = g.tmp(x.len + 64);
             if (g.recording) try check(wk_graph_indexed(m.device.?, m.bytes.len / m.planes, x.ptr, q.ptr, out.ptr, ci(m.cols), ci(m.rows), @intCast(@backingInt(m.kind)), ids.ptr, ci(ids.len), ci(repeat), g.stream));
         }
-        g.cursor = mark;
+        if (!g.keep_temps) g.cursor = mark;
         return out;
     }
     pub fn gather(g: *Graph, m: b.Matrix, ctl: Vec) !Vec {
@@ -739,7 +846,7 @@ pub const Graph = struct {
         const mark = g.cursor;
         const scratch = g.tmp(m.cols);
         if (g.recording) try check(wk_graph_gather(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), ctl.ptr, scratch.ptr, g.stream));
-        g.cursor = mark;
+        if (!g.keep_temps) g.cursor = mark;
         return out;
     }
     pub fn gatherPrompt(g: *Graph, m: b.Matrix, ids: Vec, controls: Vec, tokens: usize) !Vec {
@@ -747,7 +854,7 @@ pub const Graph = struct {
         const mark = g.cursor;
         const offsets = g.tmp(tokens * ((m.cols + 31) / 32));
         if (g.recording) try check(wk_graph_gather_prompt(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), ids.ptr, g.ctl.ptr, controls.ptr, ci(tokens), offsets.ptr, g.stream));
-        g.cursor = mark;
+        if (!g.keep_temps) g.cursor = mark;
         return out;
     }
     pub fn norm(g: *Graph, out: Vec, x: Vec, w: ?[]const f32, width: usize, eps: f32) !void {
@@ -773,7 +880,7 @@ pub const Graph = struct {
     pub fn mix(g: *Graph, states: []const Vec, q: []const f32, n: usize, tokens: usize) !Vec {
         const out = g.tmp(q.len * tokens);
         const mark = g.cursor;
-        defer g.cursor = mark;
+        defer { if (!g.keep_temps) g.cursor = mark; }
         const scores = g.tmp(states.len * tokens * (q.len / n));
         var parts: [32]F = undefined;
         // 更长的状态序列仍可按连续布局计算，图参数的大小与模型深度解耦。
@@ -901,6 +1008,16 @@ pub const Graph = struct {
     pub fn streamNorm(g: *Graph, out: Vec, x: Vec, w: []const f32, d: usize, eps: f32) !void {
         if (g.recording) try check(ht_stream_norm(out.ptr, x.ptr, w.ptr, ci(d), ci(w.len / d), ci(x.len / d), eps, g.stream));
     }
+    pub fn projectedSigmoidMeanQ8(g: *Graph, m: b.Matrix, q: Vec, x: Vec, width: usize, rows: usize) !Vec {
+        std.debug.assert(rows >= 1 and rows <= 2 and m.kind == .q8_0 and m.cols == 256 and m.rows == 4 * width);
+        const out = g.tmp(rows * width);
+        if (g.q8PackedFor(m)) |pk| {
+            if (g.recording) try check(wk_project_q8_gate_mean_packed(@ptrCast(pk), @ptrCast(q.ptr), x.ptr, out.ptr, ci(width), ci(rows), g.stream));
+        } else if (g.recording) {
+            try check(wk_project_q8_gate_mean_q8(m.device.?, @ptrCast(q.ptr), x.ptr, out.ptr, ci(width), ci(272), ci(rows), g.stream));
+        }
+        return out;
+    }
     pub fn projectedSigmoidMean(g: *Graph, m: b.Matrix, input: Vec, x: Vec, width: usize, streams: usize) !Vec {
         const rows = input.len / m.cols;
         if (rows >= 1 and rows <= 2 and m.kind == .q8_0 and streams == 4 and m.cols >= 32 and m.cols <= 512 and m.cols % 32 == 0 and rows * m.cols == input.len and m.rows == streams * width) {
@@ -936,7 +1053,7 @@ pub const Graph = struct {
         std.debug.assert(x.len == rows * width * 4 and m.rows == width * 4);
         const out = g.tmp(rows * width);
         const mark = g.cursor;
-        defer g.cursor = mark;
+        defer { if (!g.keep_temps) g.cursor = mark; }
         const expanded = g.tmp(m.rows * m.cols / 2);
         const cache = if (g.dense_cache.enabled) try g.cachedProjection(m, m.rows, expanded.ptr) else null;
         const fragments = cache orelse g.tmp(expanded.len).ptr;
@@ -997,6 +1114,101 @@ pub const Graph = struct {
     pub fn silu(g: *Graph, x: Vec) !void {
         if (g.recording) try check(wk_launch_silu(x.ptr, ci(x.len), g.stream));
     }
+    pub const SiluQ8 = struct { q: Vec, tail: Vec };
+    /// 前段做 scaled SiLU 后直接量化成 q8_0 紧凑布局，供 projectedSigmoidMeanQ8 使用。
+    pub fn scaledSiluQ8(g: *Graph, x: Vec, width: usize, split: usize, scale: f32) !SiluQ8 {
+        std.debug.assert(split > 0 and split <= width and split % 32 == 0 and split <= 256 and x.len % width == 0);
+        const rows = x.len / width;
+        const qstride = std.mem.alignForward(usize, split + split / 16, 4);
+        const q = g.tmp(rows * (qstride / 4));
+        const tail = g.tmp(rows * (width - split));
+        if (g.recording) try check(wk_launch_scaled_silu_q8(x.ptr, @ptrCast(q.ptr), tail.ptr, ci(width), ci(split), ci(qstride), scale, ci(rows), g.stream));
+        return .{ .q = q, .tail = tail };
+    }
+    pub const NormQ8 = struct { xn: Vec, q: Vec };
+    /// 4 流 2048 宽 RMSNorm 输出 f32 与 token 拼好的 q8_0 紧凑激活。
+    pub fn streamNormQ8(g: *Graph, x: Vec, w: []const f32, d: usize, eps: f32) !NormQ8 {
+        std.debug.assert(d == 2048 and w.len == 4 * d and x.len % (4 * d) == 0);
+        const streams = 4;
+        const tokens = x.len / (4 * d);
+        const rows = tokens * streams;
+        if (rows > 8) return error.InvalidBatch;
+        const xn = g.tmp(x.len);
+        const q = g.tmp(tokens * (8704 / 4));
+        if (g.recording) try check(wk_stream_norm_q8(x.ptr, w.ptr, xn.ptr, @ptrCast(q.ptr), ci(streams), ci(8704), eps, ci(rows), g.stream));
+        return .{ .xn = xn, .q = q };
+    }
+    /// 4 流 2048 宽：先对 res 做注入更新（dst += gain*sigmoid(gate*factor)*y），
+    /// 再做 RMSNorm 与 q8_0 量化，省掉一次独立 gated_add 节点。
+    pub fn streamNormQ8Inject(g: *Graph, res: Vec, y: Vec, gate: Vec, w: []const f32, streams: usize, eps: f32, factor: f32, gain: f32) !NormQ8 {
+        std.debug.assert(streams == 4 and w.len == 4 * 2048 and res.len % (streams * 2048) == 0);
+        const tokens = res.len / (streams * 2048);
+        const rows = tokens * streams;
+        std.debug.assert(rows <= 8 and y.len == tokens * 2048 and gate.len == rows);
+        const xn = g.tmp(res.len);
+        const q = g.tmp(tokens * (8704 / 4));
+        if (g.recording) try check(wk_stream_norm_q8_inject(res.ptr, y.ptr, gate.ptr, w.ptr, xn.ptr, @ptrCast(q.ptr), ci(streams), ci(8704), eps, factor, gain, ci(rows), g.cur()));
+        return .{ .xn = xn, .q = q };
+    }
+    /// 按固定步长把连续行切成前后两段（attention 的 q 与 gate），单节点完成。
+    pub fn segmentPair(g: *Graph, x: Vec, stride: usize, n: usize) ![2]Vec {
+        std.debug.assert(stride == 2 * n and x.len % stride == 0);
+        const rows = x.len / stride;
+        const seg_a = g.tmp(rows * n);
+        const seg_b = g.tmp(rows * n);
+        if (g.recording) try check(ht_split_interleaved(x.ptr, seg_a.ptr, seg_b.ptr, ci(stride), ci(n), ci(rows), g.cur()));
+        return .{ seg_a, seg_b };
+    }
+    /// 直接消费上游写好的 q8_0 紧凑激活做单个 q8_0 投影；未启用重排时返回 null。
+    pub fn projQ8PackedPretok(g: *Graph, m: b.Matrix, q: Vec, cols: usize, tokens: usize) !?Vec {
+        if (tokens < 1 or tokens > 2 or m.cols != cols or cols < 256 or cols % 256 != 0) return null;
+        const pk = g.q8PackedFor(m) orelse return null;
+        const stride = std.mem.alignForward(usize, cols / 32 * 34, 8);
+        std.debug.assert(q.len * 4 >= tokens * stride);
+        const out = g.tmp(tokens * m.rows);
+        if (g.recording) try check(wk_graph_q8_packed_pretok(@ptrCast(pk), @ptrCast(q.ptr), out.ptr, ci(cols), ci(m.rows), ci(stride), ci(tokens), g.cur()));
+        return out;
+    }
+    /// 逐 head 128 维 RMSNorm 乘 sigmoid 门，并把结果量化成紧凑 q8_0。
+    pub fn normMulSigmoidQ8(g: *Graph, x: Vec, gate: Vec, w: []const f32, width: usize, cols: usize, eps: f32) !Vec {
+        std.debug.assert(width == w.len and x.len == gate.len and cols % 256 == 0 and x.len % cols == 0);
+        const tokens = x.len / cols;
+        const qstride = cols + cols / 16;
+        const q = g.tmp(tokens * (qstride / 4));
+        if (g.recording) try check(wk_norm_mul_sigmoid_q8(x.ptr, gate.ptr, w.ptr, ci(cols), ci(tokens), @ptrCast(q.ptr), eps, g.stream));
+        return q;
+    }
+    /// SiLU(gate)*up 后直接量化成紧凑 q8_0，供共享专家 down 投影消费。
+    pub fn swigluQ8(g: *Graph, gate: Vec, up: Vec, width: usize) !Vec {
+        std.debug.assert(gate.len == up.len and gate.len % width == 0 and width % 32 == 0);
+        const tokens = gate.len / width;
+        const qstride = width + width / 16;
+        const q = g.tmp(tokens * ((qstride + 3) / 4));
+        if (g.recording) try check(wk_swiglu_q8(gate.ptr, up.ptr, @ptrCast(q.ptr), ci(width), ci(tokens), ci(qstride), g.cur()));
+        return q;
+    }
+    /// verify 宽 2 的膨胀卷积：一次 kernel 算完两行并写入逻辑上第 0 行之后的历史快照。
+    pub fn dilatedConvVerify(g: *Graph, x: Vec, hist: Vec, before: Vec, before1: ?Vec, w: []const f32, width: usize, taps: usize, dil: usize, rows: usize) !void {
+        std.debug.assert(rows >= 2 and x.len == rows * width and before.len >= hist.len);
+        if (before1) |bptr| std.debug.assert(bptr.len >= hist.len);
+        if (g.recording) try check(ht_dilated_conv_verify(x.ptr, hist.ptr, before.ptr, if (before1) |bptr| bptr.ptr else null, w.ptr, ci(width), ci(taps), ci(dil), ci(rows), g.ctl.ptr, ci(0), g.cur()));
+    }
+    pub const RouterGate = struct { logits: Vec, gate: Vec };
+    /// 路由投影与 shared 专家标量门共用一次 f32 发射；形状或对齐不满足时返回 null 走旧路径。
+    pub fn routerGate(g: *Graph, router: b.Matrix, gate: b.Matrix, x: Vec) !?RouterGate {
+        const cols = router.cols;
+        if (router.kind != .f32 or gate.kind != .f32 or gate.rows != 1 or gate.cols != cols or
+            router.planes != 1 or gate.planes != 1 or cols == 0 or x.len % cols != 0) return null;
+        const tokens = x.len / cols;
+        if (tokens < 1 or tokens > 2 or cols < 256 or cols % 4 != 0 or router.rows < 64) return null;
+        const rp = router.device orelse return null;
+        const gp = gate.device orelse return null;
+        if (((@intFromPtr(rp) | @intFromPtr(gp) | @intFromPtr(x.ptr)) & 15) != 0) return null;
+        const logits = g.tmp(tokens * router.rows);
+        const gout = g.tmp(tokens);
+        if (g.recording) try check(wk_project_f32_router_gate(@ptrCast(@alignCast(rp)), @ptrCast(@alignCast(gp)), x.ptr, logits.ptr, gout.ptr, ci(cols), ci(router.rows), ci(tokens), g.stream));
+        return RouterGate{ .logits = logits, .gate = gout };
+    }
     pub fn scaledSiluSplit(g: *Graph, x: Vec, width: usize, split: usize, scale: f32) ![2]Vec {
         std.debug.assert(split > 0 and split <= width and x.len % width == 0);
         const rows = x.len / width;
@@ -1028,10 +1240,15 @@ pub const Graph = struct {
         return g.deltaRowsStrided(state, q, k, v, gamma, beta, snap, dim, nk, nv, nk * dim, nv * dim);
     }
     pub fn deltaRowsStrided(g: *Graph, state: Vec, q: Vec, k: Vec, v: Vec, gamma: Vec, beta: Vec, snap: ?Vec, dim: usize, nk: usize, nv: usize, qk_stride: usize, v_stride: usize) !Vec {
+        return g.deltaRowsStrided2(state, q, k, v, gamma, beta, snap, null, dim, nk, nv, qk_stride, v_stride);
+    }
+    pub fn deltaRowsStrided2(g: *Graph, state: Vec, q: Vec, k: Vec, v: Vec, gamma: Vec, beta: Vec, snap: ?Vec, snap1: ?Vec, dim: usize, nk: usize, nv: usize, qk_stride: usize, v_stride: usize) !Vec {
         const rows = gamma.len / nv;
         std.debug.assert(rows > 0 and (rows - 1) * qk_stride + nk * dim <= @min(q.len, k.len) and (rows - 1) * v_stride + nv * dim <= v.len);
         const out = g.tmp(rows * nv * dim);
-        if (g.recording) try check(ht_delta_rows(state.ptr, q.ptr, k.ptr, v.ptr, gamma.ptr, beta.ptr, out.ptr, if (snap) |s| s.ptr else null, ci(dim), ci(nk), ci(nv), ci(rows), ci(qk_stride), ci(v_stride), g.stream));
+        if (snap) |s| std.debug.assert(s.len == state.len);
+        if (snap1) |s| std.debug.assert(s.len == state.len);
+        if (g.recording) try check(ht_delta_rows(state.ptr, q.ptr, k.ptr, v.ptr, gamma.ptr, beta.ptr, out.ptr, if (snap) |s| s.ptr else null, if (snap1) |s| s.ptr else null, ci(dim), ci(nk), ci(nv), ci(rows), ci(qk_stride), ci(v_stride), g.cur()));
         return out;
     }
     pub fn ropePrefix(g: *Graph, x: Vec, width: usize, rd: usize, heads: usize, base: f32) !void {
@@ -1046,7 +1263,7 @@ pub const Graph = struct {
         std.debug.assert(pools <= cap);
         const ids = g.tmp(n * keep);
         const mark = g.cursor;
-        defer g.cursor = mark;
+        defer { if (!g.keep_temps) g.cursor = mark; }
         // 按会话容量预留临时区，避免前缀每变长一批就要扩容并保留旧分配。
         const scores = g.tmp(n * cap);
         const size = ht_pool_workspace(ci(cap), ci(keep), ci(n));
@@ -1139,7 +1356,7 @@ pub const Graph = struct {
             return;
         }
         const mark = g.cursor;
-        defer g.cursor = mark;
+        defer { if (!g.keep_temps) g.cursor = mark; }
         // 各行在同一流上顺序提交，一份部分最大值与下标缓冲可供所有行复用。
         const work = g.tmp(1024);
         if (g.recording) for (0..out.len) |r| {
@@ -1453,7 +1670,7 @@ test "BatchK 的投影、残差查询、短卷积和跨滑窗注意力匹配逐�
                 const out = try g.relative(c.key, c.value, y, rel, sink, gate, c.bias, cap, 1, 1, width, 2, 0, slots, n);
                 try g.copy(c.attention[start * width ..][0..y.len], out);
                 for (0..n) |_| try advance(g, g.field("pos"));
-                g.cursor = mark;
+                if (!g.keep_temps) g.cursor = mark;
             }
         }
     };
@@ -3687,4 +3904,45 @@ test "大词表分片温度采样与主机参照一致" {
         try std.testing.expectEqual(sampler.sample(logits, &.{}), got[0]);
         try std.testing.expectEqual(sampler.state, (@as(u64, got[2]) << 32) | got[1]);
     }
+}
+
+test "q8_0 紧凑重排投影与原始布局一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const a = std.testing.allocator;
+    const cols = 256;
+    const rows = 8;
+    const blocks = cols / 32;
+    var raw: [rows * blocks * 34]u8 = undefined;
+    for (0..rows * blocks) |bi| {
+        const blk = raw[bi * 34 ..][0..34];
+        std.mem.writeInt(u16, blk[0..2], @bitCast(@as(f16, 0x1p-8)), .little);
+        for (blk[2..], 0..) |*byte, j| byte.* = @bitCast(@as(i8, @intCast((j * 3 + bi) % 17)) - 8);
+    }
+    var inputs: [2 * cols]f32 = undefined;
+    for (&inputs, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 7) % 23)) / 16 - 0.7;
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const wdev = try g.upload(std.mem.sliceAsBytes(&raw));
+    const x = try g.upload(std.mem.asBytes(&inputs));
+    const m = b.Matrix{ .bytes = &raw, .device = @ptrCast(wdev.ptr), .cols = cols, .rows = rows, .planes = 1, .kind = .q8_0 };
+    const work = try g.alloc(2048);
+    g.base = work.ptr;
+    var ref: [2 * rows]f32 = undefined;
+    var got: [2 * rows]f32 = undefined;
+    g.q8_pack_disabled = true;
+    g.cursor = 0;
+    g.recording = true;
+    const raw_out = try g.proj(m, x, rows);
+    try g.get(std.mem.asBytes(&ref), raw_out);
+    g.recording = false;
+    g.q8_pack_disabled = false;
+    try g.sync();
+    try std.testing.expect(g.canPackQ8(m));
+    try g.sync();
+    g.cursor = 0;
+    g.recording = true;
+    const pack_out = try g.proj(m, x, rows);
+    try g.get(std.mem.asBytes(&got), pack_out);
+    for (ref, got) |r, p| try std.testing.expectApproxEqAbs(r, p, 5e-3);
+    try std.testing.expect(@abs(ref[0]) > 1e-3);
 }

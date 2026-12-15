@@ -2381,6 +2381,41 @@ const CudaGraph = struct {
             if (s.pin_routes != null or s.pin_batch != null)
                 releasePinned(s.pin_routes, s.pin_batch);
         }
+        fn warmQ8Pack(s: *Session, g: *G) !void {
+            const Warm = struct {
+                fn hc(g2: *G, h: HC) void {
+                    _ = g2.canPackQ8(h.down.a);
+                    if (h.down.b) |b| _ = g2.canPackQ8(b);
+                    _ = g2.canPackQ8(h.up);
+                }
+                fn layer(g2: *G, w: Layer) void {
+                    hc(g2, w.pre);
+                    hc(g2, w.post);
+                    switch (w.mixer) {
+                        .linear => |l| {
+                            _ = g2.canPackQ8(l.qkvz.a);
+                            if (l.qkvz.b) |b| _ = g2.canPackQ8(b);
+                            _ = g2.canPackQ8(l.ba.a);
+                            if (l.ba.b) |b| _ = g2.canPackQ8(b);
+                            _ = g2.canPackQ8(l.out);
+                        },
+                        .attn => |at| {
+                            _ = g2.canPackQ8(at.q);
+                            _ = g2.canPackQ8(at.k);
+                            _ = g2.canPackQ8(at.v);
+                            _ = g2.canPackQ8(at.out);
+                        },
+                    }
+                    _ = g2.canPackQ8(w.sg);
+                    _ = g2.canPackQ8(w.su);
+                    _ = g2.canPackQ8(w.sd);
+                }
+            };
+            for (s.layers) |w| Warm.layer(g, w);
+            Warm.hc(g, s.final);
+            if (s.nextn) |m| Warm.layer(g, m.layer);
+            try g.sync();
+        }
 
         fn norm(s: *Session, g: *G, x: V, w: []const f32, d: usize) !V {
             const y = g.tmp(x.len);
@@ -2397,7 +2432,23 @@ const CudaGraph = struct {
                 const parts = try g.scaledSiluSplit(projection, h.down.a.rows, h.down.split, scale);
                 return .{ try g.fusedGate(h.up, parts[0], res, e.d, h.norm, inverse), parts[1] };
             }
+            const packed_fused = h.down.b == null and rows <= 2 and h.down.a.kind == .q8_0 and h.up.kind == .q8_0 and
+                h.down.split == 256 and h.down.a.rows == h.down.split + e.hc and
+                h.down.a.cols == e.hc * e.d and h.up.cols == h.down.split and h.up.rows == e.hc * e.d;
+            if (packed_fused and e.d == 2048 and g.canPackQ8(h.down.a)) {
+                const nq = try g.streamNormQ8(res, h.norm, e.d, e.eps);
+                const xn = nq.xn;
+                const projection = (try g.projQ8PackedPretok(h.down.a, nq.q, h.down.a.cols, rows)) orelse
+                    try g.proj(h.down.a, xn, h.down.a.rows);
+                const silu = try g.scaledSiluQ8(projection, h.down.a.rows, h.down.split, scale);
+                return .{ try g.projectedSigmoidMeanQ8(h.up, silu.q, xn, e.d, rows), silu.tail };
+            }
             const xn = try s.norm(g, res, h.norm, e.d);
+            if (packed_fused) {
+                const projection = try g.proj(h.down.a, xn, h.down.a.rows);
+                const silu = try g.scaledSiluQ8(projection, h.down.a.rows, h.down.split, scale);
+                return .{ try g.projectedSigmoidMeanQ8(h.up, silu.q, xn, e.d, rows), silu.tail };
+            }
             const p = if (h.down.b != null) blk: {
                 const parts = try pair(g, h.down, xn);
                 _ = try g.scaledSiluSplit(parts[0], h.down.split, h.down.split, scale);
@@ -2405,11 +2456,34 @@ const CudaGraph = struct {
             } else try g.scaledSiluSplit(try g.proj(h.down.a, xn, h.down.a.rows), h.down.a.rows, h.down.split, scale);
             return .{ try g.projectedSigmoidMean(h.up, p[0], xn, e.d, e.hc), p[1] };
         }
+        fn mixInject(s: *Session, g: *G, h: HC, res: V, y: V, gate: V) !struct { x: V, inject: V } {
+            const e = s.e;
+            const scale = 1 / @as(f32, @floatFromInt(e.hc));
+            const rows = res.len / (e.hc * e.d);
+            const packed_fused = h.down.b == null and rows <= 2 and h.down.a.kind == .q8_0 and h.up.kind == .q8_0 and
+                h.down.split == 256 and h.down.a.rows == h.down.split + e.hc and
+                h.down.a.cols == e.hc * e.d and h.up.cols == h.down.split and h.up.rows == e.hc * e.d;
+            if (packed_fused and e.d == 2048 and g.canPackQ8(h.down.a)) {
+                const nq = try g.streamNormQ8Inject(res, y, gate, h.norm, e.hc, e.eps, scale, 2);
+                const xn = nq.xn;
+                const projection = (try g.projQ8PackedPretok(h.down.a, nq.q, h.down.a.cols, rows)) orelse
+                    try g.proj(h.down.a, xn, h.down.a.rows);
+                const silu = try g.scaledSiluQ8(projection, h.down.a.rows, h.down.split, scale);
+                return .{ .x = try g.projectedSigmoidMeanQ8(h.up, silu.q, xn, e.d, rows), .inject = silu.tail };
+            }
+            try s.inject(g, res, y, gate);
+            const r = try s.mix(g, h, res);
+            return .{ .x = r[0], .inject = r[1] };
+        }
         fn inject(s: *Session, g: *G, res: V, x: V, gate: V) !void {
             try g.gatedAdd(res, x, gate, s.e.d, s.e.hc, 1 / @as(f32, @floatFromInt(s.e.hc)), 2);
         }
         fn conv(s: *Session, g: *G, x: V, hist: V, before: V, w: []const f32, width: usize, taps: usize, dil: usize) !V {
             if (s.phase == .verify) {
+                if (s.rows == 2 and x.len == 2 * width and hist.len != 0 and before.len >= hist.len) {
+                    try g.dilatedConvVerify(x, hist, before, null, w, width, taps, dil, 2);
+                    return x;
+                }
                 _ = try g.dilatedConv(x[0..width], hist, w, width, taps, dil, 0);
                 try g.copy(before, hist);
                 _ = try g.dilatedConv(x[width..], hist, w, width, taps, dil, 1);
@@ -2439,13 +2513,30 @@ const CudaGraph = struct {
             try g.l2Strided(convolved, width, 2 * e.nk, e.dim, e.eps);
             const gamma = try g.decayRows(ba[1], ba[0], l.decay, l.dt);
             const y = try g.deltaRowsStrided(c.state, convolved, convolved[n..], convolved[2 * n ..], gamma, ba[0], if (s.phase == .verify) c.before_state else null, e.dim, e.nk, e.nv, width, width);
+            if (s.rows <= 2 and g.canPackQ8(l.out)) {
+                const q = try g.normMulSigmoidQ8(y, qz[1], l.norm, e.dim, e.nv * e.dim, e.eps);
+                if (try g.projQ8PackedPretok(l.out, q, e.nv * e.dim, s.rows)) |out| return out;
+            }
             try g.normMulSigmoid(y, qz[1], l.norm, e.dim, e.eps);
             const projected_out = try g.proj(l.out, y, l.out.rows);
             return projected_out;
         }
         fn attention(s: *Session, g: *G, w: Attn, c: Cache, x: V, kv_only: bool) !V {
             const e = s.e;
-            const k, const v = try g.projections(2, .{ w.k, w.v }, .{ x, x });
+            var k: V = undefined;
+            var v: V = undefined;
+            var qg_opt: ?V = null;
+            if (kv_only) {
+                const kv = try g.projections(2, .{ w.k, w.v }, .{ x, x });
+                k = kv[0];
+                v = kv[1];
+            } else {
+                // q/k/v 共用同一输入与列宽：合并成一次激活量化与一次分组点积。
+                const qkv = try g.projections(3, .{ w.q, w.k, w.v }, .{ x, x, x });
+                qg_opt = qkv[0];
+                k = qkv[1];
+                v = qkv[2];
+            }
             const rb = backend.kvRowBytes(e.kv * e.hd, e.kt);
             const kind: c_int = switch (e.kt) {
                 .f32 => -1,
@@ -2463,9 +2554,8 @@ const CudaGraph = struct {
                 try g.poolKeys(c.raw, c.pool, w.ikn, w.ratio, e.rd, e.eps, e.theta, s.rows);
             }
             if (kv_only) return &.{};
-            const qg = try g.proj(w.q, x, w.q.rows);
-            const q = try segment(g, qg, 2 * e.hd, 0, e.hd);
-            const gate = try segment(g, qg, 2 * e.hd, e.hd, e.hd);
+            const qg = qg_opt.?;
+            const q, const gate = try g.segmentPair(qg, 2 * e.hd, e.hd);
             try g.norm(q, q, w.qn, e.hd, e.eps);
             try g.ropePrefix(q, e.hd, e.rd, e.heads, e.theta);
             const y = if (c.raw.len != 0) blk: {
@@ -3512,9 +3602,33 @@ const CudaGraph = struct {
             return .{ .x = x, .gates = gates, .ids = ids, .weights = weights };
         }
         fn ffnDense(s: *Session, g: *G, w: Layer, x: V, gates: V) !DensePlan {
-            const sh = try s.ffnSharedDense(g, w, x);
-            const ro = try s.ffnRouterDense(g, w, x, gates);
-            return .{ .x = ro.x, .shared = sh.shared, .shared_gate = sh.shared_gate, .gates = ro.gates, .ids = ro.ids, .weights = ro.weights, .end_cursor = g.cursor };
+            const e = s.e;
+            const sg, const su = try g.projections(2, .{ w.sg, w.su }, .{ x, x });
+            var shared: V = undefined;
+            if (s.rows <= 2 and g.canPackQ8(w.sd)) {
+                const q = try g.swigluQ8(sg, su, w.sd.cols);
+                shared = (try g.projQ8PackedPretok(w.sd, q, w.sd.cols, s.rows)) orelse blk: {
+                    try g.swiglu(sg, su);
+                    break :blk try g.proj(w.sd, sg, w.sd.rows);
+                };
+            } else {
+                try g.swiglu(sg, su);
+                shared = try g.proj(w.sd, sg, w.sd.rows);
+            }
+            const m = backend.Matrix{ .cols = e.d, .rows = 1, .planes = 1, .bytes = &.{}, .kind = .f32, .device = @ptrCast(@constCast(w.shared_gate.ptr)) };
+            var shared_gate: V = undefined;
+            var logits: V = undefined;
+            if (try g.routerGate(w.router, m, x)) |fused| {
+                shared_gate = fused.gate;
+                logits = fused.logits;
+            } else {
+                shared_gate = try g.proj(m, x, 1);
+                logits = try g.proj(w.router, x, w.router.rows);
+            }
+            const ids = g.tmp(s.rows * e.top);
+            const weights = g.tmp(ids.len);
+            try g.topkSoftmax(logits, ids, weights, e.top, e.expert_scale);
+            return .{ .x = x, .shared = shared, .shared_gate = shared_gate, .gates = gates, .ids = ids, .weights = weights, .end_cursor = g.cursor };
         }
         fn ffnExpertMerge(s: *Session, g: *G, w: Layer, layer_id: usize, p: DensePlan, res: V) !void {
             const e = s.e;
@@ -3540,8 +3654,48 @@ const CudaGraph = struct {
             try g.weightedGatedAdd(res, value, p.weights, p.shared, p.shared_gate, p.gates, e.d);
         }
         fn ffn(s: *Session, g: *G, w: Layer, layer_id: usize, x: V, res: V, gates: V) !void {
-            const p = try s.ffnDense(g, w, x, gates);
-            try s.ffnExpertMerge(g, w, layer_id, p, res);
+            const e = s.e;
+            const par = s.rows <= 2 and e.o == .cuda and w.experts.a.device != null and
+                w.router.kind == .f32 and w.router.cols == e.d and w.router.rows >= 64 and e.d % 4 == 0 and
+                w.sg.kind == .q8_0 and w.su.kind == .q8_0 and w.sd.kind == .q8_0 and
+                w.sg.cols == w.sd.rows and w.sg.rows == w.sd.cols and w.su.cols == w.sg.cols and w.su.rows == w.sg.rows and
+                g.canPackQ8(w.sg) and g.canPackQ8(w.su) and g.canPackQ8(w.sd);
+            if (!par) {
+                const p = try s.ffnDense(g, w, x, gates);
+                try s.ffnExpertMerge(g, w, layer_id, p, res);
+                return;
+            }
+            const m_gate = backend.Matrix{ .cols = e.d, .rows = 1, .planes = 1, .bytes = &.{}, .kind = .f32, .device = @ptrCast(@constCast(w.shared_gate.ptr)) };
+            g.keep_temps = true;
+            try g.parallelFork();
+            // 分支 A（并行流）：共享专家全链路，独立于路由与稀疏专家。
+            const sg, const su = try g.projections(2, .{ w.sg, w.su }, .{ x, x });
+            const q_sd = try g.swigluQ8(sg, su, w.sd.cols);
+            const shared = (try g.projQ8PackedPretok(w.sd, q_sd, w.sd.cols, s.rows)).?;
+            g.parallelToMain();
+            // 分支 B（主流程）：路由、top-k 与稀疏专家。
+            var shared_gate: V = undefined;
+            var logits: V = undefined;
+            if (try g.routerGate(w.router, m_gate, x)) |fused| {
+                shared_gate = fused.gate;
+                logits = fused.logits;
+            } else {
+                shared_gate = try g.proj(m_gate, x, 1);
+                logits = try g.proj(w.router, x, w.router.rows);
+            }
+            const ids = g.tmp(s.rows * e.top);
+            const weights = g.tmp(ids.len);
+            try g.topkSoftmax(logits, ids, weights, e.top, e.expert_scale);
+            const value = blk: {
+                if (w.experts.b) |up| if (try g.indexedSwiGLU(w.experts.a, up, w.down, x, ids, e.top)) |out| break :blk out;
+                const both = try g.indexed(w.experts.a, x, ids, e.top);
+                const gate, const up = if (w.experts.b) |u| .{ both, try g.indexed(u, x, ids, e.top) } else .{ try segment(g, both, 2 * w.experts.split, 0, w.experts.split), try segment(g, both, 2 * w.experts.split, w.experts.split, w.experts.split) };
+                try g.swiglu(gate, up);
+                break :blk try g.indexed(w.down, gate, ids, 1);
+            };
+            try g.parallelJoin();
+            g.keep_temps = false;
+            try g.weightedGatedAdd(res, value, weights, shared, shared_gate, gates, e.d);
         }
         fn densePrefixRouter(s: *Session, g: *G, w: Layer, c: Cache, res: V) !RouterDense {
             const mark = g.cursor;
@@ -3645,15 +3799,13 @@ const CudaGraph = struct {
                 const post = try s.mix(g, w.post, last);
                 return s.ffn(g, w, layer_id, post[0], last, post[1]);
             }
-            try s.inject(g, res, y, pre[1]);
-            g.cursor = mark;
-            const post = try s.mix(g, w.post, res);
+            const post = try s.mixInject(g, w.post, res, y, pre[1]);
             if (timed) {
                 try g.sync();
                 cg_post_ns += nowNs() - t0;
                 t0 = nowNs();
             }
-            try s.ffn(g, w, layer_id, post[0], res, post[1]);
+            try s.ffn(g, w, layer_id, post.x, res, post.inject);
             if (timed) {
                 try g.sync();
                 cg_ffn_ns += nowNs() - t0;
@@ -3675,7 +3827,9 @@ const CudaGraph = struct {
             // 接受后的补算使用验证行一的嵌入与行零的主干隐藏状态，单独录图以固定这两个行地址。
             const accepted_draft = s.phase == .accepted_draft;
             const emb = if (accepted_draft) s.embeddings[d..][0..d] else s.embeddings[0 .. n * d];
-            if (e.embed.device != null and (s.phase == .decode or s.phase == .draft or accepted_draft)) {
+            // 设备 gather 只读控制块第 0 行；accepted_draft 使用主机上传的第 1 行
+            // （已接受的草稿 token），不能经 gather 覆盖。
+            if (e.embed.device != null and (s.phase == .decode or s.phase == .draft)) {
                 const gathered = try g.gather(e.embed, g.ctl);
                 try g.copy(emb, gathered);
             }
@@ -3899,6 +4053,7 @@ const CudaGraph = struct {
         const ple = try mem.alloc(f32, emb.len);
         const indices = try mem.alloc(usize, if (e.ple) |p| p.sizes.len else 0);
         const wide = e.d * e.hc;
+        if (comptime backend.cuda_built) if (e.o == .cuda) try s.warmQ8Pack(&g);
         const start = std.Io.Clock.Timestamp.now(e.io, .awake);
         if (batch >= 128 and prompt.len / batch >= 4) g.beginReadOnlyProjections();
         var pos: usize = 0;

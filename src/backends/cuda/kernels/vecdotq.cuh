@@ -206,6 +206,23 @@ WK_DEV int2 wk_iq4nl_lut16(unsigned int q4, const int8_t *tab) {
     return make_int2((int)__byte_perm(tmp[0], tmp[1], 0x6420),
                      (int)__byte_perm(tmp[0], tmp[1], 0x7531));
 }
+// 把 16 字节表预先装进寄存器后调用，避免 wk_ld_u32 的 memory clobber 在每次
+// 查表时迫使编译器重新从全局内存载入 t32[0..3]（IQ4_XS 的每个 32 元素组要
+// 调四次，热循环里这个重复载入很贵）。
+WK_DEV int2 wk_iq4nl_lut16_lv(unsigned int q4, unsigned int t0, unsigned int t1,
+                              unsigned int t2, unsigned int t3) {
+    const unsigned int sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    unsigned int tmp[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const unsigned int sh = 16u * (unsigned int)i;
+        const unsigned int low = __byte_perm(t0, t1, q4 >> sh);
+        const unsigned int high = __byte_perm(t2, t3, q4 >> sh);
+        tmp[i] = __byte_perm(low, high, sel >> sh);
+    }
+    return make_int2((int)__byte_perm(tmp[0], tmp[1], 0x6420),
+                     (int)__byte_perm(tmp[0], tmp[1], 0x7531));
+}
 
 // len consecutive int8 x int8 dot products.  Integer-only, so the association
 // order is irrelevant to the result; __dp4a folds four int8 products into one
@@ -1198,6 +1215,8 @@ WK_DEV float wk_vec_dot_iq3_s_q8_k_part(const unsigned char *w,
 WK_DEV float wk_vec_dot_iq4_xs_q8_k_part(const unsigned char *w,
                                            const unsigned char *y, int lo, int hi) {
     const float d4d8 = __fmul_rn(wk_f16_at(w, 0), wk_q8k_d(y));
+    const unsigned int *lutp = (const unsigned int *)kvalues_iq4nl;
+    const unsigned int lt0 = lutp[0], lt1 = lutp[1], lt2 = lutp[2], lt3 = lutp[3];
     unsigned short h = (unsigned short)(wk_ld_u16(w + 2) >> (4 * lo));
     const unsigned char *scales_l = w + 4 + lo;
     const unsigned char *qs = w + 8 + 32 * (size_t)lo;
@@ -1217,7 +1236,7 @@ WK_DEV float wk_vec_dot_iq4_xs_q8_k_part(const unsigned char *w,
         int sumi1 = 0, sumi2 = 0;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int2 v = wk_iq4nl_lut16(wk_ld_u32(qs + 4 * j), kvalues_iq4nl);
+            const int2 v = wk_iq4nl_lut16_lv(wk_ld_u32(qs + 4 * j), lt0, lt1, lt2, lt3);
             sumi1 = wk_dp4a(v.x, (int)wk_ld_u32((const unsigned char *)q8 + 4 * j), sumi1);
             sumi2 = wk_dp4a(v.y, (int)wk_ld_u32((const unsigned char *)q8 + 16 + 4 * j), sumi2);
         }
@@ -1227,7 +1246,7 @@ WK_DEV float wk_vec_dot_iq4_xs_q8_k_part(const unsigned char *w,
         sumi1 = sumi2 = 0;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int2 v = wk_iq4nl_lut16(wk_ld_u32(qs + 4 * j), kvalues_iq4nl);
+            const int2 v = wk_iq4nl_lut16_lv(wk_ld_u32(qs + 4 * j), lt0, lt1, lt2, lt3);
             sumi1 = wk_dp4a(v.x, (int)wk_ld_u32((const unsigned char *)q8 + 4 * j), sumi1);
             sumi2 = wk_dp4a(v.y, (int)wk_ld_u32((const unsigned char *)q8 + 16 + 4 * j), sumi2);
         }
@@ -1245,6 +1264,8 @@ WK_DEV float wk_vec_dot_iq4_xs_q8_k_part(const unsigned char *w,
 WK_DEV float wk_vec_dot_iq4_xs_q8_k_acc(const unsigned char *w,
                                           const unsigned char *y, float acc) {
     const float d4d8 = __fmul_rn(wk_f16_at(w, 0), wk_q8k_d(y));
+    const unsigned int *lutp = (const unsigned int *)kvalues_iq4nl;
+    const unsigned int lt0 = lutp[0], lt1 = lutp[1], lt2 = lutp[2], lt3 = lutp[3];
     unsigned short h = wk_ld_u16(w + 2);
     const unsigned char *scales_l = w + 4;
     const unsigned char *qs = w + 8;
@@ -1263,7 +1284,7 @@ WK_DEV float wk_vec_dot_iq4_xs_q8_k_acc(const unsigned char *w,
         int sumi1 = 0, sumi2 = 0;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int2 v = wk_iq4nl_lut16(wk_ld_u32(qs + 4 * j), kvalues_iq4nl);
+            const int2 v = wk_iq4nl_lut16_lv(wk_ld_u32(qs + 4 * j), lt0, lt1, lt2, lt3);
             sumi1 = wk_dp4a(v.x, (int)wk_ld_u32((const unsigned char *)q8 + 4 * j), sumi1);
             sumi2 = wk_dp4a(v.y, (int)wk_ld_u32((const unsigned char *)q8 + 16 + 4 * j), sumi2);
         }
@@ -1273,7 +1294,7 @@ WK_DEV float wk_vec_dot_iq4_xs_q8_k_acc(const unsigned char *w,
         sumi1 = sumi2 = 0;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int2 v = wk_iq4nl_lut16(wk_ld_u32(qs + 4 * j), kvalues_iq4nl);
+            const int2 v = wk_iq4nl_lut16_lv(wk_ld_u32(qs + 4 * j), lt0, lt1, lt2, lt3);
             sumi1 = wk_dp4a(v.x, (int)wk_ld_u32((const unsigned char *)q8 + 4 * j), sumi1);
             sumi2 = wk_dp4a(v.y, (int)wk_ld_u32((const unsigned char *)q8 + 16 + 4 * j), sumi2);
         }

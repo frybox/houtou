@@ -122,6 +122,8 @@ const cuda_sources = [_][]const u8{
     // device expf is not glibc's), see the file header.
     "act.cu",
     "row_ops.cu",
+    // q8_0 稠密权重的紧凑布局重排与配套点积/门控内核（见文件头）。
+    "q8pack.cu",
     "dense_gemm.cu",
     // P2c: the state-machine kernels that only became device-able once KV and
     // the GDN state are device regions -- wk_launch_attn_decode

@@ -127,6 +127,38 @@ __global__ void rmsnorm_sigmoid128(float *x, const float *gate, const float *w, 
     x[i] = __fmul_rn(normalized, sigmoid);
 }
 
+// 128 列归一化并乘 sigmoid 门，同时把结果量化成 q8_0 紧凑布局。
+// 归一化/门控式与 rmsnorm_sigmoid128 逐表达式一致；每个 warp 的 32 个元素
+// 顺手完成一次块量化，省去下游投影前再单独起一个量化 kernel。
+__global__ void rmsnorm_sigmoid128_q8(const float *x, const float *gate, const float *w, int cols,
+                                      int qstride, int chunks, unsigned char *q, float eps) {
+    const int chunk = blockIdx.x % chunks;
+    const int token = blockIdx.x / chunks;
+    const int i = blockIdx.x * 128 + threadIdx.x;
+    const float v = x[i];
+    const float scale = 1.0f / sqrtf(block_reduce(__fmul_rn(v, v)) / 128.0f + eps);
+    const float normalized = __fmul_rn(__fmul_rn(v, scale), w[threadIdx.x]);
+    const float sigmoid = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gate[i])));
+    const float y = __fmul_rn(normalized, sigmoid);
+    const int lane = threadIdx.x % 32;
+    float peak = fabsf(y);
+#pragma unroll
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+    const float qscale = peak > 0 ? peak / 127.f : 1.f;
+    const float z = y * (peak > 0 ? 1.f / qscale : 0.f);
+    const int local = chunk * 128 + threadIdx.x;
+    unsigned char *qrow = q + (size_t)token * qstride;
+    qrow[local] = (unsigned char)max(-128, min(127, (int)(z + (z >= 0 ? 0.5f : -0.5f))));
+    if (lane == 0) wk_store_scale(qrow + cols + 2 * (local / 32), qscale);
+}
+extern "C" int wk_norm_mul_sigmoid_q8(const float *x, const float *gate, const float *w, int cols, int tokens,
+                                      unsigned char *q, float eps, cudaStream_t stream) {
+    if (!x || !gate || !w || !q || cols <= 0 || cols % 256 != 0 || tokens <= 0) return cudaErrorInvalidValue;
+    const int chunks = cols / 128;
+    const int qstride = cols + cols / 16;
+    rmsnorm_sigmoid128_q8<<<tokens * chunks, 128, 0, stream>>>(x, gate, w, cols, qstride, chunks, q, eps);
+    return cudaGetLastError();
+}
 // 两个块各自归一化一个来源，结果直接按一对连续行写回。
 static __global__ void rms_pair(float *out, const float *a, const float *b, int n, float eps) {
     const float *x = (blockIdx.x ? b : a) + (size_t)blockIdx.y * n;
