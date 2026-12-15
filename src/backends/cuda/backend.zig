@@ -96,6 +96,8 @@ const Kernels = struct {
     /// 需要把 embedding 放进图里时用：行号每步都变，不能作为 kernel 实参。
     /// `scratch` 是调用方常驻的设备缓冲，用来放展开出来的块偏移表。
     extern fn wk_launch_dequantize_rows_ctl(ttype: c_int, d_src_base: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, row_bytes: c_int, d_ctl: ?*const anyopaque, rows: c_int, scratch: ?[*]c_int, scratch_ints: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    /// 批量行反量化，行号来自设备端 token 列表（不受 16 行控制块限制）。
+    extern fn wk_launch_dequantize_rows_tok(ttype: c_int, d_src_base: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, row_bytes: c_int, d_tok: ?[*]const c_int, rows: c_int, scratch: ?[*]c_int, scratch_ints: c_int, stream: ?*anyopaque) callconv(.c) c_int;
 
     /// 表驱动的量化 matvec：`d_out[t*rows + r] = W[r] . act_t`。
     /// 实参顺序照 api.h：rows、cols、tokens，**然后**才是 ttype。
@@ -317,6 +319,7 @@ const Launch = if (cuda_linked) struct {
     const dequantize_row = Kernels.wk_launch_dequantize_row;
     /// 多行行反量化，行号从每步控制块读。见 `api.h`。
     const dequantize_rows_ctl = Kernels.wk_launch_dequantize_rows_ctl;
+    const dequantize_rows_tok = Kernels.wk_launch_dequantize_rows_tok;
     const mul_mat_vec = Kernels.wk_launch_mul_mat_vec;
     const mul_mat_vec_f32 = Kernels.wk_launch_mul_mat_vec_f32;
     const mul_mat_vec_w16 = Kernels.wk_launch_mul_mat_vec_w16;
@@ -426,6 +429,10 @@ const Launch = if (cuda_linked) struct {
     }
     fn dequantize_rows_ctl(ttype: c_int, d_src_base: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, row_bytes: c_int, d_ctl: ?*const anyopaque, rows: c_int, scratch: ?[*]c_int, scratch_ints: c_int, stream: ?*anyopaque) c_int {
         _ = .{ ttype, d_src_base, d_dst, cols, row_bytes, d_ctl, rows, scratch, scratch_ints, stream };
+        return stubNoCudaKernels();
+    }
+    fn dequantize_rows_tok(ttype: c_int, d_src_base: ?*const anyopaque, d_dst: ?[*]f32, cols: c_int, row_bytes: c_int, d_tok: ?[*]const c_int, rows: c_int, scratch: ?[*]c_int, scratch_ints: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ ttype, d_src_base, d_dst, cols, row_bytes, d_tok, rows, scratch, scratch_ints, stream };
         return stubNoCudaKernels();
     }
     fn mul_mat_vec(d_w: ?*const anyopaque, d_xq: ?*const anyopaque, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
@@ -1419,6 +1426,9 @@ pub const CudaBackend = struct {
     /// `dequantRows` 的块偏移表（`rows * nblocks` 个 int）。常驻，capture 内不分配。
     d_row_off: ?*anyopaque = null,
     d_row_off_bytes: usize = 0,
+    /// 直通 prefill 批量 embedding 的设备端行号表（`tok_list` 路径）。
+    d_tok_ids: ?*anyopaque = null,
+    d_tok_ids_bytes: usize = 0,
     /// Second activation buffer holding the `block_q8_1_mmq` reshape, written by
     /// the same quantization pass.  Only allocated when a dp4a type is launched
     /// (see `wk_mmq_dp4a_wants`); the mma path never touches it.  Both buffers
@@ -6987,8 +6997,11 @@ pub const CudaBackend = struct {
         if (rows == 0) return;
         std.debug.assert(dstBuf.len >= rows * cols);
 
-        if (!self.gpuReady() or self.ctl_dev == null) {
-            // 没有设备控制块（或没有 GPU）时退回逐行：CPU 侧读 `g.ctl.tok` 安全。
+        // 直通 prefill 的批量行号来自主机列表 `tok_list`；录制路径仍用设备控制块。
+        const use_tok = g.tok_list.len != 0;
+        if (use_tok) std.debug.assert(g.tok_list.len >= rows);
+        if (!self.gpuReady() or (!use_tok and self.ctl_dev == null)) {
+            // 没有设备控制块（或没有 GPU）时退回逐行：CPU 侧读行号安全。
             cpu_mod.CpuBackend.vtable.dequantRows(g, @ptrCast(&self.cpu), dstBuf, w);
             return;
         }
@@ -7015,6 +7028,40 @@ pub const CudaBackend = struct {
             return;
         };
         const scratch: [*]c_int = @ptrCast(@alignCast(self.d_row_off.?));
+        if (use_tok) {
+            // 主机 token 列表一次上传到常驻设备缓冲；直通 prefill 不在 capture 内，
+            // 这里的 ensureBuf 不会破坏 capture 契约。
+            const need_ids = rows * @sizeOf(c_int);
+            ensureBuf(&cu.lib, &self.d_tok_ids, &self.d_tok_ids_bytes, need_ids) catch {
+                self.clearDevBuf(dstBuf);
+                return;
+            };
+            const cp = cu.lib.Memcpy(self.d_tok_ids.?, @ptrCast(g.tok_list.ptr), need_ids,
+                cudart.MemcpyHostToDevice);
+            if (cp != cudart.cudaSuccess) {
+                self.ewLaunchFail("dequantRows tok upload", cp);
+                self.clearDevBuf(dstBuf);
+                return;
+            }
+            const tok_ptr: [*]const c_int = @ptrCast(@alignCast(self.d_tok_ids.?));
+            const rc = Launch.dequantize_rows_tok(
+                @intCast(@backingInt(w.ttype)),
+                @ptrCast(e.dev),
+                out,
+                @intCast(cols),
+                @intCast(w.rowBytes()),
+                tok_ptr,
+                @intCast(rows),
+                scratch,
+                @intCast(need / @sizeOf(c_int)),
+                self.launchStream(),
+            );
+            if (rc == cudart.cudaSuccess) return;
+            if (self.capturing(g)) self.graphAbandon(g, "dequantize_rows_tok launch failed");
+            self.ewLaunchFail("dequantize_rows_tok", rc);
+            self.clearDevBuf(dstBuf);
+            return;
+        }
         const rc = Launch.dequantize_rows_ctl(
             @intCast(@backingInt(w.ttype)),
             @ptrCast(e.dev),

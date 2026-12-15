@@ -1146,6 +1146,19 @@ __global__ void wk_k_row_block_off(const int *__restrict__ d_ctl, int rows,
     out[i] = d_ctl[XD_CTL_TOK + r] * row_bytes + b * block_bytes;
 }
 
+// 与 `wk_k_row_block_off` 相同，但行号直接来自调用方上传的 token 列表，
+// 不受控制块 `XD_CTL_TOKENS`（16）行上限约束，用于直通 prefill 的整块嵌入。
+__global__ void wk_k_row_block_off_list(const int *__restrict__ d_tok, int rows,
+                                         int nblocks, int row_bytes, int block_bytes,
+                                         int *__restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = rows * nblocks;
+    if (i >= total) return;
+    const int r = i / nblocks;
+    const int b = i - r * nblocks;
+    out[i] = d_tok[r] * row_bytes + b * block_bytes;
+}
+
 // 行反量化，行号来自设备控制块（第 r 行是 `ctl[XD_CTL_TOK + r]`）。
 //
 // `d_dst` 是连续排布的 `rows` 行，每行 `cols` 个 float。三个参数
@@ -1186,6 +1199,34 @@ extern "C" int wk_launch_dequantize_rows_ctl(int ttype, const void *d_src_base,
                                           total, scratch, stream_v);
 }
 
+// 批量行反量化：行号来自设备端 token 列表（长度不受 16 行控制块限制）。
+extern "C" int wk_launch_dequantize_rows_tok(int ttype, const void *d_src_base,
+                                              float *d_dst, int cols, int row_bytes,
+                                              const int *d_tok, int rows,
+                                              int *scratch, int scratch_ints,
+                                              void *stream_v) {
+    if (cols <= 0 || rows <= 0) return (int)cudaSuccess;
+    if (d_tok == nullptr || row_bytes <= 0 || d_dst == nullptr || d_src_base == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    int block_elems = 0, block_bytes = 0;
+    if (!wk_quant_geom(ttype, &block_elems, &block_bytes)) return (int)cudaErrorInvalidValue;
+    if (cols % block_elems != 0) return (int)cudaErrorInvalidValue;
+    const int nblocks = cols / block_elems;
+    const int total = rows * nblocks;
+    if (scratch == nullptr || scratch_ints < total) return (int)cudaErrorInvalidValue;
+    if (ttype == WK_TT_F32) return (int)cudaErrorInvalidValue;
+    {
+        const int threads = 128;
+        const int blocks = (total + threads - 1) / threads;
+        wk_k_row_block_off_list<<<blocks, threads, 0, (cudaStream_t)stream_v>>>(
+            d_tok, rows, nblocks, row_bytes, block_bytes, scratch);
+        const cudaError_t rc = cudaGetLastError();
+        if (rc != cudaSuccess) return (int)rc;
+    }
+    return wk_launch_dequantize_impl_off(ttype, (const unsigned char *)d_src_base, d_dst,
+                                          total, scratch, stream_v);
+}
 // ---------------------------------------------------------------------------
 // device kernel: MMQ activation quantizer (block_q8_1_mmq)
 // ---------------------------------------------------------------------------

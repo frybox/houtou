@@ -1871,6 +1871,23 @@ pub const Engine = struct {
                 .f32 => {},
             }
         }
+        // 直通 prefill 的 k 可到 1024，控制块 tok[16] 放不下：一次把行号列表
+        // 交给后端批处理（CUDA 侧走 tok_list 专用展开 kernel，517 行从 517 次
+        // launch 降到 1 次）。录制路径的 verify/草稿行数 <= ctl_tokens，仍走上面。
+        if (tokens.len > backend.ctl_tokens and self.gctx.phase != .record) {
+            switch (self.token_embd) {
+                .quant => |qrow| {
+                    self.exec.dequantRows(.{
+                        .kind = self.gctx.kind,
+                        .ctl = .{ .rows = @intCast(tokens.len) },
+                        .tok_list = tokens,
+                        .slot = self.gctx.slot,
+                    }, self.xK.span(0, tokens.len * hidden), qrow);
+                    return;
+                },
+                .f32 => {},
+            }
+        }
         for (tokens, 0..) |t, i| self.embedTo(t, self.xK.span(i * hidden, hidden));
     }
 

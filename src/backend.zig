@@ -285,6 +285,10 @@ pub const StepCtx = struct {
     rope_position: ?[3]u32 = null,
     kind: GraphKind = .decode,
     ctl: GraphCtl = .{},
+    /// 直通 prefill 的批量 embedding 行号列表（仅 `dequantRows` 使用）。
+    /// 行数超过 `ctl_tokens` 时由引擎一次给全，后端据此批处理反量化；
+    /// 图录制/重放路径行数不超过 `ctl_tokens`，走 `ctl.tok`，不使用本字段。
+    tok_list: []const u32 = &.{},
     /// 本步是直发 / 正在录制 / 已重放。引擎据它**跳过整段构建**（见 `Phase`）。
     ///
     /// 历史：这里原来是一个 `replayed: bool`，每个 op 调 `graphGate(g)` 判断

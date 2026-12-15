@@ -918,6 +918,13 @@ pub const CpuBackend = struct {
         const cols = w.cols();
         const rows: usize = g.ctl.rows;
         std.debug.assert(dst.len >= rows * cols);
+        if (g.tok_list.len != 0) {
+            std.debug.assert(g.tok_list.len >= rows);
+            for (0..rows) |r| {
+                dequantRowInto(dst.slice()[r * cols ..][0..cols], w, g.tok_list[r]);
+            }
+            return;
+        }
         for (0..rows) |r| {
             dequantRowInto(dst.slice()[r * cols ..][0..cols], w, g.ctl.tok[r]);
         }

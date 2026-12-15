@@ -127,6 +127,12 @@ int wk_launch_dequantize_rows_ctl(int ttype, const void *d_src_base,
                                    float *d_dst, int cols, int row_bytes,
                                    const int *d_ctl, int rows,
                                    int *scratch, int scratch_ints, void *stream);
+// 批量行反量化：行号来自设备端的 token 列表 `d_tok[rows]`，不受控制块
+// `XD_CTL_TOKENS`（16）行上限限制；直通 prefill 整块 embedding 用。
+int wk_launch_dequantize_rows_tok(int ttype, const void *d_src_base,
+                                   float *d_dst, int cols, int row_bytes,
+                                   const int *d_tok, int rows,
+                                   int *scratch, int scratch_ints, void *stream);
 
 // --- matvec (src/backends/cuda/kernels/mmvq.cu) -------------------------------------
 // out[t*rows + r] = W[r] . xq[t] for `tokens` activation rows.
