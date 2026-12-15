@@ -1207,15 +1207,57 @@ __global__ void wk_attn_decode_kernel_split(
     float *__restrict__ part = d_part + ((size_t)h * split + s) * (size_t)hd;
     for (int j = warp * 32 + lane; j < hd; j += nwarps * 32) {
         float a = 0.0f;
+        // 每轮预取 4 行 V，再按 i 递增顺序做 fadd/fmul：浮点运算顺序不变，
+        // 只是把 4 次访存的延迟重叠起来（cnt 最多 ~2K，逐行串行 load→fma
+        // 时 PV 的 33us/kernel 全花在等待上）。
         if (kv_kind < 0) {
             const float *__restrict__ vcol = d_vcache + (size_t)kvh * hd + j;
-            for (int i = 0; i < cnt; ++i)
+            int i = 0;
+            for (; i + 3 < cnt; i += 4) {
+                const float v0 = vcol[(size_t)(t0 + i + 0) * kv_dim];
+                const float v1 = vcol[(size_t)(t0 + i + 1) * kv_dim];
+                const float v2 = vcol[(size_t)(t0 + i + 2) * kv_dim];
+                const float v3 = vcol[(size_t)(t0 + i + 3) * kv_dim];
+                a = __fadd_rn(a, __fmul_rn(prob[i + 0], v0));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 1], v1));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 2], v2));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 3], v3));
+            }
+            for (; i < cnt; ++i)
                 a = __fadd_rn(a, __fmul_rn(prob[i], vcol[(size_t)(t0 + i) * kv_dim]));
+        } else if (kv_kind == 0) {
+            const unsigned short *__restrict__ vcol =
+                (const unsigned short *)vcache_b + (size_t)kvh * hd + j;
+            int i = 0;
+            for (; i + 3 < cnt; i += 4) {
+                const float v0 = __half2float(__ushort_as_half(vcol[(size_t)(t0 + i + 0) * kv_dim]));
+                const float v1 = __half2float(__ushort_as_half(vcol[(size_t)(t0 + i + 1) * kv_dim]));
+                const float v2 = __half2float(__ushort_as_half(vcol[(size_t)(t0 + i + 2) * kv_dim]));
+                const float v3 = __half2float(__ushort_as_half(vcol[(size_t)(t0 + i + 3) * kv_dim]));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 0], v0));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 1], v1));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 2], v2));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 3], v3));
+            }
+            for (; i < cnt; ++i)
+                a = __fadd_rn(a, __fmul_rn(prob[i],
+                    __half2float(__ushort_as_half(vcol[(size_t)(t0 + i) * kv_dim]))));
         } else {
             const int base = kvh * hd + j;
             const int blk = base / 32;
             const int off = base % 32;
-            for (int i = 0; i < cnt; ++i) {
+            int i = 0;
+            for (; i + 3 < cnt; i += 4) {
+                const float v0 = wk_kv_block_elem(vcache_b + (size_t)(t0 + i + 0) * row_b + (size_t)blk * stride, off, kv_kind);
+                const float v1 = wk_kv_block_elem(vcache_b + (size_t)(t0 + i + 1) * row_b + (size_t)blk * stride, off, kv_kind);
+                const float v2 = wk_kv_block_elem(vcache_b + (size_t)(t0 + i + 2) * row_b + (size_t)blk * stride, off, kv_kind);
+                const float v3 = wk_kv_block_elem(vcache_b + (size_t)(t0 + i + 3) * row_b + (size_t)blk * stride, off, kv_kind);
+                a = __fadd_rn(a, __fmul_rn(prob[i + 0], v0));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 1], v1));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 2], v2));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 3], v3));
+            }
+            for (; i < cnt; ++i) {
                 const unsigned char *vrow = vcache_b + (size_t)(t0 + i) * row_b;
                 const float vv = wk_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
                 a = __fadd_rn(a, __fmul_rn(prob[i], vv));
@@ -1310,6 +1352,48 @@ __global__ void wk_attn_score_split_kernel_dyn(
     }
 }
 
+// f16 KV 的专用 fast path（hd==256）：q 的 8 个分量提到 key 循环外，K 直接
+// 按 half 读并转 f32。实测 score kernel 31.8 → 8.9us（同形状/同 split）；
+// 必须单独成 kernel：通用版本同时编译 f32/q8/q4 三条路径时寄存器 104，
+// 占用率只有 2 block/SM；这里只要 32 个寄存器、算术顺序与原版逐位一致。
+__global__ void wk_attn_score_split_kernel_dyn_f16(
+    const float *__restrict__ d_q,
+    const float *__restrict__ d_kcache,
+    float *__restrict__ d_att,
+    const int *__restrict__ d_slot,
+    int heads, int gqa, int hd, int kv_dim, float scale, int split, int kv_kind)
+{
+    (void)kv_kind;
+    const int h = blockIdx.x / split;
+    const int s = blockIdx.x % split;
+    const int tid = threadIdx.x;
+    if (h >= heads) return;
+    const int n = *d_slot + blockIdx.y + 1;
+    const int kvh = h / gqa;
+    const float *__restrict__ qs = d_q + ((size_t)blockIdx.y * heads + h) * hd;
+    const unsigned short *__restrict__ kcache = (const unsigned short *)d_kcache;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int nwarps = blockDim.x >> 5;
+    const int per = (n + split - 1) / split;
+    const int t0 = s * per, t1 = min(n, t0 + per);
+    float *__restrict__ mine = d_att + ((size_t)blockIdx.y * heads + h) * WK_ATTN_MAX_ROWS;
+    float qv[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) qv[k] = qs[lane + 32 * k];
+#pragma unroll 1
+    for (int t = t0 + warp; t < t1; t += nwarps) {
+        const unsigned short *__restrict__ kr = kcache + (size_t)t * kv_dim + (size_t)kvh * 256;
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float kv = __half2float(__ushort_as_half(kr[lane + 32 * k]));
+            acc = __fadd_rn(acc, __fmul_rn(qv[k], kv));
+        }
+        for (int o = 16; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, o));
+        if (lane == 0) mine[t] = __fmul_rn(acc, scale);
+    }
+}
+
 __global__ void wk_attn_softmax_kernel_dyn(float *__restrict__ d_att,
                                             const int *__restrict__ d_slot,
                                             int heads)
@@ -1368,15 +1452,49 @@ __global__ void wk_attn_pv_split_kernel_dyn(
     float *__restrict__ part = d_part + (((size_t)blockIdx.y * heads + h) * split + s) * (size_t)hd;
     for (int j = warp * 32 + lane; j < hd; j += nwarps * 32) {
         float a = 0.0f;
+        // 预取 4 行 V 再按 i 递增顺序累加，浮点顺序不变，重叠访存延迟。
+        // f16 缓存直接按 half 读再 cvt；q8_0/q4_0 仍走块解码。
         if (kv_kind < 0) {
             const float *__restrict__ vcol = d_vcache + (size_t)kvh * hd + j;
-            for (int i = 0; i < cnt; ++i)
+            int i = 0;
+            for (; i + 3 < cnt; i += 4) {
+                const float v0 = vcol[(size_t)(t0 + i + 0) * kv_dim];
+                const float v1 = vcol[(size_t)(t0 + i + 1) * kv_dim];
+                const float v2 = vcol[(size_t)(t0 + i + 2) * kv_dim];
+                const float v3 = vcol[(size_t)(t0 + i + 3) * kv_dim];
+                a = __fadd_rn(a, __fmul_rn(prob[i + 0], v0));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 1], v1));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 2], v2));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 3], v3));
+            }
+            for (; i < cnt; ++i)
                 a = __fadd_rn(a, __fmul_rn(prob[i], vcol[(size_t)(t0 + i) * kv_dim]));
+        } else if (kv_kind == 0) {
+            // f16 缓存直接按 half 读并转 f32；实测单步（不做 4 路预取）比
+            // 原标量块解码快 2.9x（微基准 27.35 → 9.48us），预取版反而更慢，
+            // 交给 ptxas 排程即可。累加顺序保持 i 递增。
+            const unsigned short *__restrict__ vcol =
+                (const unsigned short *)vcache_b + (size_t)kvh * hd + j;
+            for (int i = 0; i < cnt; ++i) {
+                const float vv = __half2float(__ushort_as_half(vcol[(size_t)(t0 + i) * kv_dim]));
+                a = __fadd_rn(a, __fmul_rn(prob[i], vv));
+            }
         } else {
             const int base = kvh * hd + j;
             const int blk = base / 32;
             const int off = base % 32;
-            for (int i = 0; i < cnt; ++i) {
+            int i = 0;
+            for (; i + 3 < cnt; i += 4) {
+                const float v0 = wk_kv_block_elem(vcache_b + (size_t)(t0 + i + 0) * row_b + (size_t)blk * stride, off, kv_kind);
+                const float v1 = wk_kv_block_elem(vcache_b + (size_t)(t0 + i + 1) * row_b + (size_t)blk * stride, off, kv_kind);
+                const float v2 = wk_kv_block_elem(vcache_b + (size_t)(t0 + i + 2) * row_b + (size_t)blk * stride, off, kv_kind);
+                const float v3 = wk_kv_block_elem(vcache_b + (size_t)(t0 + i + 3) * row_b + (size_t)blk * stride, off, kv_kind);
+                a = __fadd_rn(a, __fmul_rn(prob[i + 0], v0));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 1], v1));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 2], v2));
+                a = __fadd_rn(a, __fmul_rn(prob[i + 3], v3));
+            }
+            for (; i < cnt; ++i) {
                 const unsigned char *vrow = vcache_b + (size_t)(t0 + i) * row_b;
                 const float vv = wk_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
                 a = __fadd_rn(a, __fmul_rn(prob[i], vv));
@@ -1403,8 +1521,13 @@ extern "C" int wk_launch_attn_rows_split_dyn(
     if (d_slot == nullptr || d_part == nullptr) return (int)cudaErrorInvalidValue;
     if (split < 2) split = 2;
     if (split > WK_ATTN_SPLIT_MAX) split = WK_ATTN_SPLIT_MAX;
-    wk_attn_score_split_kernel_dyn<<<dim3(heads * split, rows), 256, 0, (cudaStream_t)stream>>>(
-        d_q, d_kcache, d_att, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind);
+    if (kv_kind == 0 && hd == 256) {
+        wk_attn_score_split_kernel_dyn_f16<<<dim3(heads * split, rows), 256, 0, (cudaStream_t)stream>>>(
+            d_q, d_kcache, d_att, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind);
+    } else {
+        wk_attn_score_split_kernel_dyn<<<dim3(heads * split, rows), 256, 0, (cudaStream_t)stream>>>(
+            d_q, d_kcache, d_att, d_slot, heads, gqa, hd, kv_dim, scale, split, kv_kind);
+    }
     int rc = (int)cudaGetLastError();
     if (rc != (int)cudaSuccess) return rc;
     wk_attn_softmax_kernel_dyn<<<dim3(heads, rows), 256, 0, (cudaStream_t)stream>>>(d_att, d_slot, heads);

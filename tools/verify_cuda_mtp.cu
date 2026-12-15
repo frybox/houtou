@@ -130,6 +130,19 @@ static void recurrent(int rows, std::mt19937 &rng) {
     check(wk_launch_gdn_step_rows_snap(state.p, state_stride, k.p, k_stride, v.p, v_stride,
         q.p, k_stride, km.p, v_stride, delta.p, v_stride, out.p, v_stride, gamma.p, h,
         beta.p, h, snap.p, rows, h, nk, dim, dim, rows, nullptr));
+    // 单 token launcher 现在走列并行、状态常驻寄存器的内核；与 batch 内核的
+    // 第 0 行（快照槽 0）逐位比较。
+    {
+        DeviceFloats state1(size), km1(v_stride), delta1(v_stride), out1(v_stride);
+        check(cudaMemcpy(state1.p, single.p, size * sizeof(float), cudaMemcpyDeviceToDevice));
+        check(wk_launch_gdn_step_rows(state1.p, state_stride, k.p, k_stride,
+            v.p, v_stride, q.p, k_stride, km1.p, delta1.p, out1.p,
+            gamma.p, beta.p, h, nk, dim, dim, nullptr));
+        compare("GDN single-row state", state1.p, snap.p, size);
+        compare("GDN single-row km", km1.p, km.p, h * dim);
+        compare("GDN single-row delta", delta1.p, delta.p, h * dim);
+        compare("GDN single-row out", out1.p, out.p, h * dim);
+    }
     for (int i = 0; i < rows; ++i) {
         check(wk_launch_gdn_step_rows_chunk(single.p, state_stride, k.p + i * k_stride, k_stride,
             v.p + i * v_stride, v_stride, q.p + i * k_stride, k_stride, ref_km.p, v_stride,

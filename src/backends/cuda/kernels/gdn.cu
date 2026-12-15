@@ -205,6 +205,23 @@ extern "C" int wk_launch_gdn_step(float *d_state, const float *d_k,
     return (int)cudaGetLastError();
 }
 
+// 单行 decode 的状态更新用列并行、状态常驻寄存器的内核（与短批次 verify
+// 同一个 `wk_gdn_verify_columns`，只是 rows=1、不写快照）：每 head 拆成 4 个
+// 32-thread block，192 个 block 铺到全部 SM 上，并且 state 只读一次写一次
+// （原内核 pass1/pass2 各读一遍，单 token 多 1/3 状态流量）。
+__global__ void wk_gdn_verify_columns(
+    float *__restrict__ d_state, int state_stride,
+    const float *__restrict__ d_k, int k_stride,
+    const float *__restrict__ d_v, int v_stride,
+    const float *__restrict__ d_q, int q_stride,
+    float *__restrict__ d_km, int km_stride,
+    float *__restrict__ d_delta, int delta_stride,
+    float *__restrict__ d_out, int out_stride,
+    const float *__restrict__ d_gamma, int gamma_stride,
+    const float *__restrict__ d_beta, int beta_stride,
+    float *__restrict__ d_snap, int nsnap,
+    int nk, int rows);
+
 extern "C" int wk_launch_gdn_step_rows(float *d_state, int state_stride,
                                         const float *d_k, int k_stride,
                                         const float *d_v, int v_stride,
@@ -225,9 +242,10 @@ extern "C" int wk_launch_gdn_step_rows(float *d_state, int state_stride,
     // The kv-head index the kernel computes must land inside the caller's row
     // array; nk > heads would make `h % nk` a head the caller never addressed.
     if (nk > heads) return cudaErrorInvalidValue;
-    wk_gdn_step_rows_kernel<<<heads, WK_GDN_THREADS, 0, (cudaStream_t)stream>>>(
+    wk_gdn_verify_columns<<<dim3(4, heads), 32, 0, (cudaStream_t)stream>>>(
         d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride,
-        d_km, d_delta, d_out, d_gamma, d_beta, nk, kd, vd);
+        d_km, heads * vd, d_delta, heads * vd, d_out, heads * vd,
+        d_gamma, heads, d_beta, heads, nullptr, 0, nk, 1);
     return (int)cudaGetLastError();
 }
 

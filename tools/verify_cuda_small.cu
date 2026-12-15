@@ -22,6 +22,13 @@ static void check(int code) {
     }
 }
 
+#if !defined(WK_TEST_PREFILL) && !defined(Q35_TEST_PREFILL)
+// mmvq_small.cu 里的 wk_graph_matvec_q6k_group 引用了这两个 launcher；小矩阵
+// 验证不调用那条路径，但链接器仍要解析它们。prefill 版会链上真正的定义。
+extern "C" int wk_launch_quantize_q8_K(const float *, void *, int, void *) { return 0; }
+extern "C" int wk_launch_mul_mat_vec(const void *, const void *, float *, int, int, int, int, void *) { return 0; }
+#endif
+
 extern "C" double wk_ref_block(unsigned type, const unsigned char *weight, const unsigned char *activation);
 
 static double compare(int type, int blocks, int rows, std::mt19937 &rng) {
@@ -116,8 +123,8 @@ int main() {
 #ifdef WK_TEST_PREFILL
         WK_TT_IQ1_M,
 #endif
-        WK_TT_Q2_K, WK_TT_Q3_K, WK_TT_Q4_K, WK_TT_Q5_K, WK_TT_Q6_K, WK_TT_IQ1_S, WK_TT_IQ2_XXS,
-          WK_TT_IQ2_XS, WK_TT_IQ2_S, WK_TT_IQ3_XXS, WK_TT_IQ3_S, WK_TT_IQ4_XS};
+        WK_TT_Q2_K, WK_TT_Q3_K, WK_TT_Q4_K, WK_TT_Q5_K, WK_TT_Q6_K, WK_TT_IQ1_S, WK_TT_IQ1_M,
+          WK_TT_IQ2_XXS, WK_TT_IQ2_XS, WK_TT_IQ2_S, WK_TT_IQ3_XXS, WK_TT_IQ3_S, WK_TT_IQ4_XS};
     for (int type : types) {
         double worst = 0;
 #ifdef WK_TEST_PREFILL

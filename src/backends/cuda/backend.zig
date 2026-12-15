@@ -1602,6 +1602,9 @@ pub const CudaBackend = struct {
         n: usize = 0,
         cols: usize = 0,
         fam: cpu_mod.ActFamily = .q8_0,
+        /// 单 token matvec 用 1；batchK 用块行数 k。`d_xq` 的布局按 k 行连续，
+        /// 键里必须带 k，否则 k=1 的缓存会被 k=4 的调用误命中。
+        k: usize = 1,
     } = .{},
     /// Device int holding the decode `slot` (the KV prefix length minus one).
     /// `attn_decode` reads it instead of taking `slot` as a launch argument, so
@@ -2665,7 +2668,7 @@ pub const CudaBackend = struct {
     /// activation of `src` quantised to `fam` at width `cols`?  Cleared by
     /// `stepBegin` and by every host write into an activation buffer
     /// (`copyFromHost`), the only two ways those bytes can change under us.
-    fn actQValid(self: *CudaBackend, src: [*]const f32, fam: cpu_mod.ActFamily, cols: usize) bool {
+    fn actQValid(self: *CudaBackend, src: [*]const f32, fam: cpu_mod.ActFamily, cols: usize, k_rows: usize) bool {
         const k = self.act_q;
         // NB: no ttype in the key.  The packed layout is a function of the
         // FAMILY alone (`actFamily` collapses every 256-element block type onto
@@ -2674,15 +2677,15 @@ pub const CudaBackend = struct {
         // quantize back on the critical path: measured 103 hits / 399 misses per
         // token, which is the 9.6 ms/token the replay bench reproduces exactly
         // (matvecs alone 22.7 ms, +quantize-per-matvec 32.2 ms).
-        return k.n != 0 and k.src == src and k.cols == cols and k.fam == fam;
+        return k.n != 0 and k.src == src and k.cols == cols and k.fam == fam and k.k == k_rows;
     }
 
-    fn actQMark(self: *CudaBackend, src: [*]const f32, fam: cpu_mod.ActFamily, cols: usize) void {
-        self.act_q = .{ .src = src, .n = 1, .cols = cols, .fam = fam };
+    fn actQMark(self: *CudaBackend, src: [*]const f32, fam: cpu_mod.ActFamily, cols: usize, k_rows: usize) void {
+        self.act_q = .{ .src = src, .n = 1, .cols = cols, .fam = fam, .k = k_rows };
     }
 
     fn actQClear(self: *CudaBackend) void {
-        self.act_q = .{ .src = null, .n = 0, .cols = 0, .fam = .q8_0 };
+        self.act_q = .{ .src = null, .n = 0, .cols = 0, .fam = .q8_0, .k = 1 };
     }
 
     // ==== slot: loadLinear / freeLinear =====================================
@@ -3188,7 +3191,7 @@ pub const CudaBackend = struct {
                 // 按 ttype 做键，正是它合法的原因：q4_k / iq4_xs / iq3_xxs 用的
                 // 是同一个 Q8_K 激活，所以在它们之间切换**不能**让它失效。
                 const fam = cpu_mod.actFamily(q.ttype);
-                const _hit = self.actQValid(d_x, fam, cols);
+                const _hit = self.actQValid(d_x, fam, cols, 1);
                 if (cudart.getenv("WUKONG_QSTAT") != null) {
                     self.q_hit += @intFromBool(_hit);
                     self.q_miss += @intFromBool(!_hit);
@@ -3198,7 +3201,7 @@ pub const CudaBackend = struct {
                         self.clearDevBuf(outBuf);
                         return;
                     };
-                    self.actQMark(d_x, fam, cols);
+                    self.actQMark(d_x, fam, cols, 1);
                 }
                 if (dBufPtr(outBuf)) |pd| {
                     // 实参顺序照 api.h：(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream)。
@@ -3570,26 +3573,44 @@ pub const CudaBackend = struct {
                 }
                 // 同上：量化也必须落在 `launchStream()` 上，否则重放时
                 // `d_xq` 里是录制那一轮的激活。
-                const rc = if (q8_0_act)
-                    kern.quantize_q8_0(base_act, @ptrCast(base_xq), @intCast(total_blocks), self.launchStream())
-                else if (wants_mmq)
-                    kern.quantize_q8_k_mmq(base_act, @ptrCast(base_xq), self.d_xqm, @intCast(total_blocks), self.launchStream())
-                else
-                    kern.quantize_q8_k(base_act, @ptrCast(base_xq), @intCast(total_blocks), self.launchStream());
-                if (rc != cudart.cudaSuccess) {
-                    // No single token index to blame any more: report the whole
-                    // quantize that failed (all k rows, nb_tok blocks each).
-                    std.debug.print("cuda backend: batchK quantize({s}) failed for k={d} tok x nblocks={d} (total {d} blocks): {s}\n", .{
-                        @tagName(q.ttype), k, nb_tok, total_blocks, std.mem.span(cu.lib.errStr(rc)),
-                    });
-                    self.clearDevBuf(outBuf);
-                    return;
+                //
+                // 缓存复用与单 token 路径同一个思路：verify 的一层里 qkv/gate
+                // 同读 x1K、gate/up 同读 x1K，alpha/beta 同读 x1K（q8_0 族），
+                // 每次重算量化既多一次发射又把权重流量挡在它后面。键里带 k，
+                // mmq 重排布局（wants_mmq）不走这个缓存，避免与 d_xqm 混淆。
+                // 单 token 与 batchK 共用这块缓存、靠 k 区分；写激活的 slot 在
+                // `slotExit` 里清空它，录制期与重放期的操作序列一致，所以缓存
+                // 命中/缺失的形态在图上也是确定的。
+                const fam = cpu_mod.actFamily(q.ttype);
+                const use_cache = !wants_mmq;
+                const _hit = use_cache and self.actQValid(base_act, fam, cols, k);
+                if (cudart.getenv("WUKONG_QSTAT") != null) {
+                    self.q_hit += @intFromBool(_hit);
+                    self.q_miss += @intFromBool(!_hit);
                 }
-                // Diagnostics only.  This used to be +1 per token (K per call);
-                // it is now +1 for the merged quantize, so one matvecBatchK call
-                // costs 2 launches (quantize + mul_mat_vec) -- see the
-                // `bk_launch` field on the `CUDA-M` line.
-                self.stat_n_launch_bk += 1;
+                if (!_hit) {
+                    const rc = if (q8_0_act)
+                        kern.quantize_q8_0(base_act, @ptrCast(base_xq), @intCast(total_blocks), self.launchStream())
+                    else if (wants_mmq)
+                        kern.quantize_q8_k_mmq(base_act, @ptrCast(base_xq), self.d_xqm, @intCast(total_blocks), self.launchStream())
+                    else
+                        kern.quantize_q8_k(base_act, @ptrCast(base_xq), @intCast(total_blocks), self.launchStream());
+                    if (rc != cudart.cudaSuccess) {
+                        // No single token index to blame any more: report the whole
+                        // quantize that failed (all k rows, nb_tok blocks each).
+                        std.debug.print("cuda backend: batchK quantize({s}) failed for k={d} tok x nblocks={d} (total {d} blocks): {s}\n", .{
+                            @tagName(q.ttype), k, nb_tok, total_blocks, std.mem.span(cu.lib.errStr(rc)),
+                        });
+                        self.clearDevBuf(outBuf);
+                        return;
+                    }
+                    if (use_cache) self.actQMark(base_act, fam, cols, k);
+                    // Diagnostics only.  This used to be +1 per token (K per call);
+                    // it is now +1 for the merged quantize, so one matvecBatchK call
+                    // costs 2 launches (quantize + mul_mat_vec) -- see the
+                    // `bk_launch` field on the `CUDA-M` line.
+                    self.stat_n_launch_bk += 1;
+                }
 
                 const kern_mm = Launch;
                 // New binding (shadowing the quantize's `rc` above): the old

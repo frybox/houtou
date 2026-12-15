@@ -78,6 +78,56 @@ __device__ __forceinline__ SmallGrid32 unpack_grid_group(const unsigned char *w,
     return g;
 }
 
+// IQ1_M 的单 slice（32 个权重）解码：56 B 块 = qs[32] | qh[16] | scales[8]，
+// 每 slice 对应一个 ib32（qs+4*slice / qh+2*slice / scale 的低半 u16）。
+// 与 vecdotq.cuh 的 wk_vec_dot_iq1_m_q8_k_acc 逐表达式对应，只是把 super scale
+// 和激活 d 提到每 slice 的点积之外，让 8 个线程各自算一段再归约。
+struct SmallIq1M32 {
+    int g[8];
+    int ones[4];
+    int ls1, ls2;
+    float d;
+};
+__device__ __forceinline__ SmallIq1M32 unpack_iq1m_group(const unsigned char *weight, int slice) {
+    SmallIq1M32 m;
+    const unsigned char *qs = weight + 4 * slice;
+    const unsigned char *qh = weight + 32 + 2 * slice;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const unsigned int idx = (unsigned int)qs[l] |
+                (((unsigned int)qh[l / 2] << (8 - 4 * (l % 2))) & 0x700u);
+        const unsigned long long g = iq1s_grid[idx];
+        m.g[2 * l] = (int)(unsigned int)g;
+        m.g[2 * l + 1] = (int)(g >> 32);
+        const bool neg = (l % 2 == 0) ? ((qh[l / 2] & 0x08) != 0) : ((qh[l / 2] & 0x80) != 0);
+        // dp4a 的字节按有符号 int8 解释：-1 的逐字节值必须是 0xFFFFFFFF，
+        // 写成 -0x01010101 会得到 0xFEFEFEFF（字节 -2,-2,-2,-1）。
+        m.ones[l] = neg ? -1 : 0x01010101;
+    }
+    const unsigned short sc = wk_ld_u16(weight + 48 + (slice / 2) * 2);
+    const int sh = 6 * (slice % 2);
+    m.ls1 = 2 * (int)((sc >> sh) & 7) + 1;
+    m.ls2 = 2 * (int)((sc >> (sh + 3)) & 7) + 1;
+    m.d = wk_iq1m_scale_f16(weight);
+    return m;
+}
+__device__ __forceinline__ float small_iq1m_dot(const SmallIq1M32 &m, const unsigned char *a,
+                                                const int *q) {
+    int s10 = 0, s11 = 0, s20 = 0, s21 = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        int l1 = wk_dp4a(m.g[2 * l], q[2 * l], 0);
+        l1 = wk_dp4a(m.g[2 * l + 1], q[2 * l + 1], l1);
+        int l2 = wk_dp4a(m.ones[l], q[2 * l], 0);
+        l2 = wk_dp4a(m.ones[l], q[2 * l + 1], l2);
+        if (l < 2) { s10 += l1; s20 += l2; }
+        else { s11 += l1; s21 += l2; }
+    }
+    const float p0 = __fmul_rn(float(m.ls1), (float)s10 + __fmul_rn(0.125f, (float)s20));
+    const float p1 = __fmul_rn(float(m.ls2), (float)s11 + __fmul_rn(0.125f, (float)s21));
+    return __fmul_rn(__fmul_rn(m.d, *(const float *)a), p0 + p1);
+}
+
 template <int TYPE>
 __device__ __forceinline__ float dot_k_group(const unsigned char *weight, const unsigned char *activation,
                                              int slice) {
@@ -190,6 +240,14 @@ __global__ void wk_small_matvec(const unsigned char *__restrict__ w, const unsig
                 }
                 acc[t] += __fmul_rn(__fmul_rn(dw, *(const float *)a), dot);
             }
+        } else if constexpr (TYPE == WK_TT_IQ1_M) {
+            const SmallIq1M32 m = unpack_iq1m_group(weight, slice);
+#pragma unroll
+            for (int t = 0; t < TOKENS; ++t) {
+                const unsigned char *a = x + (t * blocks_per_row + b) * WK_BYTES_Q8_K;
+                const int *q = (const int *)(a + 4 + 32 * slice);
+                acc[t] += small_iq1m_dot(m, a, q);
+            }
         } else {
 #pragma unroll
             for (int t = 0; t < TOKENS; t++) {
@@ -224,6 +282,116 @@ __global__ void wk_small_matvec(const unsigned char *__restrict__ w, const unsig
     }
 }
 
+// 一行一个 warp、一个 warp 同时处理 RPW 个连续行：激活按 slice 只加载一次
+// （TOKENS x 8 个 int 常驻寄存器），在所有行之间复用。TOK>1 时激活在 L1TEX 上
+// 是权重的约 10 倍流量（ncu：TOK1 dram 94.6% / l1 59%；TOK4 dram 64.6% / l1 80%），
+// 复用后 IQ3_XXS/IQ3_S/IQ2_S/IQ1_S 的 k=4 从 635–714 GB/s 提到 850–880 GB/s。
+// 归约只在 warp 内做（无共享内存、无 __syncthreads），所以减少一半 launch 槽位。
+template <int TYPE, int TOKENS, int RPW>
+__global__ void wk_small_matvec_rows(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x,
+                                     float *__restrict__ out, int rows, int blocks_per_row) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row_base = (blockIdx.x * 4 + warp) * RPW;
+    constexpr int split = 8;
+    const int slice = lane & 7;
+    const int b0 = lane >> 3;
+    const auto info = wk_quant_info(TYPE);
+    float acc[RPW][TOKENS];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < TOKENS; ++t) acc[r][t] = 0.0f;
+
+    const size_t act_stride = (size_t)blocks_per_row * WK_BYTES_Q8_K;
+    for (int b = b0; b < blocks_per_row; b += 4) {
+        const unsigned char *act0 = x + (size_t)b * WK_BYTES_Q8_K + 4 + 32 * slice;
+        int qv[TOKENS][8];
+#pragma unroll
+        for (int t = 0; t < TOKENS; ++t) {
+            const int *q = (const int *)(act0 + (size_t)t * act_stride);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qv[t][j] = q[j];
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = row_base + r;
+            if (row >= rows) continue;
+            const unsigned char *weight = w + ((size_t)row * blocks_per_row + b) * info.block_bytes;
+            if constexpr (TYPE == WK_TT_IQ3_XXS || TYPE == WK_TT_IQ3_S) {
+                const WKW32 s = unpack_iq3_group<TYPE>(weight, slice);
+                const float dw = wk_f16_at(weight, 0);
+#pragma unroll
+                for (int t = 0; t < TOKENS; ++t) {
+                    const unsigned char *a = act0 - 4 - 32 * slice + (size_t)t * act_stride;
+                    int val = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) val = wk_dp4a(s.v[j], qv[t][j], val);
+                    acc[r][t] += __fmul_rn(__fmul_rn(dw, *(const float *)a), float(val * s.ls)) *
+                                 (TYPE == WK_TT_IQ3_XXS ? .25f : 1.f);
+                }
+            } else if constexpr (TYPE == WK_TT_IQ1_S || TYPE == WK_TT_IQ2_XXS ||
+                                 TYPE == WK_TT_IQ2_XS || TYPE == WK_TT_IQ2_S) {
+                const SmallGrid32 grid = unpack_grid_group<TYPE>(weight, slice);
+                const float dw = wk_f16_at(weight, 0);
+#pragma unroll
+                for (int t = 0; t < TOKENS; ++t) {
+                    const unsigned char *a = act0 - 4 - 32 * slice + (size_t)t * act_stride;
+                    int lo = 0, hi = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        lo = wk_dp4a(grid.words[j], qv[t][j], lo);
+                        hi = wk_dp4a(grid.words[j + 4], qv[t][j + 4], hi);
+                    }
+                    float dot = float(lo * grid.lo_scale + hi * grid.hi_scale);
+                    if constexpr (TYPE == WK_TT_IQ1_S) {
+                        int sum = wk_q8k_bsum(a, 2 * slice) + wk_q8k_bsum(a, 2 * slice + 1);
+                        dot += WK_IQ1S_DELTA * float(grid.delta * grid.lo_scale * sum);
+                    } else {
+                        dot *= .125f;
+                    }
+                    acc[r][t] += __fmul_rn(__fmul_rn(dw, *(const float *)a), dot);
+                }
+            } else if constexpr (TYPE == WK_TT_IQ1_M) {
+                const SmallIq1M32 m = unpack_iq1m_group(weight, slice);
+#pragma unroll
+                for (int t = 0; t < TOKENS; ++t) {
+                    const unsigned char *a = act0 - 4 - 32 * slice + (size_t)t * act_stride;
+                    acc[r][t] += small_iq1m_dot(m, a, qv[t]);
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < TOKENS; ++t) {
+                    const unsigned char *a = act0 - 4 - 32 * slice + (size_t)t * act_stride;
+                    if constexpr (TYPE == WK_TT_Q2_K || TYPE == WK_TT_Q3_K || TYPE == WK_TT_Q6_K)
+                        acc[r][t] += dot_k_group<TYPE>(weight, a, slice);
+                    else if constexpr (TYPE == WK_TT_Q4_K || TYPE == WK_TT_Q5_K || TYPE == WK_TT_IQ4_XS)
+                        acc[r][t] += dot_nibble_group<TYPE>(weight, a, slice);
+                    else
+                        acc[r][t] += wk_dot_blk_part(TYPE, weight, a, slice, split);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+        for (int t = 0; t < TOKENS; ++t) {
+            for (int off = 16; off; off >>= 1) acc[r][t] += __shfl_down_sync(~0u, acc[r][t], off);
+            const int row = row_base + r;
+            if (lane == 0 && row < rows) out[t * rows + row] = acc[r][t];
+        }
+    }
+}
+template <int TYPE, int TOKENS, int RPW>
+static int launch_rows(const unsigned char *w, const unsigned char *x, float *out, int rows, int cols,
+                       cudaStream_t stream) {
+    const int per_block = 4 * RPW;
+    wk_small_matvec_rows<TYPE, TOKENS, RPW><<<(rows + per_block - 1) / per_block, 128, 0, stream>>>(
+        w, x, out, rows, cols / 256);
+    return (int)cudaGetLastError();
+}
+
 template <int TYPE, int TOKENS>
 static void launch_small(const unsigned char *w, const unsigned char *x, float *out, int rows, int cols,
                          cudaStream_t stream) {
@@ -249,6 +417,19 @@ extern "C" int wk_graph_matvec_q6k_group(const uint8_t *const *ws, float *const 
 template <int TYPE>
 static int launch_tokens(const unsigned char *w, const unsigned char *x, float *out, int rows, int cols,
                          int tokens, cudaStream_t stream) {
+    // TOK>=2 的 grid 家族走行复用内核；K 家族（Q4_K/IQ4_XS/Q2_K…）本身已经是
+    // 带宽受限（k=4 仍 912–934 GB/s），保持原内核反而略快。
+    if constexpr (TYPE == WK_TT_IQ3_XXS || TYPE == WK_TT_IQ3_S) {
+        if (tokens == 3) return launch_rows<TYPE, 3, 2>(w, x, out, rows, cols, stream);
+        if (tokens == 4) return launch_rows<TYPE, 4, 2>(w, x, out, rows, cols, stream);
+    } else if constexpr (TYPE == WK_TT_IQ2_S || TYPE == WK_TT_IQ2_XXS || TYPE == WK_TT_IQ2_XS) {
+        if (tokens == 2) return launch_rows<TYPE, 2, 2>(w, x, out, rows, cols, stream);
+        if (tokens == 3) return launch_rows<TYPE, 3, 4>(w, x, out, rows, cols, stream);
+        if (tokens == 4) return launch_rows<TYPE, 4, 4>(w, x, out, rows, cols, stream);
+    } else if constexpr (TYPE == WK_TT_IQ1_S || TYPE == WK_TT_IQ1_M) {
+        if (tokens == 3) return launch_rows<TYPE, 3, 4>(w, x, out, rows, cols, stream);
+        if (tokens == 4) return launch_rows<TYPE, 4, 4>(w, x, out, rows, cols, stream);
+    }
     switch (tokens) {
     case 1:
         launch_small<TYPE, 1>(w, x, out, rows, cols, stream);
@@ -296,6 +477,8 @@ extern "C" int wk_launch_small_matvec(const unsigned char *w, const unsigned cha
         return launch_tokens<WK_TT_Q5_K>(w, x, out, rows, cols, tokens, stream);
     case WK_TT_Q6_K:
         return launch_tokens<WK_TT_Q6_K>(w, x, out, rows, cols, tokens, stream);
+    case WK_TT_IQ1_M:
+        return launch_tokens<WK_TT_IQ1_M>(w, x, out, rows, cols, tokens, stream);
     default:
         return -1;
     }
