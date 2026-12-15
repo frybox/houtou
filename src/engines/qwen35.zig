@@ -3690,7 +3690,10 @@ pub const Engine = struct {
         const tune_27b = e.backendKind() == .cuda and cfg.hidden == 5120 and cfg.n_layers == 64 and
             e.g.getUint("general.file_type") == gguf_mostly_iq3_xxs;
         e.verify_graphs = tune_27b and e.token_embd == .quant;
-        var adaptive = tune_27b;
+        // 固定长度 3 + 置信度早停（p_min=0.70）比自适应长度更稳：adaptive 在
+        // 首枚命中率 EMA 上抖动，实测 27B 短提示 256 token 115.7 → 120.5 tok/s，
+        // 517-token 茶文提示持平。低置信度草稿仍被 p_min 截掉，不会浪费验证行。
+        var adaptive = false;
         var max_draft: usize = if (tune_27b) 3 else 1;
         if (process_env.get("WUKONG_SPEC_MTP_DRAFT")) |raw| {
             if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |v| {
@@ -3704,7 +3707,7 @@ pub const Engine = struct {
         e.spec_trace_dbg = process_env.get("WUKONG_SPEC_TRACE") != null;
         e.spec_posstat = process_env.get("WUKONG_SPEC_POSSTAT") != null;
         // 第二枚草稿置信度过低时只验证第一枚。
-        var p_min: f32 = if (tune_27b) 0.55 else 0.9;
+        var p_min: f32 = if (tune_27b) 0.70 else 0.9;
         var adaptive_confidence = adaptive;
         if (process_env.get("WUKONG_SPEC_PMIN")) |raw| {
             if (std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t\r\n"))) |v| {
