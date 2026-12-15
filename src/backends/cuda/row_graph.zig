@@ -154,6 +154,10 @@ pub const Graph = struct {
     dense_cache: DenseCache = .{},
     batch_tokens: usize = std.math.maxInt(usize),
     short_attention_splits: usize = 0,
+    /// 直发路径固定形状的临时区计划，避免每个 token 重走一遍测量 build。
+    direct_plan_valid: bool = false,
+    direct_plan_tokens: usize = 0,
+    direct_plan_peak: usize = 0,
     pub fn init(a: std.mem.Allocator) !Graph {
         return initWithBudget(a, null);
     }
@@ -228,8 +232,12 @@ pub const Graph = struct {
         try check(wk_launch_init_tables(g.stream));
         try check(wk_launch_dequantize_row(@intCast(@backingInt(kind)), src.ptr, dst.ptr, ci(dst.len), g.stream));
     }
-    pub fn get(g: *Graph, dst: []u8, src: Vec) !void {
+    /// 与 `get` 相同，但只排入同一条流，由调用方随后的同步等待。
+    pub fn getAsync(g: *Graph, dst: []u8, src: Vec) !void {
         try check(cudaMemcpyAsync(dst.ptr, @ptrCast(src.ptr), dst.len, 2, g.stream));
+    }
+    pub fn get(g: *Graph, dst: []u8, src: Vec) !void {
+        try g.getAsync(dst, src);
         try g.sync();
     }
     pub fn sync(g: *Graph) !void {
@@ -330,6 +338,38 @@ pub const Graph = struct {
         g.dense_cache.requested = 0;
         try g.prepare(ctx, build);
         try g.reserveDenseCache();
+        g.recording = true;
+        defer g.recording = false;
+        try build(ctx, g);
+    }
+    /// 与 `runDirect` 相同，但对同一 `tokens` 复用上次测得的临时区峰值，
+    /// 跳过每次的 `prepare` 测量 build。仅用于固定形状的解码路径。
+    pub fn runDirectCached(g: *Graph, tokens: usize, ctx: anytype, comptime build: anytype) !void {
+        g.batch_tokens = tokens;
+        defer g.batch_tokens = std.math.maxInt(usize);
+        g.dense_cache.requested = 0;
+        const can_cache = !g.dense_cache.enabled and g.dense_cache.storage == null;
+        if (can_cache and g.direct_plan_valid and g.direct_plan_tokens == tokens and
+            g.scratch != null and g.scratch.?.len >= g.direct_plan_peak)
+        {
+            g.base = g.scratch.?.ptr;
+            g.cursor = 0;
+            g.peak = 0;
+            g.recording = true;
+            defer {
+                std.debug.assert(g.peak <= g.scratch.?.len);
+                g.recording = false;
+            }
+            try build(ctx, g);
+            return;
+        }
+        try g.prepare(ctx, build);
+        try g.reserveDenseCache();
+        if (can_cache) {
+            g.direct_plan_valid = true;
+            g.direct_plan_tokens = tokens;
+            g.direct_plan_peak = g.peak;
+        }
         g.recording = true;
         defer g.recording = false;
         try build(ctx, g);
