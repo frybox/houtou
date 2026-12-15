@@ -6,6 +6,7 @@
 // 完全一致：既可以用对齐的 16 字节向量载入权重和激活，也可以在同一个
 // kernel 里复用激活布局而不改变任何整数量化值。
 #include "common.cuh"
+#include "api.h"
 
 namespace {
 __device__ __forceinline__ float pk_f16(const unsigned char *p) {
@@ -129,20 +130,133 @@ __global__ void q8_packed_dot(Q8GroupP group, const unsigned char *q, int cols, 
     }
     (void)tid;
 }
+// cols=256（8 个 32 元素块）专路：每行只要 16 个 lane，一个 warp 同时
+// 处理两行并把归约压在半 warp 内完成，避免原 kernel 半 warp 空转。
+__global__ void q8_packed_dot_256(const unsigned char *w, const unsigned char *q, float *out, int rows) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int half = lane >> 4, sub = lane & 15;
+    const int row = blockIdx.x * (blockDim.x >> 4) + warp * 2 + half;
+    if (row >= rows) return;
+    const unsigned char *wrow = w + (size_t)row * 272;
+    const int block = sub >> 1, part = sub & 1;
+    const uint4 wv = reinterpret_cast<const uint4 *>(wrow + 32 * block)[part];
+    const uint4 av = reinterpret_cast<const uint4 *>(q + 32 * block)[part];
+    int d = pk_dp4a(wv.x, av.x, 0);
+    d = pk_dp4a(wv.y, av.y, d);
+    d = pk_dp4a(wv.z, av.z, d);
+    d = pk_dp4a(wv.w, av.w, d);
+    float sum = pk_f16(wrow + 256 + 2 * block) * pk_f16(q + 256 + 2 * block) * (float)d;
+    for (int off = 8; off; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off, 16);
+    if (sub == 0) out[row] = sum;
+}
+// 单 token 专用版：与通用 q8_packed_dot 的归约顺序逐位一致（每行 Warps 个
+// warp、sub 循环步长 16*Warps、shared 内按 warp 升序相加），但去掉数组和
+// 通用参数路径，寄存器更少、小块并行度更高。
+template<int Warps, int Rows>
+__global__ void q8_packed_dot_t1_single(const unsigned char *w,
+                                        const unsigned char *q,
+                                        float *out, int cols, int rows) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int local = warp / Warps, sub = warp % Warps;
+    const int row = blockIdx.x * Rows + local;
+    const bool valid = local < Rows && row < rows;
+    const int blocks = cols / 32;
+    const unsigned char *wrow = w + (size_t)(valid ? row : 0) * (size_t)(cols + 2 * blocks);
+    const int part = lane & 1, lane_blk = lane >> 1;
+    float acc = 0.0f;
+    for (int base = 0; base < blocks; base += 16 * Warps) {
+        const int b = base + sub * 16 + lane_blk;
+        const bool live = valid && b < blocks;
+        int dot = 0;
+        float sc = 0.0f;
+        if (live) {
+            const float dw = pk_f16(wrow + cols + 2 * b);
+            const uint4 wv = reinterpret_cast<const uint4 *>(wrow + 32 * b)[part];
+            const uint4 av = reinterpret_cast<const uint4 *>(q + 32 * b)[part];
+            sc = dw * pk_f16(q + (size_t)blocks * 32 + 2 * b);
+            int d = pk_dp4a(wv.x, av.x, 0);
+            d = pk_dp4a(wv.y, av.y, d);
+            d = pk_dp4a(wv.z, av.z, d);
+            d = pk_dp4a(wv.w, av.w, d);
+            dot = d;
+        }
+        dot += __shfl_down_sync(0xffffffffu, dot, 1, 2);
+        if (live && part == 0) acc = __fadd_rn(acc, __fmul_rn(sc, (float)dot));
+    }
+    __shared__ float partial[Rows][Warps];
+#pragma unroll
+    for (int d = 16; d; d >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, d);
+    if (lane == 0 && local < Rows) partial[local][sub] = acc;
+    __syncthreads();
+    if (tid < Rows) {
+        const int outrow = blockIdx.x * Rows + tid;
+        if (outrow < rows) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < Warps; ++i) sum += partial[tid][i];
+            out[outrow] = sum;
+        }
+    }
+}
+// 多矩阵分组单 token 版：每个块仍按原逻辑只算一行，归约顺序不变。
+template<int Warps, int Rows>
+__global__ void q8_packed_dot_t1_group(Q8GroupP group, const unsigned char *q, int cols, int stride, int count) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int local = warp / Warps, sub = warp % Warps;
+    int i = count - 1;
+    while (i > 0 && blockIdx.x < group.first[i]) --i;
+    const Q8ProjectionP &m = group.matrix[i];
+    const int block = blockIdx.x - group.first[i];
+    const int row = block * Rows + local;
+    const bool valid = local < Rows && row < m.rows;
+    const int blocks = cols / 32;
+    const unsigned char *src = q + (size_t)group.source[i] * (size_t)stride;
+    const unsigned char *wrow = m.weights + (size_t)(valid ? row : 0) * (size_t)(cols + 2 * blocks);
+    const int part = lane & 1, lane_blk = lane >> 1;
+    float acc = 0.0f;
+    for (int base = 0; base < blocks; base += 16 * Warps) {
+        const int b = base + sub * 16 + lane_blk;
+        const bool live = valid && b < blocks;
+        int dot = 0;
+        float sc = 0.0f;
+        if (live) {
+            const float dw = pk_f16(wrow + cols + 2 * b);
+            const uint4 wv = reinterpret_cast<const uint4 *>(wrow + 32 * b)[part];
+            const uint4 av = reinterpret_cast<const uint4 *>(src + 32 * b)[part];
+            sc = dw * pk_f16(src + (size_t)blocks * 32 + 2 * b);
+            int d = pk_dp4a(wv.x, av.x, 0);
+            d = pk_dp4a(wv.y, av.y, d);
+            d = pk_dp4a(wv.z, av.z, d);
+            d = pk_dp4a(wv.w, av.w, d);
+            dot = d;
+        }
+        dot += __shfl_down_sync(0xffffffffu, dot, 1, 2);
+        if (live && part == 0) acc = __fadd_rn(acc, __fmul_rn(sc, (float)dot));
+    }
+    __shared__ float partial[Rows][Warps];
+#pragma unroll
+    for (int d = 16; d; d >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, d);
+    if (lane == 0 && local < Rows) partial[local][sub] = acc;
+    __syncthreads();
+    if (tid < Rows) {
+        const int outrow = block * Rows + tid;
+        if (outrow < m.rows) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Warps; ++j) sum += partial[tid][j];
+            m.output[outrow] = sum;
+        }
+    }
+}
 template<int Tokens, int Warps, int Rows>
 static void launch_packed_dot(const Q8GroupP &group, const unsigned char *q, int cols, int stride, int grid, int batches, int count, cudaStream_t stream) {
     q8_packed_dot<Tokens, Warps, Rows><<<dim3(grid, batches), Rows * Warps * 32, 0, stream>>>(group, q, cols, stride, count);
 }
 template<int Tokens>
 static int dispatch_packed(Q8GroupP &group, int count, int cols, int blocks, unsigned char *q, int stride, int tokens, cudaStream_t stream) {
-    int total_rows = 0;
-    for (int i = 0; i < count; ++i) total_rows = min(1025, total_rows + min(group.matrix[i].rows, 1025));
-    int warps, rows_per_block;
-    if (cols >= 8192) { warps = 8; rows_per_block = 1; }
-    else if (cols >= 1024) { warps = 4; rows_per_block = 1; }
-    else { warps = 1; rows_per_block = 4; }
-    (void)total_rows;
-    int inputs = 0, grid = 0;
+    int inputs = 0;
     for (int i = 0; i < count; ++i) {
         const Q8ProjectionP &m = group.matrix[i];
         if (m.rows <= 0) return cudaErrorInvalidValue;
@@ -151,12 +265,46 @@ static int dispatch_packed(Q8GroupP &group, int count, int cols, int blocks, uns
         if (src == inputs) group.input[inputs++] = m.input;
         group.source[i] = src;
         group.matrix[i] = m;
-        group.first[i] = grid;
-        grid += (m.rows + rows_per_block - 1) / rows_per_block;
     }
     quantize_q8_group_p<<<dim3((blocks + 3) / 4, inputs * tokens), 128, 0, stream>>>(group, q, stride, blocks, tokens);
     int rc = cudaGetLastError();
     if (rc) return rc;
+    if (cols == 256 && count == 1 && tokens == 1) {
+        const Q8ProjectionP &m = group.matrix[0];
+        q8_packed_dot_256<<<(m.rows + 15) / 16, 256, 0, stream>>>(m.weights, q, m.output, m.rows);
+        return cudaGetLastError();
+    }
+    if (tokens == 1) {
+        const int warps = cols >= 1024 ? 4 : 1;
+        const int rows_per_block = cols >= 1024 ? 1 : 4;
+        if (count == 1) {
+            const Q8ProjectionP &m = group.matrix[0];
+            const int grid = (m.rows + rows_per_block - 1) / rows_per_block;
+            if (warps == 4)
+                q8_packed_dot_t1_single<4, 1><<<grid, 4 * 32, 0, stream>>>(m.weights, q, m.output, cols, m.rows);
+            else
+                q8_packed_dot_t1_single<1, 4><<<grid, 4 * 32, 0, stream>>>(m.weights, q, m.output, cols, m.rows);
+        } else {
+            int grid = 0;
+            for (int i = 0; i < count; ++i) {
+                group.first[i] = grid;
+                grid += (group.matrix[i].rows + rows_per_block - 1) / rows_per_block;
+            }
+            if (warps == 4)
+                q8_packed_dot_t1_group<4, 1><<<grid, 4 * 32, 0, stream>>>(group, q, cols, stride, count);
+            else
+                q8_packed_dot_t1_group<1, 4><<<grid, 4 * 32, 0, stream>>>(group, q, cols, stride, count);
+        }
+        return cudaGetLastError();
+    }
+    int warps, rows_per_block;
+    if (cols >= 1024) { warps = 4; rows_per_block = 1; }
+    else { warps = 1; rows_per_block = 4; }
+    int grid = 0;
+    for (int i = 0; i < count; ++i) {
+        group.first[i] = grid;
+        grid += (group.matrix[i].rows + rows_per_block - 1) / rows_per_block;
+    }
     const int batches = 1;
     if (warps == 8) launch_packed_dot<Tokens, 8, 1>(group, q, cols, stride, grid, batches, count, stream);
     else if (warps == 4) launch_packed_dot<Tokens, 4, 1>(group, q, cols, stride, grid, batches, count, stream);
@@ -168,6 +316,40 @@ static int dispatch_packed(Q8GroupP &group, int count, int cols, int blocks, uns
 extern "C" int wk_q8_pack(const unsigned char *raw, unsigned char *out, int cols, int rows, cudaStream_t stream) {
     if (!raw || !out || cols <= 0 || cols % 256 != 0 || rows <= 0) return cudaErrorInvalidValue;
     q8_pack_kernel<<<rows, 256, 0, stream>>>(raw, out, cols, rows);
+    return cudaGetLastError();
+}
+// 原地重排：原始 q8_0 与紧凑布局每行字节数相同（cols + cols/16），
+// 先把整行读到共享内存，再写回紧凑布局，不需要第二份显存。
+__global__ void q8_pack_inplace_kernel(unsigned char *data, int cols, int rows) {
+    extern __shared__ uint4 raw_vec[];
+    unsigned char *raw = reinterpret_cast<unsigned char *>(raw_vec);
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int blocks = cols / 32;
+    const int rowbytes = cols + 2 * blocks;
+    unsigned char *rp = data + (size_t)row * (size_t)rowbytes;
+    // rowbytes = cols + cols/16 = 272 * (cols/256)，总是 16 的倍数；
+    // 用 uint4 合并复制整行进共享内存，再按连续字节写回 qs 区（线程
+    // 相邻写相邻字节），最后写 scales。
+    const uint4 *src = reinterpret_cast<const uint4 *>(rp);
+    uint4 *dst = reinterpret_cast<uint4 *>(raw);
+    const int nvec = rowbytes / 16;
+    for (int i = threadIdx.x; i < nvec; i += blockDim.x) dst[i] = src[i];
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < cols; idx += blockDim.x) {
+        const int b = idx >> 5;
+        rp[idx] = raw[(size_t)34 * b + 2 + (idx & 31)];
+    }
+    for (int b = threadIdx.x; b < blocks; b += blockDim.x) {
+        rp[cols + 2 * b] = raw[(size_t)34 * b];
+        rp[cols + 2 * b + 1] = raw[(size_t)34 * b + 1];
+    }
+}
+extern "C" int wk_q8_pack_inplace(unsigned char *data, int cols, int rows, cudaStream_t stream) {
+    if (!data || cols <= 0 || cols % 256 != 0 || rows <= 0) return cudaErrorInvalidValue;
+    const size_t rowbytes = (size_t)cols + (size_t)(cols / 16);
+    if (rowbytes > 48u * 1024u) return cudaErrorInvalidValue;
+    q8_pack_inplace_kernel<<<rows, 256, rowbytes, stream>>>(data, cols, rows);
     return cudaGetLastError();
 }
 extern "C" int wk_graph_q8_packed_group(const Q8ProjectionP *matrices, int count, int cols, unsigned char *q,
@@ -193,24 +375,30 @@ extern "C" int wk_graph_q8_packed_pretok(const unsigned char *w, const unsigned 
     Q8GroupP group{};
     group.matrix[0] = Q8ProjectionP{w, nullptr, out, rows};
     group.first[0] = 0; group.source[0] = 0; group.input[0] = nullptr;
-    const int tokens_dummy = tokens;
+    if (cols == 256 && tokens == 1) {
+        q8_packed_dot_256<<<(rows + 15) / 16, 256, 0, stream>>>(w, q, out, rows);
+        return cudaGetLastError();
+    }
+    if (tokens == 1) {
+        const int warps = cols >= 8192 ? 8 : (cols >= 1024 ? 4 : 1);
+        const int rows_per_block = cols >= 1024 ? 1 : 4;
+        const int grid = (rows + rows_per_block - 1) / rows_per_block;
+        if (warps == 8)
+            q8_packed_dot_t1_single<8, 1><<<grid, 8 * 32, 0, stream>>>(w, q, out, cols, rows);
+        else if (warps == 4)
+            q8_packed_dot_t1_single<4, 1><<<grid, 4 * 32, 0, stream>>>(w, q, out, cols, rows);
+        else
+            q8_packed_dot_t1_single<1, 4><<<grid, 4 * 32, 0, stream>>>(w, q, out, cols, rows);
+        return cudaGetLastError();
+    }
     int warps, rows_per_block;
     if (cols >= 8192) { warps = 8; rows_per_block = 1; }
     else if (cols >= 1024) { warps = 4; rows_per_block = 1; }
     else { warps = 1; rows_per_block = 4; }
     const int grid = (rows + rows_per_block - 1) / rows_per_block;
-    // 直接复用点积 kernel，但 group.source 偏移需要为 0 且 source 乘 token stride
-    // 正确：上面 group.input 为 nullptr、source=0；下面按 tokens 分派。
-    if (tokens == 1) {
-        if (warps == 8) launch_packed_dot<1, 8, 1>(group, q, cols, stride, grid, 1, 1, stream);
-        else if (warps == 4) launch_packed_dot<1, 4, 1>(group, q, cols, stride, grid, 1, 1, stream);
-        else launch_packed_dot<1, 1, 4>(group, q, cols, stride, grid, 1, 1, stream);
-    } else {
-        if (warps == 8) launch_packed_dot<2, 8, 1>(group, q, cols, stride, grid, 1, 1, stream);
-        else if (warps == 4) launch_packed_dot<2, 4, 1>(group, q, cols, stride, grid, 1, 1, stream);
-        else launch_packed_dot<2, 1, 4>(group, q, cols, stride, grid, 1, 1, stream);
-    }
-    (void)tokens_dummy;
+    if (warps == 8) launch_packed_dot<2, 8, 1>(group, q, cols, stride, grid, 1, 1, stream);
+    else if (warps == 4) launch_packed_dot<2, 4, 1>(group, q, cols, stride, grid, 1, 1, stream);
+    else launch_packed_dot<2, 1, 4>(group, q, cols, stride, grid, 1, 1, stream);
     return cudaGetLastError();
 }
 // 紧凑权重版门控投影（cols=256，权重每行 qs 256B + scales 16B）。
@@ -400,6 +588,178 @@ extern "C" int wk_swiglu_q8(const float *gate, const float *up, unsigned char *q
     if (!gate || !up || !q || width <= 0 || width % 32 || tokens <= 0 || qstride < width + width / 16)
         return cudaErrorInvalidValue;
     swiglu_q8_kernel<<<tokens, 512, 0, stream>>>(gate, up, q, width, qstride);
+    return cudaGetLastError();
+}
+
+// ---------------------------------------------------------------------------
+// Q6_K 稠密权重（cols=2048）原地重排为行内 SoA，总字节数不变（1680）。
+// 布局按 warp 内 (b, h, which) 的 32-bit 访问做转置，使所有 ql/qh 载入
+// 都落在不同 bank（无 bank conflict）：
+//   ql:    W = (k4*4 + (h*2+which))*8 + b         words 0..255
+//   qh:    W = (k4*2 + h)*8 + b                   words 256..383
+//   scales: b*16 + off                            bytes 1536..1663
+//   d:      b*2                                    bytes 1664..1679
+// 解码 kernel 用持久块把激活转置只做一次，再循环处理多组 8 行。
+// ---------------------------------------------------------------------------
+__global__ void q6k_soa_pack_kernel(unsigned char *data, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    extern __shared__ unsigned char sm[];
+    unsigned char *rp = data + (size_t)row * 1680;
+    // 原始块跨度 210 字节（非 4 字节对齐），按 uint16 拷进 212 字节对齐槽，
+    // 之后重排读取可直接做对齐的 32-bit 共享内存访存。
+    const unsigned short *src = reinterpret_cast<const unsigned short *>(rp);
+    for (int i = threadIdx.x; i < 840; i += blockDim.x) {
+        const int b = i / 105, off = i - b * 105;
+        reinterpret_cast<unsigned short *>(sm + b * 212)[off] = src[b * 105 + off];
+    }
+    __syncthreads();
+    const unsigned int *smw = reinterpret_cast<const unsigned int *>(sm);
+    unsigned int *dst = reinterpret_cast<unsigned int *>(rp);
+    for (int w = threadIdx.x; w < 256; w += blockDim.x) {
+        const int b = w & 7, group = (w >> 3) & 3, k4 = w >> 5;
+        const int h = group >> 1, which = group & 1;
+        const int src_word = h * 16 + which * 8 + k4;
+        dst[w] = smw[b * 53 + src_word];
+    }
+    for (int w = threadIdx.x; w < 128; w += blockDim.x) {
+        const int b = w & 7, h = (w >> 3) & 1, k4 = w >> 4;
+        const int src_word = 32 + h * 8 + k4;
+        dst[256 + w] = smw[b * 53 + src_word];
+    }
+    for (int w = threadIdx.x; w < 32; w += blockDim.x) {
+        const int b = w >> 2, j = w & 3;
+        dst[384 + w] = smw[b * 53 + 48 + j];
+    }
+    if (threadIdx.x < 8) {
+        const int b = threadIdx.x;
+        rp[1664 + 2 * b] = sm[b * 212 + 208];
+        rp[1664 + 2 * b + 1] = sm[b * 212 + 209];
+    }
+}
+
+static int q6k_grid(int rows) {
+    const int batches = (rows + 7) / 8;
+    int sms = wk_gpu_sm_count();
+    if (sms <= 0) sms = 30;
+    const int cap = sms * 6;
+    return batches < cap ? batches : cap;
+}
+
+template <int WARPS>
+__global__ void q6k_soa_dot_kernel(const unsigned char *__restrict__ w,
+                                   const unsigned char *__restrict__ xq,
+                                   float *__restrict__ out, int rows) {
+    constexpr int ACTW = 2080, ROWB = 1680;
+    extern __shared__ unsigned char smem[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nthreads = WARPS * 32;
+    unsigned int *actt = reinterpret_cast<unsigned int *>(smem);
+    float *actd = reinterpret_cast<float *>(smem + 2048);
+    unsigned char *rows_sm = smem + ACTW;
+    // 激活一次转置到按 (ki, part, b) 排布的 qs 视图（对齐、无 bank 冲突）。
+    unsigned int *raw = reinterpret_cast<unsigned int *>(rows_sm);
+#pragma unroll
+    for (int pass = 0; pass < 3; ++pass) {
+        const int i = tid + pass * nthreads;
+        if (i < 584) raw[i] = reinterpret_cast<const unsigned int *>(xq)[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int idx = tid + pass * nthreads;
+        if (idx < 512) {
+            const int b = idx & 7, part = (idx >> 3) & 3, ki = idx >> 5;
+            actt[idx] = raw[b * 73 + 1 + part * 16 + ki];
+        }
+    }
+    if (tid < 8) actd[tid] = __uint_as_float(raw[tid * 73]);
+    __syncthreads();
+    const int batches = (rows + WARPS - 1) / WARPS;
+    for (int batch = blockIdx.x; batch < batches; batch += gridDim.x) {
+        const int row = batch * WARPS + warp;
+        unsigned char *sbuf = rows_sm + warp * ROWB;
+        if (row < rows) {
+            const uint4 *vs = reinterpret_cast<const uint4 *>(w + (size_t)row * ROWB);
+            uint4 *vd = reinterpret_cast<uint4 *>(sbuf);
+#pragma unroll
+            for (int i = lane; i < 105; i += 32) vd[i] = vs[i];
+        }
+        __syncwarp();
+        if (row >= rows) continue;
+        const int part = lane & 3, h = part >> 1, hi = part & 1, ql_shift = hi ? 4 : 0;
+        const int b = lane >> 2;
+        const unsigned int *ql = reinterpret_cast<const unsigned int *>(sbuf);
+        const unsigned int *qh = reinterpret_cast<const unsigned int *>(sbuf + 1024);
+        const float dw = pk_f16(sbuf + 1664 + b * 2);
+        const int qh_shift = 4 * hi;
+        int lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+#pragma unroll
+        for (int k4 = 0; k4 < 8; ++k4) {
+            const unsigned int qh4 = qh[k4 * 16 + h * 8 + b];
+            const unsigned int ql4_0 = ql[k4 * 32 + (h * 2) * 8 + b];
+            const unsigned int ql4_1 = ql[k4 * 32 + (h * 2 + 1) * 8 + b];
+            const unsigned int a4_0 = actt[k4 * 32 + part * 8 + b];
+            const unsigned int a4_1 = actt[(k4 + 8) * 32 + part * 8 + b];
+            const unsigned int val0 = ((ql4_0 >> ql_shift) & 0x0f0f0f0fu) |
+                                      (((qh4 >> qh_shift) & 0x03030303u) << 4);
+            const unsigned int val1 = ((ql4_1 >> ql_shift) & 0x0f0f0f0fu) |
+                                      (((qh4 >> (qh_shift + 2)) & 0x03030303u) << 4);
+            const int wv0 = (int)(((val0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            const int wv1 = (int)(((val1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            if (k4 < 4) {
+                lo0 = wk_dp4a(wv0, (int)a4_0, lo0);
+                lo1 = wk_dp4a(wv1, (int)a4_1, lo1);
+            } else {
+                hi0 = wk_dp4a(wv0, (int)a4_0, hi0);
+                hi1 = wk_dp4a(wv1, (int)a4_1, hi1);
+            }
+        }
+        const uint32_t scw = *reinterpret_cast<const uint32_t *>(sbuf + 1536 + b * 16 + 4 * part);
+        const signed char *sc = reinterpret_cast<const signed char *>(&scw);
+        int isum = lo0 * (int)sc[0] + hi0 * (int)sc[1] + lo1 * (int)sc[2] + hi1 * (int)sc[3];
+        isum += __shfl_down_sync(0xffffffffu, isum, 2, 4);
+        isum += __shfl_down_sync(0xffffffffu, isum, 1, 4);
+        float blk = 0.0f;
+        const float dy = actd[b];
+        if (part == 0)
+            blk = __fmul_rn(__fmul_rn(dw, dy), (float)isum);
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float bi = __shfl_sync(0xffffffffu, blk, 4 * i);
+            acc = __fadd_rn(acc, bi);
+        }
+        if (lane == 0) out[row] = acc;
+    }
+}
+
+extern "C" int wk_q6k_soa_pack_inplace(unsigned char *data, int cols, int rows, cudaStream_t stream) {
+    if (!data || cols != 2048 || rows <= 0) return cudaErrorInvalidValue;
+    q6k_soa_pack_kernel<<<rows, 128, 8 * 212, stream>>>(data, rows);
+    return cudaGetLastError();
+}
+extern "C" int wk_launch_q6k_soa_f32(const unsigned char *w, const float *x, float *out,
+                                     int rows, int cols, unsigned char *q, cudaStream_t stream) {
+    if (!w || !x || !out || !q || cols != 2048 || rows <= 0) return cudaErrorInvalidValue;
+    int rc = wk_launch_quantize_q8_K(x, q, cols / 256, stream);
+    if (rc) return rc;
+    const size_t shmem = 2080 + 8 * 1680;
+    q6k_soa_dot_kernel<8><<<q6k_grid(rows), 256, shmem, stream>>>(w, q, out, rows);
+    return cudaGetLastError();
+}
+extern "C" int wk_graph_q6k_soa_group(const unsigned char *const *ws, float *const *outs, const int *rows,
+                                      int count, int cols, const float *x, unsigned char *q, cudaStream_t stream) {
+    if (!ws || !outs || !rows || !x || !q || cols != 2048 || count < 1 || count > 6) return cudaErrorInvalidValue;
+    int rc = wk_launch_quantize_q8_K(x, q, cols / 256, stream);
+    if (rc) return rc;
+    const size_t shmem = 2080 + 8 * 1680;
+    for (int i = 0; i < count; ++i) {
+        if (rows[i] <= 0) return cudaErrorInvalidValue;
+        q6k_soa_dot_kernel<8><<<q6k_grid(rows[i]), 256, shmem, stream>>>(ws[i], q, outs[i], rows[i]);
+        rc = cudaGetLastError();
+        if (rc) return rc;
+    }
     return cudaGetLastError();
 }
 

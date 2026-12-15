@@ -233,6 +233,16 @@ pub const Task = union(enum) {
         cols: usize,
         rows: usize,
         count: usize,
+        // 非 0 时权重是主机预解码的 4-bit IQ3 格式（1=XXS, 2=S）。
+        dec_kind: u8 = 0,
+        // 同一专家的多行输入可复用权重解码的多 token 内核（仅 AVX2+FMA）。
+        iq3_xxs_multi: bool = false,
+        iq3_s_multi: bool = false,
+        iq4_xs_multi: bool = false,
+        q4_k_multi: bool = false,
+        // 解码期同专家连续 4 行共用激活的行批处理内核。
+        iq3_xxs_rows4: bool = false,
+        iq3_s_rows4: bool = false,
         dot32: simd_api.Dot32,
         dot256: simd_api.Dot256,
     },
@@ -253,14 +263,21 @@ pub const Task = union(enum) {
         act_len: usize = 0,
         groups: ?[*]const usize = null,
         group_count: usize = 0,
-        // 仅在 IQ2_S、AVX2/FMA 和分组输入同时满足时启用。
+        // 仅在 AVX2/FMA 和分组输入同时满足时启用。
         iq2s_multi: bool = false,
+        iq3_xxs_multi: bool = false,
+        iq3_s_multi: bool = false,
+        iq4_xs_multi: bool = false,
+        q4_k_multi: bool = false,
+        iq3_xxs_rows4: bool = false,
+        iq3_s_rows4: bool = false,
         blk_bytes: usize,
         blk_elems: usize,
         bpr: usize,
         cols: usize,
         rows: usize,
         count: usize,
+        dec_kind: u8 = 0,
         dot32: simd_api.Dot32,
         dot256: simd_api.Dot256,
     },
@@ -340,6 +357,8 @@ pub const Pool = struct {
     threads: []std.Thread = &.{},
     n: usize = 1,
     closed: std.atomic.Value(bool) = .init(false),
+    /// 空闲 worker 在进 futex 前的自旋次数；解码 GPU 阶段较长时会白耗功耗。
+    spin_limit: usize = 500_000,
 };
 
 fn rowsOf(t: Task) usize {
@@ -407,76 +426,222 @@ fn runRows(t: Task, lo: usize, hi: usize) void {
             },
         },
         .quant_experts => |q| {
+            if (q.dec_kind != 0) {
+                const rb = q.bpr * 140;
+                var r = lo;
+                while (r < hi) {
+                    const group = r / q.rows;
+                    const rr0 = r - group * q.rows;
+                    const group_end = @min(hi, r + (q.rows - rr0));
+                    const first = if (q.groups) |groups| groups[group] else group;
+                    const last = if (q.groups) |groups| groups[group + 1] else group + 1;
+                    const base = q.planes[first] * q.stride;
+                    var rr = rr0;
+                    while (r < group_end) {
+                        const wrow = q.data[base + rr * rb ..];
+                        @prefetch(wrow.ptr + rb, .{ .rw = .read, .locality = 2, .cache = .data });
+                        if (q.cols <= 512 and rr + 4 <= q.rows and group_end - r >= 4) {
+                            for (first..last) |e| {
+                                const activation = q.act + if (q.act_len == 0) 0 else e * q.act_len;
+                                c_kernels.dotIq3DecRows4(q.dec_kind, q.cols, wrow.ptr, rb, activation, q.out + e * q.rows + rr);
+                            }
+                            r += 4;
+                            rr += 4;
+                            continue;
+                        }
+                        for (first..last) |e| {
+                            const activation = q.act + if (q.act_len == 0) 0 else e * q.act_len;
+                            q.out[e * q.rows + rr] = c_kernels.dotIq3Dec(q.dec_kind, q.cols, wrow.ptr, activation);
+                        }
+                        r += 1;
+                        rr += 1;
+                    }
+                }
+                return;
+            }
+            // 行字节与点积/比例分支提到循环外；同一组内按连续行推进，
+            // 避免每行做一次除法和一次 blk_bytes/blk_elems 除法。
+            const rb: usize = if (q.act_block == .b256) q.bpr * q.blk_bytes else q.cols * q.blk_bytes / q.blk_elems;
+            const dot256 = q.dot256;
+            const dot32 = q.dot32;
             var r = lo;
-            while (r < hi) : (r += 1) {
+            while (r < hi) {
                 const group = r / q.rows;
-                const rr = r % q.rows;
+                const rr0 = r - group * q.rows;
+                const group_end = @min(hi, r + (q.rows - rr0));
                 const first = if (q.groups) |groups| groups[group] else group;
                 const last = if (q.groups) |groups| groups[group + 1] else group + 1;
                 const plane = q.planes[first];
-                const wrow = q.data[plane * q.stride + rr * (q.cols * q.blk_bytes / q.blk_elems) ..];
-                @prefetch(wrow.ptr + q.cols * q.blk_bytes / q.blk_elems, .{ .rw = .read, .locality = 2, .cache = .data });
-                for (first..last) |e| {
-                    const activation = q.act + if (q.act_len == 0) 0 else e * q.act_len;
-                    switch (q.act_block) {
-                        .b32 => {
-                            const rb = q.cols * q.blk_bytes / q.blk_elems;
-                            if (stat_on) _ = stat32.fetchAdd(@intCast(rb), .monotonic);
-                            q.out[e * q.rows + rr] = q.dot32(q.cols, wrow.ptr, activation);
-                        },
-                        .b256 => {
-                            const rb = q.bpr * q.blk_bytes;
-                            if (stat_on) _ = stat256.fetchAdd(@intCast(rb), .monotonic);
-                            q.out[e * q.rows + rr] = q.dot256(q.cols, wrow.ptr, activation);
-                        },
+                const base = plane * q.stride;
+                var rr = rr0;
+                while (r < group_end) {
+                    const wrow = q.data[base + rr * rb ..];
+                    @prefetch(wrow.ptr + rb, .{ .rw = .read, .locality = 2, .cache = .data });
+                    if ((q.iq3_xxs_multi or q.iq3_s_multi or q.iq4_xs_multi or q.q4_k_multi) and last - first > 1 and q.act_len != 0) {
+                        if (stat_on) _ = stat256.fetchAdd(@intCast(rb * (last - first)), .monotonic);
+                        var e = first;
+                        while (e < last) {
+                            const n = @min(4, last - e);
+                            var activations: [4][*]const u8 = undefined;
+                            var values: [4]f32 = undefined;
+                            for (0..n) |j| activations[j] = q.act + (e + j) * q.act_len;
+                            if (q.iq3_xxs_multi)
+                                c_kernels.dotIq3XxsMulti(q.cols, wrow.ptr, &activations, &values, n)
+                            else if (q.iq3_s_multi)
+                                c_kernels.dotIq3SMulti(q.cols, wrow.ptr, &activations, &values, n)
+                            else if (q.iq4_xs_multi)
+                                c_kernels.dotIq4XsMulti(q.cols, wrow.ptr, &activations, &values, n)
+                            else
+                                c_kernels.dotQ4KMulti(q.cols, wrow.ptr, &activations, &values, n);
+                            for (0..n) |j| q.out[(e + j) * q.rows + rr] = values[j];
+                            e += n;
+                        }
+                    } else if ((q.iq3_xxs_rows4 or q.iq3_s_rows4) and q.cols <= 512 and rr + 4 <= q.rows and group_end - r >= 4) {
+                        if (stat_on) _ = stat256.fetchAdd(@intCast(4 * rb * (last - first)), .monotonic);
+                        for (first..last) |e| {
+                            const activation = q.act + if (q.act_len == 0) 0 else e * q.act_len;
+                            const dst = q.out + e * q.rows + rr;
+                            if (q.iq3_xxs_rows4)
+                                c_kernels.dotIq3XxsRows4(q.cols, wrow.ptr, rb, activation, dst)
+                            else
+                                c_kernels.dotIq3SRows4(q.cols, wrow.ptr, rb, activation, dst);
+                        }
+                        r += 4;
+                        rr += 4;
+                        continue;
+                    } else if (q.act_block == .b256) {
+                        if (stat_on) _ = stat256.fetchAdd(@intCast(rb * (last - first)), .monotonic);
+                        for (first..last) |e| {
+                            const activation = q.act + if (q.act_len == 0) 0 else e * q.act_len;
+                            q.out[e * q.rows + rr] = dot256(q.cols, wrow.ptr, activation);
+                        }
+                    } else {
+                        if (stat_on) _ = stat32.fetchAdd(@intCast(rb * (last - first)), .monotonic);
+                        for (first..last) |e| {
+                            const activation = q.act + if (q.act_len == 0) 0 else e * q.act_len;
+                            q.out[e * q.rows + rr] = dot32(q.cols, wrow.ptr, activation);
+                        }
                     }
+                    r += 1;
+                    rr += 1;
                 }
             }
         },
         .quant_experts2 => |q| {
+            if (q.dec_kind != 0) {
+                const seg = q.rows * (if (q.groups != null) q.group_count else q.count);
+                const rb = q.bpr * 140;
+                var r = lo;
+                while (r < hi) {
+                    const second = r >= seg;
+                    const sbase = if (second) seg else 0;
+                    const s_end = if (second) 2 * seg else seg;
+                    const rr0 = r - sbase;
+                    const group = rr0 / q.rows;
+                    const r_in_group = rr0 - group * q.rows;
+                    const group_end = @min(@min(hi, s_end), r + (q.rows - r_in_group));
+                    const first = if (q.groups) |groups| groups[group] else group;
+                    const last = if (q.groups) |groups| groups[group + 1] else group + 1;
+                    const data = if (second) q.data1 else q.data0;
+                    const stride = if (second) q.stride1 else q.stride0;
+                    const out = if (second) q.out1 else q.out0;
+                    const base = q.planes[first] * stride;
+                    var rr = r_in_group;
+                    while (r < group_end) {
+                        const wrow = data[base + rr * rb ..];
+                        @prefetch(wrow.ptr + rb, .{ .rw = .read, .locality = 2, .cache = .data });
+                        if (q.cols <= 512 and rr + 4 <= q.rows and group_end - r >= 4) {
+                            for (first..last) |e| {
+                                const activation = q.act + if (q.act_rows) |rows| rows[e] * q.act_len else 0;
+                                c_kernels.dotIq3DecRows4(q.dec_kind, q.cols, wrow.ptr, rb, activation, out + e * q.rows + rr);
+                            }
+                            r += 4;
+                            rr += 4;
+                            continue;
+                        }
+                        for (first..last) |e| {
+                            const activation = q.act + if (q.act_rows) |rows| rows[e] * q.act_len else 0;
+                            out[e * q.rows + rr] = c_kernels.dotIq3Dec(q.dec_kind, q.cols, wrow.ptr, activation);
+                        }
+                        r += 1;
+                        rr += 1;
+                    }
+                }
+                return;
+            }
             const seg = q.rows * (if (q.groups != null) q.group_count else q.count);
+            const rb: usize = if (q.act_block == .b256) q.bpr * q.blk_bytes else q.cols * q.blk_bytes / q.blk_elems;
+            const dot256 = q.dot256;
+            const dot32 = q.dot32;
             var r = lo;
-            while (r < hi) : (r += 1) {
+            while (r < hi) {
                 const second = r >= seg;
-                const rr0 = r % seg;
+                const sbase = if (second) seg else 0;
+                const s_end = if (second) 2 * seg else seg;
+                const rr0 = r - sbase;
                 const group = rr0 / q.rows;
-                const rr = rr0 % q.rows;
+                const r_in_group = rr0 - group * q.rows;
+                const group_end = @min(@min(hi, s_end), r + (q.rows - r_in_group));
                 const first = if (q.groups) |groups| groups[group] else group;
                 const last = if (q.groups) |groups| groups[group + 1] else group + 1;
                 const plane = q.planes[first];
                 const data = if (second) q.data1 else q.data0;
                 const stride = if (second) q.stride1 else q.stride0;
                 const out = if (second) q.out1 else q.out0;
-                const wrow = data[plane * stride + rr * (q.cols * q.blk_bytes / q.blk_elems) ..];
-                @prefetch(wrow.ptr + q.cols * q.blk_bytes / q.blk_elems, .{ .rw = .read, .locality = 2, .cache = .data });
-                if (q.iq2s_multi and last - first > 1 and q.act_rows != null) {
-                    var e = first;
-                    while (e < last) {
-                        const n = @min(4, last - e);
-                        var activations: [4][*]const u8 = undefined;
-                        var values: [4]f32 = undefined;
-                        for (0..n) |j| activations[j] = q.act + q.act_rows.?[e + j] * q.act_len;
-                        c_kernels.dotIq2SMulti(q.cols, wrow.ptr, &activations, &values, n);
-                        for (0..n) |j| out[(e + j) * q.rows + rr] = values[j];
-                        if (stat_on) _ = stat256.fetchAdd(@intCast(n * q.bpr * q.blk_bytes), .monotonic);
-                        e += n;
+                const base = plane * stride;
+                var rr = r_in_group;
+                while (r < group_end) {
+                    const wrow = data[base + rr * rb ..];
+                    @prefetch(wrow.ptr + rb, .{ .rw = .read, .locality = 2, .cache = .data });
+                    if ((q.iq3_xxs_multi or q.iq3_s_multi or q.iq2s_multi or q.iq4_xs_multi or q.q4_k_multi) and last - first > 1 and q.act_rows != null) {
+                        var e = first;
+                        while (e < last) {
+                            const n = @min(4, last - e);
+                            var activations: [4][*]const u8 = undefined;
+                            var values: [4]f32 = undefined;
+                            for (0..n) |j| activations[j] = q.act + q.act_rows.?[e + j] * q.act_len;
+                            if (q.iq3_xxs_multi)
+                                c_kernels.dotIq3XxsMulti(q.cols, wrow.ptr, &activations, &values, n)
+                            else if (q.iq3_s_multi)
+                                c_kernels.dotIq3SMulti(q.cols, wrow.ptr, &activations, &values, n)
+                            else if (q.iq4_xs_multi)
+                                c_kernels.dotIq4XsMulti(q.cols, wrow.ptr, &activations, &values, n)
+                            else if (q.q4_k_multi)
+                                c_kernels.dotQ4KMulti(q.cols, wrow.ptr, &activations, &values, n)
+                            else
+                                c_kernels.dotIq2SMulti(q.cols, wrow.ptr, &activations, &values, n);
+                            for (0..n) |j| out[(e + j) * q.rows + rr] = values[j];
+                            if (stat_on) _ = stat256.fetchAdd(@intCast(n * rb), .monotonic);
+                            e += n;
+                        }
+                    } else if ((q.iq3_xxs_rows4 or q.iq3_s_rows4) and q.cols <= 512 and rr + 4 <= q.rows and group_end - r >= 4) {
+                        if (stat_on) _ = stat256.fetchAdd(@intCast(4 * rb * (last - first)), .monotonic);
+                        for (first..last) |e| {
+                            const activation = q.act + if (q.act_rows) |rows| rows[e] * q.act_len else 0;
+                            const dst = out + e * q.rows + rr;
+                            if (q.iq3_xxs_rows4)
+                                c_kernels.dotIq3XxsRows4(q.cols, wrow.ptr, rb, activation, dst)
+                            else
+                                c_kernels.dotIq3SRows4(q.cols, wrow.ptr, rb, activation, dst);
+                        }
+                        r += 4;
+                        rr += 4;
+                        continue;
+                    } else if (q.act_block == .b256) {
+                        if (stat_on) _ = stat256.fetchAdd(@intCast(rb * (last - first)), .monotonic);
+                        for (first..last) |e| {
+                            const activation = q.act + if (q.act_rows) |rows| rows[e] * q.act_len else 0;
+                            out[e * q.rows + rr] = dot256(q.cols, wrow.ptr, activation);
+                        }
+                    } else {
+                        if (stat_on) _ = stat32.fetchAdd(@intCast(rb * (last - first)), .monotonic);
+                        for (first..last) |e| {
+                            const activation = q.act + if (q.act_rows) |rows| rows[e] * q.act_len else 0;
+                            out[e * q.rows + rr] = dot32(q.cols, wrow.ptr, activation);
+                        }
                     }
-                    continue;
-                }
-                for (first..last) |e| {
-                    const activation = q.act + if (q.act_rows) |rows| rows[e] * q.act_len else 0;
-                    switch (q.act_block) {
-                        .b32 => {
-                            const rb = q.cols * q.blk_bytes / q.blk_elems;
-                            if (stat_on) _ = stat32.fetchAdd(@intCast(rb), .monotonic);
-                            out[e * q.rows + rr] = q.dot32(q.cols, wrow.ptr, activation);
-                        },
-                        .b256 => {
-                            const rb = q.bpr * q.blk_bytes;
-                            if (stat_on) _ = stat256.fetchAdd(@intCast(rb), .monotonic);
-                            out[e * q.rows + rr] = q.dot256(q.cols, wrow.ptr, activation);
-                        },
-                    }
+                    r += 1;
+                    rr += 1;
                 }
             }
         },
@@ -556,7 +721,7 @@ fn workerMain(pool: *Pool) void {
             // 再唤醒 31 个 worker 的开销会超过计算本身。先短暂自旋等待任务
             // 发布，仍无任务再进入 futex 睡眠，兼顾延迟和空闲时的 CPU 占用。
             var spins: usize = 0;
-            while (spins < 200_000) : (spins += 1) {
+            while (spins < pool.spin_limit) : (spins += 1) {
                 std.atomic.spinLoopHint();
                 if (pool.gen.load(.acquire) != seen) break;
             }
@@ -592,6 +757,8 @@ fn workerMain(pool: *Pool) void {
 pub fn init(io: Io, alloc: std.mem.Allocator, n: usize) !*Pool {
     const pool = try alloc.create(Pool);
     pool.* = .{ .io = io, .n = n };
+    if (@import("../../process_env.zig").get("WUKONG_CPU_SPIN")) |v|
+        pool.spin_limit = std.fmt.parseInt(usize, v, 10) catch pool.spin_limit;
     if (n <= 1) return pool;
     pool.threads = try alloc.alloc(std.Thread, n - 1);
     var i: usize = 0;

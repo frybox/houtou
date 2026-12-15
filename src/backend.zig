@@ -38,6 +38,11 @@ pub const cuda_built = @import("build_options").cuda_linked;
 pub const loadTensorF32 = cpu_ops.loadTensorF32;
 pub const relative_attention = @import("backends/relative_attention.zig");
 pub const host_ops = @import("backends/cpu/host_ops.zig");
+/// 主机预解码 4-bit IQ3 权重块大小（qs[128] + scales[8] + float d）。
+pub const iq3_dec_block_bytes: usize = 140;
+pub fn decodeHostIq3(kind: u8, src: []const u8, dst: []u8, blocks: usize) void {
+    cpu_ops.decodeHostIq3(kind, src, dst, blocks);
+}
 
 pub const QuantRow = gguf.QuantRow;
 
@@ -1279,6 +1284,19 @@ pub const MatvecContext = union(Kind) {
             .cpu => |*c| cpu_ops.matvecExperts2(c, m0, m1, planes, x, out0, out1),
             .cuda => unreachable,
         }
+    }
+    /// 主机预解码 4-bit IQ3 的单投影/双投影 matvec；不支持时返回 false。
+    pub fn matvecExpertsDec(o: *MatvecContext, m: Matrix, dec: []const u8, planes: []const usize, xs: []const []const f32, out: []f32, dec_kind: u8) bool {
+        return switch (o.*) {
+            .cpu => |*c| cpu_ops.matvecExpertsDec(c, m, dec, planes, xs, out, dec_kind),
+            .cuda => false,
+        };
+    }
+    pub fn matvecExperts2Dec(o: *MatvecContext, m0: Matrix, dec0: []const u8, m1: Matrix, dec1: []const u8, planes: []const usize, x: []const f32, out0: []f32, out1: []f32, dec_kind: u8) bool {
+        return switch (o.*) {
+            .cpu => |*c| cpu_ops.matvecExperts2Dec(c, m0, dec0, m1, dec1, planes, x, out0, out1, dec_kind),
+            .cuda => false,
+        };
     }
     /// 跨 token 批量计算两个专家投影，每个输入只量化一次。
     pub fn matvecExperts2Batch(o: *MatvecContext, m0: Matrix, m1: Matrix, planes: []const usize, token_rows: []const usize, x: []const f32, out0: []f32, out1: []f32, groups: ?[]const usize) void {

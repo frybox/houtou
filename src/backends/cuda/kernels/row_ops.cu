@@ -494,7 +494,7 @@ extern "C" int ht_delta_rows(float *s, const float *q, const float *k, const flo
                              const float *b, float *y, float *snap, float *snap1, int dim, int nk, int nv, int rows,
                              int qk_stride, int v_stride, cudaStream_t st) {
     const dim3 grid((dim + 3) / 4, nv);
-    if (dim == 128 && rows > 2)
+    if (dim == 128 && (rows > 2 || rows == 1))
         delta_rows128<<<dim3((dim + 15) / 16, nv), 128, 0, st>>>(s, q, k, v, g, b, y, snap, snap1, nk, nv, rows, dim, qk_stride, v_stride);
     else delta_rows<<<grid, 128, 0, st>>>(s, q, k, v, g, b, y, snap, snap1, dim, nk, nv, rows, qk_stride, v_stride);
     return cudaGetLastError();

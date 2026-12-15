@@ -920,6 +920,81 @@ float q4_k_q8_k(int n, const void * vx, const void * vy)
         : k256_q4_k_q8_k_scalar(n, (const uint8_t *)vx, (const uint8_t *)vy);
 }
 
+// 预填充复用：同一 Q4_K 权重行一次解 4 个 token 的激活。
+#if defined(__AVX2__)
+static void k256_q4_k_q8_k_multi_avx2(int n, const uint8_t * vx, const uint8_t * const * vys, float * out, int count)
+{
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    const int nb = n / 256;
+    for (int base = 0; base < count; base += 4) {
+        const int nt = count - base < 4 ? count - base : 4;
+        __m256 acc[4];
+        float accm[4];
+        for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); accm[t] = 0.0f; }
+        for (int i = 0; i < nb; i++) {
+            const uint8_t * x = vx + (size_t)i * 144;
+            const float xd = k256_f16_at(x, 0);
+            const float xdmin = k256_f16_at(x, 2);
+            uint8_t sm[16];
+            k256_unpack_scale_min(x + 4, sm);
+            const __m128i mins = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(sm + 8)));
+            for (int t = 0; t < nt; ++t) {
+                const uint8_t * y = vys[base + t] + (size_t)i * 292;
+                const __m256i q8sums = _mm256_loadu_si256((const __m256i *)(y + 260));
+                const __m128i lo = _mm256_castsi256_si128(q8sums);
+                const __m128i hi = _mm256_extracti128_si256(q8sums, 1);
+                const __m128i q8s = _mm_hadd_epi16(lo, hi);
+                const __m128i prod = _mm_madd_epi16(mins, q8s);
+                __m128i p2 = _mm_hadd_epi32(prod, prod);
+                p2 = _mm_hadd_epi32(p2, p2);
+                const int corr = _mm_cvtsi128_si32(p2);
+                accm[t] += -(k256_q8k_d(y) * xdmin) * (float)corr;
+            }
+            __m256i sumi[4];
+            for (int t = 0; t < nt; ++t) sumi[t] = _mm256_setzero_si256();
+            const uint8_t * q4 = x + 16;
+            for (int c = 0; c < 4; c++) {
+                const __m256i q4bits = _mm256_loadu_si256((const __m256i *)(q4 + c * 32));
+                const __m256i q4l = _mm256_and_si256(q4bits, m4);
+                const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
+                const __m256i scal = _mm256_set1_epi16((short)sm[2 * c]);
+                const __m256i scah = _mm256_set1_epi16((short)sm[2 * c + 1]);
+                for (int t = 0; t < nt; ++t) {
+                    const int8_t * q8 = (const int8_t *)(vys[base + t] + (size_t)i * 292 + 4) + c * 64;
+                    __m256i pl = _mm256_maddubs_epi16(q4l, _mm256_loadu_si256((const __m256i *)q8));
+                    pl = _mm256_madd_epi16(scal, pl);
+                    __m256i ph = _mm256_maddubs_epi16(q4h, _mm256_loadu_si256((const __m256i *)(q8 + 32)));
+                    ph = _mm256_madd_epi16(scah, ph);
+                    sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(pl, ph));
+                }
+            }
+            for (int t = 0; t < nt; ++t) {
+                const float dy = k256_q8k_d(vys[base + t] + (size_t)i * 292);
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dy * xd), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            const __m128 lo = _mm256_castps256_ps128(acc[t]);
+            const __m128 hi = _mm256_extractf128_ps(acc[t], 1);
+            __m128 s = _mm_add_ps(lo, hi);
+            s = _mm_hadd_ps(s, s);
+            s = _mm_hadd_ps(s, s);
+            out[base + t] = _mm_cvtss_f32(s) + accm[t];
+        }
+    }
+}
+#endif
+void q4_k_q8_k_multi(int n, const void * weights, const void * const * inputs, float * out, int count)
+{
+#if defined(__AVX2__)
+    if (count > 1 && cpu_has_avx2()) {
+        k256_q4_k_q8_k_multi_avx2(n, (const uint8_t *)weights, (const uint8_t * const *)inputs, out, count);
+        return;
+    }
+#endif
+    for (int t = 0; t < count; ++t) out[t] = q4_k_q8_k(n, weights, inputs[t]);
+}
+
 float q5_k_q8_k(int n, const void * vx, const void * vy)
 {
     return cpu_has_avx2()

@@ -443,6 +443,204 @@ __global__ void wk_k_mul_mat_vec_q_split_t(const unsigned char *__restrict__ w,
     }
 }
 // ---------------------------------------------------------------------------
+// Q6_K 的 warp-per-row 解码点积。
+//
+// 旧路径在 cols=2048（nblk=8）时每个 warp 只有 8/32 个 lane 有效（一个 lane
+// 负责整个 256 元素块，还要把整块展开到本地 w8[256]）。这里改为 4 个 lane
+// 合算一个 256 元素块：32 个 lane 一次覆盖 8 个块，每 lane 负责连续两个
+// 32 元素单元（64 个元素），全部元素都直接按 6 位打包布局解成 int8 喂给
+// dp4a，不再经过本地数组。整数部分跨 lane 精确求和后再乘块比例，各块按
+// 顺序由 lane 0 折叠，结果与旧 wk_dot_1blk/coop 路径逐位一致。
+// 只读权重/激活，不需要 wk_ld_u32 的 memory clobber（那会让编译器无法调度
+// 这些载入，并把巨型 split 模板的 ptxas 时间拖到数分钟）。
+static __device__ __forceinline__ unsigned short q6_nc_u16(const unsigned char *p) {
+    unsigned short v;
+    asm("ld.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+static __device__ __forceinline__ unsigned int q6_nc_u32(const unsigned char *p) {
+    const unsigned int lo = q6_nc_u16(p);
+    const unsigned int hi = q6_nc_u16(p + 2);
+    return lo | (hi << 16);
+}
+__global__ void wk_k_q6k_matvec_warp(const unsigned char *__restrict__ w,
+                                     const unsigned char *__restrict__ xq,
+                                     float *__restrict__ out, int rows, int cols) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= rows) return;
+    const int nblk = cols / 256;
+    const unsigned char *wrow = w + (size_t)row * (size_t)nblk * 210;
+    const int part = lane & 3;
+    const int h = part >> 1;
+    const int hi_nib = part & 1;
+    const int ql_shift = hi_nib ? 4 : 0;
+    float acc = 0.0f;
+    for (int b0 = 0; b0 < nblk; b0 += 8) {
+        const int b = b0 + (lane >> 2);
+        const bool live = b < nblk;
+        const unsigned char *wb = wrow + (size_t)(live ? b : b0) * 210;
+        const unsigned char *ab = xq + (size_t)(live ? b : b0) * 292;
+        int isum = 0;
+        if (live) {
+            const signed char *sc = (const signed char *)(wb + 192);
+            // 每个 lane 负责两个连续 32 元素单元：u0=2*part、u1=u0+1。
+            // 单元 2k/2k+1 共用同一份 qh 半块；ql 则分别落在 ql 的低/高 32 字节。
+            const unsigned char *ql0 = wb + h * 64;
+            const unsigned char *ql1 = ql0 + 32;
+            const unsigned char *qhp = wb + 128 + h * 32;
+            const unsigned char *q8 = ab + 4;
+            const unsigned char *ap0 = q8 + (2 * part) * 32;
+            const unsigned char *ap1 = ap0 + 32;
+            const int qh_shift = 4 * hi_nib;
+            int lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+#pragma unroll
+            for (int k = 0; k < 32; k += 4) {
+                const unsigned int qh4 = q6_nc_u32(qhp + k);
+                const unsigned int ql4_0 = q6_nc_u32(ql0 + k);
+                const unsigned int ql4_1 = q6_nc_u32(ql1 + k);
+                const unsigned int a4_0 = q6_nc_u32(ap0 + k);
+                const unsigned int a4_1 = q6_nc_u32(ap1 + k);
+                const unsigned int val0 = ((ql4_0 >> ql_shift) & 0x0f0f0f0fu) |
+                                          (((qh4 >> qh_shift) & 0x03030303u) << 4);
+                const unsigned int val1 = ((ql4_1 >> ql_shift) & 0x0f0f0f0fu) |
+                                          (((qh4 >> (qh_shift + 2)) & 0x03030303u) << 4);
+                // 6 位无符号值 0..63 转成有符号 int8（减 32）：直接异或 0x20
+                // 在值 <32 时得到 +32..+63 而不是 -32..-1；用 |0x80 防跨字节借位。
+                const int wv0 = (int)(((val0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+                const int wv1 = (int)(((val1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+                if (k < 16) {
+                    lo0 = wk_dp4a(wv0, (int)a4_0, lo0);
+                    lo1 = wk_dp4a(wv1, (int)a4_1, lo1);
+                } else {
+                    hi0 = wk_dp4a(wv0, (int)a4_0, hi0);
+                    hi1 = wk_dp4a(wv1, (int)a4_1, hi1);
+                }
+            }
+            const int u0 = 2 * part;
+            isum = lo0 * (int)sc[2 * u0] + hi0 * (int)sc[2 * u0 + 1] +
+                   lo1 * (int)sc[2 * u0 + 2] + hi1 * (int)sc[2 * u0 + 3];
+        }
+        // 4 个 lane 的整数部分先精确求和，再乘该块比例。
+        isum += __shfl_down_sync(0xffffffffu, isum, 2, 4);
+        isum += __shfl_down_sync(0xffffffffu, isum, 1, 4);
+        float blk = 0.0f;
+        if (live && part == 0) {
+            const float dy = __uint_as_float(q6_nc_u32(ab));
+            const float d = __fmul_rn(wk_f16_at(wb, 208), dy);
+            blk = __fmul_rn(d, (float)isum);
+        }
+        // lane0 按 b 顺序折叠本轮的 8 个块（与 coop 的 b=0..nblk-1 一致）。
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float bi = __shfl_sync(0xffffffffu, blk, 4 * i);
+            if (b0 + i < nblk) acc = __fadd_rn(acc, bi);
+        }
+    }
+    if (lane == 0) out[row] = acc;
+}
+
+// Q6_K 单 token 的共享内存版本：每个 warp 负责一行，先把整行权重和整份
+// 激活用合并访问搬进共享内存（行字节数 = nblk*210，nblk 为 8 的倍数时
+// 16 字节对齐，可用 uint4），再在共享内存里解码。旧版直接从全局内存做
+// 2 字节窄读，warp 内 32 个 lane 落在 16 个不同 sector，L1 请求放大数倍，
+// 实测 head(248320x2048) 只有 103 GB/s；共享版约 177 GB/s。
+static __device__ __forceinline__ unsigned short q6s_u16(const unsigned char *p) {
+    return *reinterpret_cast<const unsigned short *>(p);
+}
+static __device__ __forceinline__ unsigned int q6s_u32(const unsigned char *p) {
+    return (unsigned int)q6s_u16(p) | ((unsigned int)q6s_u16(p + 2) << 16);
+}
+template <int WARPS>
+__global__ void wk_k_q6k_matvec_smem(const unsigned char *__restrict__ w,
+                                     const unsigned char *__restrict__ xq,
+                                     float *__restrict__ out, int rows, int cols) {
+    extern __shared__ unsigned char smem[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nblk = cols / 256;
+    const int row = blockIdx.x * WARPS + warp;
+    const int act_bytes = nblk * 292;
+    const int row_bytes = nblk * 210;
+    const int act_pad = (act_bytes + 15) & ~15;
+    const int row_pad = (row_bytes + 15) & ~15;
+    const int words = act_bytes >> 2;
+    unsigned int *adst = reinterpret_cast<unsigned int *>(smem);
+    const unsigned int *asrc = reinterpret_cast<const unsigned int *>(xq);
+    for (int i = tid; i < words; i += WARPS * 32) adst[i] = asrc[i];
+    __syncthreads();
+    if (row >= rows) return;
+    unsigned char *sbuf = smem + act_pad + warp * row_pad;
+    const unsigned char *src = w + (size_t)row * (size_t)row_bytes;
+    const uint4 *vsrc = reinterpret_cast<const uint4 *>(src);
+    uint4 *vdst = reinterpret_cast<uint4 *>(sbuf);
+    const int nvec = row_bytes >> 4;
+    for (int i = lane; i < nvec; i += 32) vdst[i] = vsrc[i];
+    __syncwarp();
+
+    const int part = lane & 3;
+    const int h = part >> 1;
+    const int hi_nib = part & 1;
+    const int ql_shift = hi_nib ? 4 : 0;
+    float acc = 0.0f;
+    for (int b0 = 0; b0 < nblk; b0 += 8) {
+        const int b = b0 + (lane >> 2);
+        const bool live = b < nblk;
+        const unsigned char *wb = sbuf + (live ? b : b0) * 210;
+        const unsigned char *ab = smem + (live ? b : b0) * 292;
+        int isum = 0;
+        if (live) {
+            const signed char *sc = reinterpret_cast<const signed char *>(wb + 192);
+            const unsigned char *ql0 = wb + h * 64;
+            const unsigned char *ql1 = ql0 + 32;
+            const unsigned char *qhp = wb + 128 + h * 32;
+            const unsigned char *q8 = ab + 4;
+            const unsigned char *ap0 = q8 + (2 * part) * 32;
+            const unsigned char *ap1 = ap0 + 32;
+            const int qh_shift = 4 * hi_nib;
+            int lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+#pragma unroll
+            for (int k = 0; k < 32; k += 4) {
+                const unsigned int qh4 = q6s_u32(qhp + k);
+                const unsigned int ql4_0 = q6s_u32(ql0 + k);
+                const unsigned int ql4_1 = q6s_u32(ql1 + k);
+                const unsigned int a4_0 = q6s_u32(ap0 + k);
+                const unsigned int a4_1 = q6s_u32(ap1 + k);
+                const unsigned int val0 = ((ql4_0 >> ql_shift) & 0x0f0f0f0fu) |
+                                          (((qh4 >> qh_shift) & 0x03030303u) << 4);
+                const unsigned int val1 = ((ql4_1 >> ql_shift) & 0x0f0f0f0fu) |
+                                          (((qh4 >> (qh_shift + 2)) & 0x03030303u) << 4);
+                const int wv0 = (int)(((val0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+                const int wv1 = (int)(((val1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+                if (k < 16) {
+                    lo0 = wk_dp4a(wv0, (int)a4_0, lo0);
+                    lo1 = wk_dp4a(wv1, (int)a4_1, lo1);
+                } else {
+                    hi0 = wk_dp4a(wv0, (int)a4_0, hi0);
+                    hi1 = wk_dp4a(wv1, (int)a4_1, hi1);
+                }
+            }
+            const int u0 = 2 * part;
+            isum = lo0 * (int)sc[2 * u0] + hi0 * (int)sc[2 * u0 + 1] +
+                   lo1 * (int)sc[2 * u0 + 2] + hi1 * (int)sc[2 * u0 + 3];
+        }
+        isum += __shfl_down_sync(0xffffffffu, isum, 2, 4);
+        isum += __shfl_down_sync(0xffffffffu, isum, 1, 4);
+        float blk = 0.0f;
+        if (live && part == 0) {
+            float dy;
+            memcpy(&dy, ab, 4);
+            blk = __fmul_rn(__fmul_rn(wk_f16_at(wb, 208), dy), (float)isum);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float bi = __shfl_sync(0xffffffffu, blk, 4 * i);
+            if (b0 + i < nblk) acc = __fadd_rn(acc, bi);
+        }
+    }
+    if (lane == 0) out[row] = acc;
+}
+
+// ---------------------------------------------------------------------------
 // f16 / bf16 weights x f32 activation (the "w16" family).
 //
 // f16 and bf16 have no block metadata, so there is nothing to quantize: the
@@ -1022,6 +1220,20 @@ extern "C" int wk_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
     // (measured: 27B IQ3_XXS prefill 11.3 -> 10.1 t/s when it was forced to stay
     // on this kernel at k=525).
     if (tokens <= wk_coop_max_tokens(ttype)) {
+        // Q6_K 单 token 解码走专用 4-lane/块 warp kernel：旧 coop 路径每行只用
+        // nblk 个 lane（cols=2048 时仅 8/32），且每 lane 在本地展开 256 字节。
+        if (ttype == WK_TT_Q6_K && tokens == 1) {
+            const int nblk_k = cols / 256;
+            const size_t act_pad_k = ((size_t)nblk_k * 292 + 15) & ~(size_t)15;
+            const size_t row_pad_k = ((size_t)nblk_k * 210 + 15) & ~(size_t)15;
+            const size_t shmem_k = act_pad_k + 8 * row_pad_k;
+            if (cols % 2048 == 0 && shmem_k <= 48u * 1024u) {
+                wk_k_q6k_matvec_smem<8><<<(rows + 7) / 8, 256, shmem_k, stream>>>(d_w, d_xq, d_out, rows, cols);
+            } else {
+                wk_k_q6k_matvec_warp<<<(rows + 3) / 4, 128, 0, stream>>>(d_w, d_xq, d_out, rows, cols);
+            }
+            return (int)cudaGetLastError();
+        }
         // 保留显式内核调优开关；新布局仅在实测的 Ada 架构上默认启用。
         static const bool use_small = !getenv("WUKONG_CUDA_NOSPLIT") && !getenv("WUKONG_CUDA_SPLIT_TT") &&
             !getenv("WUKONG_CUDA_SPLIT") && !getenv("WUKONG_CUDA_COOP_WARPS") &&

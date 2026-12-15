@@ -32,9 +32,13 @@ extern fn wk_project_q8_gate_mean_q8([*]const u8, [*]const u8, F, F, c_int, c_in
 extern fn wk_launch_scaled_silu_q8(F, [*]u8, F, c_int, c_int, c_int, f32, c_int, P) c_int;
 extern fn wk_project_f32_router_gate(F, F, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_q8_pack([*]const u8, [*]u8, c_int, c_int, P) c_int;
+extern fn wk_q8_pack_inplace([*]u8, c_int, c_int, P) c_int;
 extern fn wk_graph_q8_packed([*]const u8, F, F, c_int, c_int, [*]u8, c_int, P) c_int;
 extern fn wk_graph_q8_packed_group([*]const Q8Projection, c_int, c_int, F, c_int, P) c_int;
 extern fn wk_graph_q8_packed_pretok([*]const u8, [*]const u8, F, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_q6k_soa_pack_inplace([*]u8, c_int, c_int, P) c_int;
+extern fn wk_launch_q6k_soa_f32([*]const u8, [*]const f32, F, c_int, c_int, [*]u8, P) c_int;
+extern fn wk_graph_q6k_soa_group([*]const [*]const u8, [*]const F, [*]const c_int, c_int, c_int, C, [*]u8, P) c_int;
 extern fn wk_project_q8_gate_mean_packed([*]const u8, [*]const u8, F, F, c_int, c_int, P) c_int;
 extern fn wk_stream_norm_q8(F, C, F, [*]u8, c_int, c_int, f32, c_int, P) c_int;
 extern fn wk_swiglu_q8(F, F, [*]u8, c_int, c_int, c_int, P) c_int;
@@ -182,6 +186,8 @@ pub const Graph = struct {
     q8_packed: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     q8_pack_disabled: bool = false,
     q8_pack_pending: bool = false,
+    /// 已原地重排成行内 SoA 的 Q6_K 稠密权重设备指针集合。
+    q6_soa: std.AutoHashMapUnmanaged(usize, void) = .empty,
     /// 并行分支流与事件；仅在捕获图的期间使用。
     par_stream: P = null,
     fork_event: P = null,
@@ -235,6 +241,7 @@ pub const Graph = struct {
         if (g.stream != null) _ = cudaStreamDestroy(g.stream);
         g.allocs.deinit(g.a);
         g.q8_packed.deinit(g.a);
+        g.q6_soa.deinit(g.a);
         g.graphs.deinit(g.a);
     }
     pub fn alloc(g: *Graph, n: usize) !Vec {
@@ -282,6 +289,39 @@ pub const Graph = struct {
         };
         g.q8_pack_pending = true;
         return buf.ptr;
+    }
+    /// 预填充完成后把稠密 q8_0 权重原地重排成紧凑布局。
+    /// 原始与紧凑布局每行字节数相同，原地重排不再额外占用一份显存；代价是
+    /// 重排后原始布局失效，需要原始布局的预填充路径必须在此之前完成（或者
+    /// 在下一次 generate 开始前用 restoreRawQ8 从主机映射恢复）。
+    pub fn packQ8InPlace(g: *Graph, m: b.Matrix) !void {
+        if (g.q8_pack_disabled or m.kind != .q8_0 or m.planes != 1 or
+            m.cols < 256 or m.cols % 256 != 0 or m.rows == 0) return;
+        const raw = m.device orelse return;
+        const key = @intFromPtr(raw);
+        if (g.q8_packed.contains(key)) return;
+        try check(wk_q8_pack_inplace(raw, ci(m.cols), ci(m.rows), g.stream));
+        try g.q8_packed.put(g.a, key, key);
+    }
+    /// 把上一轮 generate 原地重排过的稠密 q8_0 权重恢复为 GGUF 原始布局。
+    pub fn restoreRawQ8(g: *Graph, m: b.Matrix) !void {
+        if (m.kind != .q8_0 or m.planes != 1 or m.cols < 256 or m.cols % 256 != 0 or m.rows == 0) return;
+        const raw = m.device orelse return;
+        try check(cudaMemcpyAsync(@ptrCast(raw), @ptrCast(m.bytes.ptr), m.bytes.len, 1, g.stream));
+    }
+    /// Q6_K 稠密权重（cols=2048）原地重排成行内 SoA，供对齐 32-bit 解码。
+    pub fn packQ6KSoA(g: *Graph, m: b.Matrix) !void {
+        if (m.kind != .q6_k or m.planes != 1 or m.cols != 2048 or m.rows == 0) return;
+        const raw = m.device orelse return;
+        const key = @intFromPtr(raw);
+        if (g.q6_soa.contains(key)) return;
+        try check(wk_q6k_soa_pack_inplace(@ptrCast(raw), ci(m.cols), ci(m.rows), g.stream));
+        try g.q6_soa.put(g.a, key, {});
+    }
+    pub fn restoreRawQ6K(g: *Graph, m: b.Matrix) !void {
+        if (m.kind != .q6_k or m.planes != 1 or m.cols != 2048 or m.rows == 0) return;
+        const raw = m.device orelse return;
+        try check(cudaMemcpyAsync(@ptrCast(raw), @ptrCast(m.bytes.ptr), m.bytes.len, 1, g.stream));
     }
     fn flushQ8Packs(g: *Graph) !void {
         if (!g.q8_pack_pending) return;
@@ -340,6 +380,13 @@ pub const Graph = struct {
     }
     pub fn waitCopy(g: *Graph) !void {
         try check(cudaStreamWaitEvent(g.stream, g.copy_event, 0));
+    }
+    /// 等待拷贝流上已排入的专家换槽传输完成（解码 token 开始前调用一次）。
+    pub fn syncCopyStream(g: *Graph) !void {
+        try check(cudaStreamSynchronize(g.copy_stream));
+    }
+    pub fn copyStream(g: *Graph) P {
+        return g.copy_stream;
     }
     /// 只等待已排入的 D2H 路由/激活读回，不等待之后排入的共享专家计算图。
     pub fn recordRoute(g: *Graph) !void {
@@ -618,7 +665,12 @@ pub const Graph = struct {
         // 首次初始化 cuBLAS 的成本由长批次摊销，同一会话的短尾批次可复用句柄。
         // 多流输入会将同一词元展开为多行，冷启动门槛按实际词元数判断。
         const batch = @min(tokens, g.batch_tokens);
-        const dense_batch = batch >= 1024 or (batch == 896 and kernelComputeCapability() == 809) or (g.dense != null and tokens >= 128);
+        // $WUKONG_QWEN4_DENSE_MODE 调试：0 默认；1 跳过 short_tile(b^T WMMA)
+        // 让大行投影走整数 mmq/分块路径；2 强制 cuBLAS 批路径。
+        const mode = @import("../../process_env.zig").get("WUKONG_QWEN4_DENSE_MODE") orelse "0";
+        const skip_short_tile = std.mem.eql(u8, mode, "1");
+        const force_cublas = std.mem.eql(u8, mode, "2");
+        const dense_batch = force_cublas or batch >= 1024 or (batch == 896 and kernelComputeCapability() == 809) or (g.dense != null and tokens >= 128);
         // 长批窄投影直接输出 FP32，复用会话句柄可省去 K 切片的写回和归约。
         if (m.kind == .f32 and g.dense != null and tokens >= 128 and rows >= 128 and rows <= 512 and m.cols >= 1024 and split == rows) {
             if (g.recording and wk_dense_project_f32(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens)) != 0)
@@ -631,7 +683,7 @@ pub const Graph = struct {
             else => false,
         };
         // 冷启动的短批次在对齐形状上直接用张量核，省去首次创建句柄的时间。
-        const short_tile = !dense_batch and @min(tokens, g.batch_tokens) >= 128 and m.cols % 16 == 0 and rows % 16 == 0;
+        const short_tile = !skip_short_tile and !dense_batch and @min(tokens, g.batch_tokens) >= 128 and m.cols % 16 == 0 and rows % 16 == 0;
         if ((dense_batch or short_tile) and dense_shape and kernelComputeCapability() >= 800) {
             if (dense_batch and g.dense == null) {
                 const workspace = try g.alloc(1024 * 1024);
@@ -685,8 +737,11 @@ pub const Graph = struct {
             const q = g.tmp(x.len + 64);
             if (g.recording) {
                 const kind = @backingInt(m.kind);
+                const q6_packed = m.kind == .q6_k and m.planes == 1 and m.cols == 2048 and m.device != null and g.q6_soa.contains(@intFromPtr(m.device.?));
                 if (packed_q8) |pk| {
                     try check(wk_graph_q8_packed(@ptrCast(pk), x.ptr, out.ptr, ci(m.cols), ci(rows), @ptrCast(q.ptr), ci(tokens), g.stream));
+                } else if (tokens == 1 and q6_packed) {
+                    try check(wk_launch_q6k_soa_f32(m.device.?, x.ptr, out.ptr, ci(rows), ci(m.cols), @as([*]u8, @ptrCast(q.ptr)), g.stream));
                 } else if (tokens == 1) {
                     try check(wk_graph_matvec(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, g.stream));
                 } else if (m.kind == .q8_0 and tokens <= 8 and m.cols >= 256) {
@@ -714,6 +769,7 @@ pub const Graph = struct {
         if (tokens == 1 and cols <= 8192 and cols % 256 == 0) {
             for (0..n) |i| {
                 if (done[i] or matrices[i].kind != .q6_k or matrices[i].cols != cols or inputs[i].len != cols) continue;
+                const first_soa = matrices[i].device != null and g.q6_soa.contains(@intFromPtr(matrices[i].device.?));
                 var ws: [6][*]const u8 = undefined;
                 var os: [6]F = undefined;
                 var rs: [6]c_int = undefined;
@@ -721,7 +777,8 @@ pub const Graph = struct {
                 var cnt: usize = 0;
                 for (i..n) |j| {
                     if (done[j] or matrices[j].kind != .q6_k or matrices[j].cols != cols or
-                        inputs[j].len != cols or inputs[j].ptr != inputs[i].ptr) continue;
+                        inputs[j].len != cols or inputs[j].ptr != inputs[i].ptr or matrices[j].device == null) continue;
+                    if (g.q6_soa.contains(@intFromPtr(matrices[j].device.?)) != first_soa) continue;
                     out[j] = g.tmp(matrices[j].rows);
                     ws[cnt] = matrices[j].device.?;
                     os[cnt] = out[j].ptr;
@@ -732,7 +789,13 @@ pub const Graph = struct {
                 if (cnt >= 2) {
                     for (idx[0..cnt]) |j| done[j] = true;
                     const q = g.tmp(cols / 256 * 73);
-                    if (g.recording) try check(wk_graph_matvec_q6k_group(&ws, &os, &rs, ci(cnt), ci(cols), inputs[i].ptr, @ptrCast(q.ptr), g.stream));
+                    if (g.recording) {
+                        if (first_soa and cols == 2048) {
+                            try check(wk_graph_q6k_soa_group(&ws, &os, &rs, ci(cnt), ci(cols), inputs[i].ptr, @as([*]u8, @ptrCast(q.ptr)), g.stream));
+                        } else {
+                            try check(wk_graph_matvec_q6k_group(&ws, &os, &rs, ci(cnt), ci(cols), inputs[i].ptr, @ptrCast(q.ptr), g.stream));
+                        }
+                    }
                 } else {
                     for (idx[0..cnt]) |j| done[j] = false;
                 }
