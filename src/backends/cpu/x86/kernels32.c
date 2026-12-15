@@ -291,6 +291,74 @@ static float k32_iq4_nl_q8_0_avx2(int n, const void* vx, const void* vy) {
     return sumf;
 }
 
+/* AVX512 VNNI 版本一次处理两个 IQ4_NL 块：低 256 位块用 vpshufb 查表得到
+ * 有符号权重，u8×s8 的 dpbusd 直接做整数点积，省去 AVX2 的符号扩展和
+ * 中间 i16 加法。精确整数和与 AVX2 相同，再按各自块比例转 float 累加。 */
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")))
+static inline float k32_hsum512_ps(__m512 x) {
+    __m256 a = _mm512_castps512_ps256(x);
+    __m256 b = _mm512_extractf32x8_ps(x, 1);
+    __m256 c = _mm256_add_ps(a, b);
+    __m128 d = _mm_add_ps(_mm256_castps256_ps128(c), _mm256_extractf128_ps(c, 1));
+    d = _mm_add_ps(d, _mm_movehl_ps(d, d));
+    d = _mm_add_ss(d, _mm_movehdup_ps(d));
+    return _mm_cvtss_f32(d);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")))
+static float k32_iq4_nl_q8_0_avx512(int n, const void* vx, const void* vy) {
+    const uint8_t* x = (const uint8_t*)vx;
+    const uint8_t* y = (const uint8_t*)vy;
+    const int nb = n / 32;
+    const __m256i lut = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128((const __m128i*)kvalues_iq4nl));
+    const __m256i lowMask = _mm256_set1_epi8(0x0F);
+    const __m512i lut512 = _mm512_broadcast_i64x4(lut);
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 acc = _mm512_setzero_ps();
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        const uint8_t* xb0 = x + ib * 18;
+        const uint8_t* xb1 = xb0 + 18;
+        const uint8_t* yb0 = y + ib * 34;
+        const uint8_t* yb1 = yb0 + 34;
+        const float dx0 = k32_f16_to_f32((uint16_t)(xb0[0] | ((uint32_t)xb0[1] << 8)));
+        const float dx1 = k32_f16_to_f32((uint16_t)(xb1[0] | ((uint32_t)xb1[1] << 8)));
+        const float dy0 = k32_f16_to_f32((uint16_t)(yb0[0] | ((uint32_t)yb0[1] << 8)));
+        const float dy1 = k32_f16_to_f32((uint16_t)(yb1[0] | ((uint32_t)yb1[1] << 8)));
+        const __m128i t0 = _mm_loadu_si128((const __m128i*)(xb0 + 2));
+        const __m128i t1 = _mm_loadu_si128((const __m128i*)(xb1 + 2));
+        const __m256i b0 = _mm256_and_si256(lowMask, _mm256_set_m128i(_mm_srli_epi16(t0, 4), t0));
+        const __m256i b1 = _mm256_and_si256(lowMask, _mm256_set_m128i(_mm_srli_epi16(t1, 4), t1));
+        const __m512i idx = _mm512_inserti64x4(_mm512_castsi256_si512(b0), b1, 1);
+        const __m512i w = _mm512_shuffle_epi8(lut512, idx);
+        const __m256i y0 = _mm256_loadu_si256((const __m256i*)(yb0 + 2));
+        const __m256i y1 = _mm256_loadu_si256((const __m256i*)(yb1 + 2));
+        const __m512i yy = _mm512_inserti64x4(_mm512_castsi256_si512(y0), y1, 1);
+        const __m512i aw = _mm512_abs_epi8(w);
+        const __mmask64 neg = _mm512_cmpgt_epi8_mask(zero, w);
+        const __m512i sy = _mm512_mask_sub_epi8(yy, neg, zero, yy);
+        const __m512i prod = _mm512_dpbusd_epi32(zero, aw, sy);
+        const __m512 sc = _mm512_insertf32x8(
+            _mm512_castps256_ps512(_mm256_set1_ps(dx0 * dy0)),
+            _mm256_set1_ps(dx1 * dy1), 1);
+        acc = _mm512_fmadd_ps(sc, _mm512_cvtepi32_ps(prod), acc);
+    }
+    float sumf = k32_hsum512_ps(acc);
+    if (nb & 1) {
+        const uint8_t* xb = x + ib * 18;
+        const uint8_t* yb = y + ib * 34;
+        const float dx = k32_f16_to_f32((uint16_t)(xb[0] | ((uint32_t)xb[1] << 8)));
+        const float dy = k32_f16_to_f32((uint16_t)(yb[0] | ((uint32_t)yb[1] << 8)));
+        const __m128i tmp = _mm_loadu_si128((const __m128i*)(xb + 2));
+        const __m256i idx = _mm256_and_si256(lowMask, _mm256_set_m128i(_mm_srli_epi16(tmp, 4), tmp));
+        const __m256i w = _mm256_shuffle_epi8(lut, idx);
+        const __m256i y32 = _mm256_loadu_si256((const __m256i*)(yb + 2));
+        sumf += dx * dy * (float)k32_dot32_i8_i8(w, y32);
+    }
+    return sumf;
+}
+
 #else /* !__AVX2__ : thin scalar wrappers (see scalar impls below) */
 
 /* forward decls so the wrappers compile before the scalar bodies */
@@ -393,7 +461,17 @@ float q4_1_q8_0(int n, const void* vx, const void* vy) {
 }
 
 float iq4_nl_q8_0(int n, const void* vx, const void* vy) {
-    return cpu_has_avx2() ? k32_iq4_nl_q8_0_avx2(n, vx, vy) : k32_iq4_nl_q8_0_scalar(n, vx, vy);
+#if defined(__AVX2__)
+    static int cached_avx512 = -1;
+    if (cached_avx512 < 0)
+        cached_avx512 = cpu_has_avx512f() && cpu_has_avx512bw() && cpu_has_avx512vl() &&
+                        cpu_has_avx512dq() && cpu_has_avx512_vnni();
+    if (cached_avx512) return k32_iq4_nl_q8_0_avx512(n, vx, vy);
+    if (cpu_has_avx2()) return k32_iq4_nl_q8_0_avx2(n, vx, vy);
+    return k32_iq4_nl_q8_0_scalar(n, vx, vy);
+#else
+    return k32_iq4_nl_q8_0_scalar(n, vx, vy);
+#endif
 }
 
 /*

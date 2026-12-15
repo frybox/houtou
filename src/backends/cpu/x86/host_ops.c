@@ -190,7 +190,52 @@ void wk_host_block_attention(float *out, const float *q, const float *ck, const 
         }
     }
 }
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+extern int cpu_has_avx2(void);
+extern int cpu_has_fma(void);
+__attribute__((target("avx2,fma")))
+static inline __m256 host_exp_ps(__m256 x) {
+    x = _mm256_max_ps(_mm256_set1_ps(-87.0f), x);
+    x = _mm256_min_ps(_mm256_set1_ps(88.0f), x);
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
+    r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
+    __m256 p = _mm256_set1_ps(1.0f / 720.0f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 120.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    __m256i bits = _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23);
+    bits = _mm256_add_epi32(bits, _mm256_set1_epi32(127 << 23));
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(bits));
+}
+__attribute__((target("avx2,fma")))
+static void host_swiglu_avx2(float *gate, const float *up, int n) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 g = _mm256_loadu_ps(gate + i);
+        const __m256 u = _mm256_loadu_ps(up + i);
+        const __m256 e = host_exp_ps(_mm256_sub_ps(_mm256_setzero_ps(), g));
+        const __m256 s = _mm256_div_ps(g, _mm256_add_ps(one, e));
+        _mm256_storeu_ps(gate + i, _mm256_mul_ps(s, u));
+    }
+    for (; i < n; ++i) gate[i] = gate[i] / (1 + expf(-gate[i])) * up[i];
+}
+#endif
 void wk_host_swiglu(float *gate, const float *up, int n) {
+#if defined(__x86_64__) || defined(__i386__)
+    static int vec = -1;
+    if (vec < 0) vec = cpu_has_avx2() && cpu_has_fma();
+    if (vec && n >= 8) {
+        host_swiglu_avx2(gate, up, n);
+        return;
+    }
+#endif
     for (int i = 0; i < n; ++i)
         gate[i] = gate[i] / (1 + expf(-gate[i])) * up[i];
 }

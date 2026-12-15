@@ -1352,17 +1352,41 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
             for (int t = 0; t < TOK; ++t)
                 acc[t] += w.x * x[t * cols + c] + w.y * x[t * cols + c + 8];
         }
+    } else if constexpr (TYPE == WK_TT_F32) {
+        const uintptr_t wbase = (uintptr_t)(weight + (size_t)row * cols * 4);
+        // 小列宽（数值夹具）保持原标量归约顺序，避免改变路由边界上的排序。
+        if (cols >= 256 && cols % 4 == 0 && (wbase & 15) == 0 && ((uintptr_t)x & 15) == 0) {
+            float4 accv[TOK] = {};
+            const int vectors = cols / 4;
+            const float4 *wv = reinterpret_cast<const float4 *>(weight + (size_t)row * cols * 4);
+            for (int c4 = (WARPS == 1 ? lane : threadIdx.x); c4 < vectors; c4 += 32 * WARPS) {
+                const float4 w = wv[c4];
+                for (int t = 0; t < TOK; ++t) {
+                    const float4 xv = reinterpret_cast<const float4 *>(x + t * cols)[c4];
+                    accv[t].x = fmaf(w.x, xv.x, accv[t].x);
+                    accv[t].y = fmaf(w.y, xv.y, accv[t].y);
+                    accv[t].z = fmaf(w.z, xv.z, accv[t].z);
+                    accv[t].w = fmaf(w.w, xv.w, accv[t].w);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < TOK; ++t)
+                acc[t] = (accv[t].x + accv[t].y) + (accv[t].z + accv[t].w);
+        } else {
+            for (int c = (WARPS == 1 ? lane : threadIdx.x); c < cols; c += 32 * WARPS) {
+                const size_t i = (size_t)row * cols + c;
+                const float w = ((const float *)weight)[i];
+#pragma unroll
+                for (int t = 0; t < TOK; ++t)
+                    acc[t] += w * x[t * cols + c];
+            }
+        }
     } else {
         for (int c = (WARPS == 1 ? lane : threadIdx.x); c < cols; c += 32 * WARPS) {
             size_t i = (size_t)row * cols + c;
-            float w;
-            if constexpr (TYPE == WK_TT_F32)
-                w = ((const float *)weight)[i];
-            else {
-                uint16_t v = ((const uint16_t *)weight)[i];
-                w = TYPE == WK_TT_BF16 ? __uint_as_float((unsigned)v << 16)
-                                        : __half2float(__ushort_as_half(v));
-            }
+            uint16_t v = ((const uint16_t *)weight)[i];
+            const float w = TYPE == WK_TT_BF16 ? __uint_as_float((unsigned)v << 16)
+                                               : __half2float(__ushort_as_half(v));
 #pragma unroll
             for (int t = 0; t < TOK; ++t)
                 acc[t] += w * x[t * cols + c];
@@ -1829,6 +1853,82 @@ extern "C" int wk_project_q8_gate_mean(const unsigned char *w, const float *inpu
     const int blocks = (width + 1) / 2;
     if (tokens == 1) q8_gate_mean<1><<<blocks, 256, 0, stream>>>(w, input, x, out, width);
     else if (tokens == 2) q8_gate_mean<2><<<blocks, 256, 0, stream>>>(w, input, x, out, width);
+    else return cudaErrorInvalidValue;
+    return cudaGetLastError();
+}
+// 与 q8_gate_mean 相同，但列宽可为任意 32 的倍数（如 low_rank=320）：
+// 输入只量化一次并放共享内存，每个 warp 计算一条流在一个输出通道上的点积。
+template<int Tokens>
+static __global__ void q8_gate_mean_cols(const unsigned char *weights, const float *input,
+                                         const float *x, float *out, int width, int cols, int blocks,
+                                         int stride) {
+    constexpr int Channels = 2;
+    extern __shared__ __align__(8) unsigned char qs[];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    for (int t = 0; t < Tokens; ++t) {
+        unsigned char *qt = qs + (size_t)t * stride;
+        for (int blk = warp; blk < blocks; blk += 8)
+            quantize_q8_plane(input + (size_t)t * cols, qt, blocks, blk);
+    }
+    __syncthreads();
+    const int s = warp / Channels, c = warp % Channels;
+    const int j = blockIdx.x * Channels + c;
+    const bool live = j < width;
+    const int part = lane % 4;
+    const unsigned char *wrow = weights + (size_t)(s * width + (live ? j : 0)) * (size_t)blocks * 34;
+    float sum[Tokens] = {};
+    for (int base = 0; base < blocks; base += 8) {
+        const int b = base + lane / 4;
+        const bool ok = live && b < blocks;
+        unsigned lo = 0, hi = 0;
+        float dw = 0;
+        if (ok) {
+            const unsigned char *wb = wrow + 34 * b;
+            dw = wk_f16_at(wb, 0);
+            lo = wk_ld_u32(wb + 2 + 8 * part);
+            hi = wk_ld_u32(wb + 6 + 8 * part);
+        }
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const unsigned char *a = qs + (size_t)t * stride;
+            int dot = 0;
+            if (ok) {
+                const uint2 v = reinterpret_cast<const uint2 *>(a)[4 * b + part];
+                dot = wk_dp4a(hi, v.y, wk_dp4a(lo, v.x, 0));
+            }
+            dot += __shfl_down_sync(~0u, dot, 2, 4);
+            dot += __shfl_down_sync(~0u, dot, 1, 4);
+            if (ok) sum[t] = __fadd_rn(sum[t], __fmul_rn(dw * wk_f16_at(a + blocks * 32, 2 * b), (float)dot));
+        }
+    }
+    __shared__ float gates[Tokens][4][Channels];
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        for (int d = 16; d >= 4; d >>= 1) sum[t] += __shfl_down_sync(~0u, sum[t], d);
+        if (lane == 0 && live) gates[t][s][c] = 1.f / (1.f + expf(-sum[t]));
+    }
+    __syncthreads();
+    if (threadIdx.x < Channels && blockIdx.x * Channels + threadIdx.x < width) {
+        const int channel = blockIdx.x * Channels + threadIdx.x;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            float total = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                total = fmaf(x[((size_t)t * 4 + i) * width + channel], gates[t][i][threadIdx.x], total);
+            out[t * width + channel] = total * .25f;
+        }
+    }
+}
+extern "C" int wk_project_q8_gate_mean_cols(const unsigned char *w, const float *input, const float *x,
+                                            float *out, int width, int cols, int tokens, cudaStream_t stream) {
+    if (cols <= 0 || cols > 512 || cols % 32) return cudaErrorInvalidValue;
+    const int blocks = cols / 32;
+    const int stride = (blocks * 34 + 7) / 8 * 8;
+    const int shared = tokens * stride;
+    const int grid = (width + 1) / 2;
+    if (tokens == 1) q8_gate_mean_cols<1><<<grid, 256, shared, stream>>>(w, input, x, out, width, cols, blocks, stride);
+    else if (tokens == 2) q8_gate_mean_cols<2><<<grid, 256, shared, stream>>>(w, input, x, out, width, cols, blocks, stride);
     else return cudaErrorInvalidValue;
     return cudaGetLastError();
 }

@@ -233,6 +233,18 @@ static void launch_small(const unsigned char *w, const unsigned char *x, float *
         wk_small_matvec<TYPE, TOKENS, 4, 1><<<rows, 128, 0, stream>>>(w, x, out, rows, cols / 256);
     }
 }
+// 多个同输入、同列宽的 Q6_K 矩阵共享一次激活量化，再逐个走原有小矩阵点积。
+extern "C" int wk_graph_matvec_q6k_group(const uint8_t *const *ws, float *const *outs, const int *rows,
+                                         int count, int cols, const float *x, uint8_t *q, cudaStream_t stream) {
+    if (count < 1 || count > 6 || cols <= 0 || cols % 256 || cols > 8192) return cudaErrorInvalidValue;
+    int rc = wk_launch_quantize_q8_K(x, q, cols / 256, stream);
+    if (rc) return rc;
+    for (int i = 0; i < count; i++) {
+        rc = wk_launch_mul_mat_vec(ws[i], q, outs[i], rows[i], cols, 1, WK_TT_Q6_K, stream);
+        if (rc) return rc;
+    }
+    return cudaGetLastError();
+}
 
 template <int TYPE>
 static int launch_tokens(const unsigned char *w, const unsigned char *x, float *out, int rows, int cols,

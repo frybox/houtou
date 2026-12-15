@@ -552,6 +552,15 @@ fn workerMain(pool: *Pool) void {
     while (true) {
         const g = pool.gen.load(.acquire);
         if (g == seen) {
+            // 解码的每个专家阶段只有几十微秒到数百微秒，频繁 park 到 futex
+            // 再唤醒 31 个 worker 的开销会超过计算本身。先短暂自旋等待任务
+            // 发布，仍无任务再进入 futex 睡眠，兼顾延迟和空闲时的 CPU 占用。
+            var spins: usize = 0;
+            while (spins < 200_000) : (spins += 1) {
+                std.atomic.spinLoopHint();
+                if (pool.gen.load(.acquire) != seen) break;
+            }
+            if (pool.gen.load(.acquire) != seen) continue;
             // park on the futex.  Read the wake word FIRST, then sleep.  The
             // expected value is @truncate(seen) -- the generation this worker
             // has consumed -- not the freshly loaded word: if the main thread
@@ -640,9 +649,19 @@ pub fn parallel(pool: ?*Pool, t: Task) void {
     var chunk = rows / per;
     const min_chunk = switch (t) {
         .map => |task| task.min_chunk,
+        .quant_experts, .quant_experts2 => 16,
         else => 16,
     };
+    const fixed16 = switch (t) {
+        .quant_experts, .quant_experts2 => true,
+        else => false,
+    };
     chunk = @max(chunk, min_chunk);
+    if (chunk > 256) chunk = 256;
+    // 输出按行连续写回；分块起点对齐到 16 个 float（一个 cache line），
+    // 避免相邻线程写同一行缓冲时的伪共享。专家任务固定 16 行，降低尾延迟。
+    chunk = std.mem.alignForward(usize, chunk, 16);
+    if (fixed16) chunk = 16;
     if (chunk > 256) chunk = 256;
     const chunks = (rows + chunk - 1) / chunk;
 
@@ -685,7 +704,13 @@ pub fn parallel(pool: ?*Pool, t: Task) void {
         _ = slot.done.fetchAdd(1, .acq_rel);
     }
     const t2 = if (prof_on) Io.Clock.Timestamp.now(p.io, .awake) else @as(Io.Clock.Timestamp, undefined);
-    while (slot.done.load(.acquire) < chunks) std.Thread.yield() catch {};
+    while (slot.done.load(.acquire) < chunks) {
+        var spins: usize = 0;
+        while (slot.done.load(.acquire) < chunks and spins < 100_000) : (spins += 1) {
+            std.atomic.spinLoopHint();
+        }
+        if (slot.done.load(.acquire) < chunks) std.Thread.yield() catch {};
+    }
     if (prof_on) {
         const t3 = Io.Clock.Timestamp.now(p.io, .awake);
         const ri = rbIdx(rows);

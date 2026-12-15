@@ -281,6 +281,21 @@ var cg_mix_ns: u64 = 0;
 var cg_post_ns: u64 = 0;
 var cg_ffn_ns: u64 = 0;
 var cg_expert_ns: u64 = 0;
+var cg_expert_cpu_ns: u64 = 0;
+var cg_expert_sync_ns: u64 = 0;
+var cg_expert_hot: u64 = 0;
+var cg_expert_cold: u64 = 0;
+var cg_swaps: u64 = 0;
+var cg_swap_bytes: u64 = 0;
+var cg_stage_experts: u64 = 0;
+var cg_stage_bytes: u64 = 0;
+var cg_expert_get_ns: u64 = 0;
+var cg_cpu_gate_ns: u64 = 0;
+var cg_cpu_swiglu_ns: u64 = 0;
+var cg_cpu_down_ns: u64 = 0;
+var cg_input_ns: u64 = 0;
+var cg_run_ns: u64 = 0;
+var cg_token_ns: u64 = 0;
 var cg_frames: u64 = 0;
 var cgw_get_ns: u64 = 0;
 var cgw_upload_ns: u64 = 0;
@@ -416,6 +431,8 @@ const CacheLayer = struct {
     slot_expert: []i16,
     /// `槽号 -> 最近一次被路由的 token 序号`，越小越该换出。
     slot_age: []u32,
+    /// `专家 -> 最近一次被换出的 token 序号`，用于冷却期避免来回抖动。
+    evict_tick: []u32,
     // 常驻槽之后预留给批量预填充临时使用的槽。
     resident_capacity: usize,
     next: usize = 0,
@@ -503,7 +520,7 @@ fn mapFile(io: std.Io, path: Bytes) !std.Io.File.MemoryMap {
     return f.createMemoryMap(io, .{ .len = @intCast((try f.stat(io)).size), .populate = false, .protection = .{ .read = true } });
 }
 fn shortPrefillEnabled() bool {
-    return std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_SHORT_PREFILL") orelse "0", "1");
+    return !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_SHORT_PREFILL") orelse "1", "0");
 }
 
 const ExpertHostRange = struct {
@@ -541,8 +558,10 @@ pub const Engine = struct {
     prompt_cache: bool = false,
     suffix_ngram: usize = 0,
     /// 解码自适应换槽：每 token 的预算与 token 序号。
-    adapt_swaps: u16 = 8,
+    adapt_swaps: u16 = 0,
     adapt_at: u16 = 3,
+    adapt_crf: f32 = 0,
+    adapt_cooldown: u32 = 0,
     adapt_left: u16 = 0,
     tick: u32 = 0,
     /// 双缓冲锁页暂存区与各自的完成事件。
@@ -749,7 +768,8 @@ pub const Engine = struct {
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");
         // 小显存下从主机读取命中的词嵌入行，把整表省下的显存给热专家。
-        const upload_embed = kind == .cuda and backend.cuda_built and !(offload and e.low_vram);
+        // 卸载专家时词嵌入留在主机：每 token 只读一行，省下的显存全部给热专家槽。
+        const upload_embed = kind == .cuda and backend.cuda_built and !offload;
         e.embed = try Matrix.load(&e.o, em.g, em.t, e.d, vocab, 1, upload_embed);
         if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
         e.head = try l.matrix(if (try l.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, vocab, 1);
@@ -865,12 +885,26 @@ pub const Engine = struct {
     }
 
     fn pinExpertMappings(e: *Engine, a: A) !void {
-        const value = @import("../process_env.zig").get("WUKONG_QWEN4_PIN_EXPERTS_MIB") orelse return;
-        const budget = std.math.mul(usize, std.fmt.parseInt(usize, value, 10) catch return error.InvalidExpertPinBudget, 1 << 20) catch
-            return error.InvalidExpertPinBudget;
+        const env_budget = @import("../process_env.zig").get("WUKONG_QWEN4_PIN_EXPERTS_MIB");
+        var budget: usize = 0;
+        if (env_budget) |value| {
+            budget = std.math.mul(usize, std.fmt.parseInt(usize, value, 10) catch return error.InvalidExpertPinBudget, 1 << 20) catch
+                return error.InvalidExpertPinBudget;
+        } else {
+            // 默认把路由专家权重注册为锁页内存，换槽/波次上传可直接异步 DMA。
+            // 低显存设备仍跳过，避免占满主机内存或触发注册失败。
+            if (e.low_vram) return;
+            var total: usize = 0;
+            for (e.layers) |w| {
+                total += w.experts.a.bytes.len;
+                if (w.experts.b) |up| total += up.bytes.len;
+                total += w.down.bytes.len;
+            }
+            budget = std.math.add(usize, total, 64 << 20) catch return;
+        }
         if (budget == 0) return;
         if (@import("builtin").os.tag == .linux and
-            shortPrefillEnabled())
+            std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_PIN_ARENA") orelse "0", "1"))
         {
             if (try e.pinExpertArena(a, budget)) return;
         }
@@ -1090,7 +1124,7 @@ pub const Engine = struct {
         else if (e.low_vram)
             1024
         else
-            1536;
+            1024;
         const reserve = std.math.mul(usize, @max(256, reserve_mib), 1 << 20) catch return error.InvalidExpertCacheReserve;
         try e.initStage(reserve);
         const free = e.availableVram();
@@ -1161,6 +1195,8 @@ pub const Engine = struct {
             @memset(c.slot_expert, -1);
             c.slot_age = try a.alloc(u32, total_slots);
             @memset(c.slot_age, 0);
+            c.evict_tick = try a.alloc(u32, w.experts.a.planes);
+            @memset(c.evict_tick, 0);
             c.resident_capacity = slots;
             c.next = 0;
         }
@@ -1169,13 +1205,23 @@ pub const Engine = struct {
             promote_at = std.fmt.parseInt(u16, pv, 10) catch 2;
         }
         e.adapt_swaps = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_SWAPS")) |v|
-            (std.fmt.parseInt(u16, v, 10) catch 8)
+            (std.fmt.parseInt(u16, v, 10) catch 128)
+        else if (e.pinned_expert_ranges.len != 0)
+            128
         else
-            8;
+            0;
         e.adapt_at = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_AT")) |v|
             (std.fmt.parseInt(u16, v, 10) catch 3)
         else
             3;
+        e.adapt_crf = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_CRF")) |v|
+            (std.fmt.parseFloat(f32, v) catch 0)
+        else
+            0;
+        e.adapt_cooldown = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_COOLDOWN")) |v|
+            (std.fmt.parseInt(u32, v, 10) catch 0)
+        else
+            0;
         e.cache = .{
             .layers = cls,
             .promote_at = promote_at,
@@ -1224,6 +1270,22 @@ pub const Engine = struct {
         const up_bytes = if (w.experts.b) |b| planeBytes(b) else 0;
         const dp = planeBytes(w.down);
         const total = gp + up_bytes + dp;
+        // 已注册锁页的 GGUF 专家页可直接由 DMA 读取，省掉一次主机内存拷贝，
+        // 也让上传真正异步，能和 GPU 计算/CPU 专家并行。
+        if (expertLayerPinned(e, w)) {
+            if (cudaMemcpyAsync(c.gate.device.? + slot * gp, w.experts.a.bytes[expert * gp ..].ptr, gp, 1, stream) != 0)
+                return error.CudaUploadFailed;
+            if (w.experts.b) |b| if (cudaMemcpyAsync(c.up.?.device.? + slot * up_bytes, b.bytes[expert * up_bytes ..].ptr, up_bytes, 1, stream) != 0)
+                return error.CudaUploadFailed;
+            if (cudaMemcpyAsync(c.down.device.? + slot * dp, w.down.bytes[expert * dp ..].ptr, dp, 1, stream) != 0)
+                return error.CudaUploadFailed;
+            c.slot_of[expert] = @intCast(slot);
+            if (slot < c.slot_expert.len) {
+                c.slot_expert[slot] = @intCast(expert);
+                c.slot_age[slot] = e.tick;
+            }
+            return;
+        }
         if (e.stage_pin) |pin| {
             const sb = e.stage_slot_bytes;
             if (sb != 0 and pin.len >= 8 * sb and total <= sb) {
@@ -1905,6 +1967,10 @@ const CudaGraph = struct {
         else if (e.expertsOffloaded() and e.low_vram)
             // 专家路由的设备暂存按批宽增长，小显存时优先给 KV 和热槽留余量。
             128
+        else if (e.expertsOffloaded())
+            // 卸载路径的路由/激活暂存随批宽线性增长；512 已能复用大部分专家，
+            // 同时把峰值压在预留显存内，长提示不再挤占 KV 与热专家槽。
+            512
         else if (prompt_len >= 8192 and e.hc == 4 and e.d == 2048)
             rg.preferredLongBatch()
         else if (prompt_len < 2048)
@@ -2112,6 +2178,18 @@ const CudaGraph = struct {
         }
     };
 
+    const DensePlan = struct {
+        x: V,
+        shared: V,
+        shared_gate: V,
+        gates: V,
+        ids: V,
+        weights: V,
+        end_cursor: usize,
+    };
+    const SharedDense = struct { shared: V, shared_gate: V };
+    const RouterDense = struct { x: V, gates: V, ids: V, weights: V };
+
     const Session = struct {
         e: *Engine,
         layers: []Layer,
@@ -2138,6 +2216,8 @@ const CudaGraph = struct {
         pin_cpu: ?[]f32 = null,
         pin_mask: ?[]u32 = null,
         pin_slots: ?[]c_int = null,
+        pin_stage_ids: ?[]c_int = null,
+        pin_stage_pos: ?[]u32 = null,
         /// 多行预填充的主机输入缓冲（锁页），每批一次 D2H。
         pin_batch: ?[]f32 = null,
         short_upload: ?ShortExpertUpload = null,
@@ -2159,6 +2239,13 @@ const CudaGraph = struct {
         stage_ns: u64 = 0,
         pool_end: ?usize = null,
         slots: [][std.enums.values(Phase).len]rg.Slot,
+        /// 解码期按层录制的稠密前缀图，避免每 token 重发每层数十个小 kernel。
+        dense_enabled: bool = false,
+        dense_base: usize = 0,
+        dense_exec: []?*anyopaque = &.{},
+        dense_shared: []?*anyopaque = &.{},
+        dense_plan: []DensePlan = &.{},
+        pending_shared_exec: ?*anyopaque = null,
         fn plainTemperature(e: *const Engine) bool {
             return e.sampler.top_k == 0 and (e.sampler.top_p <= 0 or e.sampler.top_p >= 1);
         }
@@ -2174,6 +2261,8 @@ const CudaGraph = struct {
             var pin_cpu: ?[]f32 = null;
             var pin_mask: ?[]u32 = null;
             var pin_slots: ?[]c_int = null;
+            var pin_stage_ids: ?[]c_int = null;
+            var pin_stage_pos: ?[]u32 = null;
             var pin_batch: ?[]f32 = null;
             errdefer releasePinned(pin_routes, pin_batch);
             if (backend.cuda_built and e.expertsOffloaded()) {
@@ -2181,7 +2270,7 @@ const CudaGraph = struct {
                 var batch_ptr: ?*anyopaque = null;
                 if (cudaHostAlloc(&batch_ptr, capacity * d * 4, 0) == 0 and batch_ptr != null)
                     pin_batch = @as([*]f32, @ptrCast(@alignCast(batch_ptr.?)))[0 .. capacity * d];
-                const bytes = (counts + d + counts * d * 3 + counts + counts) * 4;
+                const bytes = (counts + d + counts * d * 3 + counts + counts + counts + counts) * 4;
                 var ptr: ?*anyopaque = null;
                 if (cudaHostAlloc(&ptr, bytes, 0) == 0 and ptr != null) {
                     const raw: [*]u8 = @ptrCast(ptr.?);
@@ -2197,10 +2286,22 @@ const CudaGraph = struct {
                     pin_mask = @as([*]u32, @ptrCast(@alignCast(raw + off)))[0..counts];
                     off += counts * 4;
                     pin_slots = @as([*]c_int, @ptrCast(@alignCast(raw + off)))[0..counts];
+                    off += counts * 4;
+                    pin_stage_ids = @as([*]c_int, @ptrCast(@alignCast(raw + off)))[0..counts];
+                    off += counts * 4;
+                    pin_stage_pos = @as([*]u32, @ptrCast(@alignCast(raw + off)))[0..counts];
                 }
             }
             const slots = try a.alloc([std.enums.values(Phase).len]rg.Slot, capacity);
             @memset(slots, @splat(.{}));
+            const dense_enabled = backend.cuda_built and e.o == .cuda and e.expertsOffloaded() and
+                e.nextn == null and e.suffix_ngram == 0 and
+                !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_DENSE_GRAPH") orelse "1", "0");
+            const dense_exec = try a.alloc(?*anyopaque, e.layers.len);
+            @memset(dense_exec, null);
+            const dense_shared = try a.alloc(?*anyopaque, e.layers.len);
+            @memset(dense_shared, null);
+            const dense_plan = try a.alloc(DensePlan, e.layers.len);
             const layers = try a.alloc(Layer, e.layers.len);
             const caches = try a.alloc(Cache, layers.len);
             for (e.layers, layers, caches) |src, *w, *c| {
@@ -2256,6 +2357,12 @@ const CudaGraph = struct {
                 .pin_cpu = pin_cpu,
                 .pin_mask = pin_mask,
                 .pin_slots = pin_slots,
+                .pin_stage_ids = pin_stage_ids,
+                .pin_stage_pos = pin_stage_pos,
+                .dense_enabled = dense_enabled,
+                .dense_exec = dense_exec,
+                .dense_shared = dense_shared,
+                .dense_plan = dense_plan,
                 .pin_batch = pin_batch,
                 .expert_arena = .init(std.heap.page_allocator),
                 .worker = .{ .io = e.io },
@@ -2451,12 +2558,19 @@ const CudaGraph = struct {
             const xs = try a.alloc([]const f32, cold);
             defer a.free(xs);
             const host = &e.host_o.?;
+            const ctiming = prof_on and s.rows == 1;
+            const tbatch = if (ctiming) nowNs() else 0;
             host.matvecExperts2Batch(w.experts.a, w.experts.b.?, planes, token_rows, host_inputs, gate, up, group_rows);
+            if (tbatch != 0) cg_cpu_gate_ns += nowNs() - tbatch;
+            const tact = if (ctiming) nowNs() else 0;
             var activations: ExpertActivations = .{ .gate = gate, .up = up, .outputs = xs, .width = f };
-            if (s.short_prefill and compact_pos != null and cold >= 32 and (s.phase == .last or s.phase == .prompt)) {
+            if (compact_pos != null and cold >= 32 and (s.phase == .last or s.phase == .prompt)) {
                 host.parallelMapWithMinChunk(&activations, ExpertActivations.run, cold, 4);
             } else for (0..cold) |j| ExpertActivations.run(&activations, j);
+            if (tact != 0) cg_cpu_swiglu_ns += nowNs() - tact;
+            const tdown = if (ctiming) nowNs() else 0;
             host.matvecExpertsGrouped(w.down, planes, xs, down, group_rows);
+            if (tdown != 0) cg_cpu_down_ns += nowNs() - tdown;
             if (compact_pos) |cp| {
                 for (positions, 0..) |pos, j| cp[j] = @intCast(pos);
             } else for (positions, 0..) |pos, j| @memcpy(cpu_result[pos * d ..][0..d], down[j * d ..][0..d]);
@@ -2482,7 +2596,7 @@ const CudaGraph = struct {
         } else {
             if (c.resident_capacity == 0) return null;
             var victim: usize = 0;
-            var best_score: f64 = -1.0;
+            var best_score: f32 = -1.0;
             var have_victim = false;
             for (0..c.resident_capacity) |sidx| {
                 const age_slot = c.slot_age[sidx];
@@ -2498,11 +2612,11 @@ const CudaGraph = struct {
                 const crf = if (ex < c.crf.len) c.crf[ex] else 0;
                 // 与 llama.cpp 的 MoE cache 相同：按频率 class 缩放年龄，
                 // 低频槽更容易被淘汰，同时保留 LRU 的时间因素。
-                const class: u32 = if (crf > 1.0) blk: {
-                    const lg = @floor(@log2(crf));
-                    break :blk if (lg >= 7.0) 7 else @intFromFloat(lg);
-                } else 0;
-                const score = @as(f64, @floatFromInt(age)) * @exp2(-@as(f64, @floatFromInt(class)));
+                // floor(log2(crf)) 直接取 f32 指数，避免每槽调用 log2/exp2。
+                const crf_bits: u32 = if (crf > 1.0) @bitCast(crf) else 0;
+                const crf_exp: i32 = @as(i32, @intCast((crf_bits >> 23) & 0xFF)) - 127;
+                const class: u32 = if (crf_exp <= 0) 0 else if (crf_exp >= 7) 7 else @intCast(crf_exp);
+                const score = @as(f32, @floatFromInt(age)) / @as(f32, @floatFromInt(@as(u32, 1) << @intCast(class)));
                 if (!have_victim or score > best_score) {
                     victim = sidx;
                     best_score = score;
@@ -2512,7 +2626,11 @@ const CudaGraph = struct {
             // 本 token 用过的槽 age 已被抬到 tick，正常不会成为受害者；
             // 真遇到全用过时宁可放弃换入也不破坏本层已映射的行。
             if (!have_victim) return null;
-            if (c.slot_expert[victim] >= 0) c.slot_of[@intCast(c.slot_expert[victim])] = -1;
+            if (c.slot_expert[victim] >= 0) {
+                const old: usize = @intCast(c.slot_expert[victim]);
+                c.slot_of[old] = -1;
+                c.evict_tick[old] = e.tick;
+            }
             slot = victim;
         }
         const gp = planeBytes(w.experts.a);
@@ -2521,6 +2639,20 @@ const CudaGraph = struct {
         const dp = planeBytes(w.down);
         const total = gp + ub + dp;
         const sb = e.stage_slot_bytes;
+        if (e.expertLayerPinned(w)) {
+            try g.copyPutBytesAsync(c.gate.device.? + slot * gp, w.experts.a.bytes[expert * gp ..][0..gp]);
+            try g.copyPutBytesAsync(c.up.?.device.? + slot * ub, up.bytes[expert * ub ..][0..ub]);
+            try g.copyPutBytesAsync(c.down.device.? + slot * dp, w.down.bytes[expert * dp ..][0..dp]);
+            c.slot_of[expert] = @intCast(slot);
+            c.slot_expert[slot] = @intCast(expert);
+            c.slot_age[slot] = e.tick;
+            e.adapt_left -= 1;
+            if (prof_on) {
+                cg_swaps += 1;
+                cg_swap_bytes += total;
+            }
+            return slot;
+        }
         if (e.stage_pin) |pin| if (sb != 0 and pin.len >= 8 * sb and total <= sb) {
             const idx = e.pin_cursor;
             if (e.stage_pin_events[idx]) |ev| {
@@ -2541,6 +2673,10 @@ const CudaGraph = struct {
             c.slot_expert[slot] = @intCast(expert);
             c.slot_age[slot] = e.tick;
             e.adapt_left -= 1;
+            if (prof_on) {
+                cg_swaps += 1;
+                cg_swap_bytes += total;
+            }
             return slot;
         };
         try g.putBytesAsync(c.gate.device.? + slot * gp, w.experts.a.bytes[expert * gp ..][0..gp]);
@@ -2550,6 +2686,10 @@ const CudaGraph = struct {
         c.slot_expert[slot] = @intCast(expert);
         c.slot_age[slot] = e.tick;
         e.adapt_left -= 1;
+        if (prof_on) {
+            cg_swaps += 1;
+            cg_swap_bytes += total;
+        }
         return slot;
     }
 
@@ -2597,6 +2737,36 @@ const CudaGraph = struct {
             // 单行解码的这几块每层都要同步往返一次；用锁页缓冲让 D2H/H2D
             // 走真正的异步通道，避免 5 次小拷贝把每层拖到 0.5 ms。
             const pinned = g.recording and n == 1 and s.pin_routes != null and count <= s.pin_routes.?.len;
+            // 解码期把一部分冷专家经 PCIe 异步上传到预填充波次槽，在 GPU 上
+            // 计算，与 CPU 线程池的剩余冷专家并行。需要已注册锁页的专家映射
+            // 才能零拷贝异步 DMA，否则仍全部走 CPU。
+            const stage_percent: usize = if (n == 1 and device_merge and compact and e.stage_gate_dev != null and
+                e.stage_up_dev != null and e.stage_down_dev != null and e.stage_slots > 0 and
+                s.pin_stage_ids != null and s.pin_stage_pos != null and
+                w.experts.b != null and e.expertLayerPinned(w) and expertKindsSupported(w) and
+                w.experts.a.kind == w.experts.b.?.kind and
+                w.experts.a.bytes.len >= e.stage_slot_bytes and w.experts.b.?.bytes.len >= e.stage_slot_bytes and
+                w.down.bytes.len >= e.stage_slot_bytes)
+                (std.fmt.parseInt(usize, @import("../process_env.zig").get("WUKONG_QWEN4_DECODE_STAGE") orelse "0", 10) catch 0)
+            else
+                0;
+            const stage_capable = stage_percent != 0;
+            const split_mode = n == 1 and compact and device_merge and pinned and !stage_capable and count <= 16;
+            const stage_ids_dev: V = if (stage_capable) g.tmp(count) else &.{};
+            const stage_pos_dev: V = if (stage_capable) g.tmp(count) else &.{};
+            var stage_route_pos: [16]u32 = undefined;
+            var stage_route_expert: [16]usize = undefined;
+            var stage_cold: usize = 0;
+            var stage_chosen: usize = 0;
+            var staged_mask: u32 = 0;
+            var base_slots: [16]c_int = undefined;
+            var base_pos: [16]u32 = undefined;
+            var swap_slots: [16]c_int = undefined;
+            var swap_pos: [16]u32 = undefined;
+            var base_n: usize = 0;
+            var swap_n: usize = 0;
+            var swaps_here: bool = false;
+            var split_at: usize = if (g.recording) 0 else count;
             const routes: []c_int = if (!g.recording) &.{} else if (pinned) s.pin_routes.?[0..count] else try a.alloc(c_int, count);
             defer if (g.recording and !pinned) a.free(routes);
             const slots: []c_int = if (!g.recording) &.{} else if (pinned) s.pin_slots.?[0..count] else try a.alloc(c_int, count);
@@ -2616,8 +2786,22 @@ const CudaGraph = struct {
             if (g.recording) {
                 // 输入与路由一起排入同一流后只同步一次；随后 GPU 热专家与
                 // CPU 冷专家可以并行，不再等热专家算完才开始 CPU。
-                try g.getAsync(std.mem.sliceAsBytes(host_inputs), x);
-                try g.get(std.mem.sliceAsBytes(routes), ids);
+                const tget = if (prof_on) nowNs() else 0;
+                const pending_shared = s.pending_shared_exec;
+                s.pending_shared_exec = null;
+                if (pending_shared) |shared_exec| {
+                    try g.getAsync(std.mem.sliceAsBytes(host_inputs), x);
+                    try g.getAsync(std.mem.sliceAsBytes(routes), ids);
+                    try g.recordRoute();
+                    // 共享专家不依赖路由：排在读回后面的独立小图，与主机选定
+                    // 路由和 CPU 冷专家并行执行。
+                    try G.launchGraph(g, shared_exec);
+                    try g.waitRoute();
+                } else {
+                    try g.getAsync(std.mem.sliceAsBytes(host_inputs), x);
+                    try g.get(std.mem.sliceAsBytes(routes), ids);
+                }
+                if (tget != 0) cg_expert_get_ns += nowNs() - tget;
                 // 仅将本批被反复使用的冷专家换入预留槽；阈值用于摊薄 PCIe
                 // 传输开销，可通过环境变量调整，默认不启用临时槽。
                 if (c) |layer_cache| if (has_cache and n > 1 and layer_cache.gate.planes > layer_cache.resident_capacity) {
@@ -2663,6 +2847,7 @@ const CudaGraph = struct {
                 };
                 for (routes, 0..) |route, j| {
                     if (route < 0 or @as(usize, @intCast(route)) >= w.experts.a.planes) return error.InvalidExpert;
+                    var swapped_now = false;
                     var slot: i16 = if (c) |layer_cache| blk: {
                         // 设备批量路径不经过 slotFor，热专家槽由这里的路由直方图决定：
                         // 预填充只累计热度，生成前统一 fillCache；生成中命中足够多次
@@ -2684,23 +2869,73 @@ const CudaGraph = struct {
                             // 槽已满时按 LRU 换入反复出现的专家。本 token 用过的槽
                             // slot_age 已被抬到 tick，不会被选中。
                             const expert: usize = @intCast(route);
-                            if (!e.cache.?.calibrate and lc.heat[expert] >= e.adapt_at) {
-                                if (try s.adaptSlot(g, w, layer_id, expert)) |fresh| slot = @intCast(fresh);
+                            const evicted = lc.evict_tick[expert];
+                            const cooled = e.tick >= evicted and e.tick - evicted >= e.adapt_cooldown;
+                            if (!e.cache.?.calibrate and lc.heat[expert] >= e.adapt_at and
+                                lc.crf[expert] >= e.adapt_crf and cooled)
+                            {
+                                if (try s.adaptSlot(g, w, layer_id, expert)) |fresh| {
+                                    slot = @intCast(fresh);
+                                    swapped_now = true;
+                                    swaps_here = true;
+                                }
                             }
                         }
                     }
                     if (slot >= 0) {
                         if (c) |lc| lc.slot_age[@intCast(slot)] = e.tick;
                     }
+                    if (prof_on) {
+                        if (slot >= 0) cg_expert_hot += 1 else cg_expert_cold += 1;
+                    }
                     if (compact) {
                         if (slot >= 0) {
-                            slots[hot_count] = slot;
-                            host_positions[hot_count] = @intCast(j);
-                            hot_count += 1;
+                            if (split_mode) {
+                                if (swapped_now) {
+                                    swap_slots[swap_n] = slot;
+                                    swap_pos[swap_n] = @intCast(j);
+                                    swap_n += 1;
+                                } else {
+                                    base_slots[base_n] = slot;
+                                    base_pos[base_n] = @intCast(j);
+                                    base_n += 1;
+                                }
+                            } else {
+                                slots[hot_count] = slot;
+                                host_positions[hot_count] = @intCast(j);
+                                hot_count += 1;
+                            }
+                        } else if (stage_capable and stage_cold < 16) {
+                            stage_route_pos[stage_cold] = @intCast(j);
+                            stage_route_expert[stage_cold] = @intCast(route);
+                            stage_cold += 1;
                         }
                     } else {
                         slots[j] = if (slot >= 0) slot else 0;
                         if (device_merge) host_mask[j] = @intFromBool(slot >= 0);
+                    }
+                }
+                if (split_mode) {
+                    for (base_slots[0..base_n], base_pos[0..base_n]) |slot_id, pos| {
+                        slots[hot_count] = slot_id;
+                        host_positions[hot_count] = pos;
+                        hot_count += 1;
+                    }
+                    split_at = hot_count;
+                    for (swap_slots[0..swap_n], swap_pos[0..swap_n]) |slot_id, pos| {
+                        slots[hot_count] = slot_id;
+                        host_positions[hot_count] = pos;
+                        hot_count += 1;
+                    }
+                }
+                if (swaps_here) try g.recordCopy();
+                if (stage_capable and stage_cold != 0) {
+                    const frac = @min(stage_percent, 100);
+                    var want = (stage_cold * frac + 50) / 100;
+                    if (want == 0 and frac != 0) want = 1;
+                    stage_chosen = @min(want, @min(stage_cold, @min(e.stage_slots, @min(16, count))));
+                    for (0..stage_chosen) |sidx| {
+                        staged_mask |= @as(u32, 1) << @intCast(stage_route_pos[sidx]);
                     }
                 }
                 if (has_cache and (!compact or hot_count != 0)) {
@@ -2715,20 +2950,71 @@ const CudaGraph = struct {
                     }
                 }
             }
-            const gpu_values: ?V = if (has_cache and (!compact or hot_count > 0)) blk: {
+            var gpu_values: ?V = null;
+            var swap_values: ?V = null;
+            if (has_cache and (!compact or hot_count > 0)) {
                 const layer_cache = c.?;
-                const gpu_input = if (compact) packed_input[0 .. hot_count * d] else x;
-                const gpu_ids = if (compact) mapped[0..hot_count] else mapped;
-                if (compact) try g.gatherRoutedRows(gpu_input, x, device_positions[0..hot_count], d, k);
-                const repeat: usize = if (compact) 1 else k;
-                if (layer_cache.up) |up| {
-                    if (try g.indexedSwiGLU(layer_cache.gate, up, layer_cache.down, gpu_input, gpu_ids, repeat)) |sw| break :blk sw;
+                if (split_mode and g.recording and swap_n != 0) {
+                    // 基础热专家不等拷贝流：先发射它们的计算，与换槽 DMA 并行。
+                    if (base_n != 0) {
+                        const base_input = packed_input[0 .. base_n * d];
+                        try g.gatherRoutedRows(base_input, x, device_positions[0..base_n], d, k);
+                        gpu_values = try hotGroup(g, layer_cache, base_input, mapped[0..base_n], 1, f);
+                    }
+                    try g.waitCopy();
+                    const sw_input = packed_input[split_at * d .. hot_count * d];
+                    try g.gatherRoutedRows(sw_input, x, device_positions[split_at..hot_count], d, k);
+                    swap_values = try hotGroup(g, layer_cache, sw_input, mapped[split_at..hot_count], 1, f);
+                } else {
+                    if (swaps_here and g.recording) try g.waitCopy();
+                    const gpu_input = if (compact) packed_input[0 .. hot_count * d] else x;
+                    const gpu_ids = if (compact) mapped[0..hot_count] else mapped;
+                    if (compact) try g.gatherRoutedRows(gpu_input, x, device_positions[0..hot_count], d, k);
+                    const repeat: usize = if (compact) 1 else k;
+                    gpu_values = try hotGroup(g, layer_cache, gpu_input, gpu_ids, repeat, f);
                 }
-                const both = try g.indexed(layer_cache.gate, gpu_input, gpu_ids, repeat);
-                const gate, const up = if (layer_cache.up) |u| .{ both, try g.indexed(u, gpu_input, gpu_ids, repeat) } else .{ try segment(g, both, 2 * f, 0, f), try segment(g, both, 2 * f, f, f) };
-                try g.swiglu(gate, up);
-                break :blk try g.indexed(layer_cache.down, gate, gpu_ids, 1);
-            } else null;
+            }
+            var staged_values: ?V = null;
+            if (stage_capable) {
+                const slot_bytes = e.stage_slot_bytes;
+                const up = w.experts.b.?;
+                const sg = Matrix{ .bytes = w.experts.a.bytes[0..slot_bytes], .device = e.stage_gate_dev, .cols = w.experts.a.cols, .rows = w.experts.a.rows, .planes = 1, .kind = w.experts.a.kind };
+                const su = Matrix{ .bytes = up.bytes[0..slot_bytes], .device = e.stage_up_dev, .cols = up.cols, .rows = up.rows, .planes = 1, .kind = up.kind };
+                const sd = Matrix{ .bytes = w.down.bytes[0..slot_bytes], .device = e.stage_down_dev, .cols = w.down.cols, .rows = w.down.rows, .planes = 1, .kind = w.down.kind };
+                if (g.recording and stage_chosen != 0) {
+                    const id_host = s.pin_stage_ids.?[0..stage_chosen];
+                    const pos_host = s.pin_stage_pos.?[0..stage_chosen];
+                    for (0..stage_chosen) |sidx| {
+                        id_host[sidx] = @intCast(sidx);
+                        pos_host[sidx] = stage_route_pos[sidx];
+                    }
+                    if (prof_on) {
+                        cg_stage_experts += stage_chosen;
+                        for (0..stage_chosen) |_| {
+                            cg_stage_bytes += planeBytes(w.experts.a) + planeBytes(up) + planeBytes(w.down);
+                        }
+                    }
+                    try g.putAsync(stage_ids_dev[0..stage_chosen], std.mem.sliceAsBytes(id_host));
+                    try g.putAsync(stage_pos_dev[0..stage_chosen], std.mem.sliceAsBytes(pos_host));
+                    const gbase = e.stage_gate_dev.?;
+                    const ubase = e.stage_up_dev.?;
+                    const dbase = e.stage_down_dev.?;
+                    const gp = planeBytes(w.experts.a);
+                    const ub = planeBytes(up);
+                    const dp = planeBytes(w.down);
+                    for (0..stage_chosen) |sidx| {
+                        const expert = stage_route_expert[sidx];
+                        const dst = sidx * slot_bytes;
+                        try g.putBytesAsync(gbase + dst, w.experts.a.bytes[expert * gp ..][0..gp]);
+                        try g.putBytesAsync(ubase + dst, up.bytes[expert * ub ..][0..ub]);
+                        try g.putBytesAsync(dbase + dst, w.down.bytes[expert * dp ..][0..dp]);
+                    }
+                }
+                const nst = if (g.recording) stage_chosen else @min(count, @min(e.stage_slots, @min(16, count)));
+                if (nst != 0) {
+                    if (try g.indexedSwiGLU(sg, su, sd, x, stage_ids_dev[0..nst], nst)) |sw| staged_values = sw;
+                }
+            }
             // 预分配覆盖不同实际批宽选用不同 kernel 时的最坏临时区。
             if (compact) _ = g.tmp(count * d);
             if (!g.recording) return out;
@@ -2736,6 +3022,7 @@ const CudaGraph = struct {
             const up_buf = try a.alloc(f32, k * f);
             const down_buf = try a.alloc(f32, k * d);
             const host = &e.host_o.?;
+            const t_cpu = if (prof_on) nowNs() else 0;
             // 多行批次默认按专家归组批量算：逐 token 调用会把同一份激活
             // 重复量化，并让线程池每次只处理十个专家。
             const batch_cpu = n > 1 and w.experts.b != null and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_CPU_BATCH") orelse "1", "0");
@@ -2748,6 +3035,7 @@ const CudaGraph = struct {
                 var nc: usize = 0;
                 for (0..k) |j| {
                     const at = row * k + j;
+                    if (staged_mask & (@as(u32, 1) << @intCast(at)) != 0) continue;
                     const route: usize = @intCast(routes[at]);
                     if (c) |layer_cache| if (layer_cache.slot_of[route] >= 0) continue;
                     planes[nc] = route;
@@ -2757,35 +3045,53 @@ const CudaGraph = struct {
                 if (nc == 0) continue;
                 const input = host_inputs[row * d ..][0..d];
                 if (w.experts.b) |up| {
+                    const tg = if (t_cpu != 0) nowNs() else 0;
                     host.matvecExperts2(w.experts.a, up, planes[0..nc], input, gate_buf[0 .. nc * f], up_buf[0 .. nc * f]);
+                    if (tg != 0) cg_cpu_gate_ns += nowNs() - tg;
+                    const ts = if (t_cpu != 0) nowNs() else 0;
                     for (0..nc) |j| {
                         ops.wk_host_swiglu(gate_buf[j * f ..].ptr, up_buf[j * f ..].ptr, ci(f));
                         xs[j] = gate_buf[j * f ..][0..f];
                     }
+                    if (ts != 0) cg_cpu_swiglu_ns += nowNs() - ts;
                 } else {
                     const shared = [_][]const f32{input};
+                    const tg = if (t_cpu != 0) nowNs() else 0;
                     host.matvecExperts(w.experts.a, planes[0..nc], &shared, gate_buf[0 .. nc * 2 * f]);
+                    if (tg != 0) cg_cpu_gate_ns += nowNs() - tg;
+                    const ts = if (t_cpu != 0) nowNs() else 0;
                     for (0..nc) |j| {
                         const pair_rows = gate_buf[j * 2 * f ..][0 .. 2 * f];
                         ops.wk_host_swiglu(pair_rows.ptr, pair_rows[f..].ptr, ci(f));
                         xs[j] = pair_rows[0..f];
                     }
+                    if (ts != 0) cg_cpu_swiglu_ns += nowNs() - ts;
                 }
+                const td = if (t_cpu != 0) nowNs() else 0;
                 host.matvecExperts(w.down, planes[0..nc], xs[0..nc], down_buf[0 .. nc * d]);
+                if (td != 0) cg_cpu_down_ns += nowNs() - td;
                 for (0..nc) |j| @memcpy(cpu_result[positions[j] * d ..][0..d], down_buf[j * d ..][0..d]);
             }
+            if (t_cpu != 0) cg_expert_cpu_ns += nowNs() - t_cpu;
             if (device_merge) {
-                if (hot_count == count) {
+                if (hot_count == count and swap_values == null) {
                     // 全部路由都在常驻槽里：结果本来就在设备上，直接搬回输出。
                     try g.copy(out, gpu_values orelse return error.InvalidConfig);
                 } else {
                     // 锁页双缓冲时用 putAsync：上传由同一条流排在 maskedRows
                     // 之前，不需要在这里排空整层 GPU 流水；否则只能同步上传，
                     // 因为普通堆缓冲在函数返回后就会被释放。
-                    if (pinned) try g.putAsync(out, std.mem.sliceAsBytes(cpu_result)) else try g.put(out, std.mem.sliceAsBytes(cpu_result));
-                    if (gpu_values) |v| {
-                        if (compact) try g.scatterRoutedRows(out, v, device_positions[0..hot_count], d) else try g.maskedRows(out, v, device_mask, d);
+                    if (hot_count < count) {
+                        if (pinned) try g.putAsync(out, std.mem.sliceAsBytes(cpu_result)) else try g.put(out, std.mem.sliceAsBytes(cpu_result));
                     }
+                    if (gpu_values) |v| {
+                        if (compact) {
+                            const base_end = if (split_mode) split_at else hot_count;
+                            try g.scatterRoutedRows(out, v, device_positions[0..base_end], d);
+                        } else try g.maskedRows(out, v, device_mask, d);
+                    }
+                    if (swap_values) |v| try g.scatterRoutedRows(out, v, device_positions[split_at..hot_count], d);
+                    if (staged_values) |v| try g.scatterRoutedRows(out, v, stage_pos_dev[0..stage_chosen], d);
                 }
             } else {
                 if (gpu_values) |v| try g.get(std.mem.sliceAsBytes(result), v);
@@ -2915,9 +3221,8 @@ const CudaGraph = struct {
         /// 波次槽，全部路由都在设备上算完；CPU 只兜底没有进波次的路由。
         /// 路由次数相同的专家使用相同估价。按频次从高到低分给上传流，
         /// 一直分到预计的 CPU 与 DMA 较慢一侧不能再缩短。
-        fn balanceShortExperts(counts: []usize, rows: usize, slots: usize) void {
-            var histogram: [short_prefill_limit + 1]usize = @splat(0);
-            std.debug.assert(rows <= histogram.len - 1);
+        fn balanceShortExperts(counts: []usize, rows: usize, slots: usize, histogram: []usize) void {
+            @memset(histogram, 0);
             var cpu_cost: usize = 0;
             for (counts) |hits| {
                 if (hits == 0) continue;
@@ -3032,7 +3337,7 @@ const CudaGraph = struct {
             const direct_dma = e.expertLayerPinned(w);
             const suffix_verify = s.phase == .verify and e.suffix_ngram != 0 and direct_dma;
             // 小批验证尽量避免冷专家的激活读回，同时保留稀疏路由的 CPU 并行路径。
-            const balanced = direct_dma and s.short_prefill and (s.phase == .prompt or s.phase == .last);
+            const balanced = direct_dma and (s.phase == .prompt or s.phase == .last);
             const min_hits = if (balanced) 1 else @max(1, if (suffix_verify) @min(configured_hits, 3) else configured_hits);
             if (stage_available) {
                 for (routes, placement) |route, place| {
@@ -3040,7 +3345,11 @@ const CudaGraph = struct {
                     if (route < 0 or @as(usize, @intCast(route)) >= counts.len) return error.InvalidExpert;
                     counts[@intCast(route)] += 1;
                 }
-                if (balanced) balanceShortExperts(counts, n, e.stage_slots);
+                if (balanced) {
+                    const histogram = try a.alloc(usize, n + 1);
+                    defer a.free(histogram);
+                    balanceShortExperts(counts, n, e.stage_slots, histogram);
+                }
             }
             var cpu_rows = count - hot;
             if (stage_available) {
@@ -3176,36 +3485,132 @@ const CudaGraph = struct {
             }
             return out;
         }
-        fn ffn(s: *Session, g: *G, w: Layer, layer_id: usize, x: V, res: V, gates: V) !void {
+        fn hotGroup(g: *G, layer_cache: *CacheLayer, gpu_input: V, gpu_ids: V, repeat: usize, f: usize) !V {
+            if (layer_cache.up) |up| {
+                if (try g.indexedSwiGLU(layer_cache.gate, up, layer_cache.down, gpu_input, gpu_ids, repeat)) |sw| return sw;
+            }
+            const both = try g.indexed(layer_cache.gate, gpu_input, gpu_ids, repeat);
+            const gate, const up = if (layer_cache.up) |u| .{ both, try g.indexed(u, gpu_input, gpu_ids, repeat) } else .{ try segment(g, both, 2 * f, 0, f), try segment(g, both, 2 * f, f, f) };
+            try g.swiglu(gate, up);
+            return try g.indexed(layer_cache.down, gate, gpu_ids, 1);
+        }
+        fn ffnSharedDense(s: *Session, g: *G, w: Layer, x: V) !SharedDense {
             const e = s.e;
             const sg, const su = try g.projections(2, .{ w.sg, w.su }, .{ x, x });
             try g.swiglu(sg, su);
             const shared = try g.proj(w.sd, sg, w.sd.rows);
             const m = backend.Matrix{ .cols = e.d, .rows = 1, .planes = 1, .bytes = &.{}, .kind = .f32, .device = @ptrCast(@constCast(w.shared_gate.ptr)) };
             const shared_gate = try g.proj(m, x, 1);
+            return .{ .shared = shared, .shared_gate = shared_gate };
+        }
+        fn ffnRouterDense(s: *Session, g: *G, w: Layer, x: V, gates: V) !RouterDense {
+            const e = s.e;
             const logits = try g.proj(w.router, x, w.router.rows);
             const ids = g.tmp(s.rows * e.top);
             const weights = g.tmp(ids.len);
             try g.topkSoftmax(logits, ids, weights, e.top, e.expert_scale);
+            return .{ .x = x, .gates = gates, .ids = ids, .weights = weights };
+        }
+        fn ffnDense(s: *Session, g: *G, w: Layer, x: V, gates: V) !DensePlan {
+            const sh = try s.ffnSharedDense(g, w, x);
+            const ro = try s.ffnRouterDense(g, w, x, gates);
+            return .{ .x = ro.x, .shared = sh.shared, .shared_gate = sh.shared_gate, .gates = ro.gates, .ids = ro.ids, .weights = ro.weights, .end_cursor = g.cursor };
+        }
+        fn ffnExpertMerge(s: *Session, g: *G, w: Layer, layer_id: usize, p: DensePlan, res: V) !void {
+            const e = s.e;
             const value = blk: {
                 if (e.o == .cuda and w.experts.a.device == null) {
                     const te = if (prof_on and g.isRecording() and s.rows == 1) nowNs() else 0;
-                    const v = try s.hybridExperts(g, w, layer_id, x, ids);
+                    const v = try s.hybridExperts(g, w, layer_id, p.x, p.ids);
                     if (te != 0) {
+                        const ts = nowNs();
                         try g.sync();
-                        cg_expert_ns += nowNs() - te;
+                        const t2 = nowNs();
+                        cg_expert_sync_ns += t2 - ts;
+                        cg_expert_ns += t2 - te;
                     }
                     break :blk v;
                 }
-                if (w.experts.b) |up| if (try g.indexedSwiGLU(w.experts.a, up, w.down, x, ids, e.top)) |out| break :blk out;
-                const both = try g.indexed(w.experts.a, x, ids, e.top);
-                const gate, const up = if (w.experts.b) |u| .{ both, try g.indexed(u, x, ids, e.top) } else .{ try segment(g, both, 2 * w.experts.split, 0, w.experts.split), try segment(g, both, 2 * w.experts.split, w.experts.split, w.experts.split) };
+                if (w.experts.b) |up| if (try g.indexedSwiGLU(w.experts.a, up, w.down, p.x, p.ids, e.top)) |out| break :blk out;
+                const both = try g.indexed(w.experts.a, p.x, p.ids, e.top);
+                const gate, const up = if (w.experts.b) |u| .{ both, try g.indexed(u, p.x, p.ids, e.top) } else .{ try segment(g, both, 2 * w.experts.split, 0, w.experts.split), try segment(g, both, 2 * w.experts.split, w.experts.split, w.experts.split) };
                 try g.swiglu(gate, up);
-                break :blk try g.indexed(w.down, gate, ids, 1);
+                break :blk try g.indexed(w.down, gate, p.ids, 1);
             };
-            try g.weightedGatedAdd(res, value, weights, shared, shared_gate, gates, e.d);
+            try g.weightedGatedAdd(res, value, p.weights, p.shared, p.shared_gate, p.gates, e.d);
+        }
+        fn ffn(s: *Session, g: *G, w: Layer, layer_id: usize, x: V, res: V, gates: V) !void {
+            const p = try s.ffnDense(g, w, x, gates);
+            try s.ffnExpertMerge(g, w, layer_id, p, res);
+        }
+        fn densePrefixRouter(s: *Session, g: *G, w: Layer, c: Cache, res: V) !RouterDense {
+            const mark = g.cursor;
+            const pre = try s.mix(g, w.pre, res);
+            const y = switch (w.mixer) {
+                .linear => |l| try s.linear(g, l, c, pre[0]),
+                .attn => |at| try s.attention(g, at, c, pre[0], false),
+            };
+            try s.inject(g, res, y, pre[1]);
+            g.cursor = mark;
+            const post = try s.mix(g, w.post, res);
+            return try s.ffnRouterDense(g, w, post[0], post[1]);
         }
         fn layer(s: *Session, g: *G, w: Layer, c: Cache, layer_id: usize, res: V, kv_only: bool) !void {
+            if (s.dense_enabled and s.phase == .decode and s.rows == 1 and g.isRecording() and
+                !kv_only and layer_id < s.dense_exec.len)
+            {
+                const base = @intFromPtr(g.base);
+                if (s.dense_exec[layer_id] != null and s.dense_shared[layer_id] != null) {
+                    if (s.dense_base == base) {
+                        const plan = s.dense_plan[layer_id];
+                        try G.launchGraph(g, s.dense_exec[layer_id].?);
+                        s.pending_shared_exec = s.dense_shared[layer_id];
+                        g.cursor = plan.end_cursor;
+                        try s.ffnExpertMerge(g, w, layer_id, plan, res);
+                        return;
+                    }
+                } else if (s.dense_exec[layer_id] == null and (s.dense_base == 0 or s.dense_base == base)) {
+                    // 先等上一层完成再开始捕获，图捕获不能嵌套在已有异步队列里。
+                    try g.sync();
+                    try g.graphs.ensureUnusedCapacity(g.a, 2);
+                    try G.beginCapture(g);
+                    const ro = s.densePrefixRouter(g, w, c, res) catch |err| {
+                        G.cancelCapture(g);
+                        return err;
+                    };
+                    const exec_opt = G.endCapture(g) catch |err| return err;
+                    if (exec_opt) |ea| {
+                        try G.beginCapture(g);
+                        const sh = s.ffnSharedDense(g, w, ro.x) catch |err| {
+                            G.cancelCapture(g);
+                            return err;
+                        };
+                        const shared_opt = G.endCapture(g) catch |err| return err;
+                        if (shared_opt) |eb| {
+                            const plan = DensePlan{
+                                .x = ro.x,
+                                .shared = sh.shared,
+                                .shared_gate = sh.shared_gate,
+                                .gates = ro.gates,
+                                .ids = ro.ids,
+                                .weights = ro.weights,
+                                .end_cursor = g.cursor,
+                            };
+                            s.dense_exec[layer_id] = ea;
+                            s.dense_shared[layer_id] = eb;
+                            s.dense_plan[layer_id] = plan;
+                            s.dense_base = base;
+                            g.graphs.appendAssumeCapacity(ea);
+                            g.graphs.appendAssumeCapacity(eb);
+                            try G.launchGraph(g, ea);
+                            s.pending_shared_exec = eb;
+                            g.cursor = plan.end_cursor;
+                            try s.ffnExpertMerge(g, w, layer_id, plan, res);
+                            return;
+                        }
+                    }
+                }
+            }
             const mark = g.cursor;
             const timed = prof_on and g.isRecording() and s.rows == 1;
             var t0: u64 = 0;
@@ -3404,8 +3809,9 @@ const CudaGraph = struct {
                 e.embed.row(emb[r * e.d ..][0..e.d], id);
                 if (s.ple) |p| readPleRow(p, ple[r * e.d ..][0..e.d], indices, tokens[0 .. pos + r + 1]);
             }
-            try g.put(s.embeddings[dst_row * e.d ..][0 .. n * e.d], std.mem.sliceAsBytes(emb[0 .. n * e.d]));
-            if (s.ple != null) try g.put(s.ple_rows[dst_row * e.d ..][0 .. n * e.d], std.mem.sliceAsBytes(ple[0 .. n * e.d]));
+            // 直接排入同一条流，避免每个 token 的两次 g.put 同步往返。
+            try g.putAsync(s.embeddings[dst_row * e.d ..][0 .. n * e.d], std.mem.sliceAsBytes(emb[0 .. n * e.d]));
+            if (s.ple != null) try g.putAsync(s.ple_rows[dst_row * e.d ..][0 .. n * e.d], std.mem.sliceAsBytes(ple[0 .. n * e.d]));
         }
         const Sample = extern struct {
             token: u32,
@@ -3449,6 +3855,21 @@ const CudaGraph = struct {
         cg_post_ns = 0;
         cg_ffn_ns = 0;
         cg_expert_ns = 0;
+        cg_expert_cpu_ns = 0;
+        cg_expert_sync_ns = 0;
+        cg_expert_hot = 0;
+        cg_expert_cold = 0;
+        cg_swaps = 0;
+        cg_swap_bytes = 0;
+        cg_stage_experts = 0;
+        cg_stage_bytes = 0;
+        cg_expert_get_ns = 0;
+        cg_cpu_gate_ns = 0;
+        cg_cpu_swiglu_ns = 0;
+        cg_cpu_down_ns = 0;
+        cg_input_ns = 0;
+        cg_run_ns = 0;
+        cg_token_ns = 0;
         cg_frames = 0;
         cgw_get_ns = 0;
         cgw_upload_ns = 0;
@@ -3517,6 +3938,19 @@ const CudaGraph = struct {
         var accepted: usize = 0;
         var suffix_cooldown: usize = 0;
         var suffix_limit = suffix_verify_rows - 1;
+        const pool_prof = @import("../process_env.zig").get("WUKONG_QWEN4_POOL_PROF") != null;
+        if (pool_prof) {
+            const pm = @import("../backends/cpu/pool.zig");
+            pm.prof = true;
+            pm.prof_io = e.io;
+            pm.profReset();
+            pm.prof_phase = true;
+        }
+        defer if (pool_prof) {
+            const pm = @import("../backends/cpu/pool.zig");
+            pm.prof_phase = false;
+            pm.profReport();
+        };
         generate_tokens: while (produced < count and next != e.eos) {
             tokens[pos] = next;
             produced += 1;
@@ -3557,9 +3991,15 @@ const CudaGraph = struct {
                         continue;
                     }
                 }
+                const tin = if (prof_on) nowNs() else 0;
                 try s.inputs(&g, tokens, pos, 1, 0, emb, ple, indices);
+                if (tin != 0) cg_input_ns += nowNs() - tin;
+                const trun = if (prof_on) nowNs() else 0;
                 try s.run(&g, .decode, pos, 1);
+                if (trun != 0) cg_run_ns += nowNs() - trun;
+                const ttok = if (prof_on) nowNs() else 0;
                 next = try s.token(&g);
+                if (ttok != 0) cg_token_ns += nowNs() - ttok;
                 pos += 1;
                 continue;
             }
@@ -3604,7 +4044,9 @@ const CudaGraph = struct {
         }
         const end = std.Io.Clock.Timestamp.now(e.io, .awake);
         const ms = @as(f64, @floatFromInt(mid.durationTo(end).raw.nanoseconds)) / 1e6;
-        if (prof_on and cg_frames != 0) std.debug.print("[qwen4exp-cg] decode frames={d} pre={d:.1}ms mixer={d:.1}ms post={d:.1}ms ffn={d:.1}ms (expert={d:.1}ms)\n", .{ cg_frames, @as(f64, @floatFromInt(cg_pre_ns)) / 1e6, @as(f64, @floatFromInt(cg_mix_ns)) / 1e6, @as(f64, @floatFromInt(cg_post_ns)) / 1e6, @as(f64, @floatFromInt(cg_ffn_ns)) / 1e6, @as(f64, @floatFromInt(cg_expert_ns)) / 1e6 });
+        if (prof_on and cg_frames != 0) std.debug.print("[qwen4exp-cg] decode frames={d} pre={d:.1}ms mixer={d:.1}ms post={d:.1}ms ffn={d:.1}ms (expert={d:.1}ms cpu={d:.1}ms get={d:.1}ms sync={d:.1}ms gate={d:.1}ms swiglu={d:.1}ms down={d:.1}ms hot={d} cold={d})\n", .{ cg_frames, @as(f64, @floatFromInt(cg_pre_ns)) / 1e6, @as(f64, @floatFromInt(cg_mix_ns)) / 1e6, @as(f64, @floatFromInt(cg_post_ns)) / 1e6, @as(f64, @floatFromInt(cg_ffn_ns)) / 1e6, @as(f64, @floatFromInt(cg_expert_ns)) / 1e6, @as(f64, @floatFromInt(cg_expert_cpu_ns)) / 1e6, @as(f64, @floatFromInt(cg_expert_get_ns)) / 1e6, @as(f64, @floatFromInt(cg_expert_sync_ns)) / 1e6, @as(f64, @floatFromInt(cg_cpu_gate_ns)) / 1e6, @as(f64, @floatFromInt(cg_cpu_swiglu_ns)) / 1e6, @as(f64, @floatFromInt(cg_cpu_down_ns)) / 1e6, cg_expert_hot, cg_expert_cold });
+        if (prof_on and cg_frames != 0) std.debug.print("[qwen4exp-cg] decode host input={d:.1}ms run={d:.1}ms token={d:.1}ms\n", .{ @as(f64, @floatFromInt(cg_input_ns)) / 1e6, @as(f64, @floatFromInt(cg_run_ns)) / 1e6, @as(f64, @floatFromInt(cg_token_ns)) / 1e6 });
+        if (prof_on and cg_frames != 0) std.debug.print("[qwen4exp-cg] adapt swaps={d} {d:.1}MiB; staged={d} {d:.1}MiB\n", .{ cg_swaps, @as(f64, @floatFromInt(cg_swap_bytes)) / 1048576.0, cg_stage_experts, @as(f64, @floatFromInt(cg_stage_bytes)) / 1048576.0 });
         return .{
             .tokens = try a.dupe(u32, tokens[prompt.len..][0..produced]),
             .prefill_ms = @as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6,
@@ -3672,10 +4114,11 @@ const CudaGraph = struct {
 
 test "短批优先上传高频专家并遵守波次槽容量" {
     var counts = [_]usize{ 1, 2, 3, 4, 0 };
-    CudaGraph.Session.balanceShortExperts(&counts, 4, 2);
+    var histogram: [5]usize = undefined;
+    CudaGraph.Session.balanceShortExperts(&counts, 4, 2, &histogram);
     try std.testing.expectEqualSlices(usize, &.{ 0, 0, 3, 4, 0 }, &counts);
     counts = .{ 1, 2, 3, 4, 0 };
-    CudaGraph.Session.balanceShortExperts(&counts, 4, 1);
+    CudaGraph.Session.balanceShortExperts(&counts, 4, 1, &histogram);
     try std.testing.expectEqualSlices(usize, &.{ 0, 0, 0, 4, 0 }, &counts);
 }
 

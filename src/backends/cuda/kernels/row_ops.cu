@@ -125,6 +125,34 @@ extern "C" int ht_weighted_gated_add_four(float *dst, const float *values, const
     }
     return cudaGetLastError();
 }
+// 任意 top-k 的加权合并：先按专家权重求和并叠加共享专家门控，再按残差流的
+// 门控写回。把原先 weighted_rows + 两次 gated_add 三次发射合成一次。
+static __global__ void weighted_gated_add_top(float *dst, const float *values, const float *weights, int top,
+                                              const float *shared, const float *shared_gate, const float *gates,
+                                              int width, int streams) {
+    const int row = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= width) return;
+    float mixed = 0.0f;
+    for (int slot = 0; slot < top; ++slot) {
+        const size_t i = (size_t)row * top + slot;
+        mixed = fmaf(weights[i], values[i * width + j], mixed);
+    }
+    mixed = fmaf(sigmoid(shared_gate[row]), shared[(size_t)row * width + j], mixed);
+    const float factor = 1.0f / (float)streams;
+    for (int s = 0; s < streams; ++s) {
+        const size_t idx = (size_t)row * streams + s;
+        const float gain = 2.0f * sigmoid(gates[idx] * factor);
+        float &target = dst[idx * width + j];
+        target = fmaf(gain, mixed, target);
+    }
+}
+extern "C" int ht_weighted_gated_add_top(float *dst, const float *values, const float *weights, int top,
+                                         const float *shared, const float *shared_gate, const float *gates,
+                                         int width, int rows, int streams, cudaStream_t st) {
+    weighted_gated_add_top<<<dim3((width + 255) / 256, rows), 256, 0, st>>>(
+        dst, values, weights, top, shared, shared_gate, gates, width, streams);
+    return cudaGetLastError();
+}
 // 升序扫描使相同分数的专家优先选择较小编号。每行只对选中的元素归一化。
 static __global__ void topk(const float *x, int *ids, float *w, int width, int count, float scale) {
     int t = blockIdx.x, lane = threadIdx.x;
@@ -400,10 +428,38 @@ static __global__ void stream_norm_short(float *out, const float *x, const float
     reinterpret_cast<float4 *>(out + row * 2048)[t] = make_float4(v.x * inv * weights.x, v.y * inv * weights.y,
                                                                  v.z * inv * weights.z, v.w * inv * weights.w);
 }
+// 非 2048 宽度的小批归一化：按 float4 读写，512 线程分摊平方和，避免
+// 128 线程在 4 个 block 上串行 20 轮造成 6us 级延迟。
+static __global__ void stream_norm_vec(float *out, const float *x, const float *w, int vectors, int streams,
+                                       float eps) {
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const float4 *xv = reinterpret_cast<const float4 *>(x + (size_t)row * vectors * 4);
+    float4 *ov = reinterpret_cast<float4 *>(out + (size_t)row * vectors * 4);
+    const float4 *wv = reinterpret_cast<const float4 *>(w + (size_t)(row % streams) * vectors * 4);
+    float sum = 0;
+    for (int j = tid; j < vectors; j += 512) {
+        const float4 v = xv[j];
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(~0u, sum, d);
+    __shared__ float partial[16];
+    if ((tid & 31) == 0) partial[tid / 32] = sum;
+    __syncthreads();
+    float total = 0;
+    for (int i = 0; i < 16; ++i) total += partial[i];
+    const float inv = rsqrtf(total / (float)(vectors * 4) + eps);
+    for (int j = tid; j < vectors; j += 512) {
+        const float4 v = xv[j], ww = wv[j];
+        ov[j] = make_float4(v.x * inv * ww.x, v.y * inv * ww.y, v.z * inv * ww.z, v.w * inv * ww.w);
+    }
+}
 extern "C" int ht_stream_norm(float *out, const float *x, const float *w, int width, int streams, int rows,
                               float eps, cudaStream_t st) {
     if (rows <= 8 && width == 2048 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(out)) % 16) == 0)
         stream_norm_short<<<rows, 512, 0, st>>>(out, x, w, streams, eps);
+    else if (rows <= 8 && width >= 256 && width % 4 == 0 &&
+             ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(out)) % 16) == 0)
+        stream_norm_vec<<<rows, 512, 0, st>>>(out, x, w, width / 4, streams, eps);
     else stream_norm<<<rows, 128, 0, st>>>(out, x, w, width, streams, eps);
     return cudaGetLastError();
 }

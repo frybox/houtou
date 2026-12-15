@@ -27,6 +27,7 @@ extern fn wk_dense_expand([*]const u8, F, usize, usize, c_int, P) c_int;
 extern fn wk_pack_gate_weights(F, F, c_int, P) c_int;
 extern fn wk_norm_to_bf16(F, C, F, F, c_int, f32, P) c_int;
 extern fn wk_project_q8_gate_mean([*]const u8, F, F, F, c_int, c_int, P) c_int;
+extern fn wk_project_q8_gate_mean_cols([*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_projected_sigmoid_mean(F, F, F, F, c_int, c_int, F, C, ?F, P) c_int;
 extern fn wk_dense_split_project(P, [*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_dense_project_f32(P, [*]const u8, F, F, c_int, c_int, c_int) c_int;
@@ -34,6 +35,11 @@ extern fn wk_dense_project(P, [*]const u8, ?F, F, c_int, c_int, c_int, c_int, c_
 extern fn cudaStreamCreateWithFlags(*P, c_uint) c_int;
 extern fn cudaStreamDestroy(P) c_int;
 extern fn cudaStreamSynchronize(P) c_int;
+extern fn cudaEventCreateWithFlags(*P, c_uint) c_int;
+extern fn cudaEventDestroy(P) c_int;
+extern fn cudaEventRecord(P, P) c_int;
+extern fn cudaEventSynchronize(P) c_int;
+extern fn cudaStreamWaitEvent(P, P, c_uint) c_int;
 extern fn cudaStreamBeginCapture(P, c_int) c_int;
 extern fn cudaStreamEndCapture(P, *P) c_int;
 extern fn cudaGraphDestroy(P) c_int;
@@ -47,6 +53,7 @@ extern fn cudaMemsetAsync(P, c_int, usize, P) c_int;
 extern fn cudaGetErrorString(c_int) [*:0]const u8;
 const Q8Projection = extern struct { weights: [*]const u8, input: F, output: F, rows: c_int };
 extern fn wk_graph_q8_group([*]const Q8Projection, c_int, c_int, F, c_int, P) c_int;
+extern fn wk_graph_matvec_q6k_group([*]const [*]const u8, [*]const F, [*]const c_int, c_int, c_int, C, [*]u8, P) c_int;
 extern fn wk_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
 extern fn wk_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
@@ -108,6 +115,7 @@ extern fn ht_stream_norm(F, F, C, c_int, c_int, c_int, f32, P) c_int;
 extern fn ht_broadcast_rows(F, F, ?F, c_int, c_int, c_int, P) c_int;
 extern fn ht_sigmoid_mean(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_weighted_gated_add_four(F, F, F, F, F, F, c_int, c_int, P) c_int;
+extern fn ht_weighted_gated_add_top(F, F, F, c_int, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_gated_add(F, F, F, c_int, c_int, c_int, f32, f32, P) c_int;
 extern fn ht_topk_softmax(F, F, F, c_int, c_int, c_int, f32, P) c_int;
 extern fn wk_launch_masked_rows(F, F, F, c_int, c_int, P) c_int;
@@ -137,6 +145,9 @@ const DenseCache = struct {
 pub const Graph = struct {
     a: std.mem.Allocator,
     stream: P = null,
+    copy_stream: P = null,
+    copy_event: P = null,
+    route_event: P = null,
     allocs: std.ArrayList([]u8) = .empty,
     vram_budget: ?*vram.Budget = null,
     graphs: std.ArrayList(P) = .empty,
@@ -165,6 +176,9 @@ pub const Graph = struct {
         var g = Graph{ .a = a, .vram_budget = budget };
         errdefer g.deinit();
         try check(cudaStreamCreateWithFlags(&g.stream, 1));
+        try check(cudaStreamCreateWithFlags(&g.copy_stream, 1));
+        try check(cudaEventCreateWithFlags(&g.copy_event, 2));
+        try check(cudaEventCreateWithFlags(&g.route_event, 2));
         g.ctl = try g.alloc(@sizeOf(b.GraphCtl) / 4);
         var ctl: P = @ptrCast(g.ctl.ptr);
         try check(wk_launch_sample_init(&ctl, &g.sample_work));
@@ -172,6 +186,12 @@ pub const Graph = struct {
     }
     pub fn deinit(g: *Graph) void {
         if (g.stream != null) _ = cudaStreamSynchronize(g.stream);
+        if (g.copy_stream != null) {
+            _ = cudaStreamSynchronize(g.copy_stream);
+            _ = cudaStreamDestroy(g.copy_stream);
+        }
+        if (g.copy_event != null) _ = cudaEventDestroy(g.copy_event);
+        if (g.route_event != null) _ = cudaEventDestroy(g.route_event);
         for (g.graphs.items) |v| _ = cudaGraphExecDestroy(v);
         g.endReadOnlyProjections();
         if (g.dense != null) wk_dense_destroy(g.dense);
@@ -219,6 +239,23 @@ pub const Graph = struct {
     /// 专家权重按字节上传，与后续专家计算在同一条流上保持顺序。
     pub fn putBytesAsync(g: *Graph, dst: [*]u8, bytes: []const u8) !void {
         try check(cudaMemcpyAsync(dst, bytes.ptr, bytes.len, 1, g.stream));
+    }
+    /// 在独立拷贝流上排入 H2D，供换槽/预取与计算流重叠。
+    pub fn copyPutBytesAsync(g: *Graph, dst: [*]u8, bytes: []const u8) !void {
+        try check(cudaMemcpyAsync(dst, bytes.ptr, bytes.len, 1, g.copy_stream));
+    }
+    pub fn recordCopy(g: *Graph) !void {
+        try check(cudaEventRecord(g.copy_event, g.copy_stream));
+    }
+    pub fn waitCopy(g: *Graph) !void {
+        try check(cudaStreamWaitEvent(g.stream, g.copy_event, 0));
+    }
+    /// 只等待已排入的 D2H 路由/激活读回，不等待之后排入的共享专家计算图。
+    pub fn recordRoute(g: *Graph) !void {
+        try check(cudaEventRecord(g.route_event, g.stream));
+    }
+    pub fn waitRoute(g: *Graph) !void {
+        try check(cudaEventSynchronize(g.route_event));
     }
     /// 更新常驻控制块中的 token id，后续同一 stream 的 gather 会读取新值。
     pub fn setToken(g: *Graph, row: usize, token: u32) !void {
@@ -406,6 +443,29 @@ pub const Graph = struct {
     pub fn isRecording(g: *const Graph) bool {
         return g.recording;
     }
+    /// 在默认计算流上开始/结束一次图捕获。用于解码期把每层的稠密前缀
+    /// 录成一个图，重放时一次 launch 取代数十个小 kernel。
+    pub fn beginCapture(g: *Graph) !void {
+        try check(cudaStreamBeginCapture(g.stream, 2));
+    }
+    pub fn endCapture(g: *Graph) !P {
+        var raw: P = null;
+        try check(cudaStreamEndCapture(g.stream, &raw));
+        if (raw == null) return null;
+        var exec: P = null;
+        const inst = cudaGraphInstantiateWithFlags(&exec, raw, 0);
+        _ = cudaGraphDestroy(raw);
+        try check(inst);
+        return exec;
+    }
+    pub fn cancelCapture(g: *Graph) void {
+        var raw: P = null;
+        _ = cudaStreamEndCapture(g.stream, &raw);
+        if (raw != null) _ = cudaGraphDestroy(raw);
+    }
+    pub fn launchGraph(g: *Graph, exec: P) !void {
+        try check(cudaGraphLaunch(exec, g.stream));
+    }
     /// 直接调用原生 launcher 时使用图自己的流，保证与 putAsync/内核的先后顺序。
     pub fn rawStream(g: *const Graph) P {
         return g.stream;
@@ -552,11 +612,41 @@ pub const Graph = struct {
     pub fn projections(g: *Graph, comptime n: usize, matrices: [n]b.Matrix, inputs: [n]Vec) ![n]Vec {
         comptime std.debug.assert(n > 0 and n <= 6);
         var out: [n]Vec = undefined;
-        var group: [6]Q8Projection = undefined;
-        var count: usize = 0;
+        var done: [n]bool = @splat(false);
         const cols = matrices[0].cols;
         const tokens = inputs[0].len / cols;
-        for (matrices, inputs, &out) |m, x, *dst| {
+        // Q6_K 同输入矩阵共享一次激活量化，并把行网格拼成一次发射。
+        if (tokens == 1 and cols <= 8192 and cols % 256 == 0) {
+            for (0..n) |i| {
+                if (done[i] or matrices[i].kind != .q6_k or matrices[i].cols != cols or inputs[i].len != cols) continue;
+                var ws: [6][*]const u8 = undefined;
+                var os: [6]F = undefined;
+                var rs: [6]c_int = undefined;
+                var idx: [6]usize = undefined;
+                var cnt: usize = 0;
+                for (i..n) |j| {
+                    if (done[j] or matrices[j].kind != .q6_k or matrices[j].cols != cols or
+                        inputs[j].len != cols or inputs[j].ptr != inputs[i].ptr) continue;
+                    out[j] = g.tmp(matrices[j].rows);
+                    ws[cnt] = matrices[j].device.?;
+                    os[cnt] = out[j].ptr;
+                    rs[cnt] = ci(matrices[j].rows);
+                    idx[cnt] = j;
+                    cnt += 1;
+                }
+                if (cnt >= 2) {
+                    for (idx[0..cnt]) |j| done[j] = true;
+                    const q = g.tmp(cols / 256 * 73);
+                    if (g.recording) try check(wk_graph_matvec_q6k_group(&ws, &os, &rs, ci(cnt), ci(cols), inputs[i].ptr, @ptrCast(q.ptr), g.stream));
+                } else {
+                    for (idx[0..cnt]) |j| done[j] = false;
+                }
+            }
+        }
+        var group: [6]Q8Projection = undefined;
+        var count: usize = 0;
+        for (matrices, inputs, &out, 0..) |m, x, *dst, i| {
+            if (done[i]) continue;
             if (m.kind == .q8_0 and tokens < 16 and x.len == tokens * cols and m.cols == cols and cols >= 256) {
                 dst.* = g.tmp(tokens * m.rows);
                 if (g.recording) group[count] = .{ .weights = m.device.?, .input = x.ptr, .output = dst.ptr, .rows = ci(m.rows) };
@@ -573,15 +663,22 @@ pub const Graph = struct {
         return out;
     }
     pub fn indexedSwiGLU(g: *Graph, gate: b.Matrix, up: b.Matrix, down: b.Matrix, x: Vec, ids: Vec, repeat: usize) !?Vec {
-        for ([_]b.Matrix{ gate, down }) |m| switch (m.kind) {
-            .iq3_xxs, .iq3_s, .iq4_xs, .q4_k => {},
-            else => return null,
-        };
         if (gate.planes == 0) return null;
         if (gate.kind != up.kind or gate.planes != up.planes or gate.planes != down.planes) return null;
         if (gate.bytes.len != up.bytes.len or gate.rows != up.rows or gate.cols != up.cols) return null;
-        if (gate.rows != down.cols or gate.cols % 256 != 0 or down.cols % 256 != 0 or down.rows % 64 != 0) return null;
+        if (gate.rows != down.cols or gate.cols % 256 != 0 or down.rows % 64 != 0) return null;
         if (ids.len <= 32) {
+            // 短批路径的 gate 走 wk_selected_swiglu 的模板表，down 走逐行 indexed。
+            switch (gate.kind) {
+                .iq3_xxs, .iq3_s, .iq4_xs, .q4_k, .iq2_s => {},
+                else => return null,
+            }
+            switch (down.kind) {
+                .iq4_nl => if (down.cols % 32 != 0) return null,
+                .q2_0 => if (down.cols % 64 != 0) return null,
+                .iq3_xxs, .iq3_s, .iq4_xs, .q4_k, .iq2_s, .iq2_xxs, .iq2_xs => if (down.cols % 256 != 0) return null,
+                else => return null,
+            }
             const gated = g.tmp(ids.len * gate.rows);
             const mark = g.cursor;
             const q = g.tmp(x.len / 256 * 73);
@@ -589,6 +686,17 @@ pub const Graph = struct {
             g.cursor = mark;
             return try g.indexed(down, gated, ids, 1);
         }
+        // 分组路径受 wk_grouped_swiglu 的限制：gate/down 都须是 launch_grouped_iq
+        // 支持的 256 元素块类型。
+        switch (gate.kind) {
+            .iq3_xxs, .iq3_s, .iq4_xs, .q4_k, .iq2_s, .iq2_xxs, .iq2_xs => {},
+            else => return null,
+        }
+        switch (down.kind) {
+            .iq3_xxs, .iq3_s, .iq4_xs, .q4_k, .iq2_s, .iq2_xxs, .iq2_xs => {},
+            else => return null,
+        }
+        if (down.cols % 256 != 0) return null;
         if (ids.len < 64 or ids.len / gate.planes < 4) return null;
         const out = g.tmp(ids.len * down.rows);
         const mark = g.cursor;
@@ -795,9 +903,14 @@ pub const Graph = struct {
     }
     pub fn projectedSigmoidMean(g: *Graph, m: b.Matrix, input: Vec, x: Vec, width: usize, streams: usize) !Vec {
         const rows = input.len / m.cols;
-        if (rows >= 1 and rows <= 2 and m.kind == .q8_0 and m.cols == 256 and streams == 4 and m.rows == streams * width) {
+        if (rows >= 1 and rows <= 2 and m.kind == .q8_0 and streams == 4 and m.cols >= 32 and m.cols <= 512 and m.cols % 32 == 0 and rows * m.cols == input.len and m.rows == streams * width) {
             const out = g.tmp(rows * width);
-            if (g.recording) try check(wk_project_q8_gate_mean(m.device.?, input.ptr, x.ptr, out.ptr, ci(width), ci(rows), g.stream));
+            if (g.recording) {
+                if (m.cols == 256)
+                    try check(wk_project_q8_gate_mean(m.device.?, input.ptr, x.ptr, out.ptr, ci(width), ci(rows), g.stream))
+                else
+                    try check(wk_project_q8_gate_mean_cols(m.device.?, input.ptr, x.ptr, out.ptr, ci(width), ci(m.cols), ci(rows), g.stream));
+            }
             return out;
         }
         if (!g.canFuseGate(m, rows, width, streams))
@@ -848,6 +961,11 @@ pub const Graph = struct {
         const streams = gates.len / rows;
         if (streams == 4 and weights.len == rows * 8) {
             if (g.recording) try check(ht_weighted_gated_add_four(dst.ptr, values.ptr, weights.ptr, shared.ptr, shared_gate.ptr, gates.ptr, ci(width), ci(rows), g.stream));
+            return;
+        }
+        if (streams == 4 and width >= 256) {
+            const top = weights.len / rows;
+            if (g.recording) try check(ht_weighted_gated_add_top(dst.ptr, values.ptr, weights.ptr, ci(top), shared.ptr, shared_gate.ptr, gates.ptr, ci(width), ci(rows), ci(streams), g.stream));
             return;
         }
         const mixed = g.tmp(shared.len);
