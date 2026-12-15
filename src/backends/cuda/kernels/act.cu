@@ -198,30 +198,43 @@ __global__ void k_conv_step_rows(float *__restrict__ conv, float *__restrict__ y
     if (i >= n) return;
     float *hp = conv + (size_t)i * 3;
     const float *wp = wconv + (size_t)i * 4;
-    float *yp = y + (size_t)i;
-    for (int t = 0; t < tokens; ++t, yp += y_stride) {
-        const float cur = *yp;
-        // Identical spelling to `k_conv_step_silu`: `__fmul_rn` per product and
-        // `__fadd_rn` per add, so `-fmad` cannot fold `p0 + p1` into `p3`'s
-        // rounding.  This is the whole numeric contract of the kernel.
-        const float p0 = __fmul_rn(hp[0], wp[0]);
-        const float p1 = __fmul_rn(hp[1], wp[1]);
-        const float p2 = __fmul_rn(hp[2], wp[2]);
-        const float p3 = __fmul_rn(cur, wp[3]);
-        *yp = __fadd_rn(__fadd_rn(__fadd_rn(p0, p1), p2), p3);
-        hp[0] = hp[1];
-        hp[1] = hp[2];
-        hp[2] = cur;
+    // 历史与权重整个 token 循环都留在寄存器：旧实现每 token 把 hp[0..2] 写回
+    // 全局内存，48 层共约 3 GB 额外写流量，单 kernel 169 us -> 88 us；再按 8
+    // token 展开把 8 行输入读提前，35 us。
+    const float w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3];
+    float h0 = hp[0], h1 = hp[1], h2 = hp[2];
+    float *yp = y + i;
+#define WK_CONV_STEP(CUR, DST)                                                    \
+    do {                                                                          \
+        const float p0 = __fmul_rn(h0, w0);                                       \
+        const float p1 = __fmul_rn(h1, w1);                                       \
+        const float p2 = __fmul_rn(h2, w2);                                       \
+        const float p3 = __fmul_rn((CUR), w3);                                    \
+        (DST) = silu_dev(__fadd_rn(__fadd_rn(__fadd_rn(p0, p1), p2), p3));        \
+        h0 = h1;                                                                  \
+        h1 = h2;                                                                  \
+        h2 = (CUR);                                                               \
+    } while (0)
+    int t = 0;
+    for (; t + 7 < tokens; t += 8, yp += 8 * y_stride) {
+        float c[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) c[k] = yp[k * y_stride];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) WK_CONV_STEP(c[k], yp[k * y_stride]);
     }
+    for (; t < tokens; ++t, yp += y_stride) {
+        const float cur = *yp;
+        WK_CONV_STEP(cur, *yp);
+    }
+#undef WK_CONV_STEP
+    hp[0] = h0;
+    hp[1] = h1;
+    hp[2] = h2;
 }
 
-// silu over `tokens` rows of `y` (`y_stride` apart), one thread per element run.
-__global__ void k_silu_tail_rows(float *__restrict__ y, int n, int tokens, int y_stride) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float *yp = y + (size_t)i;
-    for (int t = 0; t < tokens; ++t, yp += y_stride) *yp = silu_dev(*yp);
-}
+// silu over `tokens` rows of `y`（`y_stride` apart），旧 conv 两段式的第二段；
+// 现已并入 `k_conv_step_rows`。
 
 
 // Decode-rung fused twin of `k_conv_step` + `k_silu_tail`: one launch where the
@@ -319,9 +332,6 @@ extern "C" int wk_launch_conv_step_rows(float *d_conv, float *d_y,
     cudaStream_t stream = (cudaStream_t)stream_v;
     k_conv_step_rows<<<gridFor(n), kThreads, 0, stream>>>(
         d_conv, d_y, d_wconv, n, tokens, y_stride);
-    const cudaError_t rc = cudaGetLastError();
-    if (rc != cudaSuccess) return (int)rc;
-    k_silu_tail_rows<<<gridFor(n), kThreads, 0, stream>>>(d_y, n, tokens, y_stride);
     return (int)cudaGetLastError();
 }
 

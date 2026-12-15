@@ -605,6 +605,126 @@ __global__ void wk_attn_chunk_kernel(
     }
 }
 
+// f16 KV 的 prefill GQA 融合块：一个 block 处理同一 query row 的一个 kv head
+// 下的全部 GQA 个 query 头。K/V 每个键只读一次并喂给所有 query 头（旧 kernel
+// 每个 query 头一个 block，KV 读放大 gqa 倍）；q 的 8 个元素常驻寄存器，
+// PV 阶段 128 线程各负责 2 个输出列，只用一次 half2 读 V。
+template <int GQA>
+__global__ void wk_attn_chunk_gqa_f16_kernel(
+    const float *__restrict__ d_q,
+    const float *__restrict__ d_gate,
+    const float *__restrict__ d_kcache,
+    const float *__restrict__ d_vcache,
+    float *__restrict__ d_gout,
+    int slot0, const int *__restrict__ d_slot0,
+    int heads, int gqa_chk, int hd, int kv_dim, float scale)
+{
+    (void)gqa_chk;
+    if (d_slot0 != nullptr) slot0 = d_slot0[XD_CTL_KV_SLOT];
+    const int r = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int n = slot0 + r + 1;
+    const int nmax = slot0 + gridDim.x;
+    const int row_len = heads * 256;
+    const int qbase = kvh * GQA * 256;
+    const float *qs = d_q + (size_t)r * row_len + qbase;
+
+    extern __shared__ float s_scores[];
+    float *s_warp = s_scores + (size_t)GQA * nmax;
+
+    // 每 lane 固定 8 个连续列（hd=256 / 32 lanes），q 常驻寄存器。
+    float qreg[GQA][8];
+#pragma unroll
+    for (int qh = 0; qh < GQA; ++qh) {
+        const float *qp = qs + qh * 256 + lane * 8;
+        const float4 a = *(const float4 *)(qp);
+        const float4 b = *(const float4 *)(qp + 4);
+        qreg[qh][0] = a.x; qreg[qh][1] = a.y; qreg[qh][2] = a.z; qreg[qh][3] = a.w;
+        qreg[qh][4] = b.x; qreg[qh][5] = b.y; qreg[qh][6] = b.z; qreg[qh][7] = b.w;
+    }
+
+    // Score: 每个 warp 依次处理 t = warp, warp+4, ...
+    const half *kbase = (const half *)d_kcache;
+    for (int t = warp; t < n; t += 4) {
+        const half2 *kp = (const half2 *)(kbase + (size_t)t * kv_dim + kvh * 256) + lane * 4;
+        const float2 h0 = __half22float2(kp[0]);
+        const float2 h1 = __half22float2(kp[1]);
+        const float2 h2 = __half22float2(kp[2]);
+        const float2 h3 = __half22float2(kp[3]);
+        const float kv[8] = {h0.x, h0.y, h1.x, h1.y, h2.x, h2.y, h3.x, h3.y};
+#pragma unroll
+        for (int qh = 0; qh < GQA; ++qh) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                acc = __fadd_rn(acc, __fmul_rn(qreg[qh][j], kv[j]));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, off));
+            if (lane == 0) s_scores[(size_t)qh * nmax + t] = __fmul_rn(acc, scale);
+        }
+    }
+    __syncthreads();
+
+    // Softmax：max / sum 改为全 block 并行归约（warp shuffle + 4 个 warp 部分和）。
+    // 旧版 tid0 串行扫 n 个元素，n≈517 时 6 个头共约 12k 条 warp 指令，
+    // 占整个 kernel 指令数的三分之一以上。
+#pragma unroll
+    for (int qh = 0; qh < GQA; ++qh) {
+        float *sc = s_scores + (size_t)qh * nmax;
+        float m = -CUDART_INF_F;
+        for (int t = tid; t < n; t += nt) m = fmaxf(m, sc[t]);
+        for (int off = 16; off > 0; off >>= 1)
+            m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+        if (lane == 0) s_warp[warp] = m;
+        __syncthreads();
+        m = fmaxf(fmaxf(s_warp[0], s_warp[1]), fmaxf(s_warp[2], s_warp[3]));
+        float sm = 0.0f;
+        for (int t = tid; t < n; t += nt) {
+            sc[t] = expf(sc[t] - m);
+            sm = __fadd_rn(sm, sc[t]);
+        }
+        for (int off = 16; off > 0; off >>= 1)
+            sm = __fadd_rn(sm, __shfl_down_sync(0xffffffffu, sm, off));
+        __syncthreads();
+        if (lane == 0) s_warp[warp] = sm;
+        __syncthreads();
+        sm = __fadd_rn(__fadd_rn(s_warp[0], s_warp[1]), __fadd_rn(s_warp[2], s_warp[3]));
+        for (int t = tid; t < n; t += nt) sc[t] = sc[t] / sm;
+        __syncthreads();
+    }
+
+    // PV + gate：每线程负责 2 个连续输出列；每个键的 V 只 load 一次供 GQA 头复用。
+    const int j0 = tid * 2;
+    float a0[GQA], a1[GQA];
+#pragma unroll
+    for (int qh = 0; qh < GQA; ++qh) { a0[qh] = 0.0f; a1[qh] = 0.0f; }
+    const half *vbase = (const half *)d_vcache;
+    for (int t = 0; t < n; ++t) {
+        const half2 *vp = (const half2 *)(vbase + (size_t)t * kv_dim + kvh * 256) + tid;
+        const float2 vv = __half22float2(*vp);
+#pragma unroll
+        for (int qh = 0; qh < GQA; ++qh) {
+            const float w = s_scores[(size_t)qh * nmax + t];
+            a0[qh] = __fadd_rn(a0[qh], __fmul_rn(w, vv.x));
+            a1[qh] = __fadd_rn(a1[qh], __fmul_rn(w, vv.y));
+        }
+    }
+    const float *gbase = d_gate + (size_t)r * row_len + qbase + j0;
+    float *obase = d_gout + (size_t)r * row_len + qbase + j0;
+#pragma unroll
+    for (int qh = 0; qh < GQA; ++qh) {
+        const float g0 = gbase[qh * 256 + 0];
+        const float g1 = gbase[qh * 256 + 1];
+        obase[qh * 256 + 0] = a0[qh] * (1.0f / (1.0f + expf(-g0)));
+        obase[qh * 256 + 1] = a1[qh] * (1.0f / (1.0f + expf(-g1)));
+    }
+}
+
 extern "C" int wk_launch_attn_chunk(const float *d_q, const float *d_gate,
                                      const float *d_kcache, const float *d_vcache,
                                      float *d_gout, int slot0, int rows, int heads,
@@ -619,6 +739,24 @@ extern "C" int wk_launch_attn_chunk(const float *d_q, const float *d_gate,
     // `kv_kind`.
     const size_t smem = (size_t)(slot0 + rows + 2) * sizeof(float) +
                         wk_attn_chunk_extra_smem(hd, kv_kind);
+    // f16 + hd=256 的 GQA 融合路径：一个 block 处理同 kv head 的全部 query 头。
+    // 共享内存预算沿用 48 KiB；超出时退回按 query 头的旧 kernel。
+    if (kv_kind == 0 && hd == 256 && gqa > 1 && heads % gqa == 0) {
+        const size_t gqa_smem = (size_t)gqa * (size_t)(slot0 + rows) * sizeof(float) + 4 * sizeof(float);
+        if (gqa_smem <= 48u * 1024u) {
+            const dim3 ggrid((unsigned)rows, (unsigned)(heads / gqa));
+            const float *dk = d_kcache, *dv = d_vcache;
+            int rc = cudaErrorInvalidValue;
+            switch (gqa) {
+                case 2: wk_attn_chunk_gqa_f16_kernel<2><<<ggrid, 128, gqa_smem, (cudaStream_t)stream>>>(d_q, d_gate, dk, dv, d_gout, slot0, nullptr, heads, gqa, hd, kv_dim, scale); rc = (int)cudaGetLastError(); break;
+                case 4: wk_attn_chunk_gqa_f16_kernel<4><<<ggrid, 128, gqa_smem, (cudaStream_t)stream>>>(d_q, d_gate, dk, dv, d_gout, slot0, nullptr, heads, gqa, hd, kv_dim, scale); rc = (int)cudaGetLastError(); break;
+                case 6: wk_attn_chunk_gqa_f16_kernel<6><<<ggrid, 128, gqa_smem, (cudaStream_t)stream>>>(d_q, d_gate, dk, dv, d_gout, slot0, nullptr, heads, gqa, hd, kv_dim, scale); rc = (int)cudaGetLastError(); break;
+                case 8: wk_attn_chunk_gqa_f16_kernel<8><<<ggrid, 128, gqa_smem, (cudaStream_t)stream>>>(d_q, d_gate, dk, dv, d_gout, slot0, nullptr, heads, gqa, hd, kv_dim, scale); rc = (int)cudaGetLastError(); break;
+                default: break;
+            }
+            if (rc == (int)cudaSuccess) return rc;
+        }
+    }
     // One instantiation per KV family.  Templating on the kind is what keeps the
     // f32 and f16 paths free of the quantized formats' shared-memory prep: with
     // a run-time `kv_kind` the dead `int_dot` block still changed how the f32

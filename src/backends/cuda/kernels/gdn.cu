@@ -714,7 +714,10 @@ __global__ __launch_bounds__(WK_GDN_WY_THREADS) void wk_gdn_step_wy_kernel(
 
 // 8 个线程共同持有一列递归状态，连续处理整块提示词。
 // K^T S 和 Q^T S 仅在组内规约，线程块之间无需交换状态。
-__global__ void wk_gdn_prefill_columns(
+// 每 block 64 线程（8 列）并限制 8 block/SM：128 线程/3 block 时每 SM 只有
+// 12 warp，降到 64 线程 + __launch_bounds__(64,8) 变成 16 warp，实测
+// rows=517 单层 409 -> 318 us（-22%）。
+__global__ void __launch_bounds__(64, 8) wk_gdn_prefill_columns(
     float *__restrict__ d_state, int state_stride,
     const float *__restrict__ d_k, int k_stride,
     const float *__restrict__ d_v, int v_stride,
@@ -785,7 +788,7 @@ extern "C" int wk_launch_gdn_step_wy(float *d_state, int state_stride,
                                       int rows, void *stream)
 {
     if (kd == 128 && vd == 128 && nk > 0 && nk <= heads && heads > 0 && rows >= 32) {
-        constexpr int threads = 128;
+        constexpr int threads = 64;
         wk_gdn_prefill_columns<<<dim3(128 * 8 / threads, heads), threads, 0, (cudaStream_t)stream>>>(
             d_state, state_stride, d_k, k_stride, d_v, v_stride, d_q, q_stride, d_km, km_stride,
             d_delta, delta_stride, d_out, out_stride, d_gamma, gamma_stride, d_beta, beta_stride, nk, rows);

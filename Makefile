@@ -39,7 +39,7 @@ test:
 	$(ZIG) build test $(ZIGCACHE) --summary all
 
 .PHONY: test-cuda-small test-cuda-prefill
-test-cuda-prefill: PREFILL_TEST_FLAGS := -DQ35_TEST_PREFILL $(KERNELS)/mmq.cu $(KERNELS)/mmvq.cu $(KERNELS)/convert.cu $(KERNELS)/caps.cu
+test-cuda-prefill: PREFILL_TEST_FLAGS := -DWK_TEST_PREFILL $(KERNELS)/mmq.cu $(KERNELS)/mmvq.cu $(KERNELS)/convert.cu $(KERNELS)/caps.cu
 test-cuda-small test-cuda-prefill:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	$(ZIG) build-obj $(ZIGCACHE) -O ReleaseFast -fPIC --dep houtou -Mroot=tools/verify_cuda_small_ref.zig -Mhoutou=src/root.zig -femit-bin="$$tmp/ref.o"; \
@@ -52,7 +52,7 @@ test-cuda-small test-cuda-prefill:
 test-cuda-mtp:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	$(NVCC) $(CUDA_TEST_ARCH_FLAGS) -O3 -std=c++17 -I$(KERNELS) tools/verify_cuda_mtp.cu \
-	  $(KERNELS)/gdn.cu $(KERNELS)/attn.cu $(KERNELS)/elementwise.cu -o "$$tmp/verify"; \
+	  $(KERNELS)/gdn.cu $(KERNELS)/attn.cu $(KERNELS)/act.cu $(KERNELS)/elementwise.cu -o "$$tmp/verify"; \
 	"$$tmp/verify"
 
 include make/models.mk
