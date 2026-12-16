@@ -172,7 +172,10 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
     }
     try out.flush();
     var stream = StreamCtx{ .out = out, .tok = &tok, .arena = arena };
-    const res = try engine.generate(arena, prompt, opts.n_predict, StreamCtx.onToken, &stream, out);
+    const res = engine.generate(arena, prompt, opts.n_predict, StreamCtx.onToken, &stream, out) catch |err| {
+        if (houtou.process_env.get("WUKONG_DEBUG_ERR") != null) try err_out.print("generate error: {s}\n", .{@errorName(err)});
+        return err;
+    };
     if (arch == .inkling2_loop) {
         try out.print("\nPrefill: {d} tokens in {d:.3} s\nGenerate: {d} tokens in {d:.3} s\n", .{ prompt.len, res.prefill_ms / 1000, res.tokens.len, res.decode_ms / 1000 });
         if (res.spec_rounds > 0) try out.print("Spec: rounds={d} proposed={d} accepted={d}\n", .{ res.spec_rounds, res.spec_proposed, res.spec_accepted });

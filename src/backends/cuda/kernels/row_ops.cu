@@ -127,6 +127,31 @@ extern "C" int ht_weighted_gated_add_four(float *dst, const float *values, const
 }
 // 任意 top-k 的加权合并：先按专家权重求和并叠加共享专家门控，再按残差流的
 // 门控写回。把原先 weighted_rows + 两次 gated_add 三次发射合成一次。
+// 长提示流式预填充不经过热缓存路径；在设备端按层累计路由专家直方图，
+// 预填充结束后一次性拷回主机，供 fillCache 选择常驻专家（与老逐波路径的
+// touchExpert 热度口径一致）。
+static __global__ void histogram_ids_kernel(const int *ids, int count, int experts, unsigned int *hist) {
+    extern __shared__ unsigned int sh[];
+    for (int i = (int)threadIdx.x; i < experts; i += (int)blockDim.x) sh[i] = 0;
+    __syncthreads();
+    for (int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x; i < count; i += (int)gridDim.x * (int)blockDim.x) {
+        const int id = ids[i];
+        if ((unsigned)id < (unsigned)experts) atomicAdd(&sh[id], 1u);
+    }
+    __syncthreads();
+    for (int i = (int)threadIdx.x; i < experts; i += (int)blockDim.x) {
+        const unsigned v = sh[i];
+        if (v) atomicAdd(&hist[i], v);
+    }
+}
+extern "C" int wk_histogram_ids(const int *ids, int count, int experts, unsigned int *hist, cudaStream_t st) {
+    if (count <= 0 || experts <= 0) return 0;
+    int blocks = (count + 1023) / 1024;
+    if (blocks > 64) blocks = 64;
+    if (blocks < 1) blocks = 1;
+    histogram_ids_kernel<<<blocks, 256, (size_t)experts * sizeof(unsigned int), st>>>(ids, count, experts, hist);
+    return cudaGetLastError();
+}
 static __global__ void weighted_gated_add_top(float *dst, const float *values, const float *weights, int top,
                                               const float *shared, const float *shared_gate, const float *gates,
                                               int width, int streams) {
@@ -451,19 +476,28 @@ static __global__ void delta_rows128(float *state, const float *query, const flo
     float4 c[chunks];
 #pragma unroll
     for (int u = 0; u < chunks; ++u) c[u] = reinterpret_cast<const float4 *>(state + off + 32 * u)[0];
-    // 每个 lane 更新一个值列的四段，寄存器只保留当前行的键和查询。
-    // 每块 16 列（128 线程 / 8 lane）共享同一行键/查询，命中 L1。
+    // 整块 128 列共用一行键和查询：共享内存双缓冲装载当前/下一行，
+    // 每行只保留一次 __syncthreads，避免 16 个值列各自重复读全局。
+    __shared__ float sk[2][128], sq[2][128];
+    const int khbase = (head % nk) * 128;
+    auto load_row = [&](int r, int buf) {
+        sk[buf][threadIdx.x] = key[(size_t)r * qk_stride + khbase + threadIdx.x];
+        sq[buf][threadIdx.x] = query[(size_t)r * qk_stride + khbase + threadIdx.x];
+    };
+    if (rows > 0) load_row(0, 0);
+    __syncthreads();
 #pragma unroll 1
     for (int r = 0; r < rows; ++r) {
-        const size_t kh = (size_t)r * qk_stride + (head % nk) * 128 + lane * 4;
+        const int cur = r & 1, nxt = cur ^ 1;
+        if (r + 1 < rows) load_row(r + 1, nxt);
         const int vh = r * nv + head;
         const float decay = gamma[vh], gain = beta[vh], v = value[(size_t)r * v_stride + head * 128 + j];
         float4 k[chunks], q[chunks];
         float dots[chunks] = {}, outputs[chunks] = {};
 #pragma unroll
         for (int u = 0; u < chunks; ++u) {
-            k[u] = reinterpret_cast<const float4 *>(key + kh + 32 * u)[0];
-            q[u] = reinterpret_cast<const float4 *>(query + kh + 32 * u)[0];
+            k[u] = reinterpret_cast<const float4 *>(sk[cur] + lane * 4 + 32 * u)[0];
+            q[u] = reinterpret_cast<const float4 *>(sq[cur] + lane * 4 + 32 * u)[0];
             dots[u] = c[u].x * k[u].x + c[u].y * k[u].y + c[u].z * k[u].z + c[u].w * k[u].w;
         }
         const float delta = gain * (v - decay * delta_sum8(dots));
@@ -486,6 +520,7 @@ static __global__ void delta_rows128(float *state, const float *query, const flo
 #pragma unroll
             for (int u = 0; u < chunks; ++u) reinterpret_cast<float4 *>(snap1 + off + 32 * u)[0] = c[u];
         }
+        __syncthreads();
     }
 #pragma unroll
     for (int u = 0; u < chunks; ++u) reinterpret_cast<float4 *>(state + off + 32 * u)[0] = c[u];

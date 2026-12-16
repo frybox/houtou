@@ -2372,14 +2372,17 @@ static __device__ __forceinline__ void stage_indexed_rows(half *tile, const half
 }
 
 static __global__ void indexed_mma_warp(const float *q, const half2 *k, const half2 *v, float *out,
-                                        const int *ids, const int *pos, int budget) {
-    const int t = blockIdx.z, kh = blockIdx.x, n = *pos + t + 1;
+                                        const int *ids, const int *pos, int h, int kv, int budget) {
+    const int t = blockIdx.z, n = *pos + t + 1;
     const int pools = n / 4, keep = min(budget / 4, pools), visible = ids ? 4 * keep + n % 4 : n;
     const int first = visible * blockIdx.y / gridDim.y, end = visible * (blockIdx.y + 1) / gridDim.y;
+    const int heads_per_kv = h / kv, tiles_per_kv = (heads_per_kv + 7) / 8;
+    const int kh = blockIdx.x / tiles_per_kv, base = kh * heads_per_kv + (blockIdx.x % tiles_per_kv) * 8;
+    const int valid = min(8, heads_per_kv - (blockIdx.x % tiles_per_kv) * 8);
     const int lane = threadIdx.x, group = lane / 4, col = lane % 4;
     __shared__ __align__(16) half tile[16 * 256], prob[8][16];
     if (ids) ids += (size_t)t * (budget / 4);
-    q += ((size_t)t * 16 + kh * 8 + group) * 256;
+    q += ((size_t)t * h + base + (group < valid ? group : 0)) * 256;
     unsigned query[16][2];
 #pragma unroll
     for (int z = 0; z < 16; ++z) {
@@ -2441,14 +2444,121 @@ static __global__ void indexed_mma_warp(const float *q, const half2 *k, const ha
         __syncwarp();
     }
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        float *dst = out + ((((size_t)t * 2 + kh) * 8 + 2 * col + h) * gridDim.y + blockIdx.y) * 258;
+    for (int j = 0; j < 2; ++j) {
+        if (2 * col + j >= valid) continue;
+        const int head = base + 2 * col + j;
+        float *dst = out + ((((size_t)t * h + head) * gridDim.y + blockIdx.y) * 258);
 #pragma unroll
         for (int z = 0; z < 16; ++z) {
-            dst[z * 16 + group] = acc[z][h];
-            dst[z * 16 + group + 8] = acc[z][h + 2];
+            dst[z * 16 + group] = acc[z][j];
+            dst[z * 16 + group + 8] = acc[z][j + 2];
         }
-        if (group == 0) { dst[256] = peak[h]; dst[257] = mass[h]; }
+        if (group == 0) { dst[256] = peak[j]; dst[257] = mass[j]; }
+    }
+}
+
+// 同一 KV 头的两个 8 头查询块放在同一 CTA（64 线程）里：共享同一份 K/V 共享内存
+// 瓦片，K/V 全局读取减半，块占用从单 warp 共享限制的 11 warp/SM 提升到约 22。
+// 两个 warp 必须一起经过每个 __syncthreads()，因此即使某个尾块有效头数为 0
+// 也照常参与搬运，只在写回时屏蔽。
+static __global__ void indexed_mma_pair(const float *q, const half2 *k, const half2 *v, float *out,
+                                        const int *ids, const int *pos, int h, int kv, int budget) {
+    const int t = blockIdx.z, n = *pos + t + 1;
+    const int pools = n / 4, keep = min(budget / 4, pools), visible = ids ? 4 * keep + n % 4 : n;
+    const int first = visible * blockIdx.y / gridDim.y, end = visible * (blockIdx.y + 1) / gridDim.y;
+    const int heads_per_kv = h / kv, tiles_per_kv = (heads_per_kv + 7) / 8;
+    const int pairs = (tiles_per_kv + 1) / 2;
+    const int kh = blockIdx.x / pairs;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane / 4, col = lane % 4;
+    const int tile_in_kv = (blockIdx.x % pairs) * 2 + warp;
+    const int valid = tile_in_kv < tiles_per_kv ? min(8, heads_per_kv - tile_in_kv * 8) : 0;
+    const int base = tile_in_kv < tiles_per_kv ? kh * heads_per_kv + tile_in_kv * 8 : kh * heads_per_kv;
+    __shared__ __align__(16) half tile_k[16 * 256], tile_v[16 * 256], prob[2][8][16];
+    if (ids) ids += (size_t)t * (budget / 4);
+    q += ((size_t)t * h + base + (group < valid ? group : 0)) * 256;
+    unsigned query[16][2];
+#pragma unroll
+    for (int z = 0; z < 16; ++z) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float2 pair = *reinterpret_cast<const float2 *>(q + z * 16 + i * 8 + col * 2);
+            const half2 packed = __floats2half2_rn(pair.x, pair.y);
+            query[z][i] = *reinterpret_cast<const unsigned *>(&packed);
+        }
+    }
+    float acc[16][4] = {}, peak[2] = {-CUDART_INF_F, -CUDART_INF_F}, mass[2] = {};
+    for (int j = first; j < end; j += 16) {
+        const int count = min(16, end - j);
+        int phys_lane = 0;
+        if (lane < 16 && lane < count)
+            phys_lane = ids ? pool_row(j + lane, ids, pools, keep, 4) : j + lane;
+        // 两个 warp 各搬 8 行，lane 负责该行 32 个 uint4 中的一个；K/V 分开放进
+        // 两块共享瓦片后可以一次搬完、整轮只保留两次块屏障。
+        auto stage = [&](const half2 *src, half *tile) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int p = warp * 8 + r;
+                const int row = __shfl_sync(~0u, phys_lane, p);
+                const auto *in = reinterpret_cast<const uint4 *>(src + ((size_t)row * kv + kh) * 128);
+                reinterpret_cast<uint4 *>(tile + p * 256)[lane ^ (p % 8)] = in[lane];
+            }
+        };
+        stage(k, tile_k);
+        stage(v, tile_v);
+        __syncthreads();
+        float score[4] = {};
+        const int p = lane % 16;
+#pragma unroll
+        for (int z = 0; z < 16; ++z) {
+            unsigned a[4];
+            const int chunk = (2 * z + lane / 16) ^ (p % 8);
+            attn_ldsm4<false>(tile_k + p * 256 + chunk * 8, a[0], a[1], a[2], a[3]);
+            attn_mma16816(score, a, query[z][0], query[z][1]);
+        }
+        float alpha[2];
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const float lo = group < count ? score[hh] * 0.0625f : -CUDART_INF_F;
+            const float hi = group + 8 < count ? score[hh + 2] * 0.0625f : -CUDART_INF_F;
+            float pk = fmaxf(peak[hh], fmaxf(lo, hi));
+#pragma unroll
+            for (int d = 4; d < 32; d *= 2) pk = fmaxf(pk, __shfl_xor_sync(~0u, pk, d));
+            alpha[hh] = pk == -CUDART_INF_F ? 0.f : __expf(peak[hh] - pk);
+            const float a = pk == -CUDART_INF_F ? 0.f : __expf(lo - pk);
+            const float b = pk == -CUDART_INF_F ? 0.f : __expf(hi - pk);
+            float sum = a + b;
+#pragma unroll
+            for (int d = 4; d < 32; d *= 2) sum += __shfl_xor_sync(~0u, sum, d);
+            mass[hh] = mass[hh] * alpha[hh] + sum;
+            peak[hh] = pk;
+            prob[warp][2 * col + hh][group] = __float2half_rn(a);
+            prob[warp][2 * col + hh][group + 8] = __float2half_rn(b);
+        }
+        __syncwarp();
+        const auto *b = reinterpret_cast<const unsigned *>(prob[warp][group]);
+        const unsigned b0 = b[col], b1 = b[col + 4];
+#pragma unroll
+        for (int z = 0; z < 16; ++z) {
+            unsigned a[4];
+            const int chunk = (2 * z + lane / 16) ^ (p % 8);
+            attn_ldsm4<true>(tile_v + p * 256 + chunk * 8, a[0], a[2], a[1], a[3]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[z][i] *= alpha[i % 2];
+            attn_mma16816(acc[z], a, b0, b1);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (2 * col + j >= valid) continue;
+        const int head = base + 2 * col + j;
+        float *dst = out + ((((size_t)t * h + head) * gridDim.y + blockIdx.y) * 258);
+#pragma unroll
+        for (int z = 0; z < 16; ++z) {
+            dst[z * 16 + group] = acc[z][j];
+            dst[z * 16 + group + 8] = acc[z][j + 2];
+        }
+        if (group == 0) { dst[256] = peak[j]; dst[257] = mass[j]; }
     }
 }
 
@@ -2624,9 +2734,15 @@ extern "C" int ht_indexed_causal(const float *q, const float *gate, const float 
         // 16 个查询头 × 2 个 KV 头：走 tensor-core 内核（分片数由 Zig 侧按行数选定，与这里无关）。
         // 完整因果前缀按物理行读取，可复用同一组 Tensor Core 分片和归并。
         const bool dense256 = kind == 0 && dim == 256 && ratio == 1 && !ids;
-        if ((dense256 || (half256 && rows >= 128)) && h == 16 && kv == 2) {
-            indexed_mma_warp<<<dim3(kv, splits, rows), 32, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, budget);
-        } else if (half256 && h == 16 && kv == 2) {
+        if ((dense256 || (half256 && rows >= 128)) && kv > 0 && h % kv == 0) {
+            const int tiles_per_kv = (h / kv + 7) / 8;
+            if ((tiles_per_kv & 1) == 0 && tiles_per_kv >= 2)
+                indexed_mma_pair<<<dim3(kv * (tiles_per_kv / 2), splits, rows), 64, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
+            else {
+                const int tiles = kv * tiles_per_kv;
+                indexed_mma_warp<<<dim3(tiles, splits, rows), 32, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
+            }
+        } else if (false) {
             int rc = launch_indexed_mma<16>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget, splits, rows, st);
             if (rc) return rc;
         } else

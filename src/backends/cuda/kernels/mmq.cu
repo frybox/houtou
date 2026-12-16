@@ -336,7 +336,8 @@ static_assert(sizeof(ExpertTile) == 9 * sizeof(int));
 template<bool IndexedIQ4, int NT = 1, bool Tail = false>
 static __global__ void wk_mmq_q32_wide(const unsigned char *w, const unsigned char *x,
                                        float *out, int rows, int blocks, int tokens,
-                                       size_t stride, int repeat, const int *tile_count, const ExpertTile *tiles) {
+                                       size_t stride, int repeat, const int *tile_count, const ExpertTile *tiles,
+                                       const int *dst_pos = nullptr) {
     if constexpr (IndexedIQ4) {
         if (blockIdx.y >= *tile_count) return;
         w += tiles[blockIdx.y].expert * stride;
@@ -405,7 +406,8 @@ static __global__ void wk_mmq_q32_wide(const unsigned char *w, const unsigned ch
             float sum = 0;
 #pragma unroll
             for (int j = 0; j < 4; ++j) sum += partial[t8][j][warp][lane];
-            out[(size_t)t * rows + out_row] = sum;
+            const int od = dst_pos ? dst_pos[t] : t;
+            out[(size_t)od * rows + out_row] = sum;
         }
     }
 }
@@ -1587,7 +1589,7 @@ struct WKGroupedQ4K {
 template<int Groups>
 static __device__ __forceinline__ void store_grouped_tile(const float (&acc)[Groups][4],
         float (&partial)[Groups][4][4][32], const ExpertSlots<8*Groups> &tile,
-        float *out, int first_row, int rows) {
+        float *out, int first_row, int rows, const int *dst_pos = nullptr, bool swiglu = false) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, col = lane % 4, group = lane / 4;
 #pragma unroll
     for (int t = 0; t < Groups; ++t) {
@@ -1602,7 +1604,12 @@ static __device__ __forceinline__ void store_grouped_tile(const float (&acc)[Gro
             float total = 0;
 #pragma unroll
             for (int w = 0; w < 4; ++w) total += partial[t][w][warp][lane];
-            out[(size_t)dst * rows + first_row + group + 8*(warp/2)] = total;
+            const int od = dst_pos ? dst_pos[dst] : dst;
+            float *cell = &out[(size_t)od * rows + first_row + group + 8*(warp/2)];
+            if (swiglu) {
+                const float gate = *cell;
+                *cell = __fmul_rn(__fdiv_rn(gate, __fadd_rn(1.f, expf(-gate))), total);
+            } else *cell = total;
         }
     }
 }
@@ -1814,7 +1821,8 @@ static __device__ __forceinline__ void accumulate_iq3_tiles(float (&acc)[Groups]
 template<class IQ, int Groups = 1, int Blocks = 0, bool Packed = false>
 static __global__ void grouped_iq(const unsigned char *weights, size_t stride, const unsigned char *q,
                                   float *out, int rows, int cols, int repeat,
-                                  const int *tile_count, const ExpertSlots<8 * Groups> *tiles) {
+                                  const int *tile_count, const ExpertSlots<8 * Groups> *tiles,
+                                  const int *tok_map = nullptr, const int *dst_pos = nullptr, bool swiglu = false) {
     if (blockIdx.y >= *tile_count) return;
     const auto &tile = tiles[blockIdx.y];
     const int lane = threadIdx.x % 32, col = lane % 4;
@@ -1841,9 +1849,12 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
     }
     const unsigned char *input[Groups];
 #pragma unroll
-    for (int t = 0; t < Groups; ++t)
+    for (int t = 0; t < Groups; ++t) {
+        const int slot = max(tile.slots[8*t + group], 0);
+        const int row = tok_map ? tok_map[slot] : slot / repeat;
         input[t] = Packed ? q + (size_t)blockIdx.y * blocks * 2080 * sizeof(int) :
-                         q + (size_t)(max(tile.slots[8*t + group], 0) / repeat) * blocks * 292;
+                         q + (size_t)row * blocks * 292;
+    }
     // 每个 warp 解包 16 行的两个子组，也消费这两个子组。共享区按 warp
     // 划分，各 K 块之间只需 warp 内同步；比例和 d 通过 shuffle 传递。
     if constexpr (Blocks != 0) {
@@ -1923,7 +1934,7 @@ static __global__ void grouped_iq(const unsigned char *weights, size_t stride, c
         __syncwarp();
     }
     if constexpr (Blocks != 0) __syncthreads();
-    store_grouped_tile<Groups>(acc, partial, tile, out, first_row, rows);
+    store_grouped_tile<Groups>(acc, partial, tile, out, first_row, rows, dst_pos, swiglu);
 }
 static int expert_tile_width(int count, int experts, int type) {
     // 32 槽实现会跳过整组空槽；半满的末批也可复用已解包的权重片段。
@@ -1955,13 +1966,13 @@ static int launch_expert_tile(dim3 grid, const unsigned char *w, size_t stride, 
                 if (cols == 512) grouped_four_bit<Format, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, repeat, scratch, tiles);
                 else grouped_four_bit<Format, 8><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, repeat, scratch, tiles);
             } else {
-                if (cols == 512) grouped_iq<Format, Groups, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
-                else grouped_iq<Format, Groups, 8><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+                if (cols == 512) grouped_iq<Format, Groups, 2><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles, nullptr, nullptr, false);
+                else grouped_iq<Format, Groups, 8><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles, nullptr, nullptr, false);
             }
             return cudaGetLastError();
         }
     }
-    grouped_iq<Format, Groups><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles);
+    grouped_iq<Format, Groups><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, repeat, scratch, tiles, nullptr, nullptr, false);
     return cudaGetLastError();
 }
 
@@ -2041,7 +2052,7 @@ extern "C" int wk_grouped_swiglu(const unsigned char *gate_w, const unsigned cha
         pack_iq3_activation<<<dim3(tiles_max, 2), 256, 0, stream>>>(q, reinterpret_cast<int *>(gate), scratch, tiles);
         if ((rc = cudaGetLastError())) return rc;
         grouped_iq<WKIq3S, 4, 2, true><<<dim3(rows / 16, tiles_max), 128, 0, stream>>>(down_w, down_stride,
-            reinterpret_cast<const unsigned char *>(gate), out, rows, hidden, 1, scratch, tiles);
+            reinterpret_cast<const unsigned char *>(gate), out, rows, hidden, 1, scratch, tiles, nullptr, nullptr, false);
         return cudaGetLastError();
     }
     return launch_grouped_iq(down_w, down_stride, q, out, hidden, rows, count, 1, experts, down_type, width, scratch, stream);
@@ -2076,7 +2087,7 @@ extern "C" int wk_grouped_experts(const unsigned char *w, size_t stride, const f
         int rc = wk_launch_quantize_q8_0(x, q, tokens * (cols / 32), stream);
         if (rc) return rc;
         wk_mmq_q32_wide<true><<<grid, 128, 0, stream>>>(w, q, out, rows, cols / 32, tokens,
-                                                        stride, repeat, scratch, tiles);
+                                                        stride, repeat, scratch, tiles, nullptr);
     } else {
         // 同一输入若被多个专家选中，只做一次 Q8_K 量化。
         int rc = wk_launch_quantize_q8_K(x, q, (count / repeat) * (cols / 256), stream);
@@ -2084,6 +2095,449 @@ extern "C" int wk_grouped_experts(const unsigned char *w, size_t stride, const f
         return launch_grouped_iq(w, stride, q, out, cols, rows, count, repeat, experts, type, width, scratch, stream);
     }
     return cudaGetLastError();
+}
+
+static constexpr int kPrefillTileWidth = 64;
+
+template<typename Format>
+static int launch_prefill_g8(dim3 grid, const unsigned char *w, size_t stride,
+                             const unsigned char *q, float *out, int cols, int rows, int count,
+                             int experts, int *scratch, const int *tok_map, const int *dst_pos,
+                             bool swiglu, cudaStream_t stream) {
+    grouped_iq<Format, 8><<<grid, 128, 0, stream>>>(w, stride, q, out, rows, cols, 1, scratch,
+        reinterpret_cast<const ExpertSlots<64> *>(scratch + 1), tok_map, dst_pos, swiglu);
+    return cudaGetLastError();
+}
+
+static int make_prefill_tiles(const int *ids, int count, int experts, int *scratch, cudaStream_t stream) {
+    cudaError_t err = cudaMemsetAsync(scratch, 0, sizeof(int), stream);
+    if (err != cudaSuccess) return err;
+    group_expert_slots<kPrefillTileWidth><<<experts, 256, 0, stream>>>(
+        ids, count, scratch, reinterpret_cast<ExpertSlots<kPrefillTileWidth> *>(scratch + 1));
+    return cudaGetLastError();
+}
+
+static int launch_grouped_gate_up_panel(const unsigned char *gate_w, const unsigned char *up_w,
+        size_t gu_stride, const unsigned char *q_act, float *swiglu, int cols, int hidden,
+        const int *tok_map, int count, int experts, int gu_type, int *scratch, cudaStream_t stream);
+
+// 大批预填充的 gate/up 分组执行：64 路由槽一组按专家复用权重，激活按 token 行经
+// tok_map 间接读取；第一遍写 gate，第二遍在 epilogue 里做 SwiGLU 并写回同一缓冲。
+extern "C" int wk_grouped_gate_up_swiglu(const unsigned char *gate_w, const unsigned char *up_w,
+        size_t gu_stride, const float *x, unsigned char *q_act, float *swiglu,
+        int cols, int hidden, const int *ids, const int *tok_map,
+        int count, int experts, int n_tokens, int gu_type, int *scratch, int q_ready, cudaStream_t stream) {
+    if (count <= 0 || hidden <= 0) return 0;
+    if (cols % 256 || hidden % 16) return cudaErrorInvalidValue;
+    int rc = make_prefill_tiles(ids, count, experts, scratch, stream);
+    if (rc) return rc;
+    if (!q_ready) {
+        rc = wk_launch_quantize_q8_K(x, q_act, n_tokens * (cols / 256), stream);
+        if (rc) return rc;
+    }
+    if (gu_type != WK_TT_Q4_K)
+        return launch_grouped_gate_up_panel(gate_w, up_w, gu_stride, q_act, swiglu, cols, hidden,
+                                            tok_map, count, experts, gu_type, scratch, stream);
+    const dim3 grid(hidden / 16, min(count, count / kPrefillTileWidth + experts));
+    for (int pass = 0; pass < 2; ++pass) {
+        const unsigned char *w = pass == 0 ? gate_w : up_w;
+        const bool fuse = pass == 1;
+        switch (gu_type) {
+        case WK_TT_IQ3_XXS: rc = launch_prefill_g8<WKIq3Xxs>(grid, w, gu_stride, q_act, swiglu, cols, hidden, count, experts, scratch, tok_map, nullptr, fuse, stream); break;
+        case WK_TT_IQ3_S: rc = launch_prefill_g8<WKIq3S>(grid, w, gu_stride, q_act, swiglu, cols, hidden, count, experts, scratch, tok_map, nullptr, fuse, stream); break;
+        case WK_TT_IQ4_XS: rc = launch_prefill_g8<WKIq4Xs>(grid, w, gu_stride, q_act, swiglu, cols, hidden, count, experts, scratch, tok_map, nullptr, fuse, stream); break;
+        case WK_TT_Q4_K: rc = launch_prefill_g8<WKGroupedQ4K>(grid, w, gu_stride, q_act, swiglu, cols, hidden, count, experts, scratch, tok_map, nullptr, fuse, stream); break;
+        case WK_TT_IQ2_S: rc = launch_prefill_g8<WKIq2S>(grid, w, gu_stride, q_act, swiglu, cols, hidden, count, experts, scratch, tok_map, nullptr, fuse, stream); break;
+        case WK_TT_IQ2_XXS: rc = launch_prefill_g8<WKIq2Xxs>(grid, w, gu_stride, q_act, swiglu, cols, hidden, count, experts, scratch, tok_map, nullptr, fuse, stream); break;
+        case WK_TT_IQ2_XS: rc = launch_prefill_g8<WKIq2Xs>(grid, w, gu_stride, q_act, swiglu, cols, hidden, count, experts, scratch, tok_map, nullptr, fuse, stream); break;
+        default: return cudaErrorInvalidValue;
+        }
+        if (rc) return rc;
+    }
+    return cudaSuccess;
+}
+
+// Q2_0（64 元素块，18 字节）的专家分组点积：每个 CTA 16 权重行 × (8*NG) 路由行。
+// 权重片段在每个 64 元素块只解一次，被 NG 个路由组复用。
+template<int NG>
+static __global__ void wk_mmq_q64_q2_0(const unsigned char *w, const unsigned char *x,
+        float *out, int rows, int blocks, int tokens, size_t stride, int repeat,
+        const int *tile_count, const ExpertSlots<8 * NG> *tiles, const int *dst_pos) {
+    if (blockIdx.y >= *tile_count) return;
+    const auto &tile = tiles[blockIdx.y];
+    w += tile.expert * stride;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int row = blockIdx.x * 16 + lane / 4;
+    const int tid = lane % 4;
+    const int blocks32 = blocks * 2;
+    auto pack4 = [](unsigned b) -> int {
+        const int q0 = (int)(b & 3) - 1, q1 = (int)((b >> 2) & 3) - 1;
+        const int q2 = (int)((b >> 4) & 3) - 1, q3 = (int)((b >> 6) & 3) - 1;
+        return (int)((uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8) |
+                     ((uint32_t)(uint8_t)(int8_t)q2 << 16) | ((uint32_t)(uint8_t)(int8_t)q3 << 24));
+    };
+    float acc[NG][4] = {};
+    int valid_groups = 0;
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+        if (tile.slots[8 * g] >= 0) valid_groups = g + 1;
+    }
+    for (int b = warp; b < blocks; b += 4) {
+        const unsigned char *wb0 = w + ((size_t)row * blocks + b) * 18;
+        const unsigned char *wb1 = w + ((size_t)(row + 8) * blocks + b) * 18;
+        const float dw0 = wk_f16_at(wb0, 0), dw1 = wk_f16_at(wb1, 0);
+        wk_tile<16, 8, int> a0, a1;
+        a0.x[0] = pack4(wb0[2 + tid]);
+        a0.x[1] = pack4(wb1[2 + tid]);
+        a0.x[2] = pack4(wb0[2 + 4 + tid]);
+        a0.x[3] = pack4(wb1[2 + 4 + tid]);
+        a1.x[0] = pack4(wb0[2 + 8 + tid]);
+        a1.x[1] = pack4(wb1[2 + 8 + tid]);
+        a1.x[2] = pack4(wb0[2 + 12 + tid]);
+        a1.x[3] = pack4(wb1[2 + 12 + tid]);
+#pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            if (g >= valid_groups) break;
+            const int route = tile.slots[8 * g + lane / 4];
+            const unsigned char *ab0 = x + ((size_t)max(route, 0) * blocks32 + 2 * b) * 34;
+            const unsigned char *ab1 = ab0 + 34;
+            const float dy0 = route >= 0 ? wk_f16_at(ab0, 0) : 0.f;
+            const float dy1 = route >= 0 ? wk_f16_at(ab1, 0) : 0.f;
+            wk_tile<8, 8, int> b0, b1;
+            if (route >= 0) {
+                b0.x[0] = wk_ld_u32(ab0 + 2 + 4 * tid);
+                b0.x[1] = wk_ld_u32(ab0 + 18 + 4 * tid);
+                b1.x[0] = wk_ld_u32(ab1 + 2 + 4 * tid);
+                b1.x[1] = wk_ld_u32(ab1 + 18 + 4 * tid);
+            }
+            wk_tile<16, 8, int> d0, d1;
+            wk_mma::mma(d0, a0, b0);
+            wk_mma::mma(d1, a1, b1);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int t = 2 * tid + (i & 1);
+                const float wscale = i < 2 ? dw0 : dw1;
+                const float s0 = __shfl_sync(0xffffffff, dy0, 4 * t);
+                const float s1 = __shfl_sync(0xffffffff, dy1, 4 * t);
+                acc[g][i] += wscale * (s0 * (float)d0.x[i] + s1 * (float)d1.x[i]);
+            }
+        }
+    }
+    __shared__ float partial[NG][4][4][32];
+#pragma unroll
+    for (int g = 0; g < NG; ++g)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) partial[g][warp][i][lane] = acc[g][i];
+    __syncthreads();
+    const int col_out = 2 * tid + warp % 2;
+    const int out_row = blockIdx.x * 16 + lane / 4 + 8 * (warp / 2);
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+        const int t = tile.slots[8 * g + col_out];
+        if (t >= 0 && out_row < rows) {
+            float sum = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sum += partial[g][j][warp][lane];
+            const int od = dst_pos ? dst_pos[t] : t;
+            out[(size_t)od * rows + out_row] = sum;
+        }
+    }
+}
+
+// 64 路由槽的 IQ4_NL 分组点积：权重片段在 NG 个 8 路由组间复用，结果直接散射。
+template<int NG>
+static __global__ void wk_mmq_q32_iq4_indexed(const unsigned char *w, const unsigned char *x,
+        float *out, int rows, int blocks, int tokens, size_t stride,
+        const int *tile_count, const ExpertSlots<8 * NG> *tiles, const int *dst_pos) {
+    if (blockIdx.y >= *tile_count) return;
+    const auto &tile = tiles[blockIdx.y];
+    w += tile.expert * stride;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int row = blockIdx.x * 16 + lane / 4;
+    const int col = 4 * (lane % 4);
+    float acc[NG][4] = {};
+    int valid_groups = 0;
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+        if (tile.slots[8 * g] >= 0) valid_groups = g + 1;
+    }
+    for (int b = warp; b < blocks; b += 4) {
+        wk_tile<16, 8, int> a;
+        float dw[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const unsigned char *wb = w + ((size_t)(row + 8 * i) * blocks + b) * 18;
+            dw[i] = wk_f16_at(wb, 0);
+            const int2 packed = wk_iq4nl_lut16(wk_ld_u32(wb + 2 + col), kvalues_iq4nl);
+            a.x[i] = packed.x;
+            a.x[i + 2] = packed.y;
+        }
+#pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            if (g >= valid_groups) break;
+            const int slot = tile.slots[8 * g + lane / 4];
+            const unsigned char *xb = slot >= 0 ? x + ((size_t)slot * blocks + b) * 34 : nullptr;
+            wk_tile<8, 8, int> bfrag;
+            float dx = 0;
+            if (xb) {
+                dx = wk_f16_at(xb, 0);
+                bfrag.x[0] = wk_ld_u32(xb + 2 + col);
+                bfrag.x[1] = wk_ld_u32(xb + 18 + col);
+            }
+            wk_tile<16, 8, int> dot;
+            wk_mma::mma(dot, a, bfrag);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int t = 2 * (lane % 4) + (i & 1);
+                const float scale = dw[i / 2] * __shfl_sync(0xffffffff, dx, 4 * t);
+                acc[g][i] += scale * (float)dot.x[i];
+            }
+        }
+    }
+    __shared__ float partial[NG][4][4][32];
+#pragma unroll
+    for (int g = 0; g < NG; ++g)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) partial[g][warp][i][lane] = acc[g][i];
+    __syncthreads();
+    const int col_out = 2 * (lane % 4) + warp % 2;
+    const int out_row = row + 8 * (warp / 2);
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+        const int t = tile.slots[8 * g + col_out];
+        if (t >= 0 && out_row < rows) {
+            float sum = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sum += partial[g][j][warp][lane];
+            const int od = dst_pos ? dst_pos[t] : t;
+            out[(size_t)od * rows + out_row] = sum;
+        }
+    }
+}
+
+// 大批预填充的 IQ4_NL down：每个 warp 独立负责 16 行输出和完整 K，
+// 去掉跨 warp 的共享归约与块同步；一个 CTA 覆盖 64 行输出。
+template<int NG>
+static __global__ void wk_mmq_q32_iq4_rows(const unsigned char *w, const unsigned char *x,
+        float *out, int rows, int blocks, int tokens, size_t stride,
+        const int *tile_count, const ExpertSlots<8 * NG> *tiles, const int *dst_pos) {
+    if (blockIdx.y >= *tile_count) return;
+    const auto &tile = tiles[blockIdx.y];
+    w += tile.expert * stride;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int row_base = blockIdx.x * 64 + warp * 16 + lane / 4;
+    const int col = 4 * (lane % 4);
+    float acc[NG][4] = {};
+    int valid_groups = 0;
+#pragma unroll
+    for (int g = 0; g < NG; ++g) if (tile.slots[8 * g] >= 0) valid_groups = g + 1;
+    for (int b = 0; b < blocks; ++b) {
+        wk_tile<16, 8, int> a;
+        float dw[2];
+#pragma unroll
+        for (int ii = 0; ii < 2; ++ii) {
+            const unsigned char *wb = w + ((size_t)(row_base + 8 * ii) * blocks + b) * 18;
+            dw[ii] = wk_f16_at(wb, 0);
+            const int2 packed = wk_iq4nl_lut16(wk_ld_u32(wb + 2 + col), kvalues_iq4nl);
+            a.x[ii] = packed.x;
+            a.x[ii + 2] = packed.y;
+        }
+#pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            if (g >= valid_groups) break;
+            const int slot = tile.slots[8 * g + lane / 4];
+            const unsigned char *xb = slot >= 0 ? x + ((size_t)slot * blocks + b) * 34 : nullptr;
+            wk_tile<8, 8, int> bfrag;
+            float dx = 0;
+            if (xb) {
+                dx = wk_f16_at(xb, 0);
+                bfrag.x[0] = wk_ld_u32(xb + 2 + col);
+                bfrag.x[1] = wk_ld_u32(xb + 18 + col);
+            }
+            wk_tile<16, 8, int> dot;
+            wk_mma::mma(dot, a, bfrag);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int t = 2 * (lane % 4) + (i & 1);
+                const float scale = dw[i / 2] * __shfl_sync(0xffffffff, dx, 4 * t);
+                acc[g][i] += scale * (float)dot.x[i];
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int slot = tile.slots[8 * g + 2 * (lane % 4) + (i & 1)];
+            const int out_row = row_base + 8 * (i >> 1);
+            if (slot >= 0 && out_row < rows) {
+                const int od = dst_pos ? dst_pos[slot] : slot;
+                out[(size_t)od * rows + out_row] = acc[g][i];
+            }
+        }
+    }
+}
+// 大批预填充的 IQ4_NL down 分组面板：8 warp 覆盖 128 个输出行、64 路由槽。
+// 与原逐行内核相比，激活按 K 块在共享内存里只搬一次（双缓冲 + 寄存器预取），
+// 权重查表也先预取到寄存器、使用常驻寄存器里的 16 字节 LUT，避免每块重复加载；
+// 块内 8 个 warp 共享这份激活，mma 的 B 片段用 ldmatrix 读出。
+template<int NG>
+static __global__ void __launch_bounds__(256, 2) wk_mmq_q32_iq4_panel(
+        const unsigned char *__restrict__ w, const unsigned char *__restrict__ x,
+        float *__restrict__ out, int rows, int blocks, int tokens, size_t stride,
+        const int *tile_count, const ExpertSlots<8 * NG> *tiles, const int *dst_pos) {
+    if (blockIdx.y >= *tile_count) return;
+    const auto &tile = tiles[blockIdx.y];
+    w += (size_t)tile.expert * stride;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int row_base = (int)blockIdx.x * (8 * 16) + warp * 16 + lane / 4;
+    const int col = 4 * (lane % 4);
+    int valid_groups = 0;
+#pragma unroll
+    for (int g = 0; g < NG; ++g) if (tile.slots[8 * g] >= 0) valid_groups = g + 1;
+
+    // 激活双缓冲：每路由行 48 字节（32 int8 + 16 字节填充，保证 ldmatrix 无 bank 冲突）。
+    constexpr int BSTRIDE = 48;
+    constexpr int ROUTES = 8 * NG;
+    __shared__ __align__(16) int8_t sB[2][ROUTES * BSTRIDE];
+    __shared__ float sBd[2][ROUTES];
+
+    // 16 字节 IQ4_NL 码本常驻寄存器，避免 wk_ld_u32 的 memory clobber 反复重载。
+    const uint32_t *t32 = (const uint32_t *)kvalues_iq4nl;
+    const unsigned int t0 = t32[0], t1 = t32[1], t2 = t32[2], t3 = t32[3];
+
+    const int route = tid >> 2;       // 每 4 个线程搬一条路由的 32 个 int8
+    const int sub = tid & 3;
+    const int slot_route = tile.slots[route];
+
+    auto load_act = [&](int b, unsigned int &w0, unsigned int &w1, float &dx) {
+        if (slot_route >= 0) {
+            const unsigned char *xb = x + ((size_t)slot_route * blocks + b) * 34;
+            const unsigned short *sp = (const unsigned short *)(xb + 2 + sub * 8);
+            w0 = (unsigned int)sp[0] | ((unsigned int)sp[1] << 16);
+            w1 = (unsigned int)sp[2] | ((unsigned int)sp[3] << 16);
+            if (sub == 0) {
+                const unsigned short sd = *(const unsigned short *)xb;
+                dx = __half2float(__ushort_as_half(sd));
+            }
+        } else {
+            w0 = w1 = 0u;
+            if (sub == 0) dx = 0.f;
+        }
+    };
+    auto store_act = [&](int buf, unsigned int w0, unsigned int w1, float dx) {
+        int *dst = (int *)(sB[buf] + (size_t)route * BSTRIDE + sub * 8);
+        dst[0] = (int)w0;
+        dst[1] = (int)w1;
+        if (sub == 0) sBd[buf][route] = dx;
+    };
+    auto load_w = [&](int b, unsigned int q[2], float dw[2]) {
+#pragma unroll
+        for (int ii = 0; ii < 2; ++ii) {
+            const unsigned char *wb = w + ((size_t)(row_base + 8 * ii) * blocks + b) * 18;
+            const unsigned short *sp = (const unsigned short *)(wb + 2 + col);
+            q[ii] = (unsigned int)sp[0] | ((unsigned int)sp[1] << 16);
+            const unsigned short sd = *(const unsigned short *)wb;
+            dw[ii] = __half2float(__ushort_as_half(sd));
+        }
+    };
+
+    unsigned int cq[2], nq[2];
+    float cdw[2], ndw[2];
+    unsigned int cw0 = 0, cw1 = 0, nw0 = 0, nw1 = 0;
+    float cdx = 0.f, ndx = 0.f;
+    load_w(0, cq, cdw);
+    load_act(0, cw0, cw1, cdx);
+    store_act(0, cw0, cw1, cdx);
+    __syncthreads();
+
+    float acc[NG][4] = {};
+    for (int b = 0; b < blocks; ++b) {
+        const int cur = b & 1, nxt = cur ^ 1;
+        if (b + 1 < blocks) {
+            // 先发下一块的全局读取，再算当前块，用计算掩盖访存延迟。
+            load_w(b + 1, nq, ndw);
+            load_act(b + 1, nw0, nw1, ndx);
+        }
+        wk_tile<16, 8, int> a;
+#pragma unroll
+        for (int ii = 0; ii < 2; ++ii) {
+            const int2 packed = wk_iq4nl_lut16_lv(cq[ii], t0, t1, t2, t3);
+            a.x[ii] = packed.x;
+            a.x[ii + 2] = packed.y;
+        }
+#pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            if (g >= valid_groups) break;
+            wk_tile<8, 8, int> bfrag;
+            wk_mma::load_ldmatrix(bfrag,
+                (const int *)(sB[cur] + (size_t)(8 * g) * BSTRIDE), BSTRIDE / 4);
+            wk_tile<16, 8, int> dot;
+            wk_mma::mma(dot, a, bfrag);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int t = 2 * (lane % 4) + (i & 1);
+                acc[g][i] += cdw[i / 2] * sBd[cur][8 * g + t] * (float)dot.x[i];
+            }
+        }
+        if (b + 1 < blocks) {
+            store_act(nxt, nw0, nw1, ndx);
+            __syncthreads();
+            cq[0] = nq[0]; cq[1] = nq[1];
+            cdw[0] = ndw[0]; cdw[1] = ndw[1];
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int slot = tile.slots[8 * g + 2 * (lane % 4) + (i & 1)];
+            const int out_row = row_base + 8 * (i >> 1);
+            if (slot >= 0 && out_row < rows) {
+                const int od = dst_pos ? dst_pos[slot] : slot;
+                out[(size_t)od * rows + out_row] = acc[g][i];
+            }
+        }
+    }
+}
+
+// 大批预填充的 down 分组执行：swiglu 输入按路由行排列，结果散射到原始路由位置。
+extern "C" int wk_grouped_down_prefill(const unsigned char *w, size_t stride, const float *x, float *out,
+        int cols, int rows, const int *ids, const int *pos, int count, int experts, int type,
+        unsigned char *q, int *scratch, cudaStream_t stream) {
+    if (count <= 0 || rows <= 0) return 0;
+    if (rows % 16) return cudaErrorInvalidValue;
+    int rc = make_prefill_tiles(ids, count, experts, scratch, stream);
+    if (rc) return rc;
+    const dim3 grid(rows / 16, min(count, count / kPrefillTileWidth + experts));
+    if (type == WK_TT_IQ4_NL) {
+        rc = wk_launch_quantize_q8_0(x, q, count * (cols / 32), stream);
+        if (rc) return rc;
+        const int tiles_y = (int)min(count, count / kPrefillTileWidth + experts);
+        if (rows % 128 == 0) {
+            const dim3 panel_grid(rows / 128, tiles_y);
+            wk_mmq_q32_iq4_panel<kPrefillTileWidth / 8><<<panel_grid, 256, 0, stream>>>(w, q, out, rows, cols / 32, count,
+                stride, scratch, reinterpret_cast<const ExpertSlots<kPrefillTileWidth> *>(scratch + 1), pos);
+        } else if (rows % 64 == 0) {
+            const dim3 row_grid(rows / 64, tiles_y);
+            wk_mmq_q32_iq4_rows<kPrefillTileWidth / 8><<<row_grid, 128, 0, stream>>>(w, q, out, rows, cols / 32, count,
+                stride, scratch, reinterpret_cast<const ExpertSlots<kPrefillTileWidth> *>(scratch + 1), pos);
+        } else {
+            wk_mmq_q32_iq4_indexed<kPrefillTileWidth / 8><<<grid, 128, 0, stream>>>(w, q, out, rows, cols / 32, count,
+                stride, scratch, reinterpret_cast<const ExpertSlots<kPrefillTileWidth> *>(scratch + 1), pos);
+        }
+        return cudaGetLastError();
+    }
+    if (type == WK_TT_Q2_0) {
+        if (cols % 64) return cudaErrorInvalidValue;
+        rc = wk_launch_quantize_q8_0(x, q, count * (cols / 32), stream);
+        if (rc) return rc;
+        wk_mmq_q64_q2_0<kPrefillTileWidth / 8><<<grid, 128, 0, stream>>>(w, q, out, rows, cols / 64, count,
+            stride, 1, scratch, reinterpret_cast<const ExpertSlots<kPrefillTileWidth> *>(scratch + 1), pos);
+        return cudaGetLastError();
+    }
+    return cudaErrorInvalidValue;
 }
 
 // NWARPS is a template argument, not a constant, so the launch shape can be
@@ -2120,9 +2574,12 @@ static int wk_iq_grid_bytes(int ttype) {
     return 0;
 }
 
-template <class T, int NWARPS, bool full_panel>
+template <class T, int NWARPS, bool full_panel, bool Grouped = false, int MT = WK_MMQ_MAX_TILES>
 __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsigned char *xq, float *out,
-                                             int rows, int cols, int tokens, int tpt) {
+                                             int rows, int cols, int tokens, int tpt,
+                                             size_t stride = 0, const int *tok_map = nullptr,
+                                             const ExpertSlots<64> *tiles = nullptr, const int *tile_count = nullptr,
+                                             int swiglu_mode = 0) {
     constexpr int block_bytes = T::block_bytes;
     constexpr int OUT_SCALE_Q = T::out_scale_q;
     constexpr int OUT_SCALE_DEN = T::out_scale_den;
@@ -2136,6 +2593,13 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
     // warps), so every thread must reach the barrier.  Out-of-range rows are
     // skipped at the dequant and at the store.
     const bool row_live = (r0 < rows);
+    const ExpertSlots<64> *gtile = nullptr;
+    if constexpr (Grouped) {
+        if (blockIdx.y >= *tile_count) return;
+        static_assert(MT * WK_MMQ_TILE_TOKENS == 64, "grouped panel width must match ExpertSlots<64>");
+        gtile = &tiles[blockIdx.y];
+        w += (size_t)gtile->expert * stride;
+    }
 
     // 16 rows x 256 int8 = 4 KB per warp (32 KB/block) + one shared 8x256
     // activation tile (2 KB) + per-row group scales.
@@ -2206,10 +2670,10 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
     constexpr int NSTG = WK_MMQ_STAGE_TILES;     // acc-tiles per sB staging
     constexpr int NT = TT / 8;                    // mma instructions per tile
     constexpr int NACC = 4 * NT;                  // D registers per tile
-    constexpr int MAX_TILES = WK_MMQ_MAX_TILES;
+    constexpr int MAX_TILES = MT;
     const int ntiles = (tokens + TT - 1) / TT;
-    const int t_lo = (int)blockIdx.y * tpt;
-    const int t_hi = min(ntiles, t_lo + tpt);
+    const int t_lo = Grouped ? 0 : (int)blockIdx.y * tpt;
+    const int t_hi = Grouped ? ntiles : min(ntiles, t_lo + tpt);
     // The launcher guarantees tpt <= MAX_TILES (it raises njsplit until it is),
     // so a violation means that contract broke.  Clamp instead of trapping: the
     // kernel still has to reach its __syncthreads() unconditionally, and a trap
@@ -2369,9 +2833,16 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
                     const int trow = i >> 8;               // which of the 8 tokens
                     const int tcol = i & 255;              // byte offset in the row
                     int *dst = (int *)(sB + trow * SBT_STRIDE + tcol);
-                    if (full_panel || tb_s + trow < tokens) {
+                    bool valid = full_panel || tb_s + trow < tokens;
+                    int src_row = tb_s + trow;
+                    if constexpr (Grouped) {
+                        const int slot = gtile->slots[tb_s + trow];
+                        valid = slot >= 0;
+                        src_row = tok_map ? tok_map[max(slot, 0)] : max(slot, 0);
+                    }
+                    if (valid) {
                         const unsigned char *row =
-                            xq + (size_t)(tb_s + trow) * (size_t)nblk * 292 + (size_t)b * 292 + 4;
+                            xq + (size_t)src_row * (size_t)nblk * 292 + (size_t)b * 292 + 4;
                         // 把激活的比例因子放在行尾，供所有输出行复用。
                         if (tcol == 0) *(float *)(sB + trow * SBT_STRIDE + 256) = wk_q8k_d(row - 4);
                         const int *src = (const int *)(row + tcol);
@@ -2482,8 +2953,18 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
             for (int l = 0; l < 4; ++l) {
                 const int mp = wk_tile<16, 8, int>::get_i(l);
                 const int np = wk_tile<16, 8, int>::get_j(l);
-                if (full_panel || (tb + n * 8 + np < tokens && r0 + mp < rows)) {
-                    out[(size_t)(tb + n * 8 + np) * (size_t)rows + (size_t)(r0 + mp)] = acc[ti][n * 4 + l];
+                const int route = tb + n * 8 + np;
+                if constexpr (Grouped) {
+                    const int slot = route < tokens ? gtile->slots[route] : -1;
+                    if (slot >= 0 && r0 + mp < rows) {
+                        float *cell = &out[(size_t)slot * (size_t)rows + (size_t)(r0 + mp)];
+                        if (swiglu_mode) {
+                            const float gate = *cell;
+                            *cell = __fmul_rn(__fdiv_rn(gate, __fadd_rn(1.f, expf(-gate))), acc[ti][n * 4 + l]);
+                        } else *cell = acc[ti][n * 4 + l];
+                    }
+                } else if (full_panel || (route < tokens && r0 + mp < rows)) {
+                    out[(size_t)route * (size_t)rows + (size_t)(r0 + mp)] = acc[ti][n * 4 + l];
                 }
             }
     }
@@ -2502,6 +2983,55 @@ __global__ void __launch_bounds__(NWARPS * 32, 2) wk_k_mmq_mma_iq(const unsigned
         }
     }
     wk_iq_panel<T, NWARPS, false>(w, xq, out, rows, cols, tokens, tiles_per_cta);
+}
+
+// 分组预填充版本：每个 blockIdx.y 是一个 64 路由槽的专家分块，权重按 128 行
+// 面板复用；tl 用 4 个 16 行 token 块（64 槽）以消除寄存器溢出。
+template <class T, int NWARPS>
+__global__ void __launch_bounds__(NWARPS * 32, 2) wk_k_mmq_mma_iq_grouped(
+        const unsigned char *__restrict__ w, size_t stride, const unsigned char *__restrict__ xq,
+        float *__restrict__ out, int rows, int cols, int tokens, int swiglu_mode,
+        const int *tok_map, const ExpertSlots<64> *tiles, const int *tile_count) {
+    wk_iq_panel<T, NWARPS, false, true, 4>(w, xq, out, rows, cols, tokens, 4, stride, tok_map, tiles, tile_count, swiglu_mode);
+}
+
+template<class T>
+static int launch_grouped_panel_one(dim3 grid, const unsigned char *w, size_t stride, const unsigned char *q,
+        float *out, int cols, int rows, int swiglu_mode, const int *tok_map, const ExpertSlots<64> *tiles,
+        const int *tile_count, int ttype, cudaStream_t stream) {
+    const int shmem = (8 * 16 * 272) + (WK_MMQ_STAGE_TILES * WK_MMQ_TILE_TOKENS * 272) + (8 * 16 * 18 * 2) + wk_iq_grid_bytes(ttype);
+    static bool attr = false;
+    if (!attr) {
+        attr = true;
+        cudaError_t rc = cudaFuncSetAttribute(wk_k_mmq_mma_iq_grouped<T, 8>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, shmem);
+        if (rc != cudaSuccess) return (int)rc;
+    }
+    wk_k_mmq_mma_iq_grouped<T, 8><<<grid, 256, shmem, stream>>>(w, stride, q, out, rows, cols, 64,
+        swiglu_mode, tok_map, tiles, tile_count);
+    return (int)cudaGetLastError();
+}
+
+static int launch_grouped_gate_up_panel(const unsigned char *gate_w, const unsigned char *up_w,
+        size_t gu_stride, const unsigned char *q_act, float *swiglu, int cols, int hidden,
+        const int *tok_map, int count, int experts, int gu_type, int *scratch, cudaStream_t stream) {
+    const dim3 grid((hidden + 127) / 128, min(count, count / kPrefillTileWidth + experts));
+    const auto *tiles = reinterpret_cast<const ExpertSlots<64> *>(scratch + 1);
+    for (int pass = 0; pass < 2; ++pass) {
+        const unsigned char *w = pass == 0 ? gate_w : up_w;
+        int rc;
+        switch (gu_type) {
+        case WK_TT_IQ3_XXS: rc = launch_grouped_panel_one<WKIq3Xxs>(grid, w, gu_stride, q_act, swiglu, cols, hidden, pass, tok_map, tiles, scratch, gu_type, stream); break;
+        case WK_TT_IQ3_S: rc = launch_grouped_panel_one<WKIq3S>(grid, w, gu_stride, q_act, swiglu, cols, hidden, pass, tok_map, tiles, scratch, gu_type, stream); break;
+        case WK_TT_IQ4_XS: rc = launch_grouped_panel_one<WKIq4Xs>(grid, w, gu_stride, q_act, swiglu, cols, hidden, pass, tok_map, tiles, scratch, gu_type, stream); break;
+        case WK_TT_IQ2_S: rc = launch_grouped_panel_one<WKIq2S>(grid, w, gu_stride, q_act, swiglu, cols, hidden, pass, tok_map, tiles, scratch, gu_type, stream); break;
+        case WK_TT_IQ2_XXS: rc = launch_grouped_panel_one<WKIq2Xxs>(grid, w, gu_stride, q_act, swiglu, cols, hidden, pass, tok_map, tiles, scratch, gu_type, stream); break;
+        case WK_TT_IQ2_XS: rc = launch_grouped_panel_one<WKIq2Xs>(grid, w, gu_stride, q_act, swiglu, cols, hidden, pass, tok_map, tiles, scratch, gu_type, stream); break;
+        default: return cudaErrorInvalidValue;
+        }
+        if (rc) return rc;
+    }
+    return (int)cudaSuccess;
 }
 
 // ---------------------------------------------------------------------------
@@ -3157,19 +3687,19 @@ extern "C" int wk_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v,
                 const dim3 grid((rows + 15) / 16, (tokens + 31) / 32);
                 if (rows % 16)
                     wk_mmq_q32_wide<false, 4, true><<<grid, 128, 0, stream>>>(
-                        d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
+                        d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr, nullptr);
                 else
                     wk_mmq_q32_wide<false, 4><<<grid, 128, 0, stream>>>(
-                        d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
+                        d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr, nullptr);
                 return cudaGetLastError();
             }
             if (rows % 16 || rows < 256) {
                 wk_mmq_q32_wide<false, 1, true><<<dim3((rows + 15) / 16, (tokens + 7) / 8), 128, 0, stream>>>(
-                    d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
+                    d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr, nullptr);
                 return cudaGetLastError();
             }
             wk_mmq_q32_wide<false><<<dim3(rows / 16, (tokens + 7) / 8), 128, 0, stream>>>(
-                d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr);
+                d_w, d_xq, d_out, rows, cols / 32, tokens, 0, 1, nullptr, nullptr, nullptr);
             return cudaGetLastError();
         }
         return (int)mmq_mma_launch(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);

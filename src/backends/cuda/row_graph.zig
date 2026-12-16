@@ -24,8 +24,12 @@ extern fn wk_dense_create(*P, P, F, usize) c_int;
 extern fn wk_dense_destroy(P) void;
 extern fn cublasSetWorkspace_v2(P, P, usize) c_int;
 extern fn wk_dense_expand([*]const u8, F, usize, usize, c_int, P) c_int;
-extern fn wk_pack_gate_weights(F, F, c_int, P) c_int;
-extern fn wk_norm_to_bf16(F, C, F, F, c_int, f32, P) c_int;
+extern fn wk_dense_prepare_bf16(C, F, usize, P) c_int;
+extern fn wk_hc_inject_norm(C, C, C, C, F, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_hc_inject_norm_bf16(C, C, F, c_int, c_int, c_int, c_int, P) c_int;
+extern fn wk_projected_sigmoid_mean_bf16(F, F, F, F, c_int, c_int, c_int, F, P) c_int;
+extern fn wk_pack_gate_weights(F, F, c_int, c_int, P) c_int;
+extern fn wk_norm_to_bf16(F, C, F, F, c_int, c_int, c_int, f32, P) c_int;
 extern fn wk_project_q8_gate_mean([*]const u8, F, F, F, c_int, c_int, P) c_int;
 extern fn wk_project_q8_gate_mean_cols([*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_project_q8_gate_mean_q8([*]const u8, [*]const u8, F, F, c_int, c_int, c_int, P) c_int;
@@ -43,7 +47,7 @@ extern fn ht_split_rows(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_split_interleaved(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_stream_norm_q8_inject(F, C, C, C, F, [*]u8, c_int, c_int, f32, f32, f32, c_int, P) c_int;
 extern fn ht_dilated_conv_verify(F, F, F, ?F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
-extern fn wk_projected_sigmoid_mean(F, F, F, F, c_int, c_int, F, C, ?F, P) c_int;
+extern fn wk_projected_sigmoid_mean(F, F, F, F, c_int, c_int, c_int, F, C, ?F, P) c_int;
 extern fn wk_dense_split_project(P, [*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_dense_project_f32(P, [*]const u8, F, F, c_int, c_int, c_int) c_int;
 extern fn wk_dense_project(P, [*]const u8, ?F, F, c_int, c_int, c_int, c_int, c_int, c_int, F, ?F, P) c_int;
@@ -73,6 +77,9 @@ extern fn wk_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
 extern fn wk_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
 extern fn wk_expert_tile_ints(c_int, c_int, c_int) c_int;
+extern fn wk_launch_quantize_q8_K(F, F, c_int, P) c_int;
+extern fn wk_launch_quantize_q8_0(F, F, c_int, P) c_int;
+extern fn wk_launch_mul_mat_vec_tile(*const anyopaque, *const anyopaque, [*]f32, c_int, c_int, c_int, c_int, P) c_int;
 extern fn wk_grouped_swiglu([*]const u8, [*]const u8, [*]const u8, usize, usize, F, F, c_int, c_int, c_int, F, c_int, c_int, c_int, c_int, c_int, F, F, F, F, P) c_int;
 extern fn wk_grouped_experts([*]const u8, usize, F, F, c_int, c_int, F, c_int, c_int, c_int, c_int, F, F, P) c_int;
 extern fn wk_selected_swiglu([*]const u8, [*]const u8, usize, F, F, F, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
@@ -247,6 +254,17 @@ pub const Graph = struct {
         try g.allocs.append(g.a, p);
         return @as(F, @ptrCast(@alignCast(p.ptr)))[0..n];
     }
+    /// 释放 g.alloc 返回的一块长期缓冲；用于预填充结束后回收只按批宽需要的输入区。
+    pub fn free(g: *Graph, v: []const f32) void {
+        const base = @intFromPtr(v.ptr);
+        for (g.allocs.items, 0..) |memory, i| {
+            if (@intFromPtr(memory.ptr) == base) {
+                vram.free(g.vram_budget, memory);
+                _ = g.allocs.swapRemove(i);
+                return;
+            }
+        }
+    }
     pub fn upload(g: *Graph, bytes: []const u8) !Vec {
         const v = try g.alloc((bytes.len + 3) / 4);
         // 图使用非阻塞流；沿同一条流上传并等待，调用方随后即可复用主机缓冲。
@@ -357,6 +375,10 @@ pub const Graph = struct {
     pub fn unpackIq4Nl(g: *Graph, dst: Vec, src: Vec) !void {
         const kind = @import("../../gguf.zig").TensorType.iq4_nl;
         std.debug.assert(dst.len % 32 == 0 and src.len * 4 >= dst.len / 32 * 18);
+        try g.dequantizeRows(kind, dst, src);
+    }
+    /// 把连续排布的量化块反量化成 dst；src 只按块字节读取，长度以 dst 元素数为准。
+    pub fn dequantizeRows(g: *Graph, kind: @import("../../gguf.zig").TensorType, dst: Vec, src: Vec) !void {
         try check(wk_launch_init_tables(g.stream));
         try check(wk_launch_dequantize_row(@intCast(@backingInt(kind)), src.ptr, dst.ptr, ci(dst.len), g.stream));
     }
@@ -455,7 +477,7 @@ pub const Graph = struct {
         if (slots > storage.len - cache.used) return null;
         const dst = storage[cache.used..].ptr;
         try check(wk_dense_expand(m.device.?, pack_source orelse dst, rows * m.cols, capacity, @intCast(@backingInt(m.kind)), g.stream));
-        if (pack_source) |src| try check(wk_pack_gate_weights(src, dst, ci(rows / 4), g.stream));
+        if (pack_source) |src| try check(wk_pack_gate_weights(src, dst, ci(rows / 4), ci(m.cols), g.stream));
         try cache.entries.put(g.a, key, dst);
         cache.used += slots;
         return dst;
@@ -563,6 +585,24 @@ pub const Graph = struct {
         return g.stream;
     }
     /// 诊断用：临时区游标、峰值与已分配容量。
+    /// 释放直发批次的临时区，供后续阶段（例如解码图）重新按实际峰值分配。
+    pub fn releaseScratch(g: *Graph) void {
+        if (g.scratch) |s| {
+            const base_ptr: [*]u8 = @ptrCast(s.ptr);
+            for (g.allocs.items, 0..) |memory, i| {
+                if (memory.ptr == base_ptr) {
+                    vram.free(g.vram_budget, memory);
+                    _ = g.allocs.swapRemove(i);
+                    break;
+                }
+            }
+            g.scratch = null;
+            g.base = @ptrFromInt(4096);
+        }
+        g.cursor = 0;
+        g.peak = 0;
+        g.direct_plan_valid = false;
+    }
     pub fn debugSizes(g: *const Graph) [3]usize {
         return .{ g.cursor, g.peak, if (g.scratch) |s| s.len else 0 };
     }
@@ -620,9 +660,42 @@ pub const Graph = struct {
         const batch = @min(tokens, g.batch_tokens);
         const dense_batch = batch >= 1024 or (batch == 896 and kernelComputeCapability() == 809) or (g.dense != null and tokens >= 128);
         // 长批窄投影直接输出 FP32，复用会话句柄可省去 K 切片的写回和归约。
-        if (m.kind == .f32 and g.dense != null and tokens >= 128 and rows >= 128 and rows <= 512 and m.cols >= 1024 and split == rows) {
+        if (m.kind == .f32 and g.dense != null and tokens >= 128 and rows >= 1 and rows <= 512 and m.cols >= 1024 and split == rows) {
             if (g.recording and wk_dense_project_f32(g.dense, m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), ci(tokens)) != 0)
                 return error.CublasGemmFailed;
+            return segments;
+        }
+        // 大批预填充直接走量化权重的 tensor-core 矩阵乘：Q6_K/Q8_0 稠密权重
+        // 不再每次投影都展开成 BF16（展开总量约 9 GiB，24 GB 卡放不下，缓存
+        // 未命中时会每层重复展开）。激活先量化成 q8_K / q8_0，与 mmq 相同。
+        if (ready_input == null and split == rows and tokens >= 128 and m.planes == 1 and
+            !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_MMQ_DENSE") orelse "0", "0") and
+            m.cols % 256 == 0 and m.cols >= 256 and (m.kind == .q6_k or (m.kind == .q8_0 and rows >= 256)) and
+            (m.kind == .q6_k or tokens <= 64 * 65535))
+        {
+            const chunks = if (m.kind == .q8_0) (tokens + 4095) / 4096 else 1;
+            const chunk_max = if (m.kind == .q8_0) @min(tokens, 4096) else tokens;
+            const q_bytes: usize = if (m.kind == .q6_k)
+                chunk_max * (m.cols / 256) * 292
+            else
+                chunk_max * (m.cols / 32) * 34;
+            const q = g.tmp((q_bytes + 3) / 4 + 8);
+            const kind: c_int = @intCast(@backingInt(m.kind));
+            var done_tok: usize = 0;
+            var ci_chunk: usize = 0;
+            while (ci_chunk < chunks) : (ci_chunk += 1) {
+                const tok = @min(chunk_max, tokens - done_tok);
+                if (g.recording) {
+                    const rc = if (m.kind == .q6_k)
+                        wk_launch_quantize_q8_K(x.ptr, q.ptr, ci(tok * (m.cols / 256)), g.stream)
+                    else
+                        wk_launch_quantize_q8_0(x[done_tok * m.cols ..].ptr, q.ptr, ci(tok * (m.cols / 32)), g.stream);
+                    if (rc != 0) return error.CudaMatvecFailed;
+                    const rc2 = wk_launch_mul_mat_vec_tile(@ptrCast(m.device.?), @ptrCast(q.ptr), out[done_tok * rows ..].ptr, ci(rows), ci(m.cols), ci(tok), kind, g.stream);
+                    if (rc2 != 0) return error.CudaMatvecFailed;
+                }
+                done_tok += tok;
+            }
             return segments;
         }
         const dense_shape = switch (m.kind) {
@@ -742,6 +815,29 @@ pub const Graph = struct {
         var packed_ptrs: [6]?F = @splat(null);
         var all_packed = tokens == 1 or tokens == 2;
         var count: usize = 0;
+        // 同一输入矩阵被多个稠密投影复用时，FP32→BF16 只转换一次。
+        var prepared: [6]?Vec = @splat(null);
+        if (tokens >= 128) {
+            for (0..n) |i| {
+                if (done[i] or prepared[i] != null) continue;
+                var uses: usize = 0;
+                for (0..n) |j| {
+                    if (done[j] or inputs[j].ptr != inputs[i].ptr or inputs[j].len != inputs[i].len or
+                        matrices[j].cols != cols or matrices[j].cols != matrices[i].cols) continue;
+                    const k = matrices[j].kind;
+                    if (k == .q6_k or k == .q8_0 or k == .q4_k or k == .bf16) uses += 1;
+                }
+                if (uses < 2) continue;
+                const bf = g.tmp(inputs[i].len / 2);
+                if (g.recording) try check(wk_dense_prepare_bf16(@ptrCast(inputs[i].ptr), bf.ptr, inputs[i].len, g.stream));
+                for (0..n) |j| {
+                    if (done[j] or inputs[j].ptr != inputs[i].ptr or inputs[j].len != inputs[i].len or
+                        matrices[j].cols != cols or matrices[j].cols != matrices[i].cols) continue;
+                    const k = matrices[j].kind;
+                    if (k == .q6_k or k == .q8_0 or k == .q4_k or k == .bf16) prepared[j] = bf;
+                }
+            }
+        }
         for (matrices, inputs, &out, 0..) |m, x, *dst, i| {
             if (done[i]) continue;
             if (m.kind == .q8_0 and tokens < 16 and x.len == tokens * cols and m.cols == cols and cols >= 256) {
@@ -751,7 +847,7 @@ pub const Graph = struct {
                 packed_ptrs[count] = pk;
                 if (g.recording) group[count] = .{ .weights = m.device.?, .input = x.ptr, .output = dst.ptr, .rows = ci(m.rows) };
                 count += 1;
-            } else dst.* = try g.proj(m, x, m.rows);
+            } else dst.* = (try g.projSegmentsWithInput(m, x, m.rows, m.rows, prepared[i]))[0];
         }
         if (count != 0) {
             const mark = g.cursor;
@@ -1036,17 +1132,51 @@ pub const Graph = struct {
     }
     fn canFuseGate(g: *Graph, m: b.Matrix, rows: usize, width: usize, streams: usize) bool {
         return g.batch_tokens != std.math.maxInt(usize) and rows >= 512 and rows % 64 == 0 and streams == 4 and width % 32 == 0 and m.rows == 4 * width and
-            m.cols == 256 and (m.kind == .q8_0 or m.kind == .q4_k or m.kind == .q6_k) and kernelComputeCapability() == 809;
+            (m.cols == 256 or m.cols == 320 or m.cols == 512) and
+            (m.kind == .q8_0 or m.kind == .q4_k or m.kind == .q6_k) and kernelComputeCapability() == 809;
     }
     pub fn canProjectNorm(g: *Graph, down: b.Matrix, up: b.Matrix, rows: usize, width: usize, streams: usize) bool {
-        return g.canFuseGate(up, rows, width, streams) and width == 2048 and down.cols == 4 * width and
+        return g.canFuseGate(up, rows, width, streams) and (width == 2048 or width == 2560) and down.cols == 4 * width and
             down.rows >= 256 and down.rows <= 512 and (down.kind == .q8_0 or down.kind == .q4_k or down.kind == .q6_k) and
             (@min(g.batch_tokens, rows) == 896 or @min(g.batch_tokens, rows) >= 1024);
     }
-    pub fn projectNorm(g: *Graph, down: b.Matrix, x: Vec, w: []const f32, inv: Vec, eps: f32) !Vec {
+    pub const NormProjection = struct { proj: Vec, normed: Vec };
+    pub fn projectNormParts(g: *Graph, down: b.Matrix, x: Vec, w: []const f32, inv: Vec, eps: f32) !NormProjection {
         const input = g.tmp(x.len / 2);
-        if (g.recording) try check(wk_norm_to_bf16(x.ptr, w.ptr, inv.ptr, input.ptr, ci(inv.len / 4), eps, g.stream));
-        return (try g.projSegmentsWithInput(down, x, down.rows, down.rows, input))[0];
+        const rows = x.len / down.cols;
+        const streams = inv.len / rows;
+        const width = down.cols / streams;
+        if (g.recording) try check(wk_norm_to_bf16(x.ptr, w.ptr, inv.ptr, input.ptr, ci(rows), ci(width), ci(streams), eps, g.stream));
+        const projection = (try g.projSegmentsWithInput(down, x, down.rows, down.rows, input))[0];
+        return .{ .proj = projection, .normed = input };
+    }
+    pub fn projectNorm(g: *Graph, down: b.Matrix, x: Vec, w: []const f32, inv: Vec, eps: f32) !Vec {
+        return (try g.projectNormParts(down, x, w, inv, eps)).proj;
+    }
+    pub fn hcInjectNorm(g: *Graph, res: Vec, nrm: []const f32, inverse: Vec, w: b.Matrix, out: Vec, rows: usize, streams: usize, width: usize) !void {
+        if (g.recording) try check(wk_hc_inject_norm(res.ptr, nrm.ptr, inverse.ptr, @alignCast(@ptrCast(w.device.?)), out.ptr, ci(rows), ci(streams), ci(width), ci(w.rows), g.stream));
+    }
+    pub fn hcInjectNormBf16(g: *Graph, normed: Vec, w: b.Matrix, out: Vec, rows: usize, streams: usize, width: usize) !void {
+        if (g.recording) try check(wk_hc_inject_norm_bf16(normed.ptr, @alignCast(@ptrCast(w.device.?)), out.ptr, ci(rows), ci(streams), ci(width), ci(w.rows), g.stream));
+    }
+    pub fn fusedGateNorm(g: *Graph, m: b.Matrix, input: Vec, normed: Vec, width: usize, streams: usize) !Vec {
+        const rows = input.len / m.cols;
+        std.debug.assert(streams == 4 and m.rows == width * streams and normed.len * 2 == rows * width * streams);
+        const out = g.tmp(rows * width);
+        const mark = g.cursor;
+        defer { if (!g.keep_temps) g.cursor = mark; }
+        const expanded = g.tmp(m.rows * m.cols / 2);
+        const cache = if (g.dense_cache.enabled) try g.cachedProjection(m, m.rows, expanded.ptr) else null;
+        const fragments = cache orelse g.tmp(expanded.len).ptr;
+        const activation = g.tmp(input.len / 2);
+        if (g.recording) {
+            if (cache == null) {
+                try check(wk_dense_expand(m.device.?, expanded.ptr, expanded.len * 2, expanded.len * 2, @intCast(@backingInt(m.kind)), g.stream));
+                try check(wk_pack_gate_weights(expanded.ptr, fragments, ci(width), ci(m.cols), g.stream));
+            }
+            try check(wk_projected_sigmoid_mean_bf16(input.ptr, fragments, normed.ptr, out.ptr, ci(rows), ci(width), ci(m.cols), activation.ptr, g.stream));
+        }
+        return out;
     }
     pub fn fusedGate(g: *Graph, m: b.Matrix, input: Vec, x: Vec, width: usize, norm_weights: ?[]const f32, inverse: ?Vec) !Vec {
         const rows = input.len / m.cols;
@@ -1061,9 +1191,9 @@ pub const Graph = struct {
         if (g.recording) {
             if (cache == null) {
                 try check(wk_dense_expand(m.device.?, expanded.ptr, expanded.len * 2, expanded.len * 2, @intCast(@backingInt(m.kind)), g.stream));
-                try check(wk_pack_gate_weights(expanded.ptr, fragments, ci(width), g.stream));
+                try check(wk_pack_gate_weights(expanded.ptr, fragments, ci(width), ci(m.cols), g.stream));
             }
-            try check(wk_projected_sigmoid_mean(input.ptr, fragments, x.ptr, out.ptr, ci(rows), ci(width), activation.ptr, weight(norm_weights), if (inverse) |inv| inv.ptr else null, g.stream));
+            try check(wk_projected_sigmoid_mean(input.ptr, fragments, x.ptr, out.ptr, ci(rows), ci(width), ci(m.cols), activation.ptr, weight(norm_weights), if (inverse) |inv| inv.ptr else null, g.stream));
         }
         return out;
     }
@@ -1257,7 +1387,7 @@ pub const Graph = struct {
     pub fn poolKeys(g: *Graph, raw: Vec, pool: Vec, w: []const f32, ratio: usize, rd: usize, eps: f32, theta: f32, rows: usize) !void {
         if (g.recording) try check(ht_pool_keys(raw.ptr, pool.ptr, w.ptr, ci(w.len), ci(ratio), ci(rd), eps, theta, g.ctl.ptr, ci(rows), g.stream));
     }
-    pub fn selectPools(g: *Graph, q: Vec, pool: Vec, width: usize, heads: usize, ratio: usize, keep: usize, pools: usize) !Vec {
+    pub fn selectPools(g: *Graph, q: Vec, pool: Vec, width: usize, heads: usize, ratio: usize, keep: usize, pools: usize, pos_override: ?F) !Vec {
         const n = q.len / width / heads;
         const cap = pool.len / width;
         std.debug.assert(pools <= cap);
@@ -1268,17 +1398,18 @@ pub const Graph = struct {
         const scores = g.tmp(n * cap);
         const size = ht_pool_workspace(ci(cap), ci(keep), ci(n));
         const work = if (size > 0) g.tmp(size).ptr else null;
-        if (g.recording) try check(ht_select_pools(q.ptr, pool.ptr, scores.ptr, ids.ptr, ci(width), ci(heads), ci(ratio), ci(@max(1, pools)), ci(keep), g.ctl.ptr, ci(n), work, g.dense, g.stream));
+        const pos_ptr: F = pos_override orelse g.ctl.ptr;
+        if (g.recording) try check(ht_select_pools(q.ptr, pool.ptr, scores.ptr, ids.ptr, ci(width), ci(heads), ci(ratio), ci(@max(1, pools)), ci(keep), pos_ptr, ci(n), work, g.dense, g.stream));
         return ids;
     }
-    pub fn indexedAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, ids: Vec, h: usize, kv: usize, hd: usize, ratio: usize, budget: usize, kind: c_int) !Vec {
+    pub fn indexedAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, ids: Vec, h: usize, kv: usize, hd: usize, ratio: usize, budget: usize, kind: c_int, pos_override: ?F) !Vec {
         const out = g.tmp(q.len);
         const rows = q.len / h / hd;
         // 大批查询已有足够多的块；扩展分片可少写、少读每片的输出和归一化统计量。
         const slice: usize = if (rows >= 128 and kind == 0 and hd == 256 and ratio == 4 and h % kv == 0 and (h / kv) % 4 == 0) 512 else 64;
         // tensor-core 内核（16 头 × 2 KV）一个块只处理 1 行，分片数按行数取：总块数落在 150~700 之间最快
         // （每 SM 驻留 2 块，约 1~3 波；再多的分片只会多写 partial 与多跑归并）。
-        const mma = kind == 0 and hd == 256 and h == 16 and kv == 2 and kernelComputeCapability() >= 800;
+        const mma = kind == 0 and hd == 256 and kv > 0 and h % kv == 0 and kernelComputeCapability() >= 800;
         const regular_splits: usize = if (ids.len == 0)
             if (mma and ratio == 1) @min(@as(usize, 24), @max(@as(usize, 2), 768 / rows)) else 1
         else if (mma and ratio == 4)
@@ -1290,7 +1421,8 @@ pub const Graph = struct {
         else
             regular_splits;
         const partial = if (splits > 1) g.tmp(rows * h * splits * (hd + 2)).ptr else null;
-        if (g.recording) try check(ht_indexed_causal(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, if (ids.len != 0) ids.ptr else null, g.ctl.ptr, ci(h), ci(kv), ci(hd), ci(ratio), ci(budget), kind, ci(rows), partial, ci(splits), g.stream));
+        const pos_ptr: F = pos_override orelse g.ctl.ptr;
+        if (g.recording) try check(ht_indexed_causal(q.ptr, gate.ptr, k.ptr, v.ptr, out.ptr, if (ids.len != 0) ids.ptr else null, pos_ptr, ci(h), ci(kv), ci(hd), ci(ratio), ci(budget), kind, ci(rows), partial, ci(splits), g.stream));
         return out;
     }
     pub fn causalAttention(g: *Graph, q: Vec, gate: Vec, k: Vec, v: Vec, h: usize, kv: usize, hd: usize, kind: c_int) !Vec {
@@ -3170,7 +3302,7 @@ test "长上下文候选池排序与按分数和时间顺序枚举一致" {
             ids: Vec,
             pools: usize,
             fn build(c: *@This(), graph: *Graph) !void {
-                try graph.copy(c.ids, try graph.selectPools(c.queries, c.keys, 1, 1, 1, keep, c.pools));
+                try graph.copy(c.ids, try graph.selectPools(c.queries, c.keys, 1, 1, 1, keep, c.pools, null));
             }
         };
         var c = Case{ .queries = queries, .keys = k, .ids = ids, .pools = cap };
