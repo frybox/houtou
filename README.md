@@ -1,6 +1,13 @@
 # houtou
 
-houtou 支持 Qwen3、Qwen3.5 和 Inkling 2 Mini 的 GGUF 推理，提供 CPU 和 CUDA 后端。对话与 HTTP 接口的运行示例见 [对话 API 文档](docs/chat-api.md)。
+houtou 支持 Qwen3、Qwen3.5、Qwen4 和 Inkling 2 Mini 的 GGUF 推理，提供 CPU 和 CUDA 后端。对话与 HTTP 接口的运行示例见 [对话 API 文档](docs/chat-api.md)。
+
+`houtou` 同时作为悟空的本地调推一体引擎（推理与 LoRA 微调），由悟空按本机硬件从女娲目录选择版本。产品方向、需求、设计与工作计划见：
+
+- [产品方向](docs/product-direction.md)
+- [调推一体需求](docs/requirements.md)
+- [调推一体设计](docs/tuning-design.md)
+- [调推一体工作计划](docs/tuning-plan.md)
 
 以下记录 GGUF 解析里程碑的验收方法与实测结果。
 
