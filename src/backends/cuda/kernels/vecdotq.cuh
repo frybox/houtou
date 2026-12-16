@@ -699,6 +699,8 @@ WK_DEV float wk_vec_dot_q6_k_q8_k_acc(const unsigned char *w,
     return __fadd_rn(acc, __fmul_rn(__fmul_rn(wk_f16_at(w, 208), dy), (float)isum));
 }
 
+
+
 // ===========================================================================
 // 256-element IQ family (weight) x Q8_K (activation)
 //

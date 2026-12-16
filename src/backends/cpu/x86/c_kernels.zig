@@ -26,15 +26,27 @@ extern fn iq2_xs_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f3
 extern fn iq2_s_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn iq2_s_q8_k_multi(n: c_int, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: c_int) void;
 extern fn iq3_xxs_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
+extern fn iq3_xxs_q8_k_multi(n: c_int, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: c_int) void;
+extern fn iq3_xxs_q8_k_rows4(n: c_int, wbase: [*]const u8, stride: usize, x: [*]const u8, out: [*]f32) void;
 extern fn iq3_s_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
+extern fn iq3_s_q8_k_multi(n: c_int, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: c_int) void;
+extern fn iq3_s_q8_k_rows4(n: c_int, wbase: [*]const u8, stride: usize, x: [*]const u8, out: [*]f32) void;
 extern fn iq1_s_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn iq1_m_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn iq4_xs_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
+extern fn iq4_xs_q8_k_multi(n: c_int, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: c_int) void;
+// 主机预解码 IQ3（4-bit LUT）格式：解码器与点积。
+extern fn iq3_dec_decode_xxs(src: *const anyopaque, dst: *anyopaque, blocks: c_int) void;
+extern fn iq3_dec_decode_s(src: *const anyopaque, dst: *anyopaque, blocks: c_int) void;
+extern fn iq3_dec_xxs_q8_k(n: c_int, w: *const anyopaque, act: *const anyopaque) f32;
+extern fn iq3_dec_s_q8_k(n: c_int, w: *const anyopaque, act: *const anyopaque) f32;
+extern fn iq3_dec_rows4(kind: c_int, n: c_int, wbase: *const anyopaque, stride: usize, act: *const anyopaque, out: [*]f32) void;
 
 // 256-element K-quant dot-product kernels (Q8_K activation)
 extern fn q2_k_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn q3_k_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn q4_k_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
+extern fn q4_k_q8_k_multi(n: c_int, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: c_int) void;
 extern fn q5_k_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 extern fn q6_k_q8_k(n: c_int, vx: ?*const anyopaque, vy: ?*const anyopaque) f32;
 
@@ -123,6 +135,38 @@ pub fn dotIq2XsQ8K(n: usize, vx: [*]const u8, vy: [*]const u8) callconv(.c) f32 
 /// 多 token 共用 IQ2_S 权重行；调用方负责运行时 ISA 检查。
 pub fn dotIq2SMulti(n: usize, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: usize) void {
     iq2_s_q8_k_multi(@intCast(n), vx, inputs, out, @intCast(count));
+}
+pub fn dotIq3XxsMulti(n: usize, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: usize) void {
+    iq3_xxs_q8_k_multi(@intCast(n), vx, inputs, out, @intCast(count));
+}
+pub fn dotIq3SMulti(n: usize, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: usize) void {
+    iq3_s_q8_k_multi(@intCast(n), vx, inputs, out, @intCast(count));
+}
+pub fn dotIq3XxsRows4(n: usize, wbase: [*]const u8, stride: usize, x: [*]const u8, out: [*]f32) void {
+    iq3_xxs_q8_k_rows4(@intCast(n), wbase, stride, x, out);
+}
+pub fn dotIq3SRows4(n: usize, wbase: [*]const u8, stride: usize, x: [*]const u8, out: [*]f32) void {
+    iq3_s_q8_k_rows4(@intCast(n), wbase, stride, x, out);
+}
+pub fn dotIq4XsMulti(n: usize, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: usize) void {
+    iq4_xs_q8_k_multi(@intCast(n), vx, inputs, out, @intCast(count));
+}
+/// 预解码 IQ3 点积：kind 1 = IQ3_XXS LUT，2 = IQ3_S LUT。
+pub fn dotIq3Dec(kind: u8, n: usize, vx: [*]const u8, act: [*]const u8) f32 {
+    if (kind == 1) return iq3_dec_xxs_q8_k(@intCast(n), @ptrCast(vx), @ptrCast(act));
+    return iq3_dec_s_q8_k(@intCast(n), @ptrCast(vx), @ptrCast(act));
+}
+pub fn dotIq3DecRows4(kind: u8, n: usize, wbase: [*]const u8, stride: usize, act: [*]const u8, out: [*]f32) void {
+    iq3_dec_rows4(@intCast(kind), @intCast(n), @ptrCast(wbase), stride, @ptrCast(act), out);
+}
+pub fn decodeIq3Dec(kind: u8, src: []const u8, dst: []u8, blocks: usize) void {
+    if (kind == 1)
+        iq3_dec_decode_xxs(@ptrCast(src.ptr), @ptrCast(dst.ptr), @intCast(blocks))
+    else
+        iq3_dec_decode_s(@ptrCast(src.ptr), @ptrCast(dst.ptr), @intCast(blocks));
+}
+pub fn dotQ4KMulti(n: usize, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: usize) void {
+    q4_k_q8_k_multi(@intCast(n), vx, inputs, out, @intCast(count));
 }
 
 pub fn dotIq2SQ8K(n: usize, vx: [*]const u8, vy: [*]const u8) callconv(.c) f32 {
@@ -288,4 +332,40 @@ test "CPU feature detection" {
     std.debug.print("CPU features: AVX2={}, AVX512F={}, AVX512_VNNI={}\n", .{
         feats.avx2, feats.avx512f, feats.avx512_vnni,
     });
+}
+
+test "iq3 decoded format parity (single + rows4)" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xD3C0DE);
+    const rnd = prng.random();
+    var x: [512]f32 = undefined;
+    for (&x) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * 3.0;
+    var q8k: [584]u8 align(4) = undefined;
+    quantizeQ8_K(512, &x, &q8k);
+    inline for (.{ .{ .kind = @as(u8, 1), .src_rb = 98, .dec_rb = 140 }, .{ .kind = @as(u8, 2), .src_rb = 110, .dec_rb = 140 } }) |cfg| {
+        const nblocks = 4;
+        const src_len = nblocks * cfg.src_rb;
+        const src = try alloc.alloc(u8, 4 * src_len);
+        defer alloc.free(src);
+        rnd.bytes(src);
+        for (0..4 * nblocks) |b| {
+            src[b * cfg.src_rb + 0] = 0x00;
+            src[b * cfg.src_rb + 1] = 0x3c;
+        }
+        const dec_len = nblocks * cfg.dec_rb;
+        const dec = try alloc.alloc(u8, 4 * dec_len);
+        defer alloc.free(dec);
+        for (0..4) |r| decodeIq3Dec(cfg.kind, src[r * src_len ..][0..src_len], dec[r * dec_len ..][0..dec_len], nblocks);
+        for (0..4) |r| {
+            const old = if (cfg.kind == 1) iq3_xxs_q8_k(512, @ptrCast(src[r * src_len ..].ptr), @ptrCast(&q8k)) else iq3_s_q8_k(512, @ptrCast(src[r * src_len ..].ptr), @ptrCast(&q8k));
+            const new = dotIq3Dec(cfg.kind, 512, dec[r * dec_len ..].ptr, &q8k);
+            try std.testing.expectEqual(old, new);
+        }
+        var out4: [4]f32 = undefined;
+        dotIq3DecRows4(cfg.kind, 512, dec.ptr, cfg.dec_rb * nblocks, &q8k, &out4);
+        for (0..4) |r| {
+            const one = dotIq3Dec(cfg.kind, 512, dec[r * dec_len ..].ptr, &q8k);
+            try std.testing.expectEqual(one, out4[r]);
+        }
+    }
 }

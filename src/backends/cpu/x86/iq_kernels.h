@@ -18,6 +18,7 @@
 #ifndef IQ_KERNELS_H
 #define IQ_KERNELS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -70,6 +71,8 @@ float iq2_xs_q8_k(int n, const void* vx, const void* vy);
  * @return    The dot product as a float.
  */
 float iq3_xxs_q8_k(int n, const void* vx, const void* vy);
+void iq3_xxs_q8_k_multi(int n, const void* weights, const void* const* inputs, float* out, int count);
+void iq3_xxs_q8_k_rows4(int n, const void* wbase, size_t stride, const void* x, float* out);
 
 /**
  * @brief Compute dot product of IQ4_XS quantized vector with Q8_K quantized vector.
@@ -80,6 +83,7 @@ float iq3_xxs_q8_k(int n, const void* vx, const void* vy);
  * @return    The dot product as a float.
  */
 float iq4_xs_q8_k(int n, const void* vx, const void* vy);
+void iq4_xs_q8_k_multi(int n, const void* weights, const void* const* inputs, float* out, int count);
 
 /**
  * @brief Compute dot product of TQ2_0 quantized vector with Q8_K quantized vector.
@@ -158,6 +162,8 @@ float iq2_s_q8_k(int n, const void* vx, const void* vy);
  * @return    The dot product as a float.
  */
 float iq3_s_q8_k(int n, const void* vx, const void* vy);
+void iq3_s_q8_k_multi(int n, const void* weights, const void* const* inputs, float* out, int count);
+void iq3_s_q8_k_rows4(int n, const void* wbase, size_t stride, const void* x, float* out);
 
 #ifdef __cplusplus
 }

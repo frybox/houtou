@@ -2400,6 +2400,12 @@ fn matvecExpertsImpl(o: *MatvecContext, m: backend.Matrix, planes: []const usize
         .cols = n,
         .rows = m.rows,
         .count = count,
+        .iq3_xxs_multi = groups != null and m.kind == .iq3_xxs and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_MULTI") orelse "1", "1")),
+        .iq3_s_multi = groups != null and m.kind == .iq3_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_MULTI") orelse "1", "1")),
+        .iq4_xs_multi = groups != null and m.kind == .iq4_xs and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma(),
+        .q4_k_multi = groups != null and m.kind == .q4_k and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma(),
+        .iq3_xxs_rows4 = m.kind == .iq3_xxs and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_ROWS4") orelse "1", "1")),
+        .iq3_s_rows4 = m.kind == .iq3_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_ROWS4") orelse "1", "1")),
         .dot32 = dot32 orelse undefined,
         .dot256 = dot256 orelse undefined,
     } });
@@ -2475,11 +2481,103 @@ pub fn matvecExperts2(o: *MatvecContext, m0: backend.Matrix, m1: backend.Matrix,
         .cols = n,
         .rows = m0.rows,
         .count = count,
+        .iq3_xxs_rows4 = m0.kind == .iq3_xxs and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_ROWS4") orelse "1", "1")),
+        .iq3_s_rows4 = m0.kind == .iq3_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_ROWS4") orelse "1", "1")),
         .dot32 = dot32 orelse undefined,
         .dot256 = dot256 orelse undefined,
     } });
 }
 
+
+pub fn decodeHostIq3(kind: u8, src: []const u8, dst: []u8, blocks: usize) void {
+    c_kernels.decodeIq3Dec(kind, src, dst, blocks);
+}
+
+fn ensureActMulti(o: *MatvecContext, needed: usize) bool {
+    if (o.act_multi.len >= needed) return true;
+    const replacement = o.a.alloc(u8, needed) catch return false;
+    o.a.free(o.act_multi);
+    o.act_multi = replacement;
+    return true;
+}
+
+/// 预解码 4-bit IQ3 权重上的单投影 matvec（`dec` 与 `m.planes` 个专家对应）。
+/// `dec_kind` 1=IQ3_XXS LUT，2=IQ3_S LUT；不支持时返回 false 由调用方回退。
+pub fn matvecExpertsDec(o: *MatvecContext, m: backend.Matrix, dec: []const u8, planes: []const usize, xs: []const []const f32, out: []f32, dec_kind: u8) bool {
+    if (dec_kind == 0 or !c_kernels.cpuHasAvx2() or !c_kernels.cpuHasFma()) return false;
+    const count = planes.len;
+    if (count == 0 or out.len != count * m.rows or (xs.len != 1 and xs.len != count)) return false;
+    const n = m.cols;
+    if (n % 256 != 0) return false;
+    const bpr = n / 256;
+    const plane_dec = m.rows * bpr * 140;
+    if (dec.len < plane_dec * m.planes) return false;
+    const act_len = q8kScratchBytes(n);
+    if (!ensureActMulti(o, count * act_len)) return false;
+    const shared = xs.len == 1;
+    const nact = if (shared) 1 else count;
+    for (0..nact) |i| {
+        const src = xs[if (shared) 0 else i];
+        const dst = o.act_multi[i * act_len ..][0..act_len];
+        simd.actQ8_K(n, src.ptr, dst.ptr);
+    }
+    pool_mod.parallel(o.workers, .{ .quant_experts = .{
+        .act_block = .b256,
+        .out = out.ptr,
+        .data = dec,
+        .planes = planes.ptr,
+        .stride = plane_dec,
+        .act = o.act_multi.ptr,
+        .act_len = if (shared) 0 else act_len,
+        .blk_bytes = 140,
+        .blk_elems = 256,
+        .bpr = bpr,
+        .cols = n,
+        .rows = m.rows,
+        .count = count,
+        .dec_kind = dec_kind,
+        .dot32 = undefined,
+        .dot256 = undefined,
+    } });
+    return true;
+}
+
+/// 与 matvecExperts2 对应：gate/up 两个投影共用输入，都走预解码格式。
+pub fn matvecExperts2Dec(o: *MatvecContext, m0: backend.Matrix, dec0: []const u8, m1: backend.Matrix, dec1: []const u8, planes: []const usize, x: []const f32, out0: []f32, out1: []f32, dec_kind: u8) bool {
+    if (dec_kind == 0 or !c_kernels.cpuHasAvx2() or !c_kernels.cpuHasFma()) return false;
+    const count = planes.len;
+    if (count == 0 or out0.len != count * m0.rows or out1.len != count * m1.rows) return false;
+    if (m0.kind != m1.kind or m0.cols != m1.cols or m0.rows != m1.rows) return false;
+    const n = m0.cols;
+    if (n % 256 != 0) return false;
+    const bpr = n / 256;
+    const plane_dec = m0.rows * bpr * 140;
+    if (dec0.len < plane_dec * m0.planes or dec1.len < plane_dec * m0.planes) return false;
+    const act_len = q8kScratchBytes(n);
+    if (!ensureActMulti(o, act_len)) return false;
+    simd.actQ8_K(n, x.ptr, o.act_multi.ptr);
+    pool_mod.parallel(o.workers, .{ .quant_experts2 = .{
+        .act_block = .b256,
+        .out0 = out0.ptr,
+        .data0 = dec0,
+        .stride0 = plane_dec,
+        .out1 = out1.ptr,
+        .data1 = dec1,
+        .stride1 = plane_dec,
+        .planes = planes.ptr,
+        .act = o.act_multi.ptr,
+        .blk_bytes = 140,
+        .blk_elems = 256,
+        .bpr = bpr,
+        .cols = n,
+        .rows = m0.rows,
+        .count = count,
+        .dec_kind = dec_kind,
+        .dot32 = undefined,
+        .dot256 = undefined,
+    } });
+    return true;
+}
 
 fn matvecExperts2BatchFallback(o: *MatvecContext, m0: backend.Matrix, m1: backend.Matrix, planes: []const usize, token_rows: []const usize, x: []const f32, out0: []f32, out1: []f32) void {
     for (planes, token_rows, 0..) |plane, token, j| {
@@ -2577,6 +2675,12 @@ pub fn matvecExperts2Batch(o: *MatvecContext, m0: backend.Matrix, m1: backend.Ma
         .groups = if (groups) |g| g.ptr else null,
         .group_count = if (groups) |g| g.len - 1 else 0,
         .iq2s_multi = groups != null and m0.kind == .iq2_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ2S_MULTI") orelse "0", "1")),
+        .iq3_xxs_multi = groups != null and m0.kind == .iq3_xxs and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_MULTI") orelse "1", "1")),
+        .iq3_s_multi = groups != null and m0.kind == .iq3_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_MULTI") orelse "1", "1")),
+        .iq4_xs_multi = groups != null and m0.kind == .iq4_xs and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma(),
+        .q4_k_multi = groups != null and m0.kind == .q4_k and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma(),
+        .iq3_xxs_rows4 = m0.kind == .iq3_xxs and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_ROWS4") orelse "1", "1")),
+        .iq3_s_rows4 = m0.kind == .iq3_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_ROWS4") orelse "1", "1")),
         .blk_bytes = gguf.blockBytes(m0.kind),
         .blk_elems = gguf.blockElems(m0.kind),
         .bpr = n / gguf.rowBlockElems(m0.kind),

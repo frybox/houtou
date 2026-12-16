@@ -522,8 +522,16 @@ pub fn build(b: *std.Build) void {
         var objs: []std.Build.LazyPath = &.{};
         for (cuda_sources) |src| {
             // -I points at src/backends/cuda/kernels so the sibling `common.cuh`,
-            // `vecdotq.cuh`, `iq_tables.cuh` and `api.h` includes resolve.
-            const step = b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-rdc=true", "-c", "-Xcompiler", nvcc_host_flags });
+            // `vecdotq.cuh`, `iq_tables.cuh` and `api.h` includes resolve。
+            // q8pack.cu 的 kernel 只在本文件内互相调用、不引用其他 .cu 的
+            // __device__ 符号：不带 -rdc 编译可省掉可重定位设备代码 ABI 的
+            // 额外寄存器（Q8 点积 45 -> 38），小批量矩阵明显更快；nvlink 的
+            // -dlink 允许混入非 rdc 目标文件（实测通过）。
+            const needs_rdc = !std.mem.eql(u8, src, "q8pack.cu");
+            const step = if (needs_rdc)
+                b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-rdc=true", "-c", "-Xcompiler", nvcc_host_flags })
+            else
+                b.addSystemCommand(&.{ nvcc, cuda_arch, "-O3", "--std=c++17", "-c", "-Xcompiler", nvcc_host_flags });
             step.has_side_effects = false;
             if (cuda_turing) step.addArg("-DWK_CUDA_TURING");
             step.addArg("-I");
@@ -538,7 +546,9 @@ pub fn build(b: *std.Build) void {
             // `addFileInput` registers the dependency without appending an
             // argument, which `addFileArg` would do (and break the single-input
             // `nvcc -c ... -o` contract).
-            for (cuda_files) |p| step.addFileInput(b.path(p));
+            // 只登记共享头文件；.cu 本身已由 addFileArg 追踪。把全部 .cu 列为
+            // 每步输入会让改一个 .cu 触发所有 CUDA 文件重编。
+            for (cuda_files) |p| if (!std.mem.endsWith(u8, p, ".cu")) step.addFileInput(b.path(p));
             objs = b.allocator.realloc(objs, objs.len + 1) catch @panic("oom");
             objs[objs.len - 1] = obj;
 
@@ -553,7 +563,7 @@ pub fn build(b: *std.Build) void {
             check.addFileArg(b.path(b.fmt("{s}/{s}", .{ cuda_dir, src })));
             check.addArg("-o");
             _ = check.addOutputFileArg(b.fmt("check-{s}{s}", .{ src[0 .. src.len - 3], object_ext }));
-            for (cuda_files) |p| check.addFileInput(b.path(p));
+            for (cuda_files) |p| if (!std.mem.endsWith(u8, p, ".cu")) check.addFileInput(b.path(p));
             cuda_check_step.dependOn(&check.step);
         }
 
@@ -569,7 +579,7 @@ pub fn build(b: *std.Build) void {
             step.addFileArg(b.path(b.fmt("{s}/xd.cu", .{cuda_dir})));
             step.addArg("-o");
             const obj = step.addOutputFileArg(b.fmt("xd_kernels{s}", .{object_ext}));
-            for (cuda_files) |p| step.addFileInput(b.path(p));
+            for (cuda_files) |p| if (!std.mem.endsWith(u8, p, ".cu")) step.addFileInput(b.path(p));
             objs = b.allocator.realloc(objs, objs.len + 1) catch @panic("oom");
             objs[objs.len - 1] = obj;
         }
@@ -775,3 +785,5 @@ pub fn build(b: *std.Build) void {
     // Lastly, the Zig build system is relatively simple and self-contained,
     // and reading its source code will allow you to master it.
 }
+
+// (CUDA_HOME is taken from the build environment on Windows; see .zig-cache/build.cmd)
