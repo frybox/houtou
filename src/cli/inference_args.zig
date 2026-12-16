@@ -45,7 +45,8 @@ pub fn run(
                 "  --backend cpu|cuda  default: cuda in CUDA builds (WUKONG_BACKEND)\n" ++
                 "  --no-spec  disable automatic DSpark/MTP (WUKONG_SPEC=0)\n" ++
                 "  --kv-type f32|f16|q8_0|q4_0  KV cache format for the\n" ++
-                "      full-attention layers (default: f16)\n",
+                "      full-attention layers (default: f16)\n" ++
+                "  --adapter FILE  LoRA adapter GGUF (currently qwen35 only)\n",
             .{args[0]},
         );
         try err_out.flush();
@@ -94,6 +95,12 @@ pub fn run(
         }
         if (std.mem.eql(u8, args[i], "--no-spec")) {
             opts.speculate = false;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--adapter")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.load.adapter_path = args[i];
             continue;
         }
         if (std.mem.eql(u8, args[i], "--draft-max")) {

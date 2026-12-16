@@ -4,6 +4,7 @@ const Io = std.Io;
 const houtou = @import("houtou");
 const inspect = @import("cli/inspect.zig");
 const inference_args = @import("cli/inference_args.zig");
+const caps = @import("cli/caps.zig");
 
 const inference = @import("cli/inference.zig");
 
@@ -47,14 +48,18 @@ fn run(
             \\       {s} run <file.gguf> <prompt> [-n N]
             \\       {s} chat <file.gguf> <context.json> [-n N] [--ctx-size N] [--timings]
             \\       {s} serve <file.gguf> [--host IP] [--port N] [--model NAME] [--mmproj FILE]
+            \\       {s} caps [--json]
             \\
-        , .{ args[0], args[0], args[0], args[0] });
+        , .{ args[0], args[0], args[0], args[0], args[0] });
         try err_out.flush();
         return error.MissingArgument;
     }
 
     if (std.mem.eql(u8, args[1], "run") or std.mem.eql(u8, args[1], "chat") or std.mem.eql(u8, args[1], "serve")) {
         return inference_args.run(arena, io, args, out, err_out);
+    }
+    if (std.mem.eql(u8, args[1], "caps")) {
+        return caps.run(args, out, err_out);
     }
 
     return inspect.run(arena, io, args, out, err_out);

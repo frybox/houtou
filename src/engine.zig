@@ -37,6 +37,8 @@ pub const Options = struct {
     mtp: bool = false,
     draft_path: ?[]const u8 = null,
     draft_max: ?usize = null,
+    /// 可选的 LoRA adapter GGUF 路径（当前仅 qwen35 支持）。
+    adapter_path: ?[]const u8 = null,
 };
 
 pub const Engine = union(Architecture) {
@@ -76,6 +78,18 @@ pub const Engine = union(Architecture) {
         }
         switch (self.*) {
             inline else => |*e| e.sampler = Sampler.init(opts.sampling),
+        }
+        if (opts.adapter_path) |adapter_path| {
+            switch (self.*) {
+                .qwen35 => |*e| e.attachAdapterFile(io, adapter_path) catch |err| {
+                    e.deinit();
+                    return err;
+                },
+                else => {
+                    self.deinit();
+                    return error.UnsupportedAdapterArchitecture;
+                },
+            }
         }
     }
 

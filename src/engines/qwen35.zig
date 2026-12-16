@@ -36,6 +36,7 @@ pub var cudart_debug_rollback = false;
 pub var spec_dummy_alloc = false;
 const gguf = @import("../gguf.zig");
 const backend = @import("../backend.zig");
+const adapter_mod = @import("../adapter.zig");
 const backend_cpu = @import("../backends/cpu/backend.zig");
 const sampler = @import("../sampler.zig");
 const Io = std.Io;
@@ -796,6 +797,19 @@ pub const Engine = struct {
         ffn_gate: LinearW,
         ffn_up: LinearW,
         ffn_down: LinearW,
+        // LoRA adapter 旁路句柄（null 表示该权重未挂 adapter）
+        lora_attn_qkv: ?backend.LoraHandle = null,
+        lora_attn_gate: ?backend.LoraHandle = null,
+        lora_ssm_alpha: ?backend.LoraHandle = null,
+        lora_ssm_beta: ?backend.LoraHandle = null,
+        lora_ssm_out: ?backend.LoraHandle = null,
+        lora_attn_q: ?backend.LoraHandle = null,
+        lora_attn_k: ?backend.LoraHandle = null,
+        lora_attn_v: ?backend.LoraHandle = null,
+        lora_attn_output: ?backend.LoraHandle = null,
+        lora_ffn_gate: ?backend.LoraHandle = null,
+        lora_ffn_up: ?backend.LoraHandle = null,
+        lora_ffn_down: ?backend.LoraHandle = null,
     };
 
     /// KV cache for one full-attention layer: `max_seq` rows of `kv_dim`
@@ -844,6 +858,7 @@ pub const Engine = struct {
         shared_head_norm: backend.Buf, // [hidden]
         /// Layer index of the block inside `layers`/`kv` (== `cfg.n_layers`).
         li: usize,
+        lora_eh_proj: ?backend.LoraHandle = null,
     };
 
     const GdnState = struct {
@@ -1559,6 +1574,197 @@ pub const Engine = struct {
     }
 
 
+    pub fn attachAdapterFile(self: *Engine, io: std.Io, path: []const u8) !void {
+        var ad = try adapter_mod.Adapter.load(self.alloc, io, path);
+        defer ad.deinit();
+        try self.attachAdapter(&ad);
+    }
+
+    /// 把已解析的 LoRA adapter 挂到当前引擎的选定线性层。adapter 的权重在
+    /// 此会被后端复制/上传，因此调用方随后可释放 adapter 内存。目标名无法
+    /// 匹配（未知层、非 LoRA 类型、维度不符）会清空本次已挂句柄并报错。
+    pub fn attachAdapter(self: *Engine, ad: *const adapter_mod.Adapter) !void {
+        const model_quant: ?[]const u8 = if (self.g.getUint("general.file_type")) |ft|
+            adapter_mod.fileTypeQuantName(ft)
+        else
+            null;
+        if (ad.base_sha256 != null) {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(self.mm.memory, &digest, .{});
+            const hex_chars = "0123456789abcdef";
+            var hex: [64]u8 = undefined;
+            for (digest, 0..) |b, i| {
+                hex[i * 2] = hex_chars[b >> 4];
+                hex[i * 2 + 1] = hex_chars[b & 15];
+            }
+            try ad.validateBase("qwen35", model_quant, &hex);
+        } else {
+            try ad.validateBase("qwen35", model_quant, null);
+        }
+        self.clearAdapter();
+        self.attachAdapterInner(ad) catch |err| {
+            self.clearAdapter();
+            return err;
+        };
+    }
+
+    fn attachAdapterInner(self: *Engine, ad: *const adapter_mod.Adapter) !void {
+        const c = self.cfg;
+        const hidden: usize = c.hidden;
+        const q_dim: usize = @as(usize, c.n_heads) * c.head_dim;
+        const kv_dim: usize = @as(usize, c.n_kv_heads) * c.head_dim;
+        const nv: usize = c.gdn_n_heads;
+        const nk: usize = c.gdn_num_k_heads;
+        const kd: usize = c.gdn_head_dim;
+        const conv_dim: usize = 2 * nk * kd + nv * kd;
+        const value_dim: usize = nv * kd;
+        const n_ff: usize = c.n_ff;
+
+        for (ad.layers) |*layer| {
+            // B=0 等价于不挂 adapter；跳过可使基座输出逐位不变。
+            if (layer.allZeroB()) continue;
+            const rest0 = if (std.mem.startsWith(u8, layer.target, "blk.")) layer.target[4..] else return error.UnsupportedAdapterTarget;
+            const dot = std.mem.indexOfScalar(u8, rest0, '.') orelse return error.UnsupportedAdapterTarget;
+            const idx = std.fmt.parseInt(usize, rest0[0..dot], 10) catch return error.UnsupportedAdapterTarget;
+            if (idx >= self.layers.len) return error.UnsupportedAdapterTarget;
+            const suffix = rest0[dot + 1 ..];
+            const lw = &self.layers[idx];
+
+            var weight: LinearW = undefined;
+            var in_dim: usize = 0;
+            var out_dim: usize = 0;
+            var slot: *?backend.LoraHandle = undefined;
+
+            if (std.mem.eql(u8, suffix, "attn_q.weight")) {
+                weight = lw.attn_q orelse return error.UnsupportedAdapterTarget;
+                in_dim = hidden;
+                out_dim = 2 * q_dim;
+                slot = &lw.lora_attn_q;
+            } else if (std.mem.eql(u8, suffix, "attn_k.weight")) {
+                weight = lw.attn_k orelse return error.UnsupportedAdapterTarget;
+                in_dim = hidden;
+                out_dim = kv_dim;
+                slot = &lw.lora_attn_k;
+            } else if (std.mem.eql(u8, suffix, "attn_v.weight")) {
+                weight = lw.attn_v orelse return error.UnsupportedAdapterTarget;
+                in_dim = hidden;
+                out_dim = kv_dim;
+                slot = &lw.lora_attn_v;
+            } else if (std.mem.eql(u8, suffix, "attn_output.weight")) {
+                weight = lw.attn_output orelse return error.UnsupportedAdapterTarget;
+                in_dim = q_dim;
+                out_dim = hidden;
+                slot = &lw.lora_attn_output;
+            } else if (std.mem.eql(u8, suffix, "attn_qkv.weight")) {
+                weight = lw.attn_qkv orelse return error.UnsupportedAdapterTarget;
+                in_dim = hidden;
+                out_dim = conv_dim;
+                slot = &lw.lora_attn_qkv;
+            } else if (std.mem.eql(u8, suffix, "attn_gate.weight")) {
+                weight = lw.attn_gate orelse return error.UnsupportedAdapterTarget;
+                in_dim = hidden;
+                out_dim = value_dim;
+                slot = &lw.lora_attn_gate;
+            } else if (std.mem.eql(u8, suffix, "ssm_alpha.weight")) {
+                weight = lw.ssm_alpha orelse return error.UnsupportedAdapterTarget;
+                in_dim = hidden;
+                out_dim = nv;
+                slot = &lw.lora_ssm_alpha;
+            } else if (std.mem.eql(u8, suffix, "ssm_beta.weight")) {
+                weight = lw.ssm_beta orelse return error.UnsupportedAdapterTarget;
+                in_dim = hidden;
+                out_dim = nv;
+                slot = &lw.lora_ssm_beta;
+            } else if (std.mem.eql(u8, suffix, "ssm_out.weight")) {
+                weight = lw.ssm_out orelse return error.UnsupportedAdapterTarget;
+                in_dim = value_dim;
+                out_dim = hidden;
+                slot = &lw.lora_ssm_out;
+            } else if (std.mem.eql(u8, suffix, "ffn_gate.weight")) {
+                weight = lw.ffn_gate;
+                in_dim = hidden;
+                out_dim = n_ff;
+                slot = &lw.lora_ffn_gate;
+            } else if (std.mem.eql(u8, suffix, "ffn_up.weight")) {
+                weight = lw.ffn_up;
+                in_dim = hidden;
+                out_dim = n_ff;
+                slot = &lw.lora_ffn_up;
+            } else if (std.mem.eql(u8, suffix, "ffn_down.weight")) {
+                weight = lw.ffn_down;
+                in_dim = n_ff;
+                out_dim = hidden;
+                slot = &lw.lora_ffn_down;
+            } else if (std.mem.eql(u8, suffix, "nextn.eh_proj.weight")) {
+                if (idx != c.n_layers or self.nextn == null) return error.UnsupportedAdapterTarget;
+                const nn = &self.nextn.?;
+                weight = nn.eh_proj;
+                in_dim = 2 * hidden;
+                out_dim = hidden;
+                slot = &nn.lora_eh_proj;
+            } else {
+                return error.UnsupportedAdapterTarget;
+            }
+
+            if (layer.in_dim != in_dim or layer.out_dim != out_dim) return error.AdapterDimensionMismatch;
+            switch (weight) {
+                .quant => |q| if (q.cols() != in_dim or q.rows != out_dim) return error.AdapterDimensionMismatch,
+                .f32 => |m| if (m.len != in_dim * out_dim) return error.AdapterDimensionMismatch,
+            }
+            if (slot.* != null) return error.DuplicateAdapterTarget;
+            slot.* = try self.exec.loadLora(.{
+                .rank = layer.rank,
+                .scale = layer.scale,
+                .in_dim = in_dim,
+                .out_dim = out_dim,
+                .a = layer.a,
+                .b = layer.b,
+            });
+        }
+    }
+
+    /// 清除当前挂载的所有 LoRA 旁路（推理会回到纯基座路径）。
+    pub fn clearAdapter(self: *Engine) void {
+        for (self.layers) |*lw| {
+            inline for (.{
+                "lora_attn_qkv",  "lora_attn_gate", "lora_ssm_alpha", "lora_ssm_beta",
+                "lora_ssm_out",   "lora_attn_q",    "lora_attn_k",    "lora_attn_v",
+                "lora_attn_output", "lora_ffn_gate", "lora_ffn_up",   "lora_ffn_down",
+            }) |field| {
+                if (@field(lw, field)) |h| {
+                    self.exec.freeLora(h);
+                    @field(lw, field) = null;
+                }
+            }
+        }
+        if (self.nextn) |*nn| {
+            if (nn.lora_eh_proj) |h| {
+                self.exec.freeLora(h);
+                nn.lora_eh_proj = null;
+            }
+        }
+    }
+
+    inline fn matvecLora(self: *Engine, out: Buf, w: LinearW, x: Buf, lora: ?backend.LoraHandle) void {
+        self.exec.matvec(self.gctx, out, w, x);
+        if (lora) |h| self.exec.loraApply(self.gctx, h, out, x, 1);
+    }
+
+    inline fn matvecBatchKLora(self: *Engine, out: Buf, w: LinearW, xK: Buf, k: usize, lora: ?backend.LoraHandle) void {
+        self.exec.matvecBatchK(self.gctx, out, w, xK, k);
+        if (lora) |h| self.exec.loraApply(self.gctx, h, out, xK, k);
+    }
+
+    fn matvecPairLora(self: *Engine, out: Buf, a: LinearW, b: LinearW, x: Buf, la: ?backend.LoraHandle, lb: ?backend.LoraHandle) void {
+        if (la == null and lb == null) {
+            self.exec.matvecPair(self.gctx, out, a, b, x);
+            return;
+        }
+        const r = out.len / 2;
+        self.matvecLora(out.span(0, r), a, x, la);
+        self.matvecLora(out.span(r, r), b, x, lb);
+    }
+
     /// Release the two norm vectors every layer has.  The `LinearW` fields are
     /// zero-copy views into the GGUF mapping (both the `.quant` and `.f32`
     /// arms), so there is nothing to release for those: the views die with the
@@ -1613,6 +1819,7 @@ pub const Engine = struct {
 
     fn freeAll(self: *Engine) void {
         const a = self.alloc;
+        self.clearAdapter();
         // `token_embd` / `output_weight` are zero-copy views into the mapping;
         // the layer `LinearW`s are the same (see `freeLayerWeights`).
         self.exec.freeVec(self.output_norm);
@@ -1980,9 +2187,9 @@ pub const Engine = struct {
             self.exec.rmsnormRows(self.gctx, self.x1K.span(0, k * hidden), self.xK.span(0, k * hidden), lw.attn_norm, k, c.rms_eps);
 
             if (c.isFullAttention(@intCast(li))) {
-                self.exec.matvecBatchK(self.gctx, self.qkvK.span(0, k * 2 * q_dim), lw.attn_q.?, self.x1K, k);
-                self.exec.matvecBatchK(self.gctx, self.kK.span(0, k * kv_dim), lw.attn_k.?, self.x1K, k);
-                self.exec.matvecBatchK(self.gctx, self.vK.span(0, k * kv_dim), lw.attn_v.?, self.x1K, k);
+                self.matvecBatchKLora(self.qkvK.span(0, k * 2 * q_dim), lw.attn_q.?, self.x1K, k, lw.lora_attn_q);
+                self.matvecBatchKLora(self.kK.span(0, k * kv_dim), lw.attn_k.?, self.x1K, k, lw.lora_attn_k);
+                self.matvecBatchKLora(self.vK.span(0, k * kv_dim), lw.attn_v.?, self.x1K, k, lw.lora_attn_v);
                 // ---- RoPE ----
                 // MOVED: both q's and k's rotation now happen inside
                 // `forwardFullChunk`, AFTER the q_norm/k_norm pass.  Doing them
@@ -2000,12 +2207,12 @@ pub const Engine = struct {
                 // the first full-attention layer's output, enough to change the
                 // first sampled token of a 17-token prompt.
                 self.forwardFullChunk(lw, li, k);
-                self.exec.matvecBatchK(self.gctx, self.x2K.span(0, k * hidden), lw.attn_output.?, self.goutK, k);
+                self.matvecBatchKLora(self.x2K.span(0, k * hidden), lw.attn_output.?, self.goutK, k, lw.lora_attn_output);
             } else {
-                self.exec.matvecBatchK(self.gctx, self.qkvK.span(0, k * conv_dim), lw.attn_qkv.?, self.x1K, k);
-                self.exec.matvecBatchK(self.gctx, self.gateK.span(0, k * value_dim), lw.attn_gate.?, self.x1K, k);
-                self.exec.matvecBatchK(self.gctx, self.abK.span(0, k * nv), lw.ssm_alpha.?, self.x1K, k);
-                self.exec.matvecBatchK(self.gctx, self.abK.span(k * nv, k * nv), lw.ssm_beta.?, self.x1K, k);
+                self.matvecBatchKLora(self.qkvK.span(0, k * conv_dim), lw.attn_qkv.?, self.x1K, k, lw.lora_attn_qkv);
+                self.matvecBatchKLora(self.gateK.span(0, k * value_dim), lw.attn_gate.?, self.x1K, k, lw.lora_attn_gate);
+                self.matvecBatchKLora(self.abK.span(0, k * nv), lw.ssm_alpha.?, self.x1K, k, lw.lora_ssm_alpha);
+                self.matvecBatchKLora(self.abK.span(k * nv, k * nv), lw.ssm_beta.?, self.x1K, k, lw.lora_ssm_beta);
                 // 为推测解码回滚保留 PRE-prelude 的投影。必须是原始行：
                 // 回滚只对 `rows` 个 token 重跑 prelude，而 prelude 会推进卷积
                 // 历史并就地重写 `qkv`/`ab`——这两样都无法从 POST-prelude 的
@@ -2037,7 +2244,7 @@ pub const Engine = struct {
                 // Chunk-wide gated RMSNorm + silu gate, hoisted out of the
                 // token loop above; `ssm_out` is the first reader of `goutK`.
                 self.forwardGdnGated(lw, k);
-                self.exec.matvecBatchK(self.gctx, self.x2K.span(0, k * hidden), lw.ssm_out.?, self.goutK, k);
+                self.matvecBatchKLora(self.x2K.span(0, k * hidden), lw.ssm_out.?, self.goutK, k, lw.lora_ssm_out);
             }
 
             // ---- residual add: the `k` rows are CONSECUTIVE (`xK`/`x2K` are
@@ -2050,14 +2257,14 @@ pub const Engine = struct {
             // ---- MLP: chunk-wide norm, batched gate/up, chunk-wide SwiGLU,
             // batched down, residual ----
             self.exec.rmsnormRows(self.gctx, self.x1K.span(0, k * hidden), self.xK.span(0, k * hidden), lw.post_attention_norm, k, c.rms_eps);
-            self.exec.matvecBatchK(self.gctx, self.mlpK.span(0, k * n_ff), lw.ffn_gate, self.x1K, k);
-            self.exec.matvecBatchK(self.gctx, self.mlpK1.span(0, k * n_ff), lw.ffn_up, self.x1K, k);
+            self.matvecBatchKLora(self.mlpK.span(0, k * n_ff), lw.ffn_gate, self.x1K, k, lw.lora_ffn_gate);
+            self.matvecBatchKLora(self.mlpK1.span(0, k * n_ff), lw.ffn_up, self.x1K, k, lw.lora_ffn_up);
             // SwiGLU over the whole chunk: `gate[i] = silu(gate[i]) * up[i]` is
             // elementwise and each token's `n_ff` run is independent, so one
             // launch over `k * n_ff` is the same arithmetic as `k` launches of
             // an `n_ff`-long one.
             self.exec.swiglu(self.gctx, self.mlpK.span(0, k * n_ff), self.mlpK1.span(0, k * n_ff));
-            self.exec.matvecBatchK(self.gctx, self.x2K.span(0, k * hidden), lw.ffn_down, self.mlpK, k);
+            self.matvecBatchKLora(self.x2K.span(0, k * hidden), lw.ffn_down, self.mlpK, k, lw.lora_ffn_down);
             self.exec.addResid(self.gctx, self.xK.span(0, k * hidden), self.x2K.span(0, k * hidden));
 
             // ---- speculative-decoding tap: copy this layer's OUTPUT hidden
@@ -2196,11 +2403,11 @@ pub const Engine = struct {
         // in_proj_qkv [hidden, conv_dim]：[Q|K|V] 连续排布（SPEC A1）；
         // Q、K 宽 nk*kd，V 宽 nv*kd
         const qkv = self.qkv.span(0, conv_dim);
-        self.exec.matvec(self.gctx, qkv, lw.attn_qkv.?, self.x1);
+        self.matvecLora(qkv, lw.attn_qkv.?, self.x1, lw.lora_attn_qkv);
 
         // z 投影（attn_gate [hidden, value_dim]）
         const z = self.z.span(0, value_dim);
-        self.exec.matvec(self.gctx, z, lw.attn_gate.?, self.x1);
+        self.matvecLora(z, lw.attn_gate.?, self.x1, lw.lora_attn_gate);
 
         // a/b 投影：ssm_alpha 即 a（衰减），ssm_beta 即 b（beta 的输入），每个
         // **value head** 一个标量（C 参照里 gdn_a/gdn_b/A/dt 都按 gdn_vheads
@@ -2217,7 +2424,7 @@ pub const Engine = struct {
         // 带宽只有 60–85 GB/s —— 那是发射下限，不是带宽。这样的发射每 token 有
         // 96 次（约 0.3 ms，1.6%），减半到 48 次。
         const ab = self.ab.span(0, 2 * nv);
-        self.exec.matvecPair(self.gctx, ab, lw.ssm_alpha.?, lw.ssm_beta.?, self.x1);
+        self.matvecPairLora(ab, lw.ssm_alpha.?, lw.ssm_beta.?, self.x1, lw.lora_ssm_alpha, lw.lora_ssm_beta);
 
         // 因果 conv1d，左侧补 K-1，之后接 silu（SPEC A2，C 参照 520-556）
         // convStep 对所有通道处理历史 + silu；beta/gamma 在其后基于**原始** a/b
@@ -2330,7 +2537,7 @@ pub const Engine = struct {
         self.exec.mulSilu(self.gctx, gout.span(0, value_dim), z.span(0, value_dim));
 
         // out projection [2048 -> 1024]
-        self.exec.matvec(self.gctx, self.x2.span(0, hidden), lw.ssm_out.?, gout);
+        self.matvecLora(self.x2.span(0, hidden), lw.ssm_out.?, gout, lw.lora_ssm_out);
         self.exec.addResid(self.gctx, self.x.span(0, hidden), self.x2.span(0, hidden));
     }
 
@@ -2661,7 +2868,7 @@ pub const Engine = struct {
 
         // q_proj [1024, 4096]：先 view(8, 512) 再切块 -> 每头的 [q|gate]
         const qg = self.qkv.span(0, 2 * q_dim);
-        self.exec.matvec(self.gctx, qg, lw.attn_q.?, self.x1);
+        self.matvecLora(qg, lw.attn_q.?, self.x1, lw.lora_attn_q);
         const q = self.q.span(0, q_dim);
         const gate = self.z.span(0, q_dim);
         // 批量拆分（见 `forwardFullCore`）：GGUF 的 `attn_q` 行是
@@ -2669,8 +2876,8 @@ pub const Engine = struct {
         // 任何单个 memcpy 都表达不了的布局变换 —— 这个 slot 一次发射就做完，而不是
         // `2*heads` 次。
         self.exec.deinterleaveQG(self.gctx, q, gate, qg, heads, hd);
-        self.exec.matvec(self.gctx, self.k.span(0, kv_dim), lw.attn_k.?, self.x1);
-        self.exec.matvec(self.gctx, self.v.span(0, kv_dim), lw.attn_v.?, self.x1);
+        self.matvecLora(self.k.span(0, kv_dim), lw.attn_k.?, self.x1, lw.lora_attn_k);
+        self.matvecLora(self.v.span(0, kv_dim), lw.attn_v.?, self.x1, lw.lora_attn_v);
 
         // q_norm/k_norm 在 RoPE **之前**（B12）；GGUF 权重已预折叠 (1+w)。
         //
@@ -2715,7 +2922,7 @@ pub const Engine = struct {
             self.attn.span(0, slot + 1), gout.span(0, q_dim),
             slot, heads, gqa, hd, kv_dim, scale);
         // o_proj [2048 -> 1024]
-        self.exec.matvec(self.gctx, self.x2.span(0, hidden), lw.attn_output.?, gout);
+        self.matvecLora(self.x2.span(0, hidden), lw.attn_output.?, gout, lw.lora_attn_output);
         self.exec.addResid(self.gctx, self.x.span(0, hidden), self.x2.span(0, hidden));
     }
 
@@ -2952,7 +3159,7 @@ pub const Engine = struct {
         self.exec.copyRange(self.gctx, nn.input.span(hidden, hidden), self.x1.span(0, hidden));
 
         // 投影结果作为本块的残差输入。
-        self.exec.matvec(self.gctx, self.x.span(0, hidden), nn.eh_proj, nn.input.span(0, 2 * hidden));
+        self.matvecLora(self.x.span(0, hidden), nn.eh_proj, nn.input.span(0, 2 * hidden), nn.lora_eh_proj);
     }
 
     /// 根据已提交的目标行补齐草稿层 KV。后续位置只读取 K/V，此处可以跳过 Q、MLP 和词表投影。
@@ -2988,12 +3195,12 @@ pub const Engine = struct {
                 self.exec.copyRange(self.gctx, pairs.span(row * 2 * h, h), x.span(row * h, h));
                 self.exec.copyRange(self.gctx, pairs.span(row * 2 * h + h, h), normed.span(row * h, h));
             }
-            self.exec.matvecBatchK(self.gctx, x, nn.eh_proj, pairs, n);
+            self.matvecBatchKLora(x, nn.eh_proj, pairs, n, nn.lora_eh_proj);
             self.exec.rmsnormRows(self.gctx, normed, x, lw.attn_norm, n, c.rms_eps);
             const keys = self.kK.span(0, n * width);
             const values = self.vK.span(0, n * width);
-            self.exec.matvecBatchK(self.gctx, keys, lw.attn_k.?, normed, n);
-            self.exec.matvecBatchK(self.gctx, values, lw.attn_v.?, normed, n);
+            self.matvecBatchKLora(keys, lw.attn_k.?, normed, n, lw.lora_attn_k);
+            self.matvecBatchKLora(values, lw.attn_v.?, normed, n, lw.lora_attn_v);
             self.exec.rmsnormRows(self.gctx, keys, keys, lw.attn_k_norm, n * heads, c.rms_eps);
             self.exec.rope64Rows(self.gctx, keys, pos0, c.rope_freq_base, n, heads, c.head_dim);
             self.exec.kvAppend(self.gctx, self.kv[nn.li].k, keys, pos0, width, n);
@@ -3009,8 +3216,8 @@ pub const Engine = struct {
             self.exec.publishCtl(graph_slot_draft, ctl);
             self.projectDraftInput(nn, history.hidden, tok);
             self.exec.rmsnorm(self.gctx, self.x1, self.x, lw.attn_norm, c.rms_eps);
-            self.exec.matvec(self.gctx, k, lw.attn_k.?, self.x1);
-            self.exec.matvec(self.gctx, v, lw.attn_v.?, self.x1);
+            self.matvecLora(k, lw.attn_k.?, self.x1, lw.lora_attn_k);
+            self.matvecLora(v, lw.attn_v.?, self.x1, lw.lora_attn_v);
             self.exec.rmsnormRows(self.gctx, k, k, lw.attn_k_norm, heads, c.rms_eps);
             self.exec.rope64Rows(self.gctx, k, pos, c.rope_freq_base, 1, heads, c.head_dim);
             self.exec.kvAppend(self.gctx, self.kv[nn.li].k, k, pos, width, 1);
@@ -3026,10 +3233,10 @@ pub const Engine = struct {
         const c = self.cfg;
         const hidden: usize = c.hidden;
         self.exec.rmsnorm(self.gctx, self.x1, self.x, lw.post_attention_norm, c.rms_eps);
-        self.exec.matvec(self.gctx, self.mlp_h, lw.ffn_gate, self.x1);
-        self.exec.matvec(self.gctx, self.mlp_h1, lw.ffn_up, self.x1);
+        self.matvecLora(self.mlp_h, lw.ffn_gate, self.x1, lw.lora_ffn_gate);
+        self.matvecLora(self.mlp_h1, lw.ffn_up, self.x1, lw.lora_ffn_up);
         self.exec.swiglu(self.gctx, self.mlp_h, self.mlp_h1);
-        self.exec.matvec(self.gctx, self.x2.span(0, hidden), lw.ffn_down, self.mlp_h);
+        self.matvecLora(self.x2.span(0, hidden), lw.ffn_down, self.mlp_h, lw.lora_ffn_down);
         self.exec.addResid(self.gctx, self.x.span(0, hidden), self.x2.span(0, hidden));
     }
 
