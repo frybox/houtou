@@ -2,7 +2,7 @@
 
 > 状态：2026-12-16 设计草案，已按首轮确认结果更新；待评审后进入实现。
 > 关联：[产品方向](product-direction.md)、[需求](requirements.md)、[调推一体工作计划](tuning-plan.md)。
-> 悟空侧合同文档：`/mnt/llm-dev/wukong/docs/product-goals.md`、`/mnt/llm-dev/wukong/docs/hardware-selection.md`。
+> 悟空侧合同文档：`docs/product-goals.md`、`hardware-selection.md`。
 
 本文描述 houtou 在现有 GGUF 推理引擎基础上增加 **LoRA 调推一体** 的总体设计。核心约束是：冻结量化基座、独立 adapter、Zig + C/CUDA、无 Python、消费级显存可闭环、悟空从女娲拉取并按硬件选择版本。
 

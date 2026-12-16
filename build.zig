@@ -158,6 +158,9 @@ fn listCudaInputs(b: *std.Build) ![]const []const u8 {
     var it = dir.iterate();
     while (try it.next(b.graph.io)) |e| {
         if (e.kind != .file) continue;
+        // 只登记头文件与 include 片段：各 .cu 互不 include（xd.cpu.cpp 例外，
+        // 它不在 nvcc 步骤里），把兄弟 .cu 列成输入会让改一个内核触发全部重编。
+        if (std.mem.endsWith(u8, e.name, ".cu") or std.mem.endsWith(u8, e.name, ".cpp")) continue;
         const path = try std.fmt.allocPrint(alloc, "src/backends/cuda/kernels/{s}", .{e.name});
         try list.append(alloc, path);
     }

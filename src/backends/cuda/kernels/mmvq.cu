@@ -954,7 +954,7 @@ static int wk_split_for(int ttype) {
     return cached_global;
 }
 
-static int wk_split() {
+[[maybe_unused]] static int wk_split() {
     static int cached = -1;
     if (cached >= 0) return cached;
     int v = 8;   // measured-best on sm_89 for IQ3_XXS (see the kernel header)
