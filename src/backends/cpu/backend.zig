@@ -886,6 +886,10 @@ pub const CpuBackend = struct {
         // Zero-copy views into the mapping; nothing to release.
     }
 
+    fn vInvalidateGraphs(ctx: *anyopaque) void {
+        _ = ctx; // CPU 后端没有显式图。
+    }
+
     fn vLoadLora(ctx: *anyopaque, lora: backend.LoraWeight) anyerror!backend.LoraHandle {
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
         const a = self.alloc;
@@ -1761,6 +1765,7 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .freeLinear = vFreeLinear,
         .loadLora = vLoadLora,
         .freeLora = vFreeLora,
+        .invalidateGraphs = vInvalidateGraphs,
         .allocScratch = vAllocScratch,
         .allocScratchK = vAllocScratchK,
         .freeScratch = vFreeScratch,

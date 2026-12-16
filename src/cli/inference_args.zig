@@ -46,7 +46,8 @@ pub fn run(
                 "  --no-spec  disable automatic DSpark/MTP (WUKONG_SPEC=0)\n" ++
                 "  --kv-type f32|f16|q8_0|q4_0  KV cache format for the\n" ++
                 "      full-attention layers (default: f16)\n" ++
-                "  --adapter FILE  LoRA adapter GGUF (currently qwen35 only)\n",
+                "  --adapter FILE|active  LoRA adapter GGUF，或从活动指针目录解析 active（当前仅 qwen35）\n" ++
+                "  --tuning-root DIR  调推状态根目录（默认 $WUKONG_HOME/tuning 或平台状态目录）\n",
             .{args[0]},
         );
         try err_out.flush();
@@ -64,6 +65,7 @@ pub fn run(
         return error.InvalidArgument;
     };
     opts.speculate = !std.mem.eql(u8, houtou.process_env.get("WUKONG_SPEC") orelse "1", "0");
+    var tuning_root: ?[]const u8 = null;
     var i: usize = if (serving) 3 else 4;
     while (i < args.len) : (i += 1) {
         if (opts.mode == .chat and std.mem.eql(u8, args[i], "--timings")) {
@@ -101,6 +103,12 @@ pub fn run(
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.load.adapter_path = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--tuning-root")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            tuning_root = args[i];
             continue;
         }
         if (std.mem.eql(u8, args[i], "--draft-max")) {
@@ -205,6 +213,21 @@ pub fn run(
             try err_out.print("error: unknown argument '{s}'\n", .{args[i]});
             try err_out.flush();
             return error.InvalidArgument;
+        }
+    }
+
+    if (opts.load.adapter_path) |ap| {
+        if (std.mem.eql(u8, ap, "active")) {
+            const root = houtou.adapter_store.resolveRoot(arena, tuning_root) catch |err| {
+                try err_out.print("error: failed to resolve tuning root: {s}\n", .{@errorName(err)});
+                try err_out.flush();
+                return err;
+            };
+            opts.load.adapter_path = houtou.adapter_store.activeAdapterFile(arena, io, root) catch |err| {
+                try err_out.print("error: failed to resolve active adapter: {s}\n", .{@errorName(err)});
+                try err_out.flush();
+                return err;
+            };
         }
     }
 

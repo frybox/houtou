@@ -1725,6 +1725,9 @@ pub const Engine = struct {
 
     /// 清除当前挂载的所有 LoRA 旁路（推理会回到纯基座路径）。
     pub fn clearAdapter(self: *Engine) void {
+        // 已录制的图把旧 adapter 句柄的设备地址固化在节点参数里，释放/替换前
+        // 必须先丢弃图；下一次使用会按新句柄重新录制。
+        self.exec.invalidateGraphs();
         for (self.layers) |*lw| {
             inline for (.{
                 "lora_attn_qkv",  "lora_attn_gate", "lora_ssm_alpha", "lora_ssm_beta",

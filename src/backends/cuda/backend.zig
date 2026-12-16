@@ -6835,6 +6835,27 @@ pub const CudaBackend = struct {
     // 后端**不做**"这一步该录还是该放"的判断 —— 那需要知道模型结构，只有
     // 引擎知道。这里每个原语只做一件可命名的事。
 
+    /// `VTable.invalidateGraphs`：丢弃所有已 instantiate 的图（保留流与事件）。
+    /// adapter 切换或权重点变化时调用，下一次 shape 使用会重新录制。
+    fn dInvalidateGraphs(ctx: *anyopaque) void {
+        const self = self_(ctx);
+        if (self.cu) |*cu| {
+            for (&self.g_slots) |*sl| {
+                if (sl.gexec) |e| {
+                    _ = cu.lib.GraphExecDestroy(e);
+                    sl.gexec = null;
+                }
+                sl.phase = .off;
+                sl.launched = false;
+            }
+        } else {
+            for (&self.g_slots) |*sl| {
+                sl.phase = .off;
+                sl.launched = false;
+            }
+        }
+    }
+
     /// `VTable.hasGraph`：这个槽里有没有一张可重放的 exec。
     fn dHasGraph(ctx: *anyopaque, slot: u8) bool {
         const self = self_(ctx);
@@ -8126,6 +8147,7 @@ pub const vtable = backend.Exec.VTable{
     .profReset = CudaBackend.dProfReset,
     .profPrefillEnd = CudaBackend.dProfPrefillEnd,
     .hasGraph = CudaBackend.dHasGraph,
+    .invalidateGraphs = CudaBackend.dInvalidateGraphs,
     .beginRecord = CudaBackend.dBeginRecord,
     .endRecord = CudaBackend.dEndRecord,
     .publishCtl = CudaBackend.dPublishCtl,

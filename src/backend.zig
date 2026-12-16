@@ -795,6 +795,9 @@ pub const Exec = struct {
 
         /// 这个槽里是否已有一张可重放的图。
         hasGraph: *const fn (ctx: *anyopaque, slot: u8) bool,
+        /// 丢弃所有已录制的图（保留流/事件资源）。adapter 切换等会改变
+        /// 图内固化的权重指针时必须调用；下一次使用会重新录制。
+        invalidateGraphs: *const fn (ctx: *anyopaque) void,
         /// 打开 capture。这一轮随后发出的每个 op 都会被录进图；**不执行**。
         /// 槽里已有一张图时先销毁它（形状变了就必须重录）。
         ///
@@ -1139,6 +1142,9 @@ pub const Exec = struct {
     /// 这个槽里是否已有一张可重放的图（见 `VTable.hasGraph`）。
     pub fn hasGraph(self: Exec, slot: u8) bool {
         return self.vtable.hasGraph(self.ptr, slot);
+    }
+    pub fn invalidateGraphs(self: Exec) void {
+        self.vtable.invalidateGraphs(self.ptr);
     }
     pub fn beginRecord(self: Exec, slot: u8, ctl: GraphCtl) StepCtx {
         return self.vtable.beginRecord(self.ptr, slot, ctl);
