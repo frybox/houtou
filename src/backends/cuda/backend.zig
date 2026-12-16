@@ -104,6 +104,7 @@ const Kernels = struct {
     extern fn wk_launch_mul_mat_vec(d_w: ?*const anyopaque, d_xq: ?*const anyopaque, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// f32 权重矩阵（embedding / norm）的同形状版本。
     extern fn wk_launch_mul_mat_vec_f32(d_w: ?[*]const f32, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_lora_apply(x: ?[*]const f32, a: ?[*]const f32, b: ?[*]const f32, out: ?[*]f32, scratch: ?[*]f32, tokens: c_int, in_dim: c_int, out_dim: c_int, rank: c_int, scale: f32, x_stride: c_int, out_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// f16/bf16 权重保持原生 2 字节形态，乘 f32 激活。
     /// `d_w` 是 rows*cols 个 u16（每元素 2 B）—— 设备上**没有** f32 副本，反量化
     /// 在 kernel 内部完成（mmvq.cu 的 w16 头部）。
@@ -322,6 +323,7 @@ const Launch = if (cuda_linked) struct {
     const dequantize_rows_tok = Kernels.wk_launch_dequantize_rows_tok;
     const mul_mat_vec = Kernels.wk_launch_mul_mat_vec;
     const mul_mat_vec_f32 = Kernels.wk_launch_mul_mat_vec_f32;
+    const lora_apply = Kernels.wk_launch_lora_apply;
     const mul_mat_vec_w16 = Kernels.wk_launch_mul_mat_vec_w16;
     const matvec_rows = Kernels.wk_launch_matvec_rows;
     const mul_mat_vec_id = Kernels.wk_launch_mul_mat_vec_id;
@@ -441,6 +443,10 @@ const Launch = if (cuda_linked) struct {
     }
     fn mul_mat_vec_f32(d_w: ?[*]const f32, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_w, d_x, d_out, rows, cols, tokens, stream };
+        return stubNoCudaKernels();
+    }
+    fn lora_apply(x: ?[*]const f32, a: ?[*]const f32, b: ?[*]const f32, out: ?[*]f32, scratch: ?[*]f32, tokens: c_int, in_dim: c_int, out_dim: c_int, rank: c_int, scale: f32, x_stride: c_int, out_stride: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ x, a, b, out, scratch, tokens, in_dim, out_dim, rank, scale, x_stride, out_stride, stream };
         return stubNoCudaKernels();
     }
     fn mul_mat_vec_w16(d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
@@ -963,6 +969,15 @@ var msg_buf: [512]u8 = undefined;
 /// One `dAllocBuf` region: the cudaMalloc base and its length in f32 elements.
 /// `isDevBuf` needs both to recognise a `span()`ed view of our own memory.
 const DevRegion = struct { ptr: *anyopaque, len: usize };
+
+const LoraEntry = struct {
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    scale: f32,
+    a_dev: ?*anyopaque = null, // [rank][in_dim] f32
+    b_dev: ?*anyopaque = null, // [out_dim][rank] f32
+};
 
 /// Upper bound on the number of transformer layers whose `rope64` /
 /// `attn_decode` nodes the graph tracks.  The engine's default is 24 and
@@ -1660,6 +1675,10 @@ pub const CudaBackend = struct {
     /// host bounce (correct answers, ~2.5 s of needless PCIe on a 355-token
     /// prefill).
     dev_bufs: std.ArrayList(DevRegion) = .empty,
+    /// LoRA 低秩旁路条目（设备侧 A/B）；由 `freeScratch`/`deinit` 回收。
+    lora_entries: std.ArrayList(*LoraEntry) = .empty,
+    d_lora_scratch: ?*anyopaque = null,
+    d_lora_scratch_bytes: usize = 0,
     // ==== construction ======================================================
 
     /// The engine's factory contract (`engine.backendImplFor` calls
@@ -1730,6 +1749,7 @@ pub const CudaBackend = struct {
         // The graph's stream is a non-default stream and every object it owns
         // (exec, graph, stream) must die before the context is released below.
         self.graphDestroy();
+        self.freeLoraEntries();
         if (self.cu) |*cu| {
             // Events first: they belong to the context that is about to be
             // released, and each one was created exactly once in
@@ -2882,6 +2902,134 @@ pub const CudaBackend = struct {
         // Context already torn down: the device memory died with it.
     }
 
+    // ==== LoRA 低秩旁路 =====================================================
+
+    fn freeLoraEntries(self: *CudaBackend) void {
+        if (self.cu) |*cu| {
+            for (self.lora_entries.items) |e| {
+                if (e.a_dev) |p| _ = cu.lib.Free(p);
+                if (e.b_dev) |p| _ = cu.lib.Free(p);
+                self.alloc.destroy(e);
+            }
+            if (self.d_lora_scratch) |p| _ = cu.lib.Free(p);
+        } else {
+            for (self.lora_entries.items) |e| self.alloc.destroy(e);
+        }
+        self.lora_entries.clearRetainingCapacity();
+        self.d_lora_scratch = null;
+        self.d_lora_scratch_bytes = 0;
+    }
+
+    fn vLoadLora(ctx: *anyopaque, lora: backend.LoraWeight) anyerror!backend.LoraHandle {
+        const self = self_(ctx);
+        if (!self.gpuReady()) return error.BackendUnavailable;
+        if (lora.rank == 0 or lora.in_dim == 0 or lora.out_dim == 0) return error.InvalidLora;
+        if (lora.a.len < lora.rank * lora.in_dim or lora.b.len < lora.out_dim * lora.rank) return error.InvalidLora;
+        const cu = &self.cu.?;
+        const a_bytes = lora.rank * lora.in_dim * @sizeOf(f32);
+        const b_bytes = lora.out_dim * lora.rank * @sizeOf(f32);
+        var ap: ?*anyopaque = null;
+        var rc = cu.lib.Malloc(&ap, a_bytes);
+        if (rc != cudart.cudaSuccess or ap == null) return error.OutOfMemory;
+        errdefer _ = cu.lib.Free(ap.?);
+        rc = cu.lib.Memcpy(ap, lora.a.ptr, a_bytes, cudart.MemcpyHostToDevice);
+        if (rc != cudart.cudaSuccess) return error.LoraUploadFailed;
+        var bp: ?*anyopaque = null;
+        rc = cu.lib.Malloc(&bp, b_bytes);
+        if (rc != cudart.cudaSuccess or bp == null) return error.OutOfMemory;
+        errdefer _ = cu.lib.Free(bp.?);
+        rc = cu.lib.Memcpy(bp, lora.b.ptr, b_bytes, cudart.MemcpyHostToDevice);
+        if (rc != cudart.cudaSuccess) return error.LoraUploadFailed;
+
+        // 预留常规 prefill/verify 的 h = xA 临时区（1024 token × rank）。
+        const scratch_bytes = lora.rank * 1024 * @sizeOf(f32);
+        ensureBuf(&cu.lib, &self.d_lora_scratch, &self.d_lora_scratch_bytes, scratch_bytes) catch return error.OutOfMemory;
+        const e = try self.alloc.create(LoraEntry);
+        errdefer self.alloc.destroy(e);
+        e.* = .{
+            .rank = lora.rank,
+            .in_dim = lora.in_dim,
+            .out_dim = lora.out_dim,
+            .scale = lora.scale,
+            .a_dev = ap,
+            .b_dev = bp,
+        };
+        try self.lora_entries.append(self.alloc, e);
+        return .{
+            .ptr = e,
+            .rank = lora.rank,
+            .in_dim = lora.in_dim,
+            .out_dim = lora.out_dim,
+            .scale = lora.scale,
+        };
+    }
+
+    fn vFreeLora(ctx: *anyopaque, h: backend.LoraHandle) void {
+        const self = self_(ctx);
+        const raw = h.ptr orelse return;
+        const e: *LoraEntry = @ptrCast(@alignCast(raw));
+        var found = false;
+        for (self.lora_entries.items, 0..) |item, i| {
+            if (item == e) {
+                _ = self.lora_entries.orderedRemove(i);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+        if (self.cu) |*cu| {
+            if (e.a_dev) |p| _ = cu.lib.Free(p);
+            if (e.b_dev) |p| _ = cu.lib.Free(p);
+        }
+        // Context 已销毁时设备内存随上下文释放，这里只需回收 host 条目。
+        self.alloc.destroy(e);
+    }
+
+    fn vLoraApply(g: backend.StepCtx, ctx: *anyopaque, h: backend.LoraHandle, outBuf: backend.Buf, xBuf: backend.Buf, tokens: usize) void {
+        const self = self_(ctx);
+        const raw = h.ptr orelse return;
+        if (tokens == 0) return;
+        if (!self.gpuReady()) return;
+        const e: *LoraEntry = @ptrCast(@alignCast(raw));
+        if (xBuf.len % tokens != 0 or outBuf.len % tokens != 0) return;
+        const xs = xBuf.len / tokens;
+        const os = outBuf.len / tokens;
+        if (xs < e.in_dim or os < e.out_dim) return;
+
+        const dx: [*]const f32 = @ptrCast(@alignCast(dBufPtr(xBuf) orelse return));
+        const d_out: [*]f32 = @ptrCast(@alignCast(dBufPtr(outBuf) orelse return));
+        const cu = &self.cu.?;
+        const need = tokens * e.rank;
+        if (self.d_lora_scratch == null or self.d_lora_scratch_bytes < need * @sizeOf(f32)) {
+            // 捕获期间禁止 cudaMalloc 扩容；abandon 本轮 capture，下一轮走直发。
+            if (self.capturing(g)) {
+                self.graphAbandon(g, "lora scratch growth");
+                return;
+            }
+            ensureBuf(&cu.lib, &self.d_lora_scratch, &self.d_lora_scratch_bytes, need * @sizeOf(f32)) catch return;
+        }
+
+        const rc = Launch.lora_apply(
+            dx,
+            @ptrCast(@alignCast(e.a_dev orelse return)),
+            @ptrCast(@alignCast(e.b_dev orelse return)),
+            d_out,
+            @ptrCast(@alignCast(self.d_lora_scratch orelse return)),
+            @intCast(tokens),
+            @intCast(e.in_dim),
+            @intCast(e.out_dim),
+            @intCast(e.rank),
+            e.scale,
+            @intCast(xs),
+            @intCast(os),
+            self.launchStream(),
+        );
+        if (rc != cudart.cudaSuccess) {
+            if (self.capturing(g)) self.graphAbandon(g, "lora_apply launch failed");
+            std.debug.print("cuda backend: lora_apply launch failed: {s}\n", .{std.mem.span(cu.lib.errStr(rc))});
+        }
+    }
+
     // ==== slot: dequantRow ==================================================
 
     /// Expand one row of a packed weight on the device.
@@ -3976,6 +4124,7 @@ pub const CudaBackend = struct {
     /// the engine must not touch them afterwards (it does not: teardown follows).
     fn dFreeScratch(ctx: *anyopaque) void {
         const self = self_(ctx);
+        self.freeLoraEntries();
         const cu = if (self.cu) |*c| c else return;
         for (self.dev_bufs.items) |r| _ = cu.lib.Free(r.ptr);
         self.dev_bufs.clearRetainingCapacity();
@@ -7958,12 +8107,15 @@ pub const vtable = backend.Exec.VTable{
     // Device: weights and every numeric kernel.
     .loadLinear = CudaBackend.vLoadLinear,
     .freeLinear = CudaBackend.vFreeLinear,
+    .loadLora = CudaBackend.vLoadLora,
+    .freeLora = CudaBackend.vFreeLora,
     .copyRowsCtl = CudaBackend.vCopyRowsCtl,
     .dequantRow = CudaBackend.vDequantRow,
     .dequantRows = CudaBackend.vDequantRows,
     .matvec = CudaBackend.vMatvec,
     .matvecPair = CudaBackend.vMatvecPair,
     .matvecBatchK = CudaBackend.vMatvecBatchK,
+    .loraApply = CudaBackend.vLoraApply,
     .allocScratch = CudaBackend.dAllocScratch,
     .allocScratchK = CudaBackend.dAllocScratchK,
     .freeScratch = CudaBackend.dFreeScratch,

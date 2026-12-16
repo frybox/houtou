@@ -57,6 +57,34 @@ pub const LinearW = union(enum) {
     f32: []const f32,
 };
 
+/// LoRA 低秩旁路权重（host 侧规范布局）：
+///   a: [rank][in_dim] 行主序（a[r * in_dim + i]）
+///   b: [out_dim][rank] 行主序（b[o * rank + r]）
+/// 前向增量为 `scale * (x A) B`，其中 x 是 [tokens, in_dim]。
+pub const LoraWeight = struct {
+    rank: usize,
+    scale: f32,
+    in_dim: usize,
+    out_dim: usize,
+    a: []const f32,
+    b: []const f32,
+};
+
+/// 后端持有的 LoRA 句柄。`ptr` 由具体后端解释；其余字段供引擎/日志读取。
+pub const LoraHandle = struct {
+    ptr: ?*anyopaque = null,
+    rank: usize = 0,
+    in_dim: usize = 0,
+    out_dim: usize = 0,
+    scale: f32 = 0,
+
+    pub const none: LoraHandle = .{};
+
+    pub fn attached(self: LoraHandle) bool {
+        return self.ptr != null;
+    }
+};
+
 /// A region of activation / state memory owned by the backend.
 ///
 /// This is what makes "skeleton on the host, arithmetic on the device" possible.
@@ -326,6 +354,10 @@ pub const Exec = struct {
         loadLinear: *const fn (ctx: *anyopaque, name: []const u8) LoadError!LinearW,
         /// Release what `loadLinear`/`allocScratch` allocated.
         freeLinear: *const fn (ctx: *anyopaque, w: LinearW) void,
+        /// 加载一个 LoRA 低秩旁路；后端复制/上传权重并返回句柄。
+        loadLora: *const fn (ctx: *anyopaque, lora: LoraWeight) anyerror!LoraHandle,
+        /// 释放 `loadLora` 创建的句柄；`LoraHandle.none` 是空操作。
+        freeLora: *const fn (ctx: *anyopaque, h: LoraHandle) void,
         /// Load one 1-D f32 weight vector (a norm's gamma, a conv tap row,
         /// `ssm_a`, `dt_bias`, ...) by tensor name.  The returned `Buf` is a
         /// backend region -- a host pointer on a CPU backend, a device pointer
@@ -421,6 +453,13 @@ pub const Exec = struct {
         matvecPair: *const fn (g: StepCtx, ctx: *anyopaque, out: Buf, a: LinearW, b: LinearW, x: Buf) void,
         /// Same, for `k` tokens at once: `out[j*rows + r] = W[r] . x_j`.
         matvecBatchK: *const fn (g: StepCtx, ctx: *anyopaque, out: Buf, w: LinearW, xK: Buf, k: usize) void,
+        /// LoRA 旁路叠加：对 `tokens` 行执行
+        ///   out[t * out_stride + o] += scale * Σ_r (Σ_i x[t * x_stride + i] A[r,i]) B[o,r]
+        /// 其中 `x_stride = x.len / tokens`、`out_stride = out.len / tokens`，
+        /// 要求不小于句柄中的 in_dim/out_dim。基座 matvec 必须先写入 out。
+        /// 该操作必须是“只依赖输入、按固定地址写输出”的纯对齐操作，以便
+        /// CUDA 显式图捕获时以固定指针录制。
+        loraApply: *const fn (g: StepCtx, ctx: *anyopaque, h: LoraHandle, out: Buf, x: Buf, tokens: usize) void,
 
         /// Create the intra-op thread pool (CPU); a device backend ignores it.
         /// `nt` is the worker count, 1 = serial.
@@ -898,6 +937,15 @@ pub const Exec = struct {
     }
     pub fn matvecBatchK(self: Exec, g: StepCtx, out: Buf, w: LinearW, xK: Buf, k: usize) void {
         self.vtable.matvecBatchK(g, self.ptr, out, w, xK, k);
+    }
+    pub fn loadLora(self: Exec, lora: LoraWeight) anyerror!LoraHandle {
+        return self.vtable.loadLora(self.ptr, lora);
+    }
+    pub fn freeLora(self: Exec, h: LoraHandle) void {
+        if (h.attached()) self.vtable.freeLora(self.ptr, h);
+    }
+    pub fn loraApply(self: Exec, g: StepCtx, h: LoraHandle, out: Buf, x: Buf, tokens: usize) void {
+        if (h.attached() and tokens > 0) self.vtable.loraApply(g, self.ptr, h, out, x, tokens);
     }
     pub fn rmsnorm(self: Exec, g: StepCtx, out: Buf, x: Buf, w: Buf, eps: f32) void {
         self.vtable.rmsnorm(g, self.ptr, out, x, w, eps);

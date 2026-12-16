@@ -27,6 +27,7 @@ pub const engines = struct {
 };
 pub const engine = @import("engine.zig");
 pub const quant_dequant = @import("quant_dequant.zig");
+pub const adapter = @import("adapter.zig");
 pub const pool = @import("backends/cpu/pool.zig");
 pub const spec_rollback = @import("spec_rollback.zig");
 /// 显式计算图（XG）：宿主侧的图状态机与 `xd.cu` op 表的 Zig 声明。
@@ -41,6 +42,10 @@ pub const iq_tables = @import("iq_tables.zig");
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test {
+    _ = @import("adapter.zig");
 }
 
 test {

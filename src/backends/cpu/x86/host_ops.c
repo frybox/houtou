@@ -320,3 +320,30 @@ void wk_host_relu_dot_scores(float *scores, const float *q, const float *pooled,
         scores[p] = sum / sqrtf(dim);
     }
 }
+
+// LoRA 低秩旁路：out[t] += scale * (x[t] A) B。
+// 规范布局：a 为 [rank][in_dim] 行主序，b 为 [out_dim][rank] 行主序；
+// x/out 的跨距由调用方给出，以支持批量 token 的连续行布局。h 是长度为
+// rank 的临时缓冲。顺序累加以保持与 Zig 标量参照的一致性。
+void wk_host_lora_apply_f32(float *out, const float *x, const float *a, const float *b,
+                            int tokens, int in_dim, int out_dim, int rank, float scale,
+                            int x_stride, int out_stride, float *h) {
+    if (tokens <= 0 || in_dim <= 0 || out_dim <= 0 || rank <= 0 || x_stride < in_dim || out_stride < out_dim)
+        return;
+    for (int t = 0; t < tokens; ++t) {
+        const float *xt = x + (size_t)t * (size_t)x_stride;
+        for (int r = 0; r < rank; ++r) {
+            const float *ar = a + (size_t)r * (size_t)in_dim;
+            float sum = 0.0f;
+            for (int i = 0; i < in_dim; ++i) sum += xt[i] * ar[i];
+            h[r] = sum;
+        }
+        float *ot = out + (size_t)t * (size_t)out_stride;
+        for (int o = 0; o < out_dim; ++o) {
+            const float *bo = b + (size_t)o * (size_t)rank;
+            float acc = 0.0f;
+            for (int r = 0; r < rank; ++r) acc += h[r] * bo[r];
+            ot[o] += scale * acc;
+        }
+    }
+}

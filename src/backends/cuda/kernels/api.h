@@ -152,6 +152,15 @@ int wk_launch_mul_mat_vec_q8_0(const void *d_w, const void *d_xq, float *d_out,
 int wk_launch_mul_mat_vec_f32(const float *d_w, const float *d_x, float *d_out,
                                int rows, int cols, int tokens, void *stream);
 
+// LoRA 低秩旁路叠加（src/backends/cuda/kernels/lora.cu）：
+//   out[t * out_stride + o] += scale * Σ_r (Σ_i x[t * x_stride + i] * A[r,i]) * B[o,r]
+// A 为 [rank, in_dim]，B 为 [out_dim, rank]；scratch 为 tokens*rank 个 float。
+int wk_launch_lora_apply(const float *x, const float *a, const float *b,
+                         float *out, float *scratch,
+                         int tokens, int in_dim, int out_dim, int rank,
+                         float scale, int x_stride, int out_stride,
+                         void *stream);
+
 // --- pure elementwise activations (src/backends/cuda/kernels/elementwise.cu) --------
 //
 // `n` is always an ELEMENT count of f32 (never bytes), and every buffer is a

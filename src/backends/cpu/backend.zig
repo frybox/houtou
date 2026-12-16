@@ -23,6 +23,7 @@ const LinearW = backend.LinearW;
 const QuantRow = backend.QuantRow;
 const Buf = backend.Buf;
 const ew = @import("elementwise.zig");
+const host_ops = @import("host_ops.zig");
 const sampler = @import("../../sampler.zig");
 const Io = std.Io;
 
@@ -777,6 +778,15 @@ pub fn attnDecodeKv(
         slot, heads, gqa, hd, kv_dim, scale);
 }
 
+const LoraEntry = struct {
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    scale: f32,
+    a: []f32, // [rank][in_dim]
+    b: []f32, // [out_dim][rank]
+};
+
 pub const CpuBackend = struct {
     alloc: std.mem.Allocator,
     g: *const gguf.File,
@@ -802,6 +812,11 @@ pub const CpuBackend = struct {
     /// individually; a device backend keeps the same contract (all regions
     /// released by `freeScratch`).
     bufs: std.ArrayList([]f32) = .empty,
+    /// 已加载的 LoRA 旁路。所有条目由 `freeScratch` 统一回收，也可由
+    /// `vFreeLora` 单独释放（先从列表移除，避免重复释放）。
+    lora_entries: std.ArrayList(*LoraEntry) = .empty,
+    /// LoRA 计算的 [rank] 临时向量。
+    lora_scratch: []f32 = &.{},
     /// KV cache storage format for this load (`setKvType` before the first
     /// `allocKv`, one per model load): `allocKv` sizes, `kvAppend` writes,
     /// `attnDecode`/`attnChunk` read the cache in this layout.  f32 is the
@@ -848,6 +863,14 @@ pub const CpuBackend = struct {
         }
         for (self.bufs.items) |s| a.free(s);
         self.bufs.clearAndFree(a);
+        for (self.lora_entries.items) |e| {
+            a.free(e.a);
+            a.free(e.b);
+            a.destroy(e);
+        }
+        self.lora_entries.clearAndFree(a);
+        if (self.lora_scratch.len > 0) a.free(self.lora_scratch);
+        self.lora_scratch = &.{};
     }
 
     // ---- vtable targets -----------------------------------------------------
@@ -861,6 +884,89 @@ pub const CpuBackend = struct {
         _ = ctx;
         _ = w;
         // Zero-copy views into the mapping; nothing to release.
+    }
+
+    fn vLoadLora(ctx: *anyopaque, lora: backend.LoraWeight) anyerror!backend.LoraHandle {
+        const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        const a = self.alloc;
+        if (lora.rank == 0 or lora.in_dim == 0 or lora.out_dim == 0) return error.InvalidLora;
+        if (lora.a.len < lora.rank * lora.in_dim or lora.b.len < lora.out_dim * lora.rank) return error.InvalidLora;
+        const a_len = lora.rank * lora.in_dim;
+        const b_len = lora.out_dim * lora.rank;
+        const a_copy = try a.alloc(f32, a_len);
+        errdefer a.free(a_copy);
+        @memcpy(a_copy, lora.a[0..a_len]);
+        const b_copy = try a.alloc(f32, b_len);
+        errdefer a.free(b_copy);
+        @memcpy(b_copy, lora.b[0..b_len]);
+        if (self.lora_scratch.len < lora.rank) {
+            if (self.lora_scratch.len > 0) a.free(self.lora_scratch);
+            self.lora_scratch = try a.alloc(f32, lora.rank);
+        }
+        const e = try a.create(LoraEntry);
+        errdefer a.destroy(e);
+        e.* = .{
+            .rank = lora.rank,
+            .in_dim = lora.in_dim,
+            .out_dim = lora.out_dim,
+            .scale = lora.scale,
+            .a = a_copy,
+            .b = b_copy,
+        };
+        try self.lora_entries.append(a, e);
+        return .{
+            .ptr = e,
+            .rank = lora.rank,
+            .in_dim = lora.in_dim,
+            .out_dim = lora.out_dim,
+            .scale = lora.scale,
+        };
+    }
+
+    fn vFreeLora(ctx: *anyopaque, h: backend.LoraHandle) void {
+        const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        const raw = h.ptr orelse return;
+        const a = self.alloc;
+        const e: *LoraEntry = @ptrCast(@alignCast(raw));
+        var found = false;
+        for (self.lora_entries.items, 0..) |item, i| {
+            if (item == e) {
+                _ = self.lora_entries.orderedRemove(i);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+        a.free(e.a);
+        a.free(e.b);
+        a.destroy(e);
+    }
+
+    fn vLoraApply(g: backend.StepCtx, ctx: *anyopaque, h: backend.LoraHandle, out: Buf, x: Buf, tokens: usize) void {
+        _ = g;
+        const raw = h.ptr orelse return;
+        if (tokens == 0) return;
+        const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        const e: *LoraEntry = @ptrCast(@alignCast(raw));
+        if (x.len % tokens != 0 or out.len % tokens != 0) return;
+        const xs = x.len / tokens;
+        const os = out.len / tokens;
+        if (xs < e.in_dim or os < e.out_dim) return;
+        if (self.lora_scratch.len < e.rank) return;
+        host_ops.wk_host_lora_apply_f32(
+            out.slice().ptr,
+            x.slice().ptr,
+            e.a.ptr,
+            e.b.ptr,
+            @intCast(tokens),
+            @intCast(e.in_dim),
+            @intCast(e.out_dim),
+            @intCast(e.rank),
+            e.scale,
+            @intCast(xs),
+            @intCast(os),
+            self.lora_scratch.ptr,
+        );
     }
 
     fn vAllocScratch(ctx: *anyopaque, max_cols: usize) anyerror!void {
@@ -1653,6 +1759,8 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
     pub const vtable = backend.Exec.VTable{
         .loadLinear = vLoadLinear,
         .freeLinear = vFreeLinear,
+        .loadLora = vLoadLora,
+        .freeLora = vFreeLora,
         .allocScratch = vAllocScratch,
         .allocScratchK = vAllocScratchK,
         .freeScratch = vFreeScratch,
@@ -1662,6 +1770,7 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .matvec = vMatvec,
         .matvecPair = vMatvecPair,
         .matvecBatchK = vMatvecBatchK,
+        .loraApply = vLoraApply,
         .rmsnorm = vRmsnorm,
         .rmsnormRows = vRmsnormRows,
         .rope64 = vRope64,
@@ -2639,4 +2748,58 @@ test "128 列 IQ4_NL 行读取最后一个物理块" {    var bytes: [2 * 4 * 18
     var out: [128]f32 = undefined;
     m.row(&out, 1);
     for (out, 0..) |v, i| try std.testing.expectEqual(@as(f32, @floatFromInt(@import("../../iq_tables.zig").kvalues_iq4nl[4 + i / 32])), v);
+}
+
+test "CPU backend LoRA：加载、叠加、释放与标量参照一致" {
+    const a = std.testing.allocator;
+    var dummy_g: gguf.File = undefined;
+    var be = CpuBackend.init(a, &dummy_g);
+    defer be.deinit();
+    const ex = be.exec();
+    const in_dim = 4;
+    const out_dim = 3;
+    const rank = 2;
+    const tokens = 2;
+    const a_vals = [_]f32{ 0.5, -0.25, 0.125, 0.75, -0.5, 0.25, 0.375, -0.125 };
+    const b_vals = [_]f32{ 0.2, -0.1, 0.3, 0.05, -0.4, 0.15 };
+    const handle = try ex.loadLora(.{
+        .rank = rank,
+        .scale = 1.5,
+        .in_dim = in_dim,
+        .out_dim = out_dim,
+        .a = &a_vals,
+        .b = &b_vals,
+    });
+    defer ex.freeLora(handle);
+
+    const x_vals = [_]f32{ 1.0, -2.0, 0.5, 3.0, -1.0, 0.25, 2.0, -0.5 };
+    const init_out = [_]f32{ 0.1, -0.2, 0.3, -0.4, 0.5, -0.6 };
+    const x = try ex.allocBuf(x_vals.len);
+    const out = try ex.allocBuf(init_out.len);
+    ex.copyFromHost(.direct, x, &x_vals);
+    ex.copyFromHost(.direct, out, &init_out);
+    ex.loraApply(.direct, handle, out, x, tokens);
+    var got: [tokens * out_dim]f32 = undefined;
+    ex.copyOut(.direct, &got, out);
+
+    for (0..tokens) |t| {
+        for (0..out_dim) |o| {
+            var acc: f32 = 0;
+            for (0..rank) |r| {
+                var dot_acc: f32 = 0;
+                for (0..in_dim) |i| dot_acc += x_vals[t * in_dim + i] * a_vals[r * in_dim + i];
+                acc += dot_acc * b_vals[o * rank + r];
+            }
+            try std.testing.expectApproxEqAbs(init_out[t * out_dim + o] + 1.5 * acc, got[t * out_dim + o], 2e-6);
+        }
+    }
+
+    try std.testing.expectError(error.InvalidLora, ex.loadLora(.{
+        .rank = 0,
+        .scale = 1,
+        .in_dim = in_dim,
+        .out_dim = out_dim,
+        .a = &a_vals,
+        .b = &b_vals,
+    }));
 }

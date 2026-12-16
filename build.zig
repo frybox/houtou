@@ -106,6 +106,8 @@ const cuda_sources = [_][]const u8{
     // mat-vec launchers (wk_launch_mul_mat_vec_q8_0, wk_launch_mul_mat_vec_f32)
     "mmvq.cu",
     "mmvq_small.cu",
+    // LoRA adapter 低秩旁路（wk_launch_lora_apply）。
+    "lora.cu",
     // prefill (tokens > 1) mat-mul with K-dimension reuse + coalesced loads:
     // wk_launch_mul_mat_vec_tile, dispatched from mmvq.cu behind
     // $WUKONG_CUDA_MMQ; see that file's header for the tile and why the

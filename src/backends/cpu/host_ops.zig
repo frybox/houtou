@@ -167,3 +167,41 @@ test "四 tap 短卷积按头复用动态系数并更新每个通道的历史" {
         }
     }
 }
+
+pub extern fn wk_host_lora_apply_f32(out: [*]f32, x: [*]const f32, a: [*]const f32, b: [*]const f32, tokens: c_int, in_dim: c_int, out_dim: c_int, rank: c_int, scale: f32, x_stride: c_int, out_stride: c_int, h: [*]f32) void;
+
+test "LoRA 旁路 f32 与标量参照对拍（单 token、多 token 与跨步布局）" {
+    const in_dim = 5;
+    const out_dim = 3;
+    const rank = 2;
+    const tokens = 3;
+    const x_stride = 7;
+    const out_stride = 5;
+    var x: [tokens * x_stride]f32 = @splat(0);
+    var out: [tokens * out_stride]f32 = @splat(0);
+    var a: [rank * in_dim]f32 = @splat(0);
+    var b: [out_dim * rank]f32 = @splat(0);
+    var h: [rank]f32 = undefined;
+    for (0..(tokens * x_stride)) |i| x[i] = @sin(@as(f32, @floatFromInt(i)) * 0.37) * 0.5;
+    for (0..(tokens * out_stride)) |i| out[i] = @cos(@as(f32, @floatFromInt(i)) * 0.21) * 0.25;
+    for (0..(rank * in_dim)) |i| a[i] = @cos(@as(f32, @floatFromInt(i + 1)) * 0.53) * 0.4;
+    for (0..(out_dim * rank)) |i| b[i] = @sin(@as(f32, @floatFromInt(i + 2)) * 0.29) * 0.6;
+    const initial = out;
+    const scale: f32 = 0.75;
+    wk_host_lora_apply_f32(&out, &x, &a, &b, tokens, in_dim, out_dim, rank, scale, x_stride, out_stride, &h);
+    for (0..tokens) |t| {
+        for (0..out_dim) |o| {
+            var acc: f32 = 0;
+            for (0..rank) |r| {
+                var dot: f32 = 0;
+                for (0..in_dim) |i| dot += x[t * x_stride + i] * a[r * in_dim + i];
+                acc += dot * b[o * rank + r];
+            }
+            try std.testing.expectApproxEqAbs(initial[t * out_stride + o] + scale * acc, out[t * out_stride + o], 2e-6);
+        }
+        // 跨距之外的列必须保持不变。
+        for (out_dim..out_stride) |pad| {
+            try std.testing.expectEqual(initial[t * out_stride + pad], out[t * out_stride + pad]);
+        }
+    }
+}
