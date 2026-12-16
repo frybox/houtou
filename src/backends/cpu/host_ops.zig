@@ -205,3 +205,95 @@ test "LoRA 旁路 f32 与标量参照对拍（单 token、多 token 与跨步布
         }
     }
 }
+
+pub extern fn wk_host_lora_backward_f32(dx: [*]f32, dA: [*]f32, dB: [*]f32, x: [*]const f32, dy: [*]const f32, a: [*]const f32, b: [*]const f32, tokens: c_int, in_dim: c_int, out_dim: c_int, rank: c_int, scale: f32, x_stride: c_int, dy_stride: c_int, dx_stride: c_int, scratch: [*]f32) void;
+pub extern fn wk_host_adamw_f32(w: [*]f32, g: [*]const f32, m: [*]f32, v: [*]f32, n: c_int, lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32, step: c_int) void;
+pub extern fn wk_host_softmax_ce_chunk_f32(dlogits: [*]f32, row_losses: [*]f32, logits: [*]const f32, targets: [*]const c_int, rows: c_int, vocab: c_int) void;
+
+test "LoRA 反向与有限差分对拍" {
+    const in_dim = 3;
+    const out_dim = 2;
+    const rank = 2;
+    const tokens = 2;
+    const scale: f32 = 1.5;
+    var x = [_]f32{ 0.5, -1.0, 2.0, 1.5, 0.25, -0.5 };
+    var a = [_]f32{ 0.4, -0.3, 0.2, -0.5, 0.7, 0.1 };
+    var b = [_]f32{ 0.6, -0.2, 0.3, 0.5 };
+    var dy = [_]f32{ 0.8, -0.4, -0.2, 0.9 };
+    var dx: [tokens * in_dim]f32 = @splat(0);
+    var dA: [rank * in_dim]f32 = @splat(0);
+    var dB: [out_dim * rank]f32 = @splat(0);
+    var scratch: [2 * rank]f32 = undefined;
+    wk_host_lora_backward_f32(&dx, &dA, &dB, &x, &dy, &a, &b, tokens, in_dim, out_dim, rank, scale, in_dim, out_dim, in_dim, &scratch);
+
+    // 以 f64 标量参照计算同一 batch 的梯度。
+    var ref_dx: [tokens * in_dim]f64 = @splat(0);
+    var ref_dA: [rank * in_dim]f64 = @splat(0);
+    var ref_dB: [out_dim * rank]f64 = @splat(0);
+    for (0..tokens) |t| {
+        var h: [rank]f64 = @splat(0);
+        for (0..rank) |r| for (0..in_dim) |i| { h[r] += @as(f64, x[t * in_dim + i]) * a[r * in_dim + i]; };
+        var dh: [rank]f64 = @splat(0);
+        for (0..rank) |r| for (0..out_dim) |o| { dh[r] += @as(f64, dy[t * out_dim + o]) * b[o * rank + r]; };
+        for (0..rank) |r| dh[r] *= scale;
+        for (0..out_dim) |o| for (0..rank) |r| { ref_dB[o * rank + r] += @as(f64, scale) * dy[t * out_dim + o] * h[r]; };
+        for (0..rank) |r| for (0..in_dim) |i| { ref_dA[r * in_dim + i] += @as(f64, x[t * in_dim + i]) * dh[r]; };
+        for (0..in_dim) |i| for (0..rank) |r| { ref_dx[t * in_dim + i] += dh[r] * a[r * in_dim + i]; };
+    }
+    for (dx, ref_dx) |got, want| try std.testing.expectApproxEqAbs(want, got, 2e-5);
+    for (dA, ref_dA) |got, want| try std.testing.expectApproxEqAbs(want, got, 2e-5);
+    for (dB, ref_dB) |got, want| try std.testing.expectApproxEqAbs(want, got, 2e-5);
+}
+
+test "AdamW 单步与标量公式一致" {
+    var w = [_]f32{ 1.0, -2.0, 0.5 };
+    var g = [_]f32{ 0.2, -0.4, 0.1 };
+    var m = [_]f32{ 0, 0, 0 };
+    var v = [_]f32{ 0, 0, 0 };
+    const lr: f32 = 0.01;
+    const b1: f32 = 0.9;
+    const b2: f32 = 0.999;
+    const eps: f32 = 1e-8;
+    const wd: f32 = 0.01;
+    wk_host_adamw_f32(&w, &g, &m, &v, 3, lr, b1, b2, eps, wd, 1);
+    const bc1 = 1 - b1;
+    const bc2 = 1 - b2;
+    const init = [_]f32{ 1.0, -2.0, 0.5 };
+    const grad = [_]f32{ 0.2, -0.4, 0.1 };
+    for (0..3) |i| {
+        const mi = (1 - b1) * grad[i];
+        const vi = (1 - b2) * grad[i] * grad[i];
+        const want = init[i] - lr * wd * init[i] - lr * (mi / bc1) / (@sqrt(vi / bc2) + eps);
+        try std.testing.expectApproxEqAbs(want, w[i], 2e-6);
+    }
+}
+
+test "分块 softmax+CE 与标量参照一致" {
+    const rows = 3;
+    const vocab = 5;
+    const logits = [_]f32{
+        0.2, -1.0, 0.5, 2.0, 0.0,
+        1.0, 0.0, -0.5, 0.25, 0.75,
+        -0.3, 0.1, 0.4, -0.2, 0.9,
+    };
+    const targets = [_]c_int{ 3, 0, 4 };
+    var dlogits: [rows * vocab]f32 = undefined;
+    var losses: [rows]f32 = undefined;
+    wk_host_softmax_ce_chunk_f32(&dlogits, &losses, &logits, &targets, rows, vocab);
+    for (0..rows) |r| {
+        var mx = logits[r * vocab];
+        for (0..vocab) |v| if (logits[r * vocab + v] > mx) { mx = logits[r * vocab + v]; };
+        var sum: f32 = 0;
+        for (0..vocab) |v| sum += @exp(logits[r * vocab + v] - mx);
+        var dsum: f32 = 0;
+        for (0..vocab) |v| dsum += dlogits[r * vocab + v];
+        try std.testing.expectApproxEqAbs(@as(f32, 0), dsum, 2e-5);
+        const want_loss = mx + @log(sum) - logits[r * vocab + @as(usize, @intCast(targets[r]))];
+        try std.testing.expectApproxEqAbs(want_loss, losses[r], 2e-5);
+        for (0..vocab) |v| {
+            const p = @exp(logits[r * vocab + v] - mx) / sum;
+            const want_d = p - @as(f32, if (v == @as(usize, @intCast(targets[r]))) 1 else 0);
+            try std.testing.expectApproxEqAbs(want_d, dlogits[r * vocab + v], 2e-5);
+        }
+    }
+}

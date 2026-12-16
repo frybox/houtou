@@ -347,3 +347,103 @@ void wk_host_lora_apply_f32(float *out, const float *x, const float *a, const fl
         }
     }
 }
+
+// LoRA 反向（一个 batch 的标量累加参考实现）：
+//   y = scale * (x A) B，A 为 [rank][in_dim]，B 为 [out_dim][rank]。
+// 输入：x [tokens][x_stride]，dy [tokens][dy_stride]（上游梯度）。
+// 输出：dx [tokens][dx_stride] 累加 LoRA 分支对输入的梯度；
+//       dA [rank][in_dim] 与 dB [out_dim][rank] 累加参数梯度。
+// scratch 至少 2*rank 个 float。
+void wk_host_lora_backward_f32(float *dx, float *dA, float *dB,
+                               const float *x, const float *dy,
+                               const float *a, const float *b,
+                               int tokens, int in_dim, int out_dim, int rank, float scale,
+                               int x_stride, int dy_stride, int dx_stride, float *scratch) {
+    if (tokens <= 0 || in_dim <= 0 || out_dim <= 0 || rank <= 0) return;
+    if (x_stride < in_dim || dy_stride < out_dim || dx_stride < in_dim) return;
+    float *h = scratch;
+    float *dh = scratch + rank;
+    for (int t = 0; t < tokens; ++t) {
+        const float *xt = x + (size_t)t * (size_t)x_stride;
+        const float *dyt = dy + (size_t)t * (size_t)dy_stride;
+        for (int r = 0; r < rank; ++r) {
+            const float *ar = a + (size_t)r * (size_t)in_dim;
+            float sum = 0.0f;
+            for (int i = 0; i < in_dim; ++i) sum += xt[i] * ar[i];
+            h[r] = sum;
+        }
+        for (int r = 0; r < rank; ++r) {
+            float sum = 0.0f;
+            for (int o = 0; o < out_dim; ++o) sum += dyt[o] * b[(size_t)o * (size_t)rank + r];
+            dh[r] = scale * sum;
+        }
+        for (int o = 0; o < out_dim; ++o) {
+            const float g = scale * dyt[o];
+            float *dbo = dB + (size_t)o * (size_t)rank;
+            for (int r = 0; r < rank; ++r) dbo[r] += g * h[r];
+        }
+        for (int r = 0; r < rank; ++r) {
+            float *dar = dA + (size_t)r * (size_t)in_dim;
+            const float dhr = dh[r];
+            for (int i = 0; i < in_dim; ++i) dar[i] += xt[i] * dhr;
+        }
+        float *dxt = dx + (size_t)t * (size_t)dx_stride;
+        for (int i = 0; i < in_dim; ++i) {
+            float sum = 0.0f;
+            for (int r = 0; r < rank; ++r) sum += dh[r] * a[(size_t)r * (size_t)in_dim + i];
+            dxt[i] += sum;
+        }
+    }
+}
+
+// AdamW（解耦权重衰减）：w -= lr*wd*w + lr * m_hat/(sqrt(v_hat)+eps)。
+// step 从 1 开始；m/v 由调用方按 FP32 保存。
+void wk_host_adamw_f32(float *w, const float *g, float *m, float *v, int n,
+                       float lr, float beta1, float beta2, float eps,
+                       float weight_decay, int step) {
+    if (n <= 0 || step <= 0) return;
+    const float bc1 = 1.0f - powf(beta1, (float)step);
+    const float bc2 = 1.0f - powf(beta2, (float)step);
+    const float one_m_b1 = 1.0f - beta1;
+    const float one_m_b2 = 1.0f - beta2;
+    for (int i = 0; i < n; ++i) {
+        const float gi = g[i];
+        const float mi = beta1 * m[i] + one_m_b1 * gi;
+        const float vi = beta2 * v[i] + one_m_b2 * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        const float m_hat = mi / bc1;
+        const float v_hat = vi / bc2;
+        w[i] = w[i] - lr * weight_decay * w[i] - lr * m_hat / (sqrtf(v_hat) + eps);
+    }
+}
+
+// 分块 softmax + 交叉熵（前向 loss 与 dlogits 一次算完）：
+//   logits/ dlogits 为 [rows][vocab]；targets[rows] 是目标 token；
+//   row_losses[r] = logsumexp(logits[r]) - logits[r][target]；
+//   dlogits[r][v] = softmax(logits[r])[v] - (v == target)。
+// 每个 row 独立计算，便于外部按 token 分块调用，避免物化整段序列 logits。
+void wk_host_softmax_ce_chunk_f32(float *dlogits, float *row_losses,
+                                  const float *logits, const int *targets,
+                                  int rows, int vocab) {
+    if (rows <= 0 || vocab <= 0) return;
+    for (int r = 0; r < rows; ++r) {
+        const float *lr = logits + (size_t)r * (size_t)vocab;
+        float *dr = dlogits + (size_t)r * (size_t)vocab;
+        float mx = lr[0];
+        for (int v = 1; v < vocab; ++v) if (lr[v] > mx) mx = lr[v];
+        float sum = 0.0f;
+        for (int v = 0; v < vocab; ++v) sum += expf(lr[v] - mx);
+        const int target = targets[r];
+        const float inv = 1.0f / sum;
+        for (int v = 0; v < vocab; ++v) {
+            float p = expf(lr[v] - mx) * inv;
+            if (v == target) p -= 1.0f;
+            dr[v] = p;
+        }
+        if (row_losses) {
+            const float tgt = (target >= 0 && target < vocab) ? lr[target] : mx;
+            row_losses[r] = (mx + logf(sum)) - tgt;
+        }
+    }
+}
