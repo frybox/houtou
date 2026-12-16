@@ -297,3 +297,207 @@ test "分块 softmax+CE 与标量参照一致" {
         }
     }
 }
+
+pub extern fn wk_host_rms_norm_backward(dx: [*]f32, x: [*]const f32, weight: ?[*]const f32, dy: [*]const f32, n: c_int, eps: f32) void;
+pub extern fn wk_host_l2norm_backward(dx: [*]f32, x: [*]const f32, dy: [*]const f32, n: c_int, eps: f32) void;
+pub extern fn wk_host_swiglu_backward(dgate: ?[*]f32, dup: ?[*]f32, gate: [*]const f32, up: [*]const f32, dy: [*]const f32, n: c_int) void;
+pub extern fn wk_host_rope_neox_backward(grad: [*]f32, heads: c_int, head_dim: c_int, rotary_dim: c_int, pos: c_int, base: f32) void;
+
+test "RMSNorm/L2Norm 反向与有限差分一致" {
+    const n = 5;
+    const x = [_]f32{ 0.3, -1.2, 0.7, 2.1, -0.4 };
+    const w = [_]f32{ 1.5, 0.5, 2.0, -0.25, 1.0 };
+    const dy = [_]f32{ 0.8, -0.3, 0.6, 1.1, -0.7 };
+    const eps: f32 = 1e-5;
+    var dx: [n]f32 = undefined;
+    wk_host_rms_norm_backward(&dx, &x, &w, &dy, n, eps);
+    // 有限差分（f64 中心差分）验证。
+    for (0..n) |i| {
+        var yp: [n]f32 = x;
+        var ym: [n]f32 = x;
+        const h: f32 = 1e-3;
+        yp[i] += h;
+        ym[i] -= h;
+        const lp = rmsLoss(n, &yp, &w, &dy, eps);
+        const lm = rmsLoss(n, &ym, &w, &dy, eps);
+        const fd = (lp - lm) / (2.0 * h);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(fd)), dx[i], 2e-4);
+    }
+
+    var dl2: [n]f32 = undefined;
+    wk_host_l2norm_backward(&dl2, &x, &dy, n, 1e-6);
+    for (0..n) |i| {
+        var yp: [n]f32 = x;
+        var ym: [n]f32 = x;
+        const h: f32 = 1e-3;
+        yp[i] += h;
+        ym[i] -= h;
+        const lp = l2Loss(n, &yp, &dy, 1e-6);
+        const lm = l2Loss(n, &ym, &dy, 1e-6);
+        const fd = (lp - lm) / (2.0 * h);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(fd)), dl2[i], 2e-4);
+    }
+}
+
+fn rmsLoss(n: usize, x: []const f32, w: []const f32, dy: []const f32, eps: f32) f64 {
+    var ss: f64 = 0;
+    for (0..n) |i| ss += @as(f64, x[i]) * x[i];
+    const inv = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(n)) + eps);
+    var out: f64 = 0;
+    for (0..n) |i| out += @as(f64, dy[i]) * (x[i] * inv * w[i]);
+    return out;
+}
+
+fn l2Loss(n: usize, x: []const f32, dy: []const f32, eps: f32) f64 {
+    var ss: f64 = 0;
+    for (0..n) |i| ss += @as(f64, x[i]) * x[i];
+    const inv = 1.0 / @sqrt(ss + eps);
+    var out: f64 = 0;
+    for (0..n) |i| out += @as(f64, dy[i]) * (x[i] * inv);
+    return out;
+}
+
+test "SwiGLU 反向与有限差分一致" {
+    const n = 6;
+    const gate = [_]f32{ 0.4, -1.1, 2.0, 0.0, -0.5, 1.3 };
+    const up = [_]f32{ 0.7, 0.2, -0.8, 1.1, 0.3, -0.4 };
+    const dy = [_]f32{ 1.0, -0.5, 0.25, 0.75, -0.9, 0.6 };
+    var dg: [n]f32 = undefined;
+    var du: [n]f32 = undefined;
+    wk_host_swiglu_backward(&dg, &du, &gate, &up, &dy, n);
+    for (0..n) |i| {
+        const h: f32 = 1e-3;
+        var gp = gate;
+        var gm = gate;
+        gp[i] += h;
+        gm[i] -= h;
+        const silu = struct {
+            fn f(v: f32) f32 {
+                return v / (1 + @exp(-v));
+            }
+        };
+        const fd_gate = (@as(f64, dy[i]) * (silu.f(gp[i]) - silu.f(gm[i])) / (2.0 * h) * up[i]);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(fd_gate)), dg[i], 2e-4);
+        var up_p = up;
+        var up_m = up;
+        up_p[i] += h;
+        up_m[i] -= h;
+        const fd_up = (@as(f64, dy[i]) * silu.f(gate[i]) * (up_p[i] - up_m[i]) / (2.0 * h));
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(fd_up)), du[i], 2e-4);
+    }
+}
+
+test "RoPE 反向是前向旋转的逆" {
+    const heads = 2;
+    const head_dim = 64;
+    const rotary_dim = 64;
+    const pos = 17;
+    const base: f32 = 1e7;
+    var orig: [heads * head_dim]f32 = undefined;
+    for (&orig, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + 1)) * 0.13);
+    var g = orig;
+    wk_host_rope_neox(&g, heads, head_dim, pos, base);
+    wk_host_rope_neox_backward(&g, heads, head_dim, rotary_dim, pos, base);
+    for (g, orig) |got, want| try std.testing.expectApproxEqAbs(want, got, 2e-5);
+}
+
+pub extern fn wk_host_attn_backward_f32(dq: [*]f32, dk: [*]f32, dv: [*]f32, dgate: [*]f32, q: [*]const f32, gate: [*]const f32, k: [*]const f32, v: [*]const f32, dy: [*]const f32, rows: c_int, pos0: c_int, total_keys: c_int, heads: c_int, kv_heads: c_int, hd: c_int, scale: f32, scratch: [*]f32) void;
+
+fn attnForwardLoss(
+    q: []const f32, gate: []const f32, k: []const f32, v: []const f32, dy: []const f32,
+    rows: usize, total_keys: usize, heads: usize, kv_heads: usize, hd: usize, scale: f32,
+) f32 {
+    const gqa = heads / kv_heads;
+    const q_dim = heads * hd;
+    const kv_dim = kv_heads * hd;
+    var loss: f32 = 0;
+    for (0..rows) |r| {
+        const limit = @min(r + 1, total_keys);
+        for (0..heads) |h| {
+            const kvh = h / gqa;
+            var scores: [16]f32 = undefined;
+            var mx: f32 = -1e30;
+            for (0..limit) |t| {
+                var acc: f32 = 0;
+                for (0..hd) |i| acc += q[r * q_dim + h * hd + i] * k[t * kv_dim + kvh * hd + i];
+                scores[t] = acc * scale;
+                if (scores[t] > mx) mx = scores[t];
+            }
+            var sum: f32 = 0;
+            for (0..limit) |t| {
+                scores[t] = @exp(scores[t] - mx);
+                sum += scores[t];
+            }
+            for (0..limit) |t| scores[t] /= sum;
+            for (0..hd) |j| {
+                var pv: f32 = 0;
+                for (0..limit) |t| pv += scores[t] * v[t * kv_dim + kvh * hd + j];
+                const g = gate[r * q_dim + h * hd + j];
+                const s = 1.0 / (1.0 + @exp(-g));
+                loss += dy[r * q_dim + h * hd + j] * pv * s;
+            }
+        }
+    }
+    return loss;
+}
+
+test "因果 GQA 注意力反向与有限差分一致" {
+    const rows = 2;
+    const total_keys = 2;
+    const heads = 2;
+    const kv_heads = 1;
+    const hd = 3;
+    const q_dim = heads * hd;
+    const kv_dim = kv_heads * hd;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    var q: [rows * q_dim]f32 = undefined;
+    var gate: [rows * q_dim]f32 = undefined;
+    var k: [total_keys * kv_dim]f32 = undefined;
+    var v: [total_keys * kv_dim]f32 = undefined;
+    var dy: [rows * q_dim]f32 = undefined;
+    for (&q, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i + 1)) * 0.31);
+    for (&gate, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i + 2)) * 0.27);
+    for (&k, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i + 3)) * 0.43);
+    for (&v, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i + 1)) * 0.19);
+    for (&dy, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i + 5)) * 0.11);
+    var dq: [rows * q_dim]f32 = @splat(0);
+    var dk: [total_keys * kv_dim]f32 = @splat(0);
+    var dv: [total_keys * kv_dim]f32 = @splat(0);
+    var dgate: [rows * q_dim]f32 = @splat(0);
+    var scratch: [2 * total_keys + hd]f32 = undefined;
+    wk_host_attn_backward_f32(&dq, &dk, &dv, &dgate, &q, &gate, &k, &v, &dy, rows, 0, total_keys, heads, kv_heads, hd, scale, &scratch);
+
+    const h: f32 = 1e-3;
+    for (0..rows * q_dim) |idx| {
+        var qp = q;
+        var qm = q;
+        qp[idx] += h;
+        qm[idx] -= h;
+        const fd = (attnForwardLoss(&qp, &gate, &k, &v, &dy, rows, total_keys, heads, kv_heads, hd, scale) -
+            attnForwardLoss(&qm, &gate, &k, &v, &dy, rows, total_keys, heads, kv_heads, hd, scale)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fd, dq[idx], 2e-4);
+        var gp = gate;
+        var gm = gate;
+        gp[idx] += h;
+        gm[idx] -= h;
+        const fd_g = (attnForwardLoss(&q, &gp, &k, &v, &dy, rows, total_keys, heads, kv_heads, hd, scale) -
+            attnForwardLoss(&q, &gm, &k, &v, &dy, rows, total_keys, heads, kv_heads, hd, scale)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fd_g, dgate[idx], 2e-4);
+    }
+    for (0..total_keys * kv_dim) |idx| {
+        var kp = k;
+        var km = k;
+        kp[idx] += h;
+        km[idx] -= h;
+        const fd = (attnForwardLoss(&q, &gate, &kp, &v, &dy, rows, total_keys, heads, kv_heads, hd, scale) -
+            attnForwardLoss(&q, &gate, &km, &v, &dy, rows, total_keys, heads, kv_heads, hd, scale)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fd, dk[idx], 2e-4);
+        var vp = v;
+        var vm = v;
+        vp[idx] += h;
+        vm[idx] -= h;
+        const fdv = (attnForwardLoss(&q, &gate, &k, &vp, &dy, rows, total_keys, heads, kv_heads, hd, scale) -
+            attnForwardLoss(&q, &gate, &k, &vm, &dy, rows, total_keys, heads, kv_heads, hd, scale)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fdv, dv[idx], 2e-4);
+    }
+}

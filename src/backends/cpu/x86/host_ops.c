@@ -447,3 +447,166 @@ void wk_host_softmax_ce_chunk_f32(float *dlogits, float *row_losses,
         }
     }
 }
+
+// RMSNorm 反向（权重冻结，只回传 dx）：
+//   forward: y_i = x_i * inv * w_i, inv = 1/sqrt(mean(x^2)+eps)
+//   dx_i = inv*w_i*dy_i - (inv^3/n) * x_i * Σ_j(dy_j*w_j*x_j)
+void wk_host_rms_norm_backward(float *dx, const float *x, const float *weight,
+                               const float *dy, int n, float eps) {
+    if (n <= 0) return;
+    float ss = 0.0f;
+    for (int i = 0; i < n; ++i) ss += x[i] * x[i];
+    const float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    float dot = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        const float w = weight ? weight[i] : 1.0f;
+        dot += dy[i] * w * x[i];
+    }
+    const float coef = inv * inv * inv / (float)n * dot;
+    for (int i = 0; i < n; ++i) {
+        const float w = weight ? weight[i] : 1.0f;
+        dx[i] = inv * w * dy[i] - coef * x[i];
+    }
+}
+
+// L2Norm 反向（eps 在平方和内部，对应 engines/qwen35.zig 的 l2norm）：
+//   forward: y_i = x_i * inv, inv = 1/sqrt(Σx^2+eps)
+//   dx_i = inv*dy_i - inv^3 * x_i * Σ_j(x_j*dy_j)
+void wk_host_l2norm_backward(float *dx, const float *x, const float *dy, int n, float eps) {
+    if (n <= 0) return;
+    float ss = 0.0f, dot = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        ss += x[i] * x[i];
+        dot += x[i] * dy[i];
+    }
+    const float inv = 1.0f / sqrtf(ss + eps);
+    const float coef = inv * inv * inv * dot;
+    for (int i = 0; i < n; ++i) dx[i] = inv * dy[i] - coef * x[i];
+}
+
+// SwiGLU 反向（覆写 dgate/dup）：
+//   forward: out = silu(gate) * up
+//   dgate = dy * up * s * (1 + gate*(1-s)), dup = dy * silu(gate)
+void wk_host_swiglu_backward(float *dgate, float *dup,
+                             const float *gate, const float *up, const float *dy, int n) {
+    for (int i = 0; i < n; ++i) {
+        const float g = gate[i];
+        const float s = 1.0f / (1.0f + expf(-g));
+        const float silu_g = g * s;
+        if (dgate) dgate[i] = dy[i] * up[i] * s * (1.0f + g * (1.0f - s));
+        if (dup) dup[i] = dy[i] * silu_g;
+    }
+}
+
+// NEOX 旋转反向：对梯度左乘旋转矩阵的转置（等价于 -theta 旋转）。
+// 旋转前 rotary_dim 维，按 (j, j+half) 配对；每头跨 head_dim。
+void wk_host_rope_neox_backward(float *grad, int heads, int head_dim, int rotary_dim,
+                                int pos, float base) {
+    const int half = rotary_dim / 2;
+    if (half <= 0) return;
+    for (int i = 0; i < half; ++i) {
+        const float angle = (float)pos * powf(base, -2.0f * (float)i / (float)rotary_dim);
+        const float c = cosf(angle), s = sinf(angle);
+        for (int h = 0; h < heads; ++h) {
+            float *v = grad + h * head_dim + i;
+            const float a = v[0], b = v[half];
+            v[0] = a * c + b * s;
+            v[half] = -a * s + b * c;
+        }
+    }
+}
+
+// 因果 GQA 注意力反向（含输出 sigmoid 门控），对应 qwen35 的
+//   gout = (softmax(q k^T * scale) v) * sigmoid(gate)
+// q/gate/dy/dgate/dq 布局 [rows][heads*hd]；k/v [total_keys][kv_heads*hd]；
+// kv_head = head / (heads / kv_heads)。query 行 r 的位置为 pos0+r，
+// 只 attend key t <= pos0+r（上限 total_keys）。dq/dk/dv 累加（调用方清零），
+// dgate 覆写。scratch 至少 2*total_keys + hd 个 float。
+void wk_host_attn_backward_f32(
+    float *dq, float *dk, float *dv, float *dgate,
+    const float *q, const float *gate, const float *k, const float *v,
+    const float *dy,
+    int rows, int pos0, int total_keys, int heads, int kv_heads, int hd,
+    float scale, float *scratch) {
+    if (rows <= 0 || total_keys <= 0 || heads <= 0 || kv_heads <= 0 || hd <= 0) return;
+    if (heads % kv_heads != 0) return;
+    const int gqa = heads / kv_heads;
+    const int q_dim = heads * hd;
+    const int kv_dim = kv_heads * hd;
+    float *probs = scratch;
+    float *dprobs = scratch + total_keys;
+    float *pv = scratch + 2 * total_keys;
+
+    for (int r = 0; r < rows; ++r) {
+        const int qpos = pos0 + r;
+        int limit = qpos + 1;
+        if (limit > total_keys) limit = total_keys;
+        if (limit <= 0) continue;
+        const float *qr_row = q + (size_t)r * (size_t)q_dim;
+        const float *gate_row = gate + (size_t)r * (size_t)q_dim;
+        const float *dy_row = dy + (size_t)r * (size_t)q_dim;
+        float *dq_row = dq + (size_t)r * (size_t)q_dim;
+        float *dg_row = dgate + (size_t)r * (size_t)q_dim;
+
+        for (int h = 0; h < heads; ++h) {
+            const int kvh = h / gqa;
+            const float *qh = qr_row + h * hd;
+            float *dqh = dq_row + h * hd;
+            float *dgh = dg_row + h * hd;
+            const float *dyh = dy_row + h * hd;
+            const float *gateh = gate_row + h * hd;
+
+            // scores -> softmax（只在 [0, limit) 上）
+            float mx = -INFINITY;
+            for (int t = 0; t < limit; ++t) {
+                const float *kh = k + (size_t)t * (size_t)kv_dim + kvh * hd;
+                float acc = 0.0f;
+                for (int i = 0; i < hd; ++i) acc += qh[i] * kh[i];
+                probs[t] = acc * scale;
+                if (probs[t] > mx) mx = probs[t];
+            }
+            float sum = 0.0f;
+            for (int t = 0; t < limit; ++t) {
+                probs[t] = expf(probs[t] - mx);
+                sum += probs[t];
+            }
+            const float inv = 1.0f / sum;
+            for (int t = 0; t < limit; ++t) probs[t] *= inv;
+
+            // pv = p * v；门控与 d_pv / d_gate
+            for (int j = 0; j < hd; ++j) pv[j] = 0.0f;
+            for (int t = 0; t < limit; ++t) {
+                const float pt = probs[t];
+                const float *vh = v + (size_t)t * (size_t)kv_dim + kvh * hd;
+                for (int j = 0; j < hd; ++j) pv[j] += pt * vh[j];
+            }
+            for (int j = 0; j < hd; ++j) {
+                const float s = 1.0f / (1.0f + expf(-gateh[j]));
+                const float g = dyh[j];
+                dgh[j] = g * pv[j] * s * (1.0f - s);
+                pv[j] = g * s; // d_pv 暂存在 pv（pv 已用于 dgate）
+            }
+            // 将 d_pv 移到 separate buffer? 直接把 pv 当 d_pv，后面不再需要原 pv。
+            for (int t = 0; t < limit; ++t) {
+                const float *vh = v + (size_t)t * (size_t)kv_dim + kvh * hd;
+                float acc = 0.0f;
+                for (int j = 0; j < hd; ++j) acc += pv[j] * vh[j];
+                dprobs[t] = acc;
+            }
+            float dot = 0.0f;
+            for (int t = 0; t < limit; ++t) dot += probs[t] * dprobs[t];
+            for (int t = 0; t < limit; ++t) {
+                const float ds = probs[t] * (dprobs[t] - dot) * scale;
+                const float *kh = k + (size_t)t * (size_t)kv_dim + kvh * hd;
+                float *dkh = dk + (size_t)t * (size_t)kv_dim + kvh * hd;
+                float *dvh = dv + (size_t)t * (size_t)kv_dim + kvh * hd;
+                const float pt = probs[t];
+                for (int i = 0; i < hd; ++i) {
+                    dqh[i] += ds * kh[i];
+                    dkh[i] += ds * qh[i];
+                    dvh[i] += pt * pv[i];
+                }
+            }
+        }
+    }
+}
