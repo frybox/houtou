@@ -610,3 +610,147 @@ void wk_host_attn_backward_f32(
         }
     }
 }
+
+// GDN 单头状态递推反向（一个 token 序列、一个 value head）。
+// forward（与 elementwise.gdnFused 一致）：
+//   S_dec = gamma_t * S_prev
+//   km    = S_dec @ k_t
+//   delta = beta_t * (v_t - km)
+//   S_new = S_dec + k_t (outer) delta
+//   out_t = S_new @ q_t
+// 本函数先按初始状态 S0 重算每个 token 的状态，然后逆序反传。
+// 布局：q/k [tokens][kd]，v/dout [tokens][vd]；beta/gamma/dbeta/dgamma [tokens]。
+// dq/dk/dv/dbeta/dgamma 累加（调用方清零）；dS0 覆写为本段对初始状态的梯度。
+// scratch 至少 (tokens + 1) * kd * vd + kd * vd + 3 * vd 个 float。
+void wk_host_gdn_backward_head_f32(
+    float *dS0, float *dq, float *dk, float *dv, float *dbeta, float *dgamma,
+    const float *S0, const float *q, const float *k, const float *v,
+    const float *beta, const float *gamma, const float *dout,
+    int tokens, int kd, int vd, float *scratch) {
+    if (tokens <= 0 || kd <= 0 || vd <= 0) return;
+    const size_t state_elems = (size_t)kd * (size_t)vd;
+    float *states = scratch; // [tokens+1][kd][vd]
+    float *dS = scratch + (size_t)(tokens + 1) * state_elems; // [kd][vd]
+    float *km = dS + state_elems; // [vd]
+    float *delta = km + vd; // [vd]
+    float *dd = delta + vd; // [vd]
+
+    // 前向重算状态 S_0..S_T。
+    memcpy(states, S0, state_elems * sizeof(float));
+    for (int t = 0; t < tokens; ++t) {
+        const float *Sp = states + (size_t)t * state_elems;
+        float *Sn = states + (size_t)(t + 1) * state_elems;
+        const float *kt = k + (size_t)t * kd;
+        const float *vt = v + (size_t)t * vd;
+        const float gam = gamma[t];
+        const float bet = beta[t];
+        memset(km, 0, (size_t)vd * sizeof(float));
+        for (int i = 0; i < kd; ++i) {
+            const float ki = kt[i];
+            const float *row = Sp + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) km[j] += gam * row[j] * ki;
+        }
+        for (int j = 0; j < vd; ++j) delta[j] = bet * (vt[j] - km[j]);
+        for (int i = 0; i < kd; ++i) {
+            const float ki = kt[i];
+            const float *row = Sp + (size_t)i * vd;
+            float *dst = Sn + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) dst[j] = gam * row[j] + ki * delta[j];
+        }
+    }
+
+    memset(dS, 0, state_elems * sizeof(float));
+    for (int t = tokens - 1; t >= 0; --t) {
+        const float *Sp = states + (size_t)t * state_elems;
+        const float *Sn = states + (size_t)(t + 1) * state_elems;
+        const float *qt = q + (size_t)t * kd;
+        const float *kt = k + (size_t)t * kd;
+        const float *vt = v + (size_t)t * vd;
+        const float *dot = dout + (size_t)t * vd;
+        const float gam = gamma[t];
+        const float bet = beta[t];
+
+        // dq_t[i] = Σ_j Sn[i,j] * dout_t[j]
+        for (int i = 0; i < kd; ++i) {
+            const float *row = Sn + (size_t)i * vd;
+            float acc = 0.0f;
+            for (int j = 0; j < vd; ++j) acc += row[j] * dot[j];
+            dq[(size_t)t * kd + i] += acc;
+        }
+        // dS += q_t (outer) dout_t
+        for (int i = 0; i < kd; ++i) {
+            const float qi = qt[i];
+            float *row = dS + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) row[j] += qi * dot[j];
+        }
+        // 重算 km/delta（用于 dbeta/dv 与 S_new = k outer delta 的 k 项）
+        memset(km, 0, (size_t)vd * sizeof(float));
+        for (int i = 0; i < kd; ++i) {
+            const float ki = kt[i];
+            const float *row = Sp + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) km[j] += gam * row[j] * ki;
+        }
+        for (int j = 0; j < vd; ++j) delta[j] = bet * (vt[j] - km[j]);
+
+        // dd[j] = Σ_i k_t[i] * dS[i,j]
+        for (int j = 0; j < vd; ++j) dd[j] = 0.0f;
+        for (int i = 0; i < kd; ++i) {
+            const float ki = kt[i];
+            const float *row = dS + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) dd[j] += ki * row[j];
+        }
+        // dbeta += dot(dd, v - km)、dv += beta*dd、dkm = -beta*dd
+        float db = 0.0f;
+        for (int j = 0; j < vd; ++j) {
+            db += dd[j] * (vt[j] - km[j]);
+            dv[(size_t)t * vd + j] += bet * dd[j];
+            dd[j] = -bet * dd[j]; // 现在是 dkm
+        }
+        dbeta[t] += db;
+        // dk: 来自 S_new 的 k outer delta 项 + 来自 km = S_dec @ k 的项
+        for (int i = 0; i < kd; ++i) {
+            const float *row_ds = dS + (size_t)i * vd;
+            float acc = 0.0f;
+            for (int j = 0; j < vd; ++j) acc += row_ds[j] * delta[j];
+            float acc2 = 0.0f;
+            const float *row_sp = Sp + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) acc2 += dd[j] * (gam * row_sp[j]);
+            dk[(size_t)t * kd + i] += acc + acc2;
+        }
+        // dS_dec = dS_total + k outer dkm
+        for (int i = 0; i < kd; ++i) {
+            const float ki = kt[i];
+            float *row = dS + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) row[j] += ki * dd[j];
+        }
+        // dgamma_t = Σ dS_dec * S_prev；再 dS_prev = gamma * dS_dec
+        float dg_acc = 0.0f;
+        for (int i = 0; i < kd; ++i) {
+            float *row = dS + (size_t)i * vd;
+            const float *row_sp = Sp + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) {
+                dg_acc += row[j] * row_sp[j];
+                row[j] *= gam;
+            }
+        }
+        dgamma[t] += dg_acc;
+    }
+    memcpy(dS0, dS, state_elems * sizeof(float));
+}
+
+// GDN beta/gamma 反传：beta = sigmoid(b_raw)，gamma = exp(ssm_a * softplus(a_raw + dt_bias))。
+// 输入 dbeta/dgamma 是递推反向得到的梯度；输出 da/db 是对投影输出 a_raw/b_raw 的梯度。
+// ssm_a/dt_bias 视为冻结；n 为 head 数。
+void wk_host_gdn_gamma_backward_f32(float *da, float *db, const float *beta,
+                                    const float *a_raw, const float *ssm_a, const float *dt_bias,
+                                    const float *dbeta, const float *dgamma, int n) {
+    for (int h = 0; h < n; ++h) {
+        const float bet = beta[h];
+        const float x = a_raw[h] + dt_bias[h];
+        const float sp = x > 20.0f ? x : log1pf(expf(x));
+        const float gam = expf(ssm_a[h] * sp);
+        const float sig = 1.0f / (1.0f + expf(-x));
+        db[h] = dbeta[h] * bet * (1.0f - bet);
+        da[h] = dgamma[h] * gam * ssm_a[h] * sig;
+    }
+}

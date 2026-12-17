@@ -501,3 +501,145 @@ test "因果 GQA 注意力反向与有限差分一致" {
         try std.testing.expectApproxEqAbs(fdv, dv[idx], 2e-4);
     }
 }
+
+pub extern fn wk_host_gdn_backward_head_f32(dS0: [*]f32, dq: [*]f32, dk: [*]f32, dv: [*]f32, dbeta: [*]f32, dgamma: [*]f32, S0: [*]const f32, q: [*]const f32, k: [*]const f32, v: [*]const f32, beta: [*]const f32, gamma: [*]const f32, dout: [*]const f32, tokens: c_int, kd: c_int, vd: c_int, scratch: [*]f32) void;
+
+fn gdnHeadLoss(
+    S0: []const f32, q: []const f32, k: []const f32, v: []const f32,
+    beta: []const f32, gamma: []const f32, dout: []const f32,
+    tokens: usize, kd: usize, vd: usize,
+) f32 {
+    var S: [16]f32 = undefined; // test uses kd*vd <= 16
+    @memcpy(S[0 .. kd * vd], S0[0 .. kd * vd]);
+    var loss: f32 = 0;
+    var km: [8]f32 = undefined;
+    var delta: [8]f32 = undefined;
+    for (0..tokens) |t| {
+        const gam = gamma[t];
+        const bet = beta[t];
+        for (0..vd) |j| km[j] = 0;
+        for (0..kd) |i| for (0..vd) |j| { km[j] += gam * S[i * vd + j] * k[t * kd + i]; };
+        for (0..vd) |j| delta[j] = bet * (v[t * vd + j] - km[j]);
+        for (0..kd) |i| for (0..vd) |j| { S[i * vd + j] = gam * S[i * vd + j] + k[t * kd + i] * delta[j]; };
+        for (0..vd) |j| {
+            var out: f32 = 0;
+            for (0..kd) |i| out += S[i * vd + j] * q[t * kd + i];
+            loss += dout[t * vd + j] * out;
+        }
+    }
+    return loss;
+}
+
+test "GDN 单头状态递推反向与有限差分一致" {
+    const tokens = 3;
+    const kd = 2;
+    const vd = 2;
+    const S0 = [_]f32{ 0.2, -0.1, 0.3, 0.4 };
+    const q = [_]f32{ 0.5, -0.3, 0.7, 0.2, -0.4, 0.6 };
+    const k = [_]f32{ 0.4, 0.8, -0.5, 0.3, 0.2, -0.7 };
+    const v = [_]f32{ 0.6, -0.2, 0.3, 0.9, -0.8, 0.5 };
+    const beta = [_]f32{ 0.2, 0.4, 0.7 };
+    const gamma = [_]f32{ 0.5, 0.8, 0.3 };
+    const dout = [_]f32{ 0.7, -0.4, 0.2, 0.5, -0.6, 0.3 };
+    var dS0: [kd * vd]f32 = undefined;
+    var dq: [tokens * kd]f32 = @splat(0);
+    var dk: [tokens * kd]f32 = @splat(0);
+    var dv: [tokens * vd]f32 = @splat(0);
+    var dbeta: [tokens]f32 = @splat(0);
+    var dgamma: [tokens]f32 = @splat(0);
+    var scratch: [(tokens + 1) * kd * vd + kd * vd + 3 * vd]f32 = undefined;
+    wk_host_gdn_backward_head_f32(&dS0, &dq, &dk, &dv, &dbeta, &dgamma, &S0, &q, &k, &v, &beta, &gamma, &dout, tokens, kd, vd, &scratch);
+
+    const h: f32 = 1e-3;
+    for (0..kd * vd) |idx| {
+        var sp = S0;
+        var sm = S0;
+        sp[idx] += h;
+        sm[idx] -= h;
+        const fd = (gdnHeadLoss(&sp, &q, &k, &v, &beta, &gamma, &dout, tokens, kd, vd) -
+            gdnHeadLoss(&sm, &q, &k, &v, &beta, &gamma, &dout, tokens, kd, vd)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fd, dS0[idx], 3e-4);
+    }
+    for (0..tokens * kd) |idx| {
+        var qp = q;
+        var qm = q;
+        qp[idx] += h;
+        qm[idx] -= h;
+        const fdq = (gdnHeadLoss(&S0, &qp, &k, &v, &beta, &gamma, &dout, tokens, kd, vd) -
+            gdnHeadLoss(&S0, &qm, &k, &v, &beta, &gamma, &dout, tokens, kd, vd)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fdq, dq[idx], 3e-4);
+        var kp = k;
+        var km = k;
+        kp[idx] += h;
+        km[idx] -= h;
+        const fdk = (gdnHeadLoss(&S0, &q, &kp, &v, &beta, &gamma, &dout, tokens, kd, vd) -
+            gdnHeadLoss(&S0, &q, &km, &v, &beta, &gamma, &dout, tokens, kd, vd)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fdk, dk[idx], 3e-4);
+    }
+    for (0..tokens * vd) |idx| {
+        var vp = v;
+        var vm = v;
+        vp[idx] += h;
+        vm[idx] -= h;
+        const fdv = (gdnHeadLoss(&S0, &q, &k, &vp, &beta, &gamma, &dout, tokens, kd, vd) -
+            gdnHeadLoss(&S0, &q, &k, &vm, &beta, &gamma, &dout, tokens, kd, vd)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fdv, dv[idx], 3e-4);
+    }
+    for (0..tokens) |t| {
+        var bp = beta;
+        var bm = beta;
+        bp[t] += h;
+        bm[t] -= h;
+        const fdb = (gdnHeadLoss(&S0, &q, &k, &v, &bp, &gamma, &dout, tokens, kd, vd) -
+            gdnHeadLoss(&S0, &q, &k, &v, &bm, &gamma, &dout, tokens, kd, vd)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fdb, dbeta[t], 3e-4);
+        var gp = gamma;
+        var gm = gamma;
+        gp[t] += h;
+        gm[t] -= h;
+        const fdg = (gdnHeadLoss(&S0, &q, &k, &v, &beta, &gp, &dout, tokens, kd, vd) -
+            gdnHeadLoss(&S0, &q, &k, &v, &beta, &gm, &dout, tokens, kd, vd)) / (2 * h);
+        try std.testing.expectApproxEqAbs(fdg, dgamma[t], 3e-4);
+    }
+}
+
+pub extern fn wk_host_gdn_gamma_backward_f32(da: [*]f32, db: [*]f32, beta: [*]const f32, a_raw: [*]const f32, ssm_a: [*]const f32, dt_bias: [*]const f32, dbeta: [*]const f32, dgamma: [*]const f32, n: c_int) void;
+
+test "GDN beta/gamma 反传与有限差分一致" {
+    const n = 3;
+    const a_raw = [_]f32{ 0.4, -0.7, 1.2 };
+    const b_raw = [_]f32{ -0.2, 0.6, 1.1 };
+    const ssm_a = [_]f32{ -1.5, -0.8, -2.0 };
+    const dt_bias = [_]f32{ 0.1, -0.3, 0.5 };
+    const dbeta = [_]f32{ 0.7, -0.4, 0.9 };
+    const dgamma = [_]f32{ 0.2, 0.6, -0.3 };
+    var beta: [n]f32 = undefined;
+    for (0..n) |i| beta[i] = 1.0 / (1.0 + @exp(-b_raw[i]));
+    var da: [n]f32 = undefined;
+    var db: [n]f32 = undefined;
+    wk_host_gdn_gamma_backward_f32(&da, &db, &beta, &a_raw, &ssm_a, &dt_bias, &dbeta, &dgamma, n);
+    const softplus = struct {
+        fn f(x: f32) f32 {
+            return if (x > 20) x else @log(1 + @exp(x));
+        }
+    };
+    const h: f32 = 1e-3;
+    for (0..n) |i| {
+        var ap = a_raw;
+        var am = a_raw;
+        ap[i] += h;
+        am[i] -= h;
+        const lp = dgamma[i] * @exp(ssm_a[i] * softplus.f(ap[i] + dt_bias[i]));
+        const lm = dgamma[i] * @exp(ssm_a[i] * softplus.f(am[i] + dt_bias[i]));
+        const fd_a = (lp - lm) / (2 * h);
+        try std.testing.expectApproxEqAbs(fd_a, da[i], 3e-4);
+        var bp = b_raw;
+        var bm = b_raw;
+        bp[i] += h;
+        bm[i] -= h;
+        const lbp = dbeta[i] * (1.0 / (1.0 + @exp(-bp[i])));
+        const lbm = dbeta[i] * (1.0 / (1.0 + @exp(-bm[i])));
+        const fd_b = (lbp - lbm) / (2 * h);
+        try std.testing.expectApproxEqAbs(fd_b, db[i], 3e-4);
+    }
+}
