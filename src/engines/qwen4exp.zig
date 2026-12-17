@@ -664,6 +664,8 @@ pub const Engine = struct {
     vram_budget: ?*backend.VramBudget = null,
     low_vram: bool = false,
     cache: ?ExpertCache = null,
+    /// 全体热专家槽共用一块连续设备分配；整块申请/释放避免上百次 cudaMalloc。
+    cache_slab: ?[*]u8 = null,
     /// 预填充专家波次上传槽：整层复用同一份设备缓冲，不占热专家槽预算。
     stage_base: ?[*]u8 = null,
     stage_gate_dev: ?[*]u8 = null,
@@ -762,6 +764,7 @@ pub const Engine = struct {
         e.vram_budget = null;
         e.low_vram = false;
         e.cache = null;
+        e.cache_slab = null;
         e.stage_base = null;
         e.stage_gate_dev = null;
         e.stage_up_dev = null;
@@ -1473,6 +1476,34 @@ pub const Engine = struct {
         if (e.stage_pin) |pin| _ = cudaFreeHost(pin.ptr);
     }
 
+    fn cacheSlabBytes(e: *Engine, slots: usize) usize {
+        var total: usize = 0;
+        for (e.layers) |w| {
+            total += std.mem.alignForward(usize, planeBytes(w.experts.a) * slots, 256);
+            if (w.experts.b) |b| total += std.mem.alignForward(usize, planeBytes(b) * slots, 256);
+            total += std.mem.alignForward(usize, planeBytes(w.down) * slots, 256);
+        }
+        return total;
+    }
+    fn bindCacheSlab(e: *Engine, cache: *ExpertCache, slots: usize, resident: usize, base: [*]u8) void {
+        var off: usize = 0;
+        for (e.layers, cache.layers) |w, *c| {
+            const gp = planeBytes(w.experts.a);
+            c.gate = cacheView(w.experts.a, base + off, slots);
+            off += std.mem.alignForward(usize, gp * slots, 256);
+            if (w.experts.b) |b| {
+                const up = planeBytes(b);
+                if (c.up) |*view| {
+                    view.* = cacheView(b, base + off, slots);
+                }
+                off += std.mem.alignForward(usize, up * slots, 256);
+            }
+            const dp = planeBytes(w.down);
+            c.down = cacheView(w.down, base + off, slots);
+            off += std.mem.alignForward(usize, dp * slots, 256);
+            c.resident_capacity = resident;
+        }
+    }
     fn initCache(e: *Engine, a: A) !void {
         if (!backend.cuda_built or !e.expertsOffloaded()) return;
         const reserve_mib: usize = if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_RESERVE_MIB")) |value|
@@ -1540,15 +1571,10 @@ pub const Engine = struct {
         // 槽元数据留到 256 个，长提示恢复阶段可以按真实空闲显存扩到超过
         // 加载期 12 GiB 默认预算的槽数；设备权重缓冲仍只按初始 total_slots 分配。
         const meta_slots = @min(e.layers[0].experts.a.planes, @max(total_slots, 256));
+        const slab = try e.o.allocDevice(cacheSlabBytes(e, total_slots));
+        e.cache_slab = slab;
         for (e.layers, cls) |w, *c| {
-            const gp = planeBytes(w.experts.a);
-            c.gate = cacheView(w.experts.a, try e.o.allocDevice(gp * total_slots), total_slots);
-            if (w.experts.b) |b| {
-                const up = planeBytes(b);
-                c.up = cacheView(b, try e.o.allocDevice(up * total_slots), total_slots);
-            }
-            const dp = planeBytes(w.down);
-            c.down = cacheView(w.down, try e.o.allocDevice(dp * total_slots), total_slots);
+            if (w.experts.b) |b| c.up = cacheView(b, slab, total_slots);
             c.slot_of = try a.alloc(i16, w.experts.a.planes);
             @memset(c.slot_of, -1);
             c.heat = try a.alloc(u16, w.experts.a.planes);
@@ -1568,6 +1594,20 @@ pub const Engine = struct {
             c.resident_capacity = slots;
             c.next = 0;
         }
+        var cache_tmp = ExpertCache{
+            .layers = cls,
+            .ids_host = &.{},
+            .ids_dev = undefined,
+            .x_dev = undefined,
+            .x_cap = 0,
+            .swiglu = undefined,
+            .down_out = undefined,
+            .q = undefined,
+            .scratch = undefined,
+            .scratch_ints = 0,
+            .max_count = 0,
+        };
+        bindCacheSlab(e, &cache_tmp, total_slots, slots, slab);
         var promote_at: u16 = 2;
         if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROMOTE")) |pv| {
             promote_at = std.fmt.parseInt(u16, pv, 10) catch 2;
@@ -1823,21 +1863,14 @@ pub const Engine = struct {
     fn suspendExpertCache(e: *Engine) !void {
         if (comptime !backend.cuda_built) return;
         const cache = if (e.cache) |*c| c else return;
+        if (e.cache_slab) |base| {
+            e.o.freeDevice(base);
+            e.cache_slab = null;
+        }
         for (cache.layers) |*c| {
-            if (c.gate.device) |p| {
-                e.o.freeDevice(p);
-                c.gate.device = null;
-            }
-            if (c.up) |*u| {
-                if (u.device) |p| {
-                    e.o.freeDevice(p);
-                    u.device = null;
-                }
-            }
-            if (c.down.device) |p| {
-                e.o.freeDevice(p);
-                c.down.device = null;
-            }
+            c.gate.device = null;
+            if (c.up) |*u| u.device = null;
+            c.down.device = null;
             @memset(c.slot_of, -1);
             @memset(c.slot_expert, -1);
             @memset(c.pending_expert, -1);
@@ -1930,20 +1963,10 @@ pub const Engine = struct {
         if (max_bytes != std.math.maxInt(usize)) fit = @min(fit, max_bytes / per_slot);
         for (cache.layers) |c| fit = @min(fit, c.slot_expert.len);
         if (fit == 0) return error.CudaOutOfMemory;
-        for (e.layers, cache.layers) |w, *c| {
-            if (c.gate.device != null) continue;
-            const gp = planeBytes(w.experts.a);
-            c.gate = cacheView(w.experts.a, try e.o.allocDevice(gp * fit), fit);
-            if (w.experts.b) |b| {
-                const up = planeBytes(b);
-                c.up.?.device = try e.o.allocDevice(up * fit);
-                c.up.?.planes = fit;
-                c.up.?.bytes = b.bytes[0 .. up * fit];
-            }
-            const dp = planeBytes(w.down);
-            c.down = cacheView(w.down, try e.o.allocDevice(dp * fit), fit);
-            c.resident_capacity = fit;
-        }
+        if (cache.layers[0].gate.device != null) return;
+        const slab = try e.o.allocDevice(cacheSlabBytes(e, fit));
+        e.cache_slab = slab;
+        bindCacheSlab(e, cache, fit, fit, slab);
     }
     /// 用预填充阶段统计的热度填满专家槽，然后关闭校准。
     fn fillCache(e: *Engine, a: A, count: usize, stream: ?*anyopaque) !void {
@@ -1957,7 +1980,9 @@ pub const Engine = struct {
         }
         const ne = e.layers[0].experts.a.planes;
         const used = try a.alloc(bool, ne);
-        @memset(used, false);
+        defer a.free(used);
+        const picked = try a.alloc(usize, ne);
+        defer a.free(picked);
         var covered: u64 = 0;
         var routed: u64 = 0;
         // 两条拷贝流并行排入热专家上传，提高 PCIe 队列深度（单流约 22 GB/s）。
@@ -1965,11 +1990,11 @@ pub const Engine = struct {
         if (stream != null) {
             if (cudaStreamCreateWithFlags(&second, 1) != 0) second = null;
         }
-        defer if (second) |s| {
-            _ = cudaStreamSynchronize(s);
-            _ = cudaStreamDestroy(s);
+        defer if (second) |s2| {
+            _ = cudaStreamSynchronize(s2);
+            _ = cudaStreamDestroy(s2);
         };
-        for (e.layers, 0..) |_, li| {
+        for (e.layers, 0..) |w, li| {
             const c = &cache.layers[li];
             var layer_routes: u64 = 0;
             for (c.heat) |h| layer_routes += h;
@@ -1986,7 +2011,8 @@ pub const Engine = struct {
                 used[ex] = true;
                 covered += c.heat[ex];
             };
-            while (c.next < c.resident_capacity) {
+            var np: usize = 0;
+            while (c.next + np < c.resident_capacity) {
                 var best: usize = ne;
                 var best_h: u16 = 0;
                 for (0..ne) |ex| {
@@ -1999,10 +2025,53 @@ pub const Engine = struct {
                 if (best == ne) break;
                 used[best] = true;
                 covered += c.heat[best];
-                const slot = c.next;
-                c.next += 1;
-                const st = if (second != null and ((li + slot) & 1) == 0) second else stream;
-                try e.promoteAsync(st, li, best, slot, true);
+                picked[np] = best;
+                np += 1;
+            }
+            if (np == 0) continue;
+            const base_slot = c.next;
+            c.next += np;
+            if (!e.expertLayerPinned(w)) {
+                for (picked[0..np], 0..) |ex, j| {
+                    const slot = base_slot + j;
+                    const st = if (second != null and ((li + slot) & 1) == 0) second else stream;
+                    try e.promoteAsync(st, li, ex, slot, true);
+                }
+                continue;
+            }
+            // 按专家号排序后，相邻专家在源权重与目标槽里都连续，可合并成单次
+            // 大块 DMA，减少数千次小拷贝的提交开销。
+            std.mem.sort(usize, picked[0..np], {}, std.sort.asc(usize));
+            for (picked[0..np], 0..) |ex, j| {
+                const slot = base_slot + j;
+                c.slot_of[ex] = @intCast(slot);
+                if (slot < c.slot_expert.len) {
+                    c.slot_expert[slot] = @intCast(ex);
+                    c.slot_age[slot] = e.tick;
+                }
+            }
+            const gp = planeBytes(w.experts.a);
+            const up_w = w.experts.b;
+            const ub = if (up_w) |b| planeBytes(b) else 0;
+            const dp = planeBytes(w.down);
+            var start: usize = 0;
+            var run_no: usize = 0;
+            while (start < np) : (run_no += 1) {
+                var end = start + 1;
+                while (end < np and picked[end] == picked[end - 1] + 1) end += 1;
+                const cnt = end - start;
+                const first_ex = picked[start];
+                const first_slot = base_slot + start;
+                const st = if (second != null and (run_no & 1) == 0) second else stream;
+                if (cudaMemcpyAsync(c.gate.device.? + first_slot * gp, w.experts.a.bytes[first_ex * gp ..].ptr, cnt * gp, 1, st) != 0)
+                    return error.CudaExpertUploadFailed;
+                if (up_w) |b| {
+                    if (cudaMemcpyAsync(c.up.?.device.? + first_slot * ub, b.bytes[first_ex * ub ..].ptr, cnt * ub, 1, st) != 0)
+                        return error.CudaExpertUploadFailed;
+                }
+                if (cudaMemcpyAsync(c.down.device.? + first_slot * dp, w.down.bytes[first_ex * dp ..].ptr, cnt * dp, 1, st) != 0)
+                    return error.CudaExpertUploadFailed;
+                start = end;
             }
         }
         if (stream == null) _ = cudaStreamSynchronize(null);
@@ -2546,9 +2615,9 @@ const CudaGraph = struct {
             528
         else if (e.expertsOffloaded())
             // 大批预填充：分组内核按专家复用权重，批宽越大每个专家被路由的行数
-            // 越多、每块的专家权重上传次数越少。长提示下每多一个块整份模型专家
-            // 权重都要重新走一次 PCIe，16384 是 24 GiB 卡上显存与传输摊薄的平衡点。
-            if (prompt_len >= 1024) @min(prompt_len, 16384) else 512
+            // 越多、每块的专家权重上传次数越少。但与 Strata 对照默认保持
+            // 8192 token/chunk，避免靠加宽 chunk 减少整模型 PCIe 重传次数。
+            if (prompt_len >= 1024) @min(prompt_len, 8192) else 512
         else if (prompt_len >= 8192 and e.hc == 4 and e.d == 2048)
             rg.preferredLongBatch()
         else if (prompt_len < 2048)
@@ -2860,6 +2929,20 @@ const CudaGraph = struct {
         stage_bytes: usize = 0,
         stage_ns: u64 = 0,
         pool_end: ?usize = null,
+        /// 层优先分组预填充：组内分块残留、设备控制块与当前分块偏移。
+        group_active: bool = false,
+        group_res: V = &.{},
+        group_ctl: V = &.{},
+        group_orig_ctl: V = &.{},
+        group_ctl_stride: usize = 0,
+        group_base_rows: usize = 0,
+        group_chunk_idx: usize = 0,
+        group_attn_stride: usize = 0,
+        attn_pos_dev: V = &.{},
+        prefill_row_off: usize = 0,
+        /// 分组内每条流只在首块等待本层预取、在末块记录释放并预取后两层。
+        group_pf_first: bool = true,
+        group_pf_last: bool = true,
         slots: [][std.enums.values(Phase).len]rg.Slot,
         /// 解码期按层录制的稠密前缀图，避免每 token 重发每层数十个小 kernel。
         dense_enabled: bool = false,
@@ -3247,7 +3330,7 @@ const CudaGraph = struct {
         }
         fn embedLayer(s: *Session, g: *G, p: Ple, res: V) !void {
             const e = s.e;
-            const x = s.ple_rows[0 .. s.rows * e.d];
+            const x = s.ple_rows[s.prefill_row_off * e.d ..][0 .. s.rows * e.d];
             const k, const v = try g.projections(2, .{ p.key, p.value }, .{ x, x });
             const gate = try g.signedDotGate(try s.norm(g, res, p.qn, e.d), try s.norm(g, k, p.kn, e.d), v, e.d, e.hc);
             const cn = try s.norm(g, gate, p.cn, e.d);
@@ -3351,7 +3434,7 @@ const CudaGraph = struct {
                     // 在 128K 上下文下占掉数 GiB 临时显存；位置基址逐块预置在设备上。
                     const nchunks = (rows + attn_chunk - 1) / attn_chunk;
                     const pos_dev = g.tmp(nchunks);
-                    if (g.recording) {
+                    if (!s.group_active and g.recording) {
                         for (0..nchunks) |ci_| s.chunk_pos_host[ci_] = @intCast(s.position + ci_ * attn_chunk);
                         try g.putAsync(pos_dev, std.mem.sliceAsBytes(s.chunk_pos_host[0..nchunks]));
                     }
@@ -3363,7 +3446,10 @@ const CudaGraph = struct {
                         const iq_c = iq[off * e.idim * e.ih ..][0 .. chunk * e.idim * e.ih];
                         const q_c = q[off * e.heads * e.hd ..][0 .. chunk * e.heads * e.hd];
                         const gate_c = gate[off * e.heads * e.hd ..][0 .. chunk * e.heads * e.hd];
-                        const pos_c: [*]f32 = @ptrCast(pos_dev.ptr + (off / attn_chunk));
+                        const pos_c: [*]f32 = if (s.group_active)
+                            @ptrCast(s.attn_pos_dev.ptr + s.group_chunk_idx * s.group_attn_stride + off / attn_chunk)
+                        else
+                            @ptrCast(pos_dev.ptr + (off / attn_chunk));
                         var ts: u64 = if (lp) nowNs() else 0;
                         const ids_c = try g.selectPools(iq_c, c.pool, e.idim, e.ih, w.ratio, e.budget / w.ratio, pools, pos_c);
                         if (ts != 0) { try g.sync(); cgp_sel_ns += nowNs() - ts; ts = nowNs(); }
@@ -3600,6 +3686,14 @@ const CudaGraph = struct {
         fn hybridExperts(s: *Session, g: *G, w: Layer, layer_id: usize, x: V, ids: V) !V {
             if (s.rows > 1 and s.e.stage_gate_dev != null and w.experts.b != null and expertKindsSupported(w))
                 return s.hybridExpertsBatch(g, w, layer_id, x, ids);
+            // 分组预填充的最后一块可能只有 1 行；它仍须走整层预取流，
+            // 否则该层不会记录 pf_used/预取下一层，双缓冲会被陈旧权重破坏。
+            if (s.group_active and s.e.pf_active and g.recording and w.experts.b != null and
+                s.e.stage_gate_dev != null and s.e.cache != null and expertKindsSupported(w) and
+                w.experts.a.kind == w.experts.b.?.kind and
+                groupedPrefillGateKind(w.experts.a.kind) and groupedPrefillDownKind(w.down.kind) and
+                w.experts.a.cols % 256 == 0 and w.experts.a.rows % 16 == 0 and w.down.rows % 16 == 0)
+                return s.hybridExpertsBatchStream(g, w, layer_id, x, ids);
             return s.hybridExpertsSingle(g, w, layer_id, x, ids);
         }
         fn hybridExpertsSingle(s: *Session, g: *G, w: Layer, layer_id: usize, x: V, ids: V) !V {
@@ -4706,7 +4800,7 @@ const CudaGraph = struct {
             if (!g.recording) return out;
             const up = w.experts.b orelse return error.InvalidConfig;
             const half = layer_id & 1;
-            if (cudaStreamWaitEvent(g.rawStream(), e.pf_ready[half].?, 0) != 0) return error.CudaExpertUploadFailed;
+            if (s.group_pf_first and cudaStreamWaitEvent(g.rawStream(), e.pf_ready[half].?, 0) != 0) return error.CudaExpertUploadFailed;
             try s.groupedQuantizeActivation(g, x, q_gu, n, w.experts.a.cols);
             const sample_idx: c_int = @intCast(@intFromEnum(w.experts.a.kind));
             const down_idx: c_int = @intCast(@intFromEnum(w.down.kind));
@@ -4733,9 +4827,11 @@ const CudaGraph = struct {
                 ids_c, null, ci(count), ci(planes), down_idx,
                 @ptrCast(q_down.ptr), @ptrCast(scratch.ptr), g.rawStream());
             if (rc2 != 0) return error.CudaMatvecFailed;
-            if (cudaEventRecord(e.pf_used[half].?, g.rawStream()) != 0) return error.CudaExpertUploadFailed;
-            e.pf_used_valid[half] = true;
-            if (layer_id + 2 < e.layers.len) try e.prefetchLayer(layer_id + 2, true);
+            if (s.group_pf_last) {
+                if (cudaEventRecord(e.pf_used[half].?, g.rawStream()) != 0) return error.CudaExpertUploadFailed;
+                e.pf_used_valid[half] = true;
+                if (layer_id + 2 < e.layers.len) try e.prefetchLayer(layer_id + 2, true);
+            }
             return out;
         }
         /// 大批预填充的专家执行：路由按专家归组后走 tensor-core 分组点阵，
@@ -5236,7 +5332,7 @@ const CudaGraph = struct {
             }
             // 接受后的补算使用验证行一的嵌入与行零的主干隐藏状态，单独录图以固定这两个行地址。
             const accepted_draft = s.phase == .accepted_draft;
-            const emb = if (accepted_draft) s.embeddings[d..][0..d] else s.embeddings[0 .. n * d];
+            const emb = if (accepted_draft) s.embeddings[d..][0..d] else s.embeddings[s.prefill_row_off * d ..][0 .. n * d];
             // 设备 gather 只读控制块第 0 行；accepted_draft 使用主机上传的第 1 行
             // （已接受的草稿 token），不能经 gather 覆盖。
             if (e.embed.device != null and (s.phase == .decode or s.phase == .draft)) {
@@ -5274,6 +5370,10 @@ const CudaGraph = struct {
             }
             const x = (try s.mix(g, if (drafting) s.nextn.?.final else s.final, if (s.phase == .verify) res else res[(n - 1) * wide ..]))[0];
             const logits = try g.proj(e.head, x, e.head.rows);
+            try s.finishLogits(g, logits, drafting, n);
+        }
+        fn finishLogits(s: *Session, g: *G, logits: V, drafting: bool, n: usize) !void {
+            const e = s.e;
             if (@import("builtin").is_test and s.fixture_logits.len != 0) {
                 try g.copy(s.fixture_logits, logits[logits.len - e.head.rows ..]);
                 return;
@@ -5295,6 +5395,175 @@ const CudaGraph = struct {
                 try g.argmaxRows(logits, e.head.rows, s.outputs[0 .. logits.len / e.head.rows]);
             }
         }
+        /// 为层优先分组预填充扩大组内输入缓冲并按组预留残留与控制块。
+        fn preparePrefillGroup(s: *Session, g: *G, group_chunks: usize, total_chunks: usize, batch: usize, wide: usize) !void {
+            const e = s.e;
+            s.group_orig_ctl = g.ctl;
+            s.group_base_rows = s.embeddings.len / e.d;
+            const need_rows = group_chunks * batch;
+            if (s.embeddings.len < need_rows * e.d) {
+                if (s.embeddings.len != 0) g.free(s.embeddings);
+                s.embeddings = try g.alloc(need_rows * e.d);
+            }
+            if (s.ple_rows.len < need_rows * e.d) {
+                if (s.ple_rows.len != 0) g.free(s.ple_rows);
+                s.ple_rows = try g.alloc(need_rows * e.d);
+            }
+            s.group_res = try g.alloc(group_chunks * batch * wide);
+            s.group_ctl_stride = std.mem.alignForward(usize, @sizeOf(backend.GraphCtl), 64) / 4;
+            s.group_ctl = try g.alloc(total_chunks * s.group_ctl_stride);
+            // QSA 分块注意力在每个 1024 行子块都读位置基址；层优先调度会交替
+            // 处理不同分块，位置表按全提示一次预置在设备上，避免每层重传。
+            const per_chunk = (batch + 1023) / 1024;
+            s.group_attn_stride = per_chunk;
+            s.attn_pos_dev = try g.alloc(total_chunks * per_chunk);
+            const positions = try std.heap.page_allocator.alloc(u32, total_chunks * per_chunk);
+            defer std.heap.page_allocator.free(positions);
+            for (0..total_chunks) |c| for (0..per_chunk) |k| {
+                positions[c * per_chunk + k] = @intCast(c * batch + k * 1024);
+            };
+            try g.put(s.attn_pos_dev, std.mem.sliceAsBytes(positions));
+            s.group_active = true;
+        }
+        /// 预填充后归还组内缓冲并恢复输入缓冲与原始控制块。
+        fn releasePrefillGroup(s: *Session, g: *G) !void {
+            if (!s.group_active) return;
+            const e = s.e;
+            g.ctl = s.group_orig_ctl;
+            if (s.group_res.len != 0) {
+                g.free(s.group_res);
+                s.group_res = &.{};
+            }
+            if (s.group_ctl.len != 0) {
+                g.free(s.group_ctl);
+                s.group_ctl = &.{};
+            }
+            if (s.attn_pos_dev.len != 0) {
+                g.free(s.attn_pos_dev);
+                s.attn_pos_dev = &.{};
+            }
+            const base = s.group_base_rows * e.d;
+            if (base != 0 and s.embeddings.len > base) {
+                g.free(s.embeddings);
+                s.embeddings = try g.alloc(base);
+            }
+            if (base != 0 and s.ple_rows.len > base) {
+                g.free(s.ple_rows);
+                s.ple_rows = try g.alloc(base);
+            }
+            s.prefill_row_off = 0;
+            s.group_pf_first = true;
+            s.group_pf_last = true;
+            s.group_active = false;
+        }
+        const GroupLayerCtx = struct {
+            s: *Session,
+            layer_id: usize,
+            res: V,
+            emb: V,
+            kv_only: bool,
+            fn run(ctx: *@This(), gg: *G) !void {
+                const ss = ctx.s;
+                const e = ss.e;
+                const mark = gg.cursor;
+                if (ctx.layer_id == 0) try gg.broadcastRows(ctx.res, ctx.emb, null, e.d, e.hc);
+                if (ss.ple) |p| if (ctx.layer_id == p.layer) {
+                    try ss.embedLayer(gg, p, ctx.res);
+                    gg.cursor = mark;
+                };
+                try ss.layer(gg, ss.layers[ctx.layer_id], ss.caches[ctx.layer_id], ctx.layer_id, ctx.res, ctx.kv_only);
+                gg.cursor = mark;
+            }
+        };
+        /// 为分组单层调用测量临时区峰值：按混合器类型与压缩比各取一层、
+        /// PLE 层与末行头投影，不再遍历全部层。
+        fn buildGroupSizing(s: *Session, g: *G) !void {
+            const e = s.e;
+            const n = s.rows;
+            const wide = e.d * e.hc;
+            const res = g.tmp(n * wide);
+            g.cursor = 0;
+            var picks: [8]usize = undefined;
+            var np: usize = 0;
+            var seen: [32]bool = @splat(false);
+            var overflow = false;
+            for (s.layers, 0..) |w, li| {
+                const sig: usize = switch (w.mixer) {
+                    .linear => 0,
+                    .attn => |a| 1 + @min(a.ratio, 30),
+                };
+                if (seen[sig]) continue;
+                seen[sig] = true;
+                if (np < picks.len) {
+                    picks[np] = li;
+                    np += 1;
+                } else overflow = true;
+            }
+            if (!overflow) {
+                if (s.ple) |p| {
+                    var found = false;
+                    for (picks[0..np]) |li| if (li == p.layer) {
+                        found = true;
+                    };
+                    if (!found and np < picks.len) {
+                        picks[np] = p.layer;
+                        np += 1;
+                    }
+                }
+            }
+            const Trace = struct {
+                fn one(ss: *Session, gg: *G, li: usize, r: V) !void {
+                    const mark = gg.cursor;
+                    if (ss.ple) |p| if (li == p.layer) {
+                        try ss.embedLayer(gg, p, r);
+                        gg.cursor = mark;
+                    };
+                    try ss.layer(gg, ss.layers[li], ss.caches[li], li, r, false);
+                    gg.cursor = mark;
+                }
+            };
+            if (overflow) {
+                for (0..s.layers.len) |li| try Trace.one(s, g, li, res);
+            } else for (picks[0..np]) |li| try Trace.one(s, g, li, res);
+            const mark = g.cursor;
+            const x = (try s.mix(g, s.final, res[(n - 1) * wide ..]))[0];
+            _ = try g.proj(e.head, x, e.head.rows);
+            g.cursor = mark;
+        }
+        const GroupSizingCtx = struct {
+            s: *Session,
+            n0: usize,
+            n1: usize,
+            fn run(ctx: *@This(), g: *G) !void {
+                const s = ctx.s;
+                const old = g.batch_tokens;
+                const shapes = [2]usize{ ctx.n0, ctx.n1 };
+                const count: usize = if (ctx.n0 == ctx.n1) 1 else 2;
+                for (shapes[0..count]) |n| {
+                    g.batch_tokens = n;
+                    s.rows = n;
+                    s.position = 0;
+                    s.pool_end = n;
+                    s.prefill_row_off = 0;
+                    g.cursor = 0;
+                    try s.buildGroupSizing(g);
+                }
+                g.batch_tokens = old;
+            }
+        };
+        const GroupTailCtx = struct {
+            s: *Session,
+            res: V,
+            fn run(ctx: *@This(), gg: *G) !void {
+                const ss = ctx.s;
+                const e = ss.e;
+                const wide = e.d * e.hc;
+                const n = ss.rows;
+                const x = (try ss.mix(gg, ss.final, ctx.res[(n - 1) * wide ..]))[0];
+                const logits = try gg.proj(e.head, x, e.head.rows);
+                try ss.finishLogits(gg, logits, false, n);
+            }
+        };
         fn run(s: *Session, g: *G, phase: Phase, pos: usize, n: usize) !void {
             if (prof_on and phase == .decode) cg_frames += 1;
             if (phase == .decode) {
@@ -5592,33 +5861,144 @@ const CudaGraph = struct {
                 }
             }
         }
-        const start = std.Io.Clock.Timestamp.now(e.io, .awake);
-        if (batch >= 128 and prompt.len / batch >= 4) g.beginReadOnlyProjections();
-        var pos: usize = 0;
-        while (pos < prompt.len) {
-            const n = @min(batch, prompt.len - pos);
-            if (cache_suspended) try e.startPrefillChunk();
-            const in_prof = prof_on and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
-            var t_in: u64 = 0;
-            if (in_prof) { try g.sync(); t_in = nowNs(); }
-            try s.inputs(&g, tokens, pos, n, 0, emb, ple, indices);
-            if (t_in != 0) { try g.sync(); cgp_input_ns += nowNs() - t_in; }
-            try s.run(&g, if (pos + n == prompt.len) .last else .prompt, pos, n);
-            if (s.nextn != null) {
-                // 草稿缓存与主干读同一位置；同流顺序足以保证隐藏状态已就绪。
-                try s.runAtCurrentPosition(&g, .catch_up, n);
-                try g.persist(s.shifted_hidden[0..wide], s.hidden[(n - 1) * wide ..][0..wide]);
+        const total_chunks = (prompt.len + batch - 1) / batch;
+        const group_chunks_max = @min(total_chunks, 4);
+        const use_group = cache_suspended and e.pf_active and total_chunks >= 2 and !s.short_prefill and s.nextn == null;
+        var group_ctls: []backend.GraphCtl = &.{};
+        if (use_group) {
+            try s.preparePrefillGroup(&g, group_chunks_max, total_chunks, batch, wide);
+            group_ctls = try mem.alloc(backend.GraphCtl, total_chunks);
+            const rng_state = e.sampler.state;
+            for (0..total_chunks) |ci_| {
+                const pos_i = ci_ * batch;
+                const n_i = @min(batch, prompt.len - pos_i);
+                group_ctls[ci_] = .{
+                    .pos = @intCast(pos_i),
+                    .kv_slot = @intCast(pos_i),
+                    .rows = @intCast(n_i),
+                    .rope_base_bits = @bitCast(e.theta),
+                    .vocab = @intCast(e.head.rows),
+                    .temperature_bits = @bitCast(e.sampler.temperature),
+                    .top_k = @intCast(e.sampler.top_k),
+                    .top_p_bits = @bitCast(e.sampler.top_p),
+                    .rng_lo = @bitCast(@as(u32, @truncate(rng_state))),
+                    .rng_hi = @bitCast(@as(u32, @truncate(rng_state >> 32))),
+                };
+                try g.putAsync(s.group_ctl[ci_ * s.group_ctl_stride ..][0 .. @sizeOf(backend.GraphCtl) / 4], std.mem.asBytes(&group_ctls[ci_]));
             }
-            pos += n;
-            // 多批预填的后续批次会再次用到同一批热门专家：第一批结束后按
-            // 路由热度填满常驻槽，后续批次和生成直接从显存取权重。
-            if (pos < prompt.len and !cache_suspended) {
-                if (e.cache) |ec| if (ec.calibrate) try e.fillCache(a, prompt.len, g.rawStream());
+        }
+        // cuBLAS 句柄创建与首个分块形状的临时区规划属于会话/库准备，
+        // 与 Strata 预热 GEMM 库同样放在预填充计时之前。
+        if (comptime backend.cuda_built) if (e.o == .cuda and batch >= 1024) try g.initDense();
+        if (use_group) {
+            // 组内只可能出现两种分块宽度：满宽 batch 与最后一个较短分块。
+            // 两种形状一起测量，保证复用临时区时不会因分支差异越界。
+            const last_n = prompt.len - (total_chunks - 1) * batch;
+            s.phase = .prompt;
+            var size_ctx = Session.GroupSizingCtx{ .s = &s, .n0 = batch, .n1 = last_n };
+            try g.prepareDirect(batch, &size_ctx, Session.GroupSizingCtx.run);
+            s.pool_end = null;
+        }
+        const start = std.Io.Clock.Timestamp.now(e.io, .awake);
+        if (!use_group and batch >= 128 and prompt.len / batch >= 4) g.beginReadOnlyProjections();
+        var pos: usize = 0;
+        if (use_group) {
+            var gpos: usize = 0;
+            while (gpos < prompt.len) {
+                const rem_chunks = (prompt.len - gpos + batch - 1) / batch;
+                const gc = @min(group_chunks_max, rem_chunks);
+                if (cache_suspended) try e.startPrefillChunk();
+                const in_prof = prof_on and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
+                // 首个分块的输入打包不可避免；其余分块在第一层计算排入后逐个打包，
+                // 让主机打包与 GPU 计算重叠（每次上传仍与计算同流有序）。
+                var t_in: u64 = 0;
+                if (in_prof) { try g.sync(); t_in = nowNs(); }
+                {
+                    const n0 = @min(batch, prompt.len - gpos);
+                    try s.inputs(&g, tokens, gpos, n0, 0, emb, ple, indices);
+                }
+                if (t_in != 0) { try g.sync(); cgp_input_ns += nowNs() - t_in; }
+                for (0..s.layers.len) |li| {
+                    const last_layer = li + 1 == s.layers.len;
+                    for (0..gc) |ci_| {
+                        const pos_c = gpos + ci_ * batch;
+                        const n_c = @min(batch, prompt.len - pos_c);
+                        if (li == 0 and ci_ != 0) {
+                            if (in_prof) t_in = nowNs();
+                            try s.inputs(&g, tokens, pos_c, n_c, ci_ * batch, emb, ple, indices);
+                            if (in_prof) { try g.sync(); cgp_input_ns += nowNs() - t_in; }
+                        }
+                        const is_final_chunk = pos_c + n_c == prompt.len;
+                        s.rows = n_c;
+                        s.position = pos_c;
+                        s.pool_end = pos_c + n_c;
+                        s.prefill_row_off = ci_ * batch;
+                        s.phase = if (last_layer and is_final_chunk) .last else .prompt;
+                        s.group_pf_first = ci_ == 0;
+                        s.group_pf_last = ci_ + 1 == gc;
+                        const chunk_idx = gpos / batch + ci_;
+                        s.group_chunk_idx = chunk_idx;
+                        g.ctl = s.group_ctl[chunk_idx * s.group_ctl_stride ..][0 .. @sizeOf(backend.GraphCtl) / 4];
+                        const res = s.group_res[ci_ * batch * wide ..][0 .. n_c * wide];
+                        const emb_slice = s.embeddings[ci_ * batch * e.d ..][0 .. n_c * e.d];
+                        var group_ctx = Session.GroupLayerCtx{
+                            .s = &s,
+                            .layer_id = li,
+                            .res = res,
+                            .emb = emb_slice,
+                            .kv_only = last_layer and !is_final_chunk,
+                        };
+                        try g.runDirectCached(n_c, &group_ctx, Session.GroupLayerCtx.run);
+                    }
+                }
+                s.pool_end = null;
+                const group_end = gpos + gc * batch;
+                if (group_end >= prompt.len) {
+                    const last_idx = gc - 1;
+                    const pos_last = gpos + last_idx * batch;
+                    const n_last = @min(batch, prompt.len - pos_last);
+                    s.rows = n_last;
+                    s.position = pos_last;
+                    s.phase = .last;
+                    s.pool_end = pos_last + n_last;
+                    s.prefill_row_off = last_idx * batch;
+                    const chunk_idx = gpos / batch + last_idx;
+                    g.ctl = s.group_ctl[chunk_idx * s.group_ctl_stride ..][0 .. @sizeOf(backend.GraphCtl) / 4];
+                    const res = s.group_res[last_idx * batch * wide ..][0 .. n_last * wide];
+                    var tail_ctx = Session.GroupTailCtx{ .s = &s, .res = res };
+                    try g.runDirectCached(n_last, &tail_ctx, Session.GroupTailCtx.run);
+                    s.pool_end = null;
+                }
+                gpos = @min(prompt.len, group_end);
+            }
+            pos = prompt.len;
+        } else {
+            while (pos < prompt.len) {
+                const n = @min(batch, prompt.len - pos);
+                if (cache_suspended) try e.startPrefillChunk();
+                const in_prof = prof_on and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
+                var t_in: u64 = 0;
+                if (in_prof) { try g.sync(); t_in = nowNs(); }
+                try s.inputs(&g, tokens, pos, n, 0, emb, ple, indices);
+                if (t_in != 0) { try g.sync(); cgp_input_ns += nowNs() - t_in; }
+                try s.run(&g, if (pos + n == prompt.len) .last else .prompt, pos, n);
+                if (s.nextn != null) {
+                    // 草稿缓存与主干读同一位置；同流顺序足以保证隐藏状态已就绪。
+                    try s.runAtCurrentPosition(&g, .catch_up, n);
+                    try g.persist(s.shifted_hidden[0..wide], s.hidden[(n - 1) * wide ..][0..wide]);
+                }
+                pos += n;
+                // 多批预填的后续批次会再次用到同一批热门专家：第一批结束后按
+                // 路由热度填满常驻槽，后续批次和生成直接从显存取权重。
+                if (pos < prompt.len and !cache_suspended) {
+                    if (e.cache) |ec| if (ec.calibrate) try e.fillCache(a, prompt.len, g.rawStream());
+                }
             }
         }
         g.endReadOnlyProjections();
         if (cache_suspended) {
             try g.sync();
+            try s.releasePrefillGroup(&g);
             try e.harvestPrefillHeat();
             g.releaseScratch();
             if (e.nextn == null and e.suffix_ngram == 0) try s.shrinkPrefillBuffers(&g);

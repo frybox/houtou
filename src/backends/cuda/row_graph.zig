@@ -208,6 +208,8 @@ pub const Graph = struct {
     direct_plan_valid: bool = false,
     direct_plan_tokens: usize = 0,
     direct_plan_peak: usize = 0,
+    /// 分组预填充的末块可能比计划形状窄，允许复用更宽形状的临时区计划。
+    direct_plan_allow_smaller: bool = false,
     pub fn init(a: std.mem.Allocator) !Graph {
         return initWithBudget(a, null);
     }
@@ -529,6 +531,16 @@ pub const Graph = struct {
         cache.used += slots;
         return dst;
     }
+    pub fn initDense(g: *Graph) !void {
+        if (g.dense != null) return;
+        const workspace = try g.alloc(1024 * 1024);
+        g.dense_workspace = workspace;
+        const rc = wk_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4);
+        if (rc != 0) {
+            std.log.err("cuBLAS 初始化失败，状态码 {d}", .{rc});
+            return error.CublasInitFailed;
+        }
+    }
     pub fn runDirect(g: *Graph, tokens: usize, ctx: anytype, comptime build: anytype) !void {
         g.batch_tokens = tokens;
         defer g.batch_tokens = std.math.maxInt(usize);
@@ -546,7 +558,8 @@ pub const Graph = struct {
         defer g.batch_tokens = std.math.maxInt(usize);
         g.dense_cache.requested = 0;
         const can_cache = !g.dense_cache.enabled and g.dense_cache.storage == null;
-        if (can_cache and g.direct_plan_valid and g.direct_plan_tokens == tokens and
+        const shape_ok = g.direct_plan_tokens == tokens or (g.direct_plan_allow_smaller and tokens <= g.direct_plan_tokens);
+        if (can_cache and g.direct_plan_valid and shape_ok and
             g.scratch != null and g.scratch.?.len >= g.direct_plan_peak)
         {
             g.base = g.scratch.?.ptr;
@@ -570,6 +583,18 @@ pub const Graph = struct {
         g.recording = true;
         defer g.recording = false;
         try build(ctx, g);
+    }
+    /// 预测量批形状的临时区峰值并复用直发计划；层优先分组预填充在计时前
+    /// 用代表性层构建测一次，之后每个单层构建都复用这块 scratch。
+    pub fn prepareDirect(g: *Graph, tokens: usize, ctx: anytype, comptime build: anytype) !void {
+        g.batch_tokens = tokens;
+        defer g.batch_tokens = std.math.maxInt(usize);
+        g.dense_cache.requested = 0;
+        try g.prepare(ctx, build);
+        g.direct_plan_valid = true;
+        g.direct_plan_tokens = tokens;
+        g.direct_plan_peak = g.peak;
+        g.direct_plan_allow_smaller = true;
     }
     pub fn run(g: *Graph, slot: *Slot, ctx: anytype, comptime build: anytype) !void {
         if (slot.exec == null) {
@@ -649,9 +674,7 @@ pub const Graph = struct {
         g.cursor = 0;
         g.peak = 0;
         g.direct_plan_valid = false;
-    }
-    pub fn debugSizes(g: *const Graph) [3]usize {
-        return .{ g.cursor, g.peak, if (g.scratch) |s| s.len else 0 };
+        g.direct_plan_allow_smaller = false;
     }
     pub fn tmp(g: *Graph, n: usize) Vec {
         const at = g.cursor;
@@ -758,15 +781,7 @@ pub const Graph = struct {
         // 冷启动的短批次在对齐形状上直接用张量核，省去首次创建句柄的时间。
         const short_tile = !skip_short_tile and !dense_batch and @min(tokens, g.batch_tokens) >= 128 and m.cols % 16 == 0 and rows % 16 == 0;
         if ((dense_batch or short_tile) and dense_shape and kernelComputeCapability() >= 800) {
-            if (dense_batch and g.dense == null) {
-                const workspace = try g.alloc(1024 * 1024);
-                g.dense_workspace = workspace;
-                const rc = wk_dense_create(&g.dense, g.stream, workspace.ptr, workspace.len * 4);
-                if (rc != 0) {
-                    std.log.err("cuBLAS 初始化失败，状态码 {d}", .{rc});
-                    return error.CublasInitFailed;
-                }
-            }
+            if (dense_batch) try g.initDense();
             // 每次最多展开 16 MiB 权重，临时区可供下一次投影复用。
             const tile_limit = @max(1, (8 * 1024 * 1024) / m.cols);
             const tile: usize = if (m.kind == .bf16) rows else @min(rows, if (short_tile) @max(16, tile_limit / 16 * 16) else tile_limit);

@@ -9,7 +9,14 @@ const adapter_cli = @import("cli/adapter.zig");
 
 const inference = @import("cli/inference.zig");
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
 pub fn main(init: std.process.Init) !void {
+    // 提前加载 CUDA 模块，避免 cuBLAS 首个 GEMM 的惰性加载阻塞在预填充中。
+    if (comptime @import("builtin").os.tag != .windows) {
+        if (init.environ_map.get("CUDA_MODULE_LOADING") == null)
+            _ = setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+    }
     inference.configure(init.environ_map);
     const arena: std.mem.Allocator = init.arena.allocator();
     const io = init.io;
