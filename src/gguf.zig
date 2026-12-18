@@ -695,6 +695,12 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (GgufError || std.m
     errdefer allocator.free(tensors);
     var allocated: usize = 0;
     errdefer for (tensors[0..allocated]) |t| allocator.free(t.dims);
+    // ggml type 43 在两个生态里有两种布局：上游 llama.cpp 的 F8_E4M3（1 B/值）
+    // 与 Unsloth 从 2026-10-19 起使用的 MXFP8（32 值 33 B 块）。解析完张量表后
+    // 用「数据区总字节数必须精确等于文件大小」这一不变量判定实际布局；判定为
+    // MXFP8 时只改写类型 43 张量的 nbytes，ttype 仍记为 f8_e4m3，消费方按
+    // nbytes == nElems/32*33 识别。
+    var mxfp8_possible = true;
     for (tensors) |*t| {
         const name = try r.readString();
         const n_dims = try r.readU32();
@@ -712,6 +718,7 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (GgufError || std.m
         const layout = ttype.blockLayout().?;
         // Rows must be a whole number of blocks.
         if (n_elems % layout.elems != 0) return error.SizeMismatch;
+        if (ttype == .f8_e4m3 and n_elems % 32 != 0) mxfp8_possible = false;
         t.* = .{
             .name = name,
             .ttype = ttype,
@@ -737,7 +744,29 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (GgufError || std.m
 
     var sum_aligned: u64 = 0;
     for (tensors) |t| sum_aligned += std.mem.alignForward(u64, t.nbytes, alignment);
-    if (data_offset + sum_aligned != data.len) return error.SizeMismatch;
+    if (data_offset + sum_aligned != data.len) {
+        // 尝试按 Unsloth MXFP8 布局重算类型 43 张量的字节数。
+        var alt_sum: u64 = 0;
+        if (mxfp8_possible) {
+            for (tensors) |t| {
+                var bytes = t.nbytes;
+                if (t.ttype == .f8_e4m3) {
+                    var n_elems: u64 = 1;
+                    for (t.dims) |d| n_elems *= d;
+                    bytes = (n_elems / 32) * 33;
+                }
+                alt_sum += std.mem.alignForward(u64, bytes, alignment);
+            }
+        }
+        if (!mxfp8_possible or data_offset + alt_sum != data.len) return error.SizeMismatch;
+        for (tensors) |*t| {
+            if (t.ttype == .f8_e4m3) {
+                var n_elems: u64 = 1;
+                for (t.dims) |d| n_elems *= d;
+                t.nbytes = (n_elems / 32) * 33;
+            }
+        }
+    }
 
     return .{
         .allocator = allocator,

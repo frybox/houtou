@@ -5,9 +5,10 @@ const backend = @import("backend.zig");
 const qwen3 = @import("engines/qwen3.zig");
 const qwen35 = @import("engines/qwen35.zig");
 const inkling = @import("engines/inkling2_loop.zig");
+const deepseek41 = @import("engines/deepseek41.zig");
 const common = @import("engines/common.zig");
 pub const Sampler = @import("sampler.zig").Sampler;
-pub const Architecture = enum { qwen3, qwen35, qwen4exp, inkling2_loop };
+pub const Architecture = enum { qwen3, qwen35, qwen4exp, inkling2_loop, deepseek41 };
 
 pub const Probe = union(enum) { known: Architecture, unknown: []const u8 };
 
@@ -46,6 +47,7 @@ pub const Engine = union(Architecture) {
     qwen35: qwen35.Engine,
     qwen4exp: @import("engines/qwen4exp.zig").Engine,
     inkling2_loop: inkling.Engine,
+    deepseek41: deepseek41.Engine,
 
     // Qwen3.5 在加载时登记回调，因此始终在调用者提供的最终地址上初始化。
     pub fn load(self: *Engine, arch: Architecture, arena: std.mem.Allocator, io: std.Io, path: []const u8, opts: Options) !void {
@@ -70,6 +72,12 @@ pub const Engine = union(Architecture) {
                 errdefer self.inkling2_loop.deinit();
                 if (opts.draft_path) |draft| try self.inkling2_loop.loadDraft(draft, opts.threads);
                 if (opts.draft_max) |limit| self.inkling2_loop.draft_max = limit;
+            },
+            .deepseek41 => {
+                if (opts.mtp) return error.UnsupportedOption;
+                self.* = .{ .deepseek41 = undefined };
+                try self.deepseek41.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.context_size);
+                errdefer self.deepseek41.deinit();
             },
         }
         switch (self.*) {
@@ -99,7 +107,7 @@ pub const Engine = union(Architecture) {
         return switch (self.*) {
             .qwen3 => |*e| common.generate(e.driver(), a, e.io, prompt, n, on_token, ctx),
             .qwen35 => |*e| e.generateConfigured(a, prompt, n, on_token, ctx, diagnostics),
-            inline .qwen4exp, .inkling2_loop => |*e| e.generate(a, prompt, n, on_token, ctx),
+            inline .qwen4exp, .inkling2_loop, .deepseek41 => |*e| e.generate(a, prompt, n, on_token, ctx),
         };
     }
 
@@ -108,7 +116,7 @@ pub const Engine = union(Architecture) {
         return switch (self.*) {
             .qwen3 => |*e| common.generateUntil(e.driver(), a, e.io, prompt, n, on_token, ctx, halt),
             .qwen35 => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
-            inline .qwen4exp, .inkling2_loop => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
+            inline .qwen4exp, .inkling2_loop, .deepseek41 => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
         };
     }
 
@@ -117,7 +125,7 @@ pub const Engine = union(Architecture) {
         return switch (self.*) {
             .qwen3 => qwen3.Engine.max_seq,
             .qwen35 => |*e| e.limit,
-            inline .qwen4exp, .inkling2_loop => |*e| e.limit,
+            inline .qwen4exp, .inkling2_loop, .deepseek41 => |*e| e.limit,
         };
     }
 
@@ -140,7 +148,7 @@ test "从 GGUF 元数据选择架构，未知名称在解除映射后仍可读" 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "qwen3", "qwen35", "qwen4exp", "inkling2_loop", "other" }) |name| {
+    for ([_][]const u8{ "qwen3", "qwen35", "qwen4exp", "inkling2_loop", "deepseek41", "other" }) |name| {
         var data: std.Io.Writer.Allocating = .init(a);
         defer data.deinit();
         const w = &data.writer;

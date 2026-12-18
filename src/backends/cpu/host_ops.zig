@@ -22,6 +22,18 @@ pub extern fn wk_host_conv_silu([*]f32, [*]const f32, [*]f32, [*]const f32, c_in
 pub extern fn wk_host_scale_copy([*]f32, [*]const f32, c_int, f32) void;
 pub extern fn wk_host_delta_step([*]f32, [*]f32, [*]const f32, [*]const f32, [*]const f32, c_int, f32, f32) void;
 
+pub extern fn wk_host_sinkhorn_split(out: [*]f32, mix: [*]const f32, scale: [*]const f32, base: [*]const f32, n_hc: c_int, iters: c_int, eps: f32) void;
+pub extern fn wk_host_hc_pre(out: [*]f32, h: [*]const f32, weights: [*]const f32, dim: c_int, n_hc: c_int) void;
+pub extern fn wk_host_hc_post(out: [*]f32, block_out: [*]const f32, res: [*]const f32, post: [*]const f32, comb: [*]const f32, dim: c_int, n_hc: c_int) void;
+pub extern fn wk_host_engram_gate(h: [*]f32, kv: [*]const f32, w: [*]const f32, n_hc: c_int, dim: c_int, eps: f32) void;
+pub extern fn wk_host_engram_dequant_row(out: [*]f32, row: [*]const u8, hd: c_int, layout: c_int, bf16_round: c_int) void;
+pub extern fn wk_host_rope_pairs(x: [*]f32, vecs: c_int, vec_len: c_int, rot_off: c_int, rd: c_int, pos: c_int, inv_freq: [*]const f32, inverse: c_int) void;
+pub extern fn wk_host_act_round(x: [*]f32, n: c_int, block: c_int, kind: c_int) void;
+pub extern fn wk_host_swiglu_clamped(gate: [*]f32, up: [*]const f32, n: c_int, lim_gate: f32, lim_up: f32) void;
+pub extern fn wk_host_sparse_attn_sink(out: [*]f32, q: [*]const f32, keys: [*]const [*]const f32, n_keys: c_int, sink: [*]const f32, heads: c_int, dim: c_int, scale: f32, scores: [*]f32) void;
+pub extern fn wk_host_indexer_scores(scores: [*]f32, q: [*]const f32, ik: [*]const f32, clen: c_int, heads: c_int, dim: c_int, w: [*]const f32) void;
+pub extern fn wk_host_topk_indices(scores: [*]const f32, mask: ?[*]const u8, n: c_int, k: c_int, out: [*]c_int, count: *c_int) void;
+
 const kv = @import("x86/c_kernels.zig");
 pub fn storeKV(kind: backend.KvType, bytes: []u8, row: []const f32) void {
     switch (kind) {

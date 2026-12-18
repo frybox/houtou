@@ -388,6 +388,7 @@ fn loadModel(job: *LoadJob) !void {
         .qwen3 => "Qwen3",
         .qwen4exp => "Qwen4exp",
         .inkling2_loop => "Inkling 2 Mini",
+        .deepseek41 => "DeepSeek V4.1",
     };
     app.backend_label = if (opts.load.backend_kind == .cuda) "CUDA" else "CPU";
     if (opts.load.backend_kind == .cuda) {
@@ -400,7 +401,7 @@ fn loadModel(job: *LoadJob) !void {
     app.layers = meta.getUint(key_layers);
     const key_hidden = try std.fmt.allocPrint(a, "{s}.embedding_length", .{arch_name});
     app.hidden = meta.getUint(key_hidden);
-    if (arch != .qwen3) {
+    if (arch != .qwen3 and arch != .deepseek41) {
         const source = meta.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate;
         var diag: houtou.chat_template.Diagnostic = .{};
         app.template = houtou.chat_template.Template.compile(a, source, &diag) catch |e| return e;
@@ -783,11 +784,33 @@ const App = struct {
             var root: std.json.Value = .{ .object = .empty };
             try root.object.put(arena, "messages", .{ .array = array });
             try root.object.put(arena, "add_generation_prompt", .{ .bool = true });
-            if (self.arch == .qwen35) try root.object.put(arena, "enable_thinking", .{ .bool = false });
+            if (self.arch == .qwen35 or self.arch == .deepseek41) try root.object.put(arena, "enable_thinking", .{ .bool = false });
             var diag: houtou.chat_template.Diagnostic = .{};
             const parts = try tpl.render(arena, root, &diag);
             const ids = try self.tok_ptr.encodeParts(arena, parts);
             return .{ .ids = ids, .thinking_open = self.arch == .qwen4exp and self.tok_ptr.endsInThinking(ids) };
+        }
+        if (self.arch == .deepseek41) {
+            var array = std.json.Array.init(arena);
+            if (self.system_prompt) |sys| {
+                var m: std.json.Value = .{ .object = .empty };
+                try m.object.put(arena, "role", .{ .string = "system" });
+                try m.object.put(arena, "content", .{ .string = sys });
+                try array.append(m);
+            }
+            for (self.messages.items) |msg| {
+                var m: std.json.Value = .{ .object = .empty };
+                try m.object.put(arena, "role", .{ .string = msg.role });
+                try m.object.put(arena, "content", .{ .string = msg.content });
+                try array.append(m);
+            }
+            var root: std.json.Value = .{ .object = .empty };
+            try root.object.put(arena, "messages", .{ .array = array });
+            try root.object.put(arena, "add_generation_prompt", .{ .bool = true });
+            try root.object.put(arena, "enable_thinking", .{ .bool = false });
+            const parts = try houtou.chat_template.renderDeepseek41(arena, root);
+            const ids = try self.tok_ptr.encodeParts(arena, parts);
+            return .{ .ids = ids, .thinking_open = false };
         }
         // qwen3 没有 GGUF 模板：与 `Tokenizer.renderChatTurn` 一致的 Qwen 通用格式。
         var text: std.ArrayList(u8) = .empty;

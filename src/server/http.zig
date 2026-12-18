@@ -105,7 +105,8 @@ const Run = struct {
 const Service = struct {
     encoder: ?*vision.Encoder,
     tok: *Tokenizer,
-    template: houtou.chat_template.Template,
+    template: ?houtou.chat_template.Template,
+    deepseek41: bool = false,
     model: Bytes,
     io: Io,
     store: responses.Store = .{},
@@ -149,7 +150,10 @@ const Service = struct {
             _ = input.context.object.swapRemove("enable_thinking");
         }
         var diag: houtou.chat_template.Diagnostic = .{};
-        const parts = s.template.render(a, input.context, &diag) catch return problem(req, a, .bad_request, diag.message, anthropic);
+        const parts = if (s.template) |tpl| tpl.render(a, input.context, &diag) catch return problem(req, a, .bad_request, diag.message, anthropic) else blk: {
+            const fallback = houtou.chat_template.renderDeepseek41(a, input.context) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
+            break :blk fallback;
+        };
         const ids = try s.tok.encodeParts(a, parts);
         const prepared = vision.prepare(a, s.encoder, ids, input.images, s.tok) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
         const prompt = prepared.ids;
@@ -159,7 +163,7 @@ const Service = struct {
         const id = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "msg_") else if (is_response) @as(Bytes, "resp_") else @as(Bytes, "chatcmpl-"), &nonce });
         e.sampler = houtou.engine.Sampler.init(.{ .temperature = input.temperature, .top_p = input.top_p, .seed = if (get(input.context, "seed") == .null) std.mem.readInt(u64, nonce[0..8], .little) else input.seed, .top_k = if (anthropic) anth.top_k else 0 });
         const prefix = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "toolu_") else @as(Bytes, "call_"), &nonce });
-        var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = houtou.chat_output.Parser.init(a, if (@TypeOf(e.*) == houtou.engines.inkling2_loop.Engine) .inkling else .qwen35, get(input.context, "tools"), prefix, @TypeOf(e.*) == houtou.engines.qwen4exp.Engine and s.tok.endsInThinking(prompt)) };
+        var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = houtou.chat_output.Parser.init(a, if (@TypeOf(e.*) == houtou.engines.inkling2_loop.Engine) .inkling else .qwen35, get(input.context, "tools"), prefix, (@TypeOf(e.*) == houtou.engines.qwen4exp.Engine or @TypeOf(e.*) == houtou.engines.deepseek41.Engine) and s.tok.endsInThinking(prompt)) };
         if (is_response) {
             session.id = id;
             session.created = run.created;
@@ -222,8 +226,9 @@ const Service = struct {
 
 pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !void {
     var diag: houtou.chat_template.Diagnostic = .{};
-    const template = try houtou.chat_template.Template.compile(a, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, &diag);
-    var service: Service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .template = template };
+    const is_ds41 = @TypeOf(e.*) == houtou.engines.deepseek41.Engine;
+    const template: ?houtou.chat_template.Template = if (is_ds41) null else try houtou.chat_template.Template.compile(a, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, &diag);
+    var service: Service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .template = template, .deepseek41 = is_ds41 };
     defer service.store.deinit();
     const addr = try Io.net.IpAddress.parse(host, port);
     var listener = try addr.listen(io, .{ .reuse_address = true });

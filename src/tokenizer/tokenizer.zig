@@ -240,6 +240,83 @@ fn decodeAt(s: []const u8, i: usize) struct { cp: u21, len: usize } {
     return .{ .cp = cp, .len = n };
 }
 
+/// DeepSeek V4.1（tokenizer.ggml.pre = "joyai-llm"）的预分词规则，
+/// 与 llama.cpp 的 LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM 正则一致：
+///   \p{N}{1,3} | [CJK/假名]+ | [标点][A-Za-z]+ |
+///   [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ |  ?[\p{P}\p{S}]+[\r\n]* |
+///   \s*[\r\n]+ | \s+(?!\S) | \s+
+fn joyaiAsciiPunct(c: u8) bool {
+    return (c >= '!' and c <= '/') or (c >= ':' and c <= '@') or
+        (c >= '[' and c <= '`') or (c >= '{' and c <= '~');
+}
+fn joyaiAsciiSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0b or c == 0x0c;
+}
+fn joyaiAsciiNewline(c: u8) bool {
+    return c == '\n' or c == '\r';
+}
+fn joyaiLetterLikeAt(s: []const u8, pos: usize) bool {
+    if (pos >= s.len) return false;
+    const c = s[pos];
+    if (c < 128) return (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z');
+    return true;
+}
+fn joyaiCjkAt(s: []const u8, pos: usize) bool {
+    if (pos >= s.len or s[pos] < 128) return false;
+    const cp: u32 = decodeAt(s, pos).cp;
+    return (cp >= 0x4e00 and cp <= 0x9fa5) or
+        (cp >= 0x3040 and cp <= 0x309f) or
+        (cp >= 0x30a0 and cp <= 0x30ff);
+}
+fn joyaiNextPretoken(s: []const u8) usize {
+    var pos: usize = 0;
+    const len = s.len;
+    const c = s[pos];
+    if (c >= '0' and c <= '9') {
+        var n: usize = 0;
+        while (pos < len and s[pos] >= '0' and s[pos] <= '9' and n < 3) : (n += 1) pos += 1;
+    } else if (joyaiCjkAt(s, pos)) {
+        while (pos < len and joyaiCjkAt(s, pos)) pos += decodeAt(s, pos).len;
+    } else if (joyaiAsciiPunct(c) and pos + 1 < len and
+        ((s[pos + 1] >= 'A' and s[pos + 1] <= 'Z') or (s[pos + 1] >= 'a' and s[pos + 1] <= 'z')))
+    {
+        pos += 1;
+        while (pos < len and ((s[pos] >= 'A' and s[pos] <= 'Z') or (s[pos] >= 'a' and s[pos] <= 'z'))) pos += 1;
+    } else if (joyaiLetterLikeAt(s, pos)) {
+        while (joyaiLetterLikeAt(s, pos)) pos += decodeAt(s, pos).len;
+    } else if (!joyaiAsciiNewline(c) and !joyaiAsciiPunct(c) and pos + 1 < len and joyaiLetterLikeAt(s, pos + 1)) {
+        pos += decodeAt(s, pos).len;
+        while (joyaiLetterLikeAt(s, pos)) pos += decodeAt(s, pos).len;
+    } else if (c == ' ' and pos + 1 < len and joyaiAsciiPunct(s[pos + 1])) {
+        pos += 1;
+        while (pos < len and joyaiAsciiPunct(s[pos])) pos += 1;
+        while (pos < len and joyaiAsciiNewline(s[pos])) pos += 1;
+    } else if (joyaiAsciiPunct(c)) {
+        while (pos < len and joyaiAsciiPunct(s[pos])) pos += 1;
+        while (pos < len and joyaiAsciiNewline(s[pos])) pos += 1;
+    } else if (joyaiAsciiSpace(c)) {
+        var p = pos;
+        var last_newline_end: usize = 0;
+        while (p < len and joyaiAsciiSpace(s[p])) {
+            const sc = s[p];
+            p += 1;
+            if (joyaiAsciiNewline(sc)) last_newline_end = p;
+        }
+        if (last_newline_end != 0) {
+            pos = last_newline_end;
+        } else if (p < len and p > pos + 1 and (joyaiLetterLikeAt(s, p) or joyaiAsciiPunct(s[p]))) {
+            // 单个前导空格并入后面的词或标点串："    int" -> "   "、" int"。
+            pos = p - 1;
+        } else {
+            pos = p;
+        }
+    } else {
+        pos += decodeAt(s, pos).len;
+    }
+    if (pos == 0) pos = decodeAt(s, 0).len;
+    return pos;
+}
+
 // ---------------------------------------------------------------------------
 // Tokenizer
 // ---------------------------------------------------------------------------
@@ -257,6 +334,7 @@ pub const Tokenizer = struct {
     vocab_size: u32,
     inkling: bool = false,
     qwen4: bool = false,
+    joyai: bool = false,
 
     /// Load vocab + merges + special tokens from a parsed GGUF.
     /// `file` must stay alive (and its data stable) for this Tokenizer's life.
@@ -290,6 +368,7 @@ pub const Tokenizer = struct {
             .vocab_size = @intCast(tokens_arr.count),
             .qwen4 = std.mem.eql(u8, file.getString("tokenizer.ggml.pre") orelse "", "qwen4"),
             .inkling = std.mem.eql(u8, file.getString("tokenizer.ggml.pre") orelse "", "inkling2"),
+            .joyai = std.mem.eql(u8, file.getString("tokenizer.ggml.pre") orelse "", "joyai-llm"),
         };
         errdefer {
             self.merge_rank.deinit(allocator);
@@ -361,6 +440,7 @@ pub const Tokenizer = struct {
 
     // 输入已按可信控制符分开，因此预分词期间只考虑普通文本。
     fn nextPretoken(self: *const Tokenizer, s: []const u8) usize {
+        if (self.joyai) return joyaiNextPretoken(s);
         const first = decodeAt(s, 0);
         const class = classifyChar(first.cp);
         if (!self.inkling) {
@@ -533,7 +613,7 @@ pub const Tokenizer = struct {
 
     fn ordinary(self: *const Tokenizer, a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
         if (text.len == 0) return;
-        const normalized = if (self.inkling) null else try nfcNormalize(a, text);
+        const normalized = if (self.inkling or self.joyai) null else try nfcNormalize(a, text);
         defer if (normalized) |buf| a.free(buf);
         var rest: []const u8 = normalized orelse text;
         while (rest.len != 0) {
@@ -909,4 +989,22 @@ test "Qwen4 预分词块优先整词命中，缺失则使用 BPE" {
     const fallback = try tok.encode(testing.allocator, "ba");
     defer testing.allocator.free(fallback);
     try testing.expectEqualSlices(u32, &.{ 1, 0 }, fallback);
+}
+
+test "joyai-llm 预分词与 llama.cpp 规则一致" {
+    const Case = struct { text: []const u8, first: []const u8, rest: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "12345", .first = "123", .rest = "45" },
+        .{ .text = "hello world", .first = "hello", .rest = " world" },
+        .{ .text = "    int", .first = "   ", .rest = " int" },
+        .{ .text = "天空abc", .first = "天空", .rest = "abc" },
+        .{ .text = "foo>;\nbar", .first = "foo", .rest = ">;\nbar" },
+        .{ .text = "a!!\n", .first = "a", .rest = "!!\n" },
+        .{ .text = "  \n\nnext", .first = "  \n\n", .rest = "next" },
+    };
+    for (cases) |c| {
+        const n = joyaiNextPretoken(c.text);
+        try std.testing.expectEqualStrings(c.first, c.text[0..n]);
+        if (c.rest.len != 0) try std.testing.expectEqualStrings(c.rest, c.text[n..]);
+    }
 }

@@ -1,7 +1,7 @@
 #include "kernels_f32.h"
 #include <math.h>
 #include <stdint.h>
-#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 void wk_host_rms_norm(float *dst, const float *src, const float *weight, int n, float eps) {
@@ -753,4 +753,373 @@ void wk_host_gdn_gamma_backward_f32(float *da, float *db, const float *beta,
         db[h] = dbeta[h] * bet * (1.0f - bet);
         da[h] = dgamma[h] * gam * ssm_a[h] * sig;
     }
+}
+
+/* -------------------------------------------------------------------------
+ * 通用数学算子（DeepSeek V4.1 引擎使用）：名称按运算语义命名，不含模型信息。
+ * ------------------------------------------------------------------------- */
+
+// 超连接混合：先行 softmax，再做双随机 Sinkhorn 归一化。
+void wk_host_sinkhorn_split(float *out, const float *mix, const float *scale, const float *base,
+                            int n_hc, int iters, float eps) {
+    const float pre_scale = scale[0], post_scale = scale[1], comb_scale = scale[2];
+    for (int i = 0; i < n_hc; i++) {
+        float z = mix[i] * pre_scale + base[i];
+        out[i] = 1.0f / (1.0f + expf(-z)) + eps;
+        z = mix[n_hc + i] * post_scale + base[n_hc + i];
+        out[n_hc + i] = 2.0f / (1.0f + expf(-z));
+    }
+    float c[16 * 16];
+    const int n = n_hc;
+    if (n <= 0 || n > 16) return;
+    for (int i = 0; i < n; i++) {
+        float m = -INFINITY;
+        for (int j = 0; j < n; j++) {
+            const int idx = i * n + j;
+            const float v = mix[2 * n + idx] * comb_scale + base[2 * n + idx];
+            c[idx] = v;
+            if (v > m) m = v;
+        }
+        float sum = 0;
+        for (int j = 0; j < n; j++) {
+            const int idx = i * n + j;
+            const float v = expf(c[idx] - m);
+            c[idx] = v;
+            sum += v;
+        }
+        const float inv = 1.0f / sum;
+        for (int j = 0; j < n; j++) c[i * n + j] = c[i * n + j] * inv + eps;
+    }
+    for (int j = 0; j < n; j++) {
+        float sum = 0;
+        for (int i = 0; i < n; i++) sum += c[i * n + j];
+        const float inv = 1.0f / (sum + eps);
+        for (int i = 0; i < n; i++) c[i * n + j] *= inv;
+    }
+    for (int it = 1; it < iters; it++) {
+        for (int i = 0; i < n; i++) {
+            float sum = 0;
+            for (int j = 0; j < n; j++) sum += c[i * n + j];
+            const float inv = 1.0f / (sum + eps);
+            for (int j = 0; j < n; j++) c[i * n + j] *= inv;
+        }
+        for (int j = 0; j < n; j++) {
+            float sum = 0;
+            for (int i = 0; i < n; i++) sum += c[i * n + j];
+            const float inv = 1.0f / (sum + eps);
+            for (int i = 0; i < n; i++) c[i * n + j] *= inv;
+        }
+    }
+    for (int i = 0; i < n * n; i++) out[2 * n + i] = c[i];
+}
+
+void wk_host_hc_pre(float *out, const float *h, const float *weights, int dim, int n_hc) {
+    for (int d = 0; d < dim; d++) {
+        float acc = 0.0f;
+        for (int k = 0; k < n_hc; k++) acc += h[(size_t)k * dim + d] * weights[k];
+        out[d] = acc;
+    }
+}
+
+// out[dst] = post[dst] * block + sum_src comb[src][dst] * res[src]
+void wk_host_hc_post(float *out, const float *block_out, const float *res, const float *post,
+                     const float *comb, int dim, int n_hc) {
+    for (int dst = 0; dst < n_hc; dst++) {
+        float *o = out + (size_t)dst * dim;
+        const float p = post[dst];
+        for (int d = 0; d < dim; d++) o[d] = p * block_out[d];
+        for (int src = 0; src < n_hc; src++) {
+            const float w = comb[src * n_hc + dst];
+            const float *r = res + (size_t)src * dim;
+            for (int d = 0; d < dim; d++) o[d] += w * r[d];
+        }
+    }
+}
+
+// 注入门控：h[k] += sigmoid(copysign(sqrt(max(|dot|,1e-6)), dot)) * value
+void wk_host_engram_gate(float *h, const float *kv, const float *w, int n_hc, int dim, float eps) {
+    const float *value = kv + (size_t)n_hc * dim;
+    for (int k = 0; k < n_hc; k++) {
+        float *hk = h + (size_t)k * dim;
+        const float *key = kv + (size_t)k * dim;
+        const float *wk = w + (size_t)k * dim;
+        float sh = 0.0f, sk = 0.0f, sd = 0.0f;
+        for (int d = 0; d < dim; d++) {
+            const float hv = hk[d], kv_ = key[d];
+            sh += hv * hv;
+            sk += kv_ * kv_;
+            sd += hv * wk[d] * kv_;
+        }
+        const float rstd = (1.0f / sqrtf(sh / (float)dim + eps)) *
+                           (1.0f / sqrtf(sk / (float)dim + eps));
+        const float dot = sd * rstd * (1.0f / sqrtf((float)dim));
+        const float sq = copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot);
+        const float gate = 1.0f / (1.0f + expf(-sq));
+        for (int d = 0; d < dim; d++) hk[d] += gate * value[d];
+    }
+}
+
+static inline float host_e4m3_value(uint8_t x) {
+    const int v = x & 127, e = v >> 3, m = v & 7;
+    const float a = v == 127 ? NAN : ldexpf((float)(e ? 8 + m : m), e ? e - 10 : -9);
+    return (x & 128) ? -a : a;
+}
+
+// 解码一行表项：layout 0 为 MXFP8（每 32 值一块 [E8M0 缩放][32 个 E4M3]），
+// layout 1 为 256 个 E4M3 后接 8 字节 E8M0 缩放的旧布局。
+void wk_host_engram_dequant_row(float *out, const uint8_t *row, int hd, int layout, int bf16_round) {
+    const int nblocks = hd / 32;
+    for (int b = 0; b < nblocks; b++) {
+        const uint8_t *codes;
+        uint8_t sb;
+        if (layout == 0) {
+            sb = row[(size_t)b * 33];
+            codes = row + (size_t)b * 33 + 1;
+        } else {
+            sb = row[(size_t)hd + b];
+            codes = row + (size_t)b * 32;
+        }
+        const float s = sb == 0xff ? NAN : ldexpf(1.0f, (int)sb - 127);
+        for (int j = 0; j < 32; j++) {
+            float v = host_e4m3_value(codes[j]) * s;
+            if (bf16_round) {
+                uint32_t bits;
+                memcpy(&bits, &v, 4);
+                const uint32_t lsb = (bits >> 16) & 1u;
+                bits += 0x7fffu + lsb;
+                bits &= 0xffff0000u;
+                memcpy(&v, &bits, 4);
+            }
+            out[(size_t)b * 32 + j] = v;
+        }
+    }
+}
+
+// 相邻对复数的旋转（每对 (2j, 2j+1) 乘 exp(±i*pos*inv_freq[j])）。
+void wk_host_rope_pairs(float *x, int vecs, int vec_len, int rot_off, int rd, int pos,
+                        const float *inv_freq, int inverse) {
+    const int half = rd / 2;
+    if (half <= 0 || half > 128) return;
+    float cs[128], sn[128];
+    for (int j = 0; j < half; j++) {
+        const float angle = (float)pos * inv_freq[j];
+        cs[j] = cosf(angle);
+        sn[j] = sinf(angle);
+    }
+    for (int v = 0; v < vecs; v++) {
+        float *p = x + (size_t)v * vec_len + rot_off;
+        for (int j = 0; j < half; j++) {
+            const float a = p[2 * j], b = p[2 * j + 1];
+            if (!inverse) {
+                p[2 * j] = a * cs[j] - b * sn[j];
+                p[2 * j + 1] = a * sn[j] + b * cs[j];
+            } else {
+                p[2 * j] = a * cs[j] + b * sn[j];
+                p[2 * j + 1] = b * cs[j] - a * sn[j];
+            }
+        }
+    }
+}
+
+static inline int host_rne_int(float x) {
+    int i = (int)floorf(x);
+    const float f = x - (float)i;
+    if (f > 0.5f || (f == 0.5f && (i & 1))) i++;
+    return i;
+}
+
+static inline float host_pow2_ceil(float r) {
+    if (!(r > 0.0f)) return 0.0f;
+    int ex;
+    const float m = frexpf(r, &ex);
+    return ldexpf(1.0f, m == 0.5f ? ex - 1 : ex);
+}
+
+static inline float host_e4m3_round(float v) {
+    if (isnan(v)) return v;
+    const int neg = signbit(v);
+    float a = fabsf(v);
+    if (a > 448.0f) a = 448.0f;
+    int code = 0;
+    if (a >= 0.015625f) {
+        int ex;
+        const float m = frexpf(a, &ex);
+        int e = ex + 6;
+        int M = host_rne_int((m * 2.0f - 1.0f) * 8.0f);
+        if (M == 8) { M = 0; e++; }
+        if (e > 15 || (e == 15 && M > 6)) { e = 15; M = 6; }
+        if (e < 1) { e = 1; M = 0; }
+        code = (e << 3) | M;
+    } else {
+        const int m = host_rne_int(a * 512.0f);
+        code = m >= 8 ? (1 << 3) : m;
+    }
+    const float r = host_e4m3_value((uint8_t)code);
+    return neg ? -r : r;
+}
+
+static inline float host_e2m1_round(float v) {
+    static const float grid[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    float a = fabsf(v);
+    if (a > 6.0f) a = 6.0f;
+    int best = 0;
+    float bd = fabsf(a - grid[0]);
+    for (int i = 1; i < 8; i++) {
+        const float d = fabsf(a - grid[i]);
+        if (d < bd || (d == bd && (i & 1) == 0)) { bd = d; best = i; }
+    }
+    return copysignf(grid[best], v);
+}
+
+// kind 0：per-block 2 的幂缩放 E4M3（amax 下限 1e-4）；kind 1：per-block E4M3 缩放 E2M1；
+// kind 2：per-block 2 的幂缩放 E2M1。
+void wk_host_act_round(float *x, int n, int block, int kind) {
+    if (block <= 0) return;
+    for (int b = 0; b < n; b += block) {
+        int end = b + block;
+        if (end > n) end = n;
+        float amax = 0.0f;
+        for (int i = b; i < end; i++) {
+            const float a = fabsf(x[i]);
+            if (a > amax) amax = a;
+        }
+        if (kind == 0) {
+            if (amax < 1e-4f) amax = 1e-4f;
+            const float s = host_pow2_ceil(amax / 448.0f);
+            for (int i = b; i < end; i++) {
+                float v = x[i] / s;
+                if (v > 448.0f) v = 448.0f;
+                if (v < -448.0f) v = -448.0f;
+                x[i] = host_e4m3_round(v) * s;
+            }
+        } else if (kind == 1) {
+            const float floor_ = 6.0f * 0.001953125f; // 6 * 2^-9
+            if (amax < floor_) amax = floor_;
+            const float s = host_e4m3_round(amax / 6.0f);
+            for (int i = b; i < end; i++) {
+                float v = x[i] / s;
+                if (v > 6.0f) v = 6.0f;
+                if (v < -6.0f) v = -6.0f;
+                x[i] = host_e2m1_round(v) * s;
+            }
+        } else {
+            const float floor_ = 6.0f * 1.1754943508222875e-38f; // 6 * 2^-126
+            if (amax < floor_) amax = floor_;
+            const float s = host_pow2_ceil(amax / 6.0f);
+            for (int i = b; i < end; i++) {
+                float v = x[i] / s;
+                if (v > 6.0f) v = 6.0f;
+                if (v < -6.0f) v = -6.0f;
+                x[i] = host_e2m1_round(v) * s;
+            }
+        }
+    }
+}
+
+void wk_host_swiglu_clamped(float *gate, const float *up, int n, float lim_gate, float lim_up) {
+    for (int i = 0; i < n; i++) {
+        float g = gate[i];
+        if (lim_gate > 0.0f && g > lim_gate) g = lim_gate;
+        float u = up[i];
+        if (lim_up > 0.0f) {
+            if (u > lim_up) u = lim_up;
+            if (u < -lim_up) u = -lim_up;
+        }
+        gate[i] = g / (1.0f + expf(-g)) * u;
+    }
+}
+
+// 多头共享键向量的稀疏注意力，按头的可学习 sink 计分母：
+// p = exp(s - m)，m = max(max(s), sink)，den = sum(p) + exp(sink - m)。
+void wk_host_sparse_attn_sink(float *out, const float *q, const float *const *keys, int n_keys,
+                              const float *sink, int heads, int dim, float scale, float *scores) {
+    for (int h = 0; h < heads; h++) {
+        const float *qh = q + (size_t)h * dim;
+        float peak = sink[h];
+        for (int k = 0; k < n_keys; k++) {
+            const float s = f32_dot_f32(dim, qh, keys[k]) * scale;
+            scores[k] = s;
+            if (s > peak) peak = s;
+        }
+        float sum = expf(sink[h] - peak);
+        float *o = out + (size_t)h * dim;
+        memset(o, 0, (size_t)dim * sizeof(float));
+        for (int k = 0; k < n_keys; k++) {
+            const float w = expf(scores[k] - peak);
+            sum += w;
+            const float *kv = keys[k];
+            for (int d = 0; d < dim; d++) o[d] += w * kv[d];
+        }
+        const float inv = 1.0f / sum;
+        for (int d = 0; d < dim; d++) o[d] *= inv;
+    }
+}
+
+void wk_host_indexer_scores(float *scores, const float *q, const float *ik, int clen,
+                            int heads, int dim, const float *w) {
+    for (int k = 0; k < clen; k++) {
+        const float *kv = ik + (size_t)k * dim;
+        float total = 0.0f;
+        for (int h = 0; h < heads; h++) {
+            const float d = f32_dot_f32(dim, q + (size_t)h * dim, kv);
+            if (d > 0.0f) total += d * w[h];
+        }
+        scores[k] = total;
+    }
+}
+
+typedef struct { float s; int i; } host_topk_item;
+
+static inline int host_topk_less(host_topk_item a, host_topk_item b) {
+    // 堆顶是当前集合里最差的一项：分数更低更差；同分时索引更大的更差。
+    return a.s < b.s || (a.s == b.s && a.i > b.i);
+}
+
+static void host_topk_sift_down(host_topk_item *h, int n, int i) {
+    for (;;) {
+        int l = 2 * i + 1, r = l + 1, m = i;
+        if (l < n && host_topk_less(h[l], h[m])) m = l;
+        if (r < n && host_topk_less(h[r], h[m])) m = r;
+        if (m == i) break;
+        const host_topk_item t = h[i];
+        h[i] = h[m];
+        h[m] = t;
+        i = m;
+    }
+}
+
+// 选出分数最高的 k 个下标（mask 非空时 false 的位置按 -inf 处理），并按升序写回 out。
+void wk_host_topk_indices(const float *scores, const uint8_t *mask, int n, int k,
+                          int *out, int *count) {
+    if (k < 0) k = 0;
+    if (k > n) k = n;
+    *count = k;
+    if (k == 0) return;
+    host_topk_item *heap = (host_topk_item *)malloc((size_t)k * sizeof(host_topk_item));
+    if (!heap) {
+        *count = 0;
+        return;
+    }
+    for (int i = 0; i < k; i++) {
+        const float s = (mask && !mask[i]) ? -INFINITY : scores[i];
+        heap[i] = (host_topk_item){ s, i };
+    }
+    for (int i = k / 2 - 1; i >= 0; i--) host_topk_sift_down(heap, k, i);
+    for (int i = k; i < n; i++) {
+        const float s = (mask && !mask[i]) ? -INFINITY : scores[i];
+        const host_topk_item cand = (host_topk_item){ s, i };
+        if (host_topk_less(heap[0], cand)) {
+            heap[0] = cand;
+            host_topk_sift_down(heap, k, 0);
+        }
+    }
+    // 按索引升序输出（k 很小，插入排序即可）。
+    for (int i = 1; i < k; i++) {
+        const host_topk_item t = heap[i];
+        int j = i - 1;
+        while (j >= 0 && heap[j].i > t.i) { heap[j + 1] = heap[j]; j--; }
+        heap[j + 1] = t;
+    }
+    for (int i = 0; i < k; i++) out[i] = heap[i].i;
+    free(heap);
 }

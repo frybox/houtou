@@ -560,3 +560,126 @@ test "Qwen3.8 模板在系统消息边界和显式关闭思考时保留用户轮
     try std.testing.expectEqual(@as(usize, 1), parts.len);
     try std.testing.expectEqualStrings("user", parts[0].bytes);
 }
+
+/// DeepSeek-V4.1（joyai-llm）的简化模板渲染：模板文件使用了 namespace、宏、
+/// dict、raise_exception 等大量 Jinja 特性，通用解释器还不支持。本函数覆盖
+/// 纯文本多轮对话（system/user/assistant/latest_reminder），输出与官方模板
+/// 在无工具、无图片、无任务控制标记时逐字节一致；遇到 tools/response_format
+/// 或非字符串 content 返回 error.UnsupportedTemplateFeature。
+pub fn renderDeepseek41(a: Allocator, context: std.json.Value) ![]const Part {
+    if (context != .object) return error.ExpectedObject;
+    const obj = context.object;
+    if (obj.get("tools")) |v| {
+        if (v != .null and !(v == .array and v.array.items.len == 0)) return error.UnsupportedTemplateFeature;
+    }
+    if (obj.get("response_format")) |v| {
+        if (v != .null) return error.UnsupportedTemplateFeature;
+    }
+    const msgs_v = obj.get("messages") orelse return error.InvalidTemplateContext;
+    if (msgs_v != .array) return error.InvalidTemplateContext;
+    const msgs = msgs_v.array.items;
+    if (msgs.len == 0) return error.InvalidTemplateContext;
+    const add_gen = if (obj.get("add_generation_prompt")) |v| (if (v == .bool) v.bool else false) else false;
+    var thinking = true;
+    if (obj.get("thinking_mode")) |v| {
+        if (v == .string) thinking = std.mem.eql(u8, v.string, "thinking");
+    } else if (obj.get("enable_thinking")) |v| {
+        if (v == .bool) thinking = v.bool;
+    } else if (obj.get("thinking")) |v| {
+        if (v == .bool) thinking = v.bool;
+    }
+    if (obj.get("reasoning_effort")) |v| {
+        if (v == .string and std.mem.eql(u8, v.string, "none") and obj.get("thinking_mode") == null and obj.get("enable_thinking") == null and obj.get("thinking") == null) thinking = false;
+    }
+
+    var out: std.ArrayList(Part) = .empty;
+    try out.append(a, .{ .bytes = "<｜begin▁of▁sentence｜>", .input = false });
+
+    const roleOf = struct {
+        fn f(m: std.json.Value) ?[]const u8 {
+            if (m != .object) return null;
+            const r = m.object.get("role") orelse return null;
+            if (r != .string) return null;
+            return r.string;
+        }
+    }.f;
+    const contentOf = struct {
+        fn f(m: std.json.Value) anyerror![]const u8 {
+            if (m != .object) return error.InvalidTemplateContext;
+            const c = m.object.get("content") orelse return "";
+            return switch (c) {
+                .null => "",
+                .string => |s| s,
+                else => error.UnsupportedTemplateFeature,
+            };
+        }
+    }.f;
+
+    for (msgs, 0..) |m, idx| {
+        const role = roleOf(m) orelse return error.InvalidTemplateContext;
+        const content = try contentOf(m);
+        if (idx == 0) {
+            if (thinking or std.mem.eql(u8, role, "system")) {
+                try out.append(a, .{ .bytes = "<｜System｜>", .input = false });
+            }
+            if (thinking) {
+                try out.append(a, .{ .bytes = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n", .input = false });
+            }
+        }
+        if (std.mem.eql(u8, role, "system")) {
+            if (idx > 0) try out.append(a, .{ .bytes = "<｜System｜>", .input = false });
+            try out.append(a, .{ .bytes = content, .input = true });
+        } else if (std.mem.eql(u8, role, "user")) {
+            try out.append(a, .{ .bytes = "<｜User｜>", .input = false });
+            try out.append(a, .{ .bytes = content, .input = true });
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            if (thinking) {
+                if (m.object.get("reasoning_content")) |rc| {
+                    if (rc == .string) try out.append(a, .{ .bytes = rc.string, .input = true });
+                }
+                try out.append(a, .{ .bytes = "</think>", .input = false });
+            }
+            try out.append(a, .{ .bytes = content, .input = true });
+            const wo_eos = if (m.object.get("wo_eos")) |v| (v == .bool and v.bool) else false;
+            if (!wo_eos) try out.append(a, .{ .bytes = "<｜end▁of▁sentence｜>", .input = false });
+        } else if (std.mem.eql(u8, role, "latest_reminder")) {
+            try out.append(a, .{ .bytes = "<｜latest_reminder｜>", .input = false });
+            try out.append(a, .{ .bytes = content, .input = true });
+        } else {
+            return error.UnsupportedTemplateFeature;
+        }
+        const last = idx + 1 == msgs.len;
+        var transition = add_gen and last;
+        if (!last) {
+            if (roleOf(msgs[idx + 1])) |next_role| {
+                if (std.mem.eql(u8, next_role, "assistant") or std.mem.eql(u8, next_role, "latest_reminder")) transition = true;
+            }
+        }
+        if (transition and (std.mem.eql(u8, role, "user") or (std.mem.eql(u8, role, "system") and idx > 0))) {
+            try out.append(a, .{ .bytes = if (thinking) "<｜Assistant｜><think>" else "<｜Assistant｜></think>", .input = false });
+        }
+    }
+    return out.items;
+}
+
+test "DeepSeek-V4.1 简化模板与官方输出一致并保留用户文本边界" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx1 = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"messages":[{"role":"user","content":"Hi"}],"add_generation_prompt":true,"enable_thinking":false}
+    , .{});
+    const p1 = try renderDeepseek41(a, ctx1);
+    var b1: std.ArrayList(u8) = .empty;
+    for (p1) |p| try b1.appendSlice(a, p.bytes);
+    try std.testing.expectEqualStrings("<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>", b1.items);
+    try std.testing.expect(!p1[0].input and !p1[1].input and p1[2].input and !p1[3].input);
+
+    const ctx2 = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"messages":[{"role":"user","content":"Hi"}],"add_generation_prompt":true}
+    , .{});
+    const p2 = try renderDeepseek41(a, ctx2);
+    var b2: std.ArrayList(u8) = .empty;
+    for (p2) |p| try b2.appendSlice(a, p.bytes);
+    try std.testing.expectEqualStrings("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>", b2.items);
+}
