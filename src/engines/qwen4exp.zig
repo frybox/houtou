@@ -1678,6 +1678,8 @@ pub const Engine = struct {
     /// 与传输重叠；环槽仍忙且 `wait_ring=false` 时直接从 GGUF 映射异步拷贝，
     /// 不阻塞调用线程。目标槽的数据与后续同流算子保持顺序。
     fn promoteAsync(e: *Engine, stream: ?*anyopaque, layer: usize, expert: usize, slot: usize, wait_ring: bool) !void {
+        // CPU 构建不链接 libcudart；编译期拦下，避免把 CUDA 运行时符号带进 CPU 可执行文件。
+        if (comptime !backend.cuda_built) return error.CudaNotBuilt;
         const c = &e.cache.?.layers[layer];
         const w = e.layers[layer];
         const gp = planeBytes(w.experts.a);
@@ -1970,6 +1972,8 @@ pub const Engine = struct {
     }
     /// 用预填充阶段统计的热度填满专家槽，然后关闭校准。
     fn fillCache(e: *Engine, a: A, count: usize, stream: ?*anyopaque) !void {
+        // 同上：专家槽缓存只存在于 CUDA 路径，CPU 构建不应引用 cudaMemcpyAsync。
+        if (comptime !backend.cuda_built) return;
         const cache = &(e.cache orelse return);
         if (!cache.calibrate) return;
         cache.calibrate = false;
