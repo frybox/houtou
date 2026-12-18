@@ -1,0 +1,457 @@
+//! 统一模型目录/文件入口。
+//!
+//! 目前支持两种权重容器与两种模型配置文件：
+//!   * GGUF 文件（单文件或 `-00001-of-0000N.gguf` 分片） + GGUF KV 元数据
+//!   * safetensors 目录（`model.safetensors.index.json` 或多分片/单文件）
+//!     * Hugging Face 目录：`config.json`、`tokenizer.json` / `tokenizer_config.json`
+//!     * Mistral 原生目录：`params.json`、`tekken.json`
+//!
+//! 这一层不解释具体架构参数；引擎拿到 `ModelSource` 后仍按各自 Config
+//! 解析。它只把“目录里有什么文件、张量在哪、配置与分词器是什么格式”
+//! 从各引擎里集中出来，避免每个引擎各写一套文件探测逻辑。
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const gguf = @import("gguf.zig");
+const safetensors = @import("safetensors.zig");
+
+pub const ContainerFormat = enum { gguf, safetensors_dir };
+pub const ConfigFormat = enum { gguf_kv, hf_config_json, mistral_params_json };
+pub const TokenizerFormat = enum { gguf_vocab, hf_tokenizer_json, tekken_json, none };
+
+pub const Error = error{
+    EmptyPath,
+    UnsupportedModel,
+    MissingConfig,
+    InvalidConfig,
+    MissingTokenizer,
+    InvalidTokenizer,
+    MissingTensor,
+    UnexpectedEof,
+};
+
+pub const GGUF = struct {
+    /// 第一片；GPU/引擎有权按需要打开后续分片。
+    file: gguf.File,
+    /// 第一片文件路径。
+    path: []const u8,
+    /// 整个 GGUF split 的分片数（`split.count`，单文件为 1）。
+    shard_count: u64,
+    /// 该文件是否是分片的第一片。
+    first_shard: bool,
+};
+
+pub const Safetensors = struct {
+    store: safetensors.FileSet,
+    /// 模型目录路径（调用方提供的 path）。
+    directory: []const u8,
+    /// 配置解析后的 JSON 值；引擎的 Config 适配器直接读取它。
+    config: std.json.Value = .null,
+    /// 配置文件名：`config.json` 或 `params.json`。
+    config_name: []const u8,
+    config_format: ConfigFormat,
+};
+
+pub const TokenizerInfo = struct {
+    format: TokenizerFormat,
+    /// `tokenizer.json` / `tokenizer_config.json` / `tekken.json` 的路径；
+    /// GGUF 时为 null。
+    path: ?[]const u8 = null,
+    /// HF/GGUF 的 pre-tokenizer 名（例如 `qwen35`、`qwen4`、`tekken-num3`），
+    /// 目录格式从 tokenizer.json / params / tekken 推不出来时为 null。
+    pre: ?[]const u8 = null,
+};
+
+pub const ModelSource = union(ContainerFormat) {
+    gguf: GGUF,
+    safetensors_dir: Safetensors,
+
+    pub const Loaded = struct {
+        source: ModelSource,
+        config_format: ConfigFormat,
+        tokenizer: TokenizerInfo,
+        /// 统一探测出的架构名（`general.architecture` 或 `config.json` 的
+        /// `architectures[0]` / `params.json` 的 `model_type`）。
+        architecture: []const u8,
+        /// 模型提供给引擎的场景名（例如 `qwen4_moe`、`deepseek41`）。
+        model_type: ?[]const u8 = null,
+        /// GGUF 元数据或 safetensors 目录中的模型名。
+        name: []const u8,
+        /// 第一片 / 目录。
+        path: []const u8,
+        /// 可选 chat template 原文（GGUF `tokenizer.chat_template` 或目录的
+        /// `chat_template.jinja` / `tokenizer_config.json` 内嵌模板）。
+        chat_template: ?[]const u8 = null,
+        /// 张量数量。
+        tensor_count: usize,
+        started_maps: bool = false,
+    };
+
+    pub fn deinit(self: *ModelSource, io: Io) void {
+        switch (self.*) {
+            .gguf => |*g| {
+                var f = g.file;
+                f.deinit();
+            },
+            .safetensors_dir => |*s| {
+                s.store.deinit(io);
+            },
+        }
+    }
+
+    pub fn tensorCount(self: *const ModelSource) usize {
+        return switch (self.*) {
+            .gguf => |*g| g.file.tensors.len,
+            .safetensors_dir => |*s| s.store.tensors.len,
+        };
+    }
+};
+
+pub fn configValue(self: *const ModelSource.Loaded) ?std.json.Value {
+    return switch (self.source) {
+        .safetensors_dir => |*s| s.config,
+        .gguf => null,
+    };
+}
+
+pub fn findSafetensorsTensor(self: *const ModelSource.Loaded, name: []const u8) ?*const safetensors.Tensor {
+    return switch (self.source) {
+        .safetensors_dir => |*s| s.store.findTensor(name),
+        .gguf => null,
+    };
+}
+
+pub fn tensorData(self: *const ModelSource.Loaded, name: []const u8) ![]const u8 {
+    return switch (self.source) {
+        .safetensors_dir => |*s| s.store.tensorDataByName(name),
+        .gguf => |*g| {
+            const t = g.file.findTensor(name) orelse return error.MissingTensor;
+            return g.file.tensorData(t) catch return error.UnexpectedEof;
+        },
+    };
+}
+
+fn isDirectory(io: Io, path: []const u8) bool {
+    const st = (Io.Dir.cwd().statFile(io, path, .{})) catch return false;
+    return st.kind == .directory;
+}
+
+fn pathJoin(a: Allocator, dir: []const u8, name: []const u8) ![]u8 {
+    if (dir.len == 0) return a.dupe(u8, name);
+    if (dir[dir.len - 1] == '/') return std.fmt.allocPrint(a, "{s}{s}", .{ dir, name });
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name });
+}
+
+fn readJsonValue(a: Allocator, io: Io, path: []const u8) !std.json.Value {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
+    defer a.free(raw);
+    return std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .allocate = .alloc_always }) catch return error.InvalidConfig;
+}
+
+fn valueString(v: std.json.Value) ?[]const u8 {
+    return if (v == .string) v.string else null;
+}
+
+fn valueUint(v: std.json.Value) ?u64 {
+    return switch (v) {
+        .integer => if (v.integer >= 0) @intCast(v.integer) else null,
+        else => null,
+    };
+}
+
+fn ggufArchitecture(g: *const gguf.File) ![]const u8 {
+    return g.getString("general.architecture") orelse return error.UnsupportedModel;
+}
+
+fn ggufShardInfo(g: *const gguf.File) struct { count: u64, no: u64 } {
+    const count = g.getUint("split.count") orelse 1;
+    const no = g.getUint("split.no") orelse 0;
+    return .{ .count = if (count == 0) 1 else count, .no = no };
+}
+
+fn ggufTokenizer(g: *const gguf.File) TokenizerInfo {
+    if (g.findKey("tokenizer.ggml.tokens") == null) return .{ .format = .none };
+    return .{
+        .format = .gguf_vocab,
+        .pre = g.getString("tokenizer.ggml.pre"),
+    };
+}
+
+fn detectConfigPath(a: Allocator, io: Io, dir: []const u8) !struct { path: []const u8, name: []const u8, format: ConfigFormat, value: std.json.Value } {
+    const config_path = try pathJoin(a, dir, "config.json");
+    if (Io.Dir.cwd().access(io, config_path, .{})) |_| {
+        return .{ .path = config_path, .name = "config.json", .format = .hf_config_json, .value = try readJsonValue(a, io, config_path) };
+    } else |_| {}
+    const params_path = try pathJoin(a, dir, "params.json");
+    if (Io.Dir.cwd().access(io, params_path, .{})) |_| {
+        return .{ .path = params_path, .name = "params.json", .format = .mistral_params_json, .value = try readJsonValue(a, io, params_path) };
+    } else |_| {}
+    return error.MissingConfig;
+}
+
+fn detectHfArchitecture(root: *const std.json.Value) ?[]const u8 {
+    if (root.* != .object) return null;
+    if (root.object.get("architectures")) |arches| {
+        if (arches == .array and arches.array.items.len > 0) {
+            if (valueString(arches.array.items[0])) |s| return s;
+        }
+    }
+    if (root.object.get("model_type")) |mt| if (valueString(mt)) |s| return s;
+    if (root.object.get("text_config")) |tc| {
+        if (tc == .object) {
+            if (tc.object.get("model_type")) |mt| if (valueString(mt)) |s| return s;
+            if (tc.object.get("architectures")) |arches| {
+                if (arches == .array and arches.array.items.len > 0) if (valueString(arches.array.items[0])) |s| return s;
+            }
+        }
+    }
+    return null;
+}
+
+fn detectMistralArchitecture(root: *const std.json.Value) ?[]const u8 {
+    if (root.* != .object) return null;
+    if (root.object.get("model_type")) |mt| if (valueString(mt)) |s| return s;
+    if (root.object.get("architecture")) |arch| if (valueString(arch)) |s| return s;
+    if (root.object.get("hybrid_layer_pattern") != null) return "nemochonk";
+    if (root.object.get("n_layers") != null and root.object.get("dim") != null) return "mistral";
+    return null;
+}
+
+fn findOptionalFile(a: Allocator, io: Io, dir: []const u8, names: []const []const u8) !?[]const u8 {
+    for (names) |n| {
+        const p = try pathJoin(a, dir, n);
+        if (Io.Dir.cwd().access(io, p, .{})) |_| return p else |_| {}
+    }
+    return null;
+}
+
+fn detectTokenizer(a: Allocator, io: Io, dir: []const u8) !TokenizerInfo {
+    if (try findOptionalFile(a, io, dir, &.{ "tekken.json", "tokenizer.model.v3", "tokenizer.json" })) |p| {
+        if (std.mem.endsWith(u8, p, "tekken.json")) {
+            return .{ .format = .tekken_json, .path = p, .pre = "tekken-num3" };
+        }
+        if (std.mem.endsWith(u8, p, "tokenizer.model.v3")) {
+            return .{ .format = .none, .path = p };
+        }
+        // HF tokenizer.json：读取 pre_tokenizer / normalizer 的字段只能做粗探测；
+        // 具体预处理规则由 tokenizer 层按 JSON 内容选择。
+        return .{ .format = .hf_tokenizer_json, .path = p };
+    }
+    return .{ .format = .none };
+}
+
+fn detectChatTemplate(a: Allocator, io: Io, dir: []const u8) !?[]const u8 {
+    if (try findOptionalFile(a, io, dir, &.{"chat_template.jinja"})) |p| {
+        return Io.Dir.cwd().readFileAlloc(io, p, a, .limited(4 << 20)) catch null;
+    }
+    if (try findOptionalFile(a, io, dir, &.{"chat_template.json"})) |p| {
+        if (readJsonValue(a, io, p)) |v| {
+            if (v == .object) {
+                const ct = v.object.get("chat_template") orelse return null;
+                if (valueString(ct)) |s| return try a.dupe(u8, s);
+            }
+        } else |_| {}
+    }
+    if (try findOptionalFile(a, io, dir, &.{"tokenizer_config.json"})) |p| {
+        if (readJsonValue(a, io, p)) |v| {
+            if (v == .object) {
+                const ct = v.object.get("chat_template") orelse return null;
+                if (valueString(ct)) |s| return try a.dupe(u8, s);
+            }
+        } else |_| {}
+    }
+    return null;
+}
+
+fn detectModelName(a: Allocator, root: *const std.json.Value) ![]const u8 {
+    if (root.* == .object) {
+        if (root.object.get("_name_or_path")) |v| if (valueString(v)) |s| return try a.dupe(u8, s);
+        if (root.object.get("name")) |v| if (valueString(v)) |s| return try a.dupe(u8, s);
+    }
+    return "";
+}
+
+/// 加载并探测模型源。`path` 可以是 GGUF 文件、safetensors 文件或模型目录。
+///
+/// 返回的对象借用 `arena` 持有配置/名字字符串，`ModelSource` 本体拥有 mmap；
+/// 调用方必须在释放 arena 之前调用 `source.deinit(io)`。
+pub fn load(arena: Allocator, io: Io, path: []const u8) !ModelSource.Loaded {
+    if (path.len == 0) return error.EmptyPath;
+    if (isDirectory(io, path)) {
+        return loadDirectory(arena, io, path);
+    }
+    // 文件：按 magic 区分 GGUF。
+    if (std.mem.endsWith(u8, path, ".gguf")) {
+        return loadGguf(arena, io, path);
+    }
+    // 也允许没有 .gguf 后缀的文件：读取前 4 字节判断 magic。
+    if (Io.Dir.cwd().openFile(io, path, .{})) |f| {
+        defer f.close(io);
+        var head: [4]u8 = undefined;
+        var r = f.reader(io, &head);
+        if (r.interface.take(4)) |bytes| {
+            if (bytes.len == 4 and std.mem.eql(u8, bytes, "GGUF")) return loadGguf(arena, io, path);
+        } else |_| {}
+    } else |_| {}
+    return error.UnsupportedModel;
+}
+
+fn loadGguf(arena: Allocator, io: Io, path: []const u8) !ModelSource.Loaded {
+    const file_handle = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file_handle.close(io);
+    const st = try file_handle.stat(io);
+    var mm = try file_handle.createMemoryMap(io, .{ .len = @intCast(st.size), .populate = false, .protection = .{ .read = true } });
+    errdefer mm.destroy(io);
+    var g = try gguf.parse(arena, mm.memory);
+    errdefer g.deinit();
+    const arch = try ggufArchitecture(&g);
+    const shard = ggufShardInfo(&g);
+    if (shard.no != 0) return error.UnsupportedModel;
+    const template = if (g.getString("tokenizer.chat_template")) |s| try arena.dupe(u8, s) else null;
+    const name = if (g.getString("general.name")) |s| try arena.dupe(u8, s) else try arena.dupe(u8, path);
+    // file 持有 memory map 的仅 data 切片；g 的 deinit 在 source.deinit 中处理。
+    return .{
+        .source = .{ .gguf = .{ .file = g, .path = try arena.dupe(u8, path), .shard_count = shard.count, .first_shard = true } },
+        .config_format = .gguf_kv,
+        .tokenizer = ggufTokenizer(&g),
+        .architecture = arch,
+        .model_type = arch,
+        .name = name,
+        .path = try arena.dupe(u8, path),
+        .chat_template = template,
+        .tensor_count = g.tensors.len,
+    };
+}
+
+fn loadDirectory(arena: Allocator, io: Io, dir: []const u8) !ModelSource.Loaded {
+    const cfg = detectConfigPath(arena, io, dir) catch return error.MissingConfig;
+    const arch = if (cfg.format == .mistral_params_json)
+        detectMistralArchitecture(&cfg.value)
+    else
+        detectHfArchitecture(&cfg.value);
+    if (arch == null) return error.UnsupportedModel;
+    // 模型目录可能是 HF (`config.json`) 或 Mistral (`params.json`)。两者都要求
+    // 存在 safetensors 权重；实际文件由 safetensors.loadDir 解析。
+    var store = safetensors.loadDir(arena, io, dir) catch return error.UnsupportedModel;
+    errdefer store.deinit(io);
+    const tok = try detectTokenizer(arena, io, dir);
+    const template = try detectChatTemplate(arena, io, dir);
+    const name = try detectModelName(arena, &cfg.value);
+    const model_type: ?[]const u8 = if (cfg.format == .mistral_params_json and cfg.value == .object)
+        (if (cfg.value.object.get("model_type")) |v| valueString(v) else null)
+    else if (cfg.format == .hf_config_json and cfg.value == .object) blk: {
+        if (cfg.value.object.get("text_config")) |tc| {
+            if (tc == .object) if (tc.object.get("model_type")) |v| if (valueString(v)) |s| break :blk s;
+        }
+        break :blk if (cfg.value.object.get("model_type")) |v| valueString(v) else null;
+    } else null;
+    return .{
+        .source = .{ .safetensors_dir = .{
+            .store = store,
+            .directory = try arena.dupe(u8, dir),
+            .config_name = cfg.name,
+            .config_format = cfg.format,
+            .config = cfg.value,
+        } },
+        .config_format = cfg.format,
+        .tokenizer = tok,
+        .architecture = arch.?,
+        .model_type = model_type,
+        .name = if (name.len != 0) name else try arena.dupe(u8, dir),
+        .path = try arena.dupe(u8, dir),
+        .chat_template = template,
+        .tensor_count = store.tensors.len,
+    };
+}
+
+test "model_source: GGUF 与 safetensors 目录探测及配置格式" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 最小 GGUF 文件：只有 general.architecture 一个 KV。
+    var w = std.Io.Writer.Allocating.init(a);
+    defer w.deinit();
+    try w.writer.writeAll("GGUF");
+    try w.writer.writeInt(u32, 3, .little);
+    try w.writer.writeInt(u64, 0, .little);
+    try w.writer.writeInt(u64, 1, .little);
+    const key = "general.architecture";
+    try w.writer.writeInt(u64, key.len, .little);
+    try w.writer.writeAll(key);
+    try w.writer.writeInt(u32, 8, .little);
+    const val = "qwen4exp";
+    try w.writer.writeInt(u64, val.len, .little);
+    try w.writer.writeAll(val);
+    try w.writer.splatByteAll(0, std.mem.alignForward(usize, w.written().len, 32) - w.written().len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = w.written() });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const gguf_path = try std.fmt.allocPrint(a, "{s}/m.gguf", .{buf[0..n]});
+    defer a.free(gguf_path);
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var loaded = try load(arena.allocator(), io, gguf_path);
+        defer loaded.source.deinit(io);
+        try std.testing.expect(loaded.source == .gguf);
+        try std.testing.expectEqual(ConfigFormat.gguf_kv, loaded.config_format);
+        try std.testing.expectEqualStrings("qwen4exp", loaded.architecture);
+        try std.testing.expectEqual(TokenizerFormat.none, loaded.tokenizer.format);
+    }
+
+    // safetensors 目录：config.json + model.safetensors + tokenizer.json
+    const dir = try std.fmt.allocPrint(a, "{s}/st", .{buf[0..n]});
+    defer a.free(dir);
+    try tmp.dir.createDirPath(io, "st");
+    try tmp.dir.writeFile(io, .{ .sub_path = "st/config.json", .data = "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"model_type\":\"qwen4_moe\",\"text_config\":{\"model_type\":\"qwen4_moe\"}}" });
+    {
+        var header_buf: [128]u8 = undefined;
+        const header = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+        std.mem.writeInt(u64, header_buf[0..8], header.len, .little);
+        @memcpy(header_buf[8 .. 8 + header.len], header);
+        var st_data: [8 + 128 + 4]u8 = undefined;
+        const hlen = 8 + header.len;
+        @memcpy(st_data[0..hlen], header_buf[0..hlen]);
+        @memcpy(st_data[hlen..][0..4], &[_]u8{ 0x00, 0x00, 0x80, 0x3f });
+        try tmp.dir.writeFile(io, .{ .sub_path = "st/model.safetensors", .data = st_data[0 .. hlen + 4] });
+        try tmp.dir.writeFile(io, .{ .sub_path = "st/tokenizer.json", .data = "{}" });
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var l = try load(arena.allocator(), io, dir);
+        defer l.source.deinit(io);
+        try std.testing.expect(l.source == .safetensors_dir);
+        try std.testing.expectEqual(ConfigFormat.hf_config_json, l.config_format);
+        try std.testing.expectEqualStrings("Qwen4MoeForConditionalGeneration", l.architecture);
+        try std.testing.expectEqual(TokenizerFormat.hf_tokenizer_json, l.tokenizer.format);
+        try std.testing.expectEqual(@as(usize, 1), l.tensor_count);
+        const t = findSafetensorsTensor(&l, "w") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(safetensors.DType.f32, t.dtype);
+    }
+
+    // Mistral 原生目录：params.json + tekken.json + safetensors。
+    try tmp.dir.createDirPath(io, "mistral");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mistral/params.json", .data = "{\"model_type\":\"mistral_large4\",\"dim\":16,\"n_layers\":2,\"moe\":{}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mistral/tekken.json", .data = "{\"config\":{\"pattern\":\"x\"},\"vocab\":[]}" });
+    {
+        var header_buf: [128]u8 = undefined;
+        const header = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
+        const hlen = 8 + header.len;
+        std.mem.writeInt(u64, header_buf[0..8], header.len, .little);
+        @memcpy(header_buf[8 .. 8 + header.len], header);
+        var st_data: [8 + 128 + 2]u8 = undefined;
+        @memcpy(st_data[0..hlen], header_buf[0..hlen]);
+        @memcpy(st_data[hlen..][0..2], &[_]u8{ 0x00, 0x3f });
+        try tmp.dir.writeFile(io, .{ .sub_path = "mistral/model.safetensors", .data = st_data[0 .. hlen + 2] });
+        const mdir = try std.fmt.allocPrint(a, "{s}/mistral", .{buf[0..n]});
+        defer a.free(mdir);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var l = try load(arena.allocator(), io, mdir);
+        defer l.source.deinit(io);
+        try std.testing.expectEqual(ConfigFormat.mistral_params_json, l.config_format);
+        try std.testing.expectEqual(TokenizerFormat.tekken_json, l.tokenizer.format);
+        try std.testing.expectEqualStrings("mistral_large4", l.architecture);
+    }
+}

@@ -7,6 +7,8 @@ const std = @import("std");
 pub const vision = @import("vision/qwen.zig");
 pub const process_env = @import("process_env.zig");
 pub const gguf = @import("gguf.zig");
+pub const safetensors = @import("safetensors.zig");
+pub const model_source = @import("model_source.zig");
 pub const backend = @import("backend.zig");
 pub const backend_cpu = @import("backends/cpu/backend.zig");
 pub const backend_cuda = @import("backends/cuda/backend.zig");
@@ -54,6 +56,11 @@ test {
 
 test {
     _ = @import("tui/root.zig");
+}
+
+test {
+    _ = @import("safetensors.zig");
+    _ = @import("model_source.zig");
 }
 
 test {
