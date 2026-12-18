@@ -35,6 +35,8 @@ pub var cudart_debug_rollback = false;
 /// 依赖）。
 pub var spec_dummy_alloc = false;
 const gguf = @import("../gguf.zig");
+const model_source = @import("../model_source.zig");
+const hf_map = @import("hf_map.zig");
 const backend = @import("../backend.zig");
 const adapter_mod = @import("../adapter.zig");
 const backend_cpu = @import("../backends/cpu/backend.zig");
@@ -558,6 +560,10 @@ pub var prof_emb: f64 = 0;
 pub const Engine = struct {
     alloc: std.mem.Allocator,
     cfg: Config,
+    /// 统一模型源：GGUF 或 safetensors 目录；引擎持有它的 mmap 生命周期。
+    source: model_source.ModelSource,
+    /// 包含配置、分词器信息与模板的完整探测结果；随 ModelSource 内存存活。
+    loaded: *const model_source.ModelSource.Loaded,
     g: gguf.File,
     mm: std.Io.File.MemoryMap,
     file: std.Io.File,
@@ -1088,26 +1094,36 @@ pub const Engine = struct {
             const ncpu = std.Thread.getCpuCount() catch 1;
             nt = @min(16, ncpu);
         }
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.OpenFailed;
-        errdefer file.close(io);
-        const stat = file.stat(io) catch return error.OpenFailed;
-        const file_size: usize = @intCast(stat.size);
-        var mm = std.Io.File.MemoryMap.create(io, file, .{
-            .len = file_size,
-            .protection = .{ .read = true },
-        }) catch |e2| {
-            file.close(io);
-            return e2;
+        const loaded_source = try model_source.load(alloc, io, path);
+        const cfg_view: hf_map.ConfigView = switch (loaded_source.source) {
+            .gguf => .{ .gguf = &loaded_source.source.gguf.file },
+            .safetensors_dir => .{ .json = &loaded_source },
         };
-        errdefer mm.destroy(io);
-
-        var g = try gguf.parse(alloc, mm.memory);
-        errdefer g.deinit();
+        var g: gguf.File = undefined;
+        var mm: std.Io.File.MemoryMap = undefined;
+        const file: ?std.Io.File = null;
+        switch (loaded_source.source) {
+            .gguf => |*srcg| {
+                // 复用 ModelSource 已经映射好的第一片 GGUF 元数据，避免重复打开。
+                g = srcg.file;
+                mm = srcg.map;
+            },
+            .safetensors_dir => {},
+        }
 
         if (context_size) |size| {
             // attn.cu 的 WK_ATTN_MAX_ROWS 决定每个头的概率缓冲区跨距。
             if (backend_kind == .cuda and size > 8192) return error.CudaAttentionContextExceeds8192;
-            if (size > (g.getUint("qwen35.context_length") orelse max_seq)) return error.ContextLengthExceeded;
+            const model_ctx = cfg_view.getUint("qwen35.context_length") orelse cfg_view.getUint("qwen35.max_position_embeddings") orelse max_seq;
+            if (size > model_ctx) return error.ContextLengthExceeded;
+        }
+
+        const loaded_ptr = try alloc.create(model_source.ModelSource.Loaded);
+        errdefer alloc.destroy(loaded_ptr);
+        loaded_ptr.* = loaded_source;
+        errdefer {
+            var ms = loaded_ptr.source;
+            ms.deinit(io);
         }
 
         // Create the hardware backend now that the file is parsed: the CPU
@@ -1126,7 +1142,11 @@ pub const Engine = struct {
             inline else => |k| blk: {
                 const BackendImpl = backendImplFor(k);
                 const p = try alloc.create(BackendImpl);
-                p.* = BackendImpl.init(alloc, &g);
+                if (@hasDecl(BackendImpl, "initFromSource")) {
+                    p.* = BackendImpl.initFromSource(alloc, &g, loaded_ptr);
+                } else {
+                    p.* = BackendImpl.init(alloc, &g);
+                }
                 break :blk p.exec();
             },
         };
@@ -1147,55 +1167,51 @@ pub const Engine = struct {
         // index `cfg.n_layers`.  `cfg.n_layers` stays 64 so every existing
         // loop, cache sizing and `isFullAttention` call keeps its meaning.
         var n_nextn: u32 = 0;
-        if (g.getUint("qwen35.block_count")) |v| {
+        if (cfg_view.getUint("qwen35.block_count")) |v| {
             cfg.n_layers = @intCast(v);
-            if (g.getUint("qwen35.nextn_predict_layers")) |n| n_nextn = @intCast(n);
+            if (cfg_view.getUint("qwen35.nextn_predict_layers")) |n| n_nextn = @intCast(n);
         }
         const spec = request_spec and n_nextn > 0;
         if (n_nextn > 0 and n_nextn < cfg.n_layers) cfg.n_layers -= n_nextn;
-        if (g.getUint("qwen35.embedding_length")) |v| cfg.hidden = @intCast(v);
-        if (g.getUint("qwen35.feed_forward_length")) |v| cfg.n_ff = @intCast(v);
-        if (g.getUint("qwen35.attention.head_count")) |v| cfg.n_heads = @intCast(v);
-        if (g.getUint("qwen35.attention.head_count_kv")) |v| cfg.n_kv_heads = @intCast(v);
-        if (g.getUint("qwen35.attention.key_length")) |v| cfg.head_dim = @intCast(v);
-        if (g.getUint("qwen35.full_attention_interval")) |v| cfg.full_attention_interval = @intCast(v);
-        if (g.getFloat("qwen35.attention.layer_norm_rms_epsilon")) |v| cfg.rms_eps = @floatCast(v);
-        if (g.getUint("qwen35.ssm.state_size")) |v| cfg.gdn_head_dim = @intCast(v);
-        if (g.getUint("qwen35.ssm.time_step_rank")) |_| {} // informational
-        if (g.getUint("qwen35.ssm.conv_kernel")) |v| cfg.conv_kernel = @intCast(v);
+        if (cfg_view.getUint("qwen35.embedding_length")) |v| cfg.hidden = @intCast(v);
+        if (cfg_view.getUint("qwen35.feed_forward_length")) |v| cfg.n_ff = @intCast(v);
+        if (cfg_view.getUint("qwen35.attention.head_count")) |v| cfg.n_heads = @intCast(v);
+        if (cfg_view.getUint("qwen35.attention.head_count_kv")) |v| cfg.n_kv_heads = @intCast(v);
+        if (cfg_view.getUint("qwen35.attention.key_length")) |v| cfg.head_dim = @intCast(v);
+        if (cfg_view.getUint("qwen35.full_attention_interval")) |v| cfg.full_attention_interval = @intCast(v);
+        if (cfg_view.getFloat("qwen35.attention.layer_norm_rms_epsilon")) |v| cfg.rms_eps = @floatCast(v);
+        if (cfg_view.getUint("qwen35.ssm.state_size")) |v| cfg.gdn_head_dim = @intCast(v);
+        if (cfg_view.getUint("qwen35.ssm.time_step_rank")) |_| {} // informational
+        if (cfg_view.getUint("qwen35.ssm.conv_kernel")) |v| cfg.conv_kernel = @intCast(v);
         // qwen35.ssm.inner_size = value_dim = num_v_heads * head_dim
-        if (g.getUint("qwen35.ssm.inner_size")) |v| {
+        if (cfg_view.getUint("qwen35.ssm.inner_size")) |v| {
             cfg.gdn_n_heads = @intCast(v / cfg.gdn_head_dim);
         }
         // qwen35.ssm.group_count = k/q head count (== v heads on 0.8B, half on 4B)
-        if (g.getUint("qwen35.ssm.group_count")) |v| {
+        if (cfg_view.getUint("qwen35.ssm.group_count")) |v| {
             cfg.gdn_num_k_heads = @intCast(v);
         }
-        if (g.getFloat("qwen35.rope.freq_base")) |v| cfg.rope_freq_base = @floatCast(v);
-        if (g.getUint("qwen35.rope.dimension_count")) |v| {
+        if (cfg_view.getFloat("qwen35.rope.freq_base")) |v| cfg.rope_freq_base = @floatCast(v);
+        if (cfg_view.getUint("qwen35.rope.dimension_count")) |v| {
             cfg.rotary_dim = @intCast(v);
         }
-        if (g.findKey("qwen35.rope.dimension_sections")) |v| {
-            if (v.* == .array and v.array.element_type == .int32 and v.array.count == 4) {
-                var r = gguf.arrayReader(&g, v.array);
-                for (&cfg.rope_sections) |*sec| {
-                    sec.* = @intCast(try gguf.arrayElemU64(&r, .int32));
-                }
-            }
-        }
-        if (g.getUint("tokenizer.ggml.eos_token_id")) |v| cfg.eos_token_id = @intCast(v);
-        if (g.getUint("tokenizer.ggml.vocab_size")) |v| cfg.vocab = @intCast(v);
+        if (cfg_view.ropeSections()) |secs| cfg.rope_sections = secs;
+        if (loaded_source.eosTokenId()) |v| cfg.eos_token_id = @intCast(v);
+        if (loaded_source.vocabSize()) |v| cfg.vocab = @intCast(v);
 
         const e = out;
+        out.loaded = loaded_ptr;
         e.* = Engine{
             .limit = context_size orelse max_seq,
             .mtp_enabled = spec,
             .alloc = alloc,
             .cfg = cfg,
             .backend_kind = backend_kind,
+            .source = loaded_ptr.source,
+            .loaded = loaded_ptr,
             .g = g,
             .mm = mm,
-            .file = file,
+            .file = file orelse undefined,
             .io = io,
             .owns_io = null,
             .token_embd = .{ .f32 = &.{} },
@@ -1232,14 +1248,14 @@ pub const Engine = struct {
         // parallelizes a matvec, and a GPU backend has no use for it.
         exec.setThreads(io, nt);
 
-        e.token_embd = try exec.loadLinear("token_embd.weight");
+        e.token_embd = try out.loadLin("token_embd.weight");
         // 27B+ has an untied lm_head (`output.weight`, same [vocab,hidden]
         // layout); 0.8B/2B/4B tie it to the embedding (key absent -> null).
-        e.output_weight = exec.loadLinear("output.weight") catch |err| switch (err) {
+        e.output_weight = out.loadLin("output.weight") catch |err| switch (err) {
             error.MissingTensor => null,
             else => return err,
         };
-        e.output_norm = try exec.loadVecF32("output_norm.weight");
+        e.output_norm = try out.loadVec("output_norm.weight");
 
         const n_layers = cfg.n_layers;
         // One EXTRA slot for the trailing nextn block when it exists: it lives
@@ -1274,11 +1290,11 @@ pub const Engine = struct {
             var b2: [64]u8 = undefined;
             const idx: u32 = @intCast(li);
             const lw = LayerWeights{
-                .attn_norm = try exec.loadVecF32(std.fmt.bufPrint(&b1, "blk.{d}.attn_norm.weight", .{idx}) catch unreachable),
-                .post_attention_norm = try exec.loadVecF32(std.fmt.bufPrint(&b2, "blk.{d}.post_attention_norm.weight", .{idx}) catch unreachable),
-                .ffn_gate = try exec.loadLinear(tname(&b1, "blk.{d}.ffn_gate.weight", idx)),
-                .ffn_up = try exec.loadLinear(tname(&b2, "blk.{d}.ffn_up.weight", idx)),
-                .ffn_down = try exec.loadLinear(tname(&b1, "blk.{d}.ffn_down.weight", idx)),
+                .attn_norm = try out.loadVec(std.fmt.bufPrint(&b1, "blk.{d}.attn_norm.weight", .{idx}) catch unreachable),
+                .post_attention_norm = try out.loadVec(std.fmt.bufPrint(&b2, "blk.{d}.post_attention_norm.weight", .{idx}) catch unreachable),
+                .ffn_gate = try out.loadLin(tname(&b1, "blk.{d}.ffn_gate.weight", idx)),
+                .ffn_up = try out.loadLin(tname(&b2, "blk.{d}.ffn_up.weight", idx)),
+                .ffn_down = try out.loadLin(tname(&b1, "blk.{d}.ffn_down.weight", idx)),
             };
             e.layers[li] = lw;
             loaded += 1;
@@ -1351,22 +1367,22 @@ pub const Engine = struct {
             var b1: [64]u8 = undefined;
             var b2: [64]u8 = undefined;
             if (cfg.isFullAttention(@intCast(li))) {
-                e.layers[li].attn_q = try exec.loadLinear(tname(&b1, "blk.{d}.attn_q.weight", idx));
-                e.layers[li].attn_k = try exec.loadLinear(tname(&b2, "blk.{d}.attn_k.weight", idx));
-                e.layers[li].attn_v = try exec.loadLinear(tname(&b1, "blk.{d}.attn_v.weight", idx));
-                e.layers[li].attn_q_norm = try exec.loadVecF32(tname(&b2, "blk.{d}.attn_q_norm.weight", idx));
-                e.layers[li].attn_k_norm = try exec.loadVecF32(tname(&b1, "blk.{d}.attn_k_norm.weight", idx));
-                e.layers[li].attn_output = try exec.loadLinear(tname(&b2, "blk.{d}.attn_output.weight", idx));
+                e.layers[li].attn_q = try e.loadLin(tname(&b1, "blk.{d}.attn_q.weight", idx));
+                e.layers[li].attn_k = try e.loadLin(tname(&b2, "blk.{d}.attn_k.weight", idx));
+                e.layers[li].attn_v = try e.loadLin(tname(&b1, "blk.{d}.attn_v.weight", idx));
+                e.layers[li].attn_q_norm = try e.loadVec(tname(&b2, "blk.{d}.attn_q_norm.weight", idx));
+                e.layers[li].attn_k_norm = try e.loadVec(tname(&b1, "blk.{d}.attn_k_norm.weight", idx));
+                e.layers[li].attn_output = try e.loadLin(tname(&b2, "blk.{d}.attn_output.weight", idx));
             } else {
-                e.layers[li].attn_qkv = try exec.loadLinear(tname(&b1, "blk.{d}.attn_qkv.weight", idx));
-                e.layers[li].attn_gate = try exec.loadLinear(tname(&b2, "blk.{d}.attn_gate.weight", idx));
-                e.layers[li].ssm_alpha = try exec.loadLinear(tname(&b1, "blk.{d}.ssm_alpha.weight", idx));
-                e.layers[li].ssm_beta = try exec.loadLinear(tname(&b2, "blk.{d}.ssm_beta.weight", idx));
-                e.layers[li].ssm_conv1d = try exec.loadVecF32(tname(&b1, "blk.{d}.ssm_conv1d.weight", idx));
-                e.layers[li].ssm_dt_bias = try exec.loadVecF32(tname(&b2, "blk.{d}.ssm_dt.bias", idx));
-                e.layers[li].ssm_a = try exec.loadVecF32(tname(&b1, "blk.{d}.ssm_a", idx));
-                e.layers[li].ssm_norm = try exec.loadVecF32(tname(&b2, "blk.{d}.ssm_norm.weight", idx));
-                e.layers[li].ssm_out = try exec.loadLinear(tname(&b1, "blk.{d}.ssm_out.weight", idx));
+                e.layers[li].attn_qkv = try e.loadLin(tname(&b1, "blk.{d}.attn_qkv.weight", idx));
+                e.layers[li].attn_gate = try e.loadLin(tname(&b2, "blk.{d}.attn_gate.weight", idx));
+                e.layers[li].ssm_alpha = try e.loadLin(tname(&b1, "blk.{d}.ssm_alpha.weight", idx));
+                e.layers[li].ssm_beta = try e.loadLin(tname(&b2, "blk.{d}.ssm_beta.weight", idx));
+                e.layers[li].ssm_conv1d = try e.loadVec(tname(&b1, "blk.{d}.ssm_conv1d.weight", idx));
+                e.layers[li].ssm_dt_bias = try e.loadVec(tname(&b2, "blk.{d}.ssm_dt.bias", idx));
+                e.layers[li].ssm_a = try e.loadVec(tname(&b1, "blk.{d}.ssm_a", idx));
+                e.layers[li].ssm_norm = try e.loadVec(tname(&b2, "blk.{d}.ssm_norm.weight", idx));
+                e.layers[li].ssm_out = try e.loadLin(tname(&b1, "blk.{d}.ssm_out.weight", idx));
             }
             loaded2 += 1;
         }
@@ -1385,28 +1401,28 @@ pub const Engine = struct {
             // The two layer norms are loaded by the FIRST loop above, which only
             // walks the decoder layers -- the nextn slot gets them here, or
             // `forwardFull`/`forwardMlp` would scale by an empty weight vector.
-            e.layers[li].attn_norm = try exec.loadVecF32(tname(&b1, "blk.{d}.attn_norm.weight", idx));
-            e.layers[li].post_attention_norm = try exec.loadVecF32(tname(&b2, "blk.{d}.post_attention_norm.weight", idx));
-            e.layers[li].ffn_gate = try exec.loadLinear(tname(&b1, "blk.{d}.ffn_gate.weight", idx));
-            e.layers[li].ffn_up = try exec.loadLinear(tname(&b2, "blk.{d}.ffn_up.weight", idx));
-            e.layers[li].ffn_down = try exec.loadLinear(tname(&b1, "blk.{d}.ffn_down.weight", idx));
-            e.layers[li].attn_q = try exec.loadLinear(tname(&b1, "blk.{d}.attn_q.weight", idx));
-            e.layers[li].attn_k = try exec.loadLinear(tname(&b2, "blk.{d}.attn_k.weight", idx));
-            e.layers[li].attn_v = try exec.loadLinear(tname(&b1, "blk.{d}.attn_v.weight", idx));
-            e.layers[li].attn_q_norm = try exec.loadVecF32(tname(&b2, "blk.{d}.attn_q_norm.weight", idx));
-            e.layers[li].attn_k_norm = try exec.loadVecF32(tname(&b1, "blk.{d}.attn_k_norm.weight", idx));
-            e.layers[li].attn_output = try exec.loadLinear(tname(&b2, "blk.{d}.attn_output.weight", idx));
+            e.layers[li].attn_norm = try e.loadVec(tname(&b1, "blk.{d}.attn_norm.weight", idx));
+            e.layers[li].post_attention_norm = try e.loadVec(tname(&b2, "blk.{d}.post_attention_norm.weight", idx));
+            e.layers[li].ffn_gate = try e.loadLin(tname(&b1, "blk.{d}.ffn_gate.weight", idx));
+            e.layers[li].ffn_up = try e.loadLin(tname(&b2, "blk.{d}.ffn_up.weight", idx));
+            e.layers[li].ffn_down = try e.loadLin(tname(&b1, "blk.{d}.ffn_down.weight", idx));
+            e.layers[li].attn_q = try e.loadLin(tname(&b1, "blk.{d}.attn_q.weight", idx));
+            e.layers[li].attn_k = try e.loadLin(tname(&b2, "blk.{d}.attn_k.weight", idx));
+            e.layers[li].attn_v = try e.loadLin(tname(&b1, "blk.{d}.attn_v.weight", idx));
+            e.layers[li].attn_q_norm = try e.loadVec(tname(&b2, "blk.{d}.attn_q_norm.weight", idx));
+            e.layers[li].attn_k_norm = try e.loadVec(tname(&b1, "blk.{d}.attn_k_norm.weight", idx));
+            e.layers[li].attn_output = try e.loadLin(tname(&b2, "blk.{d}.attn_output.weight", idx));
             loaded2 += 1;
             // `eh_proj` is [2*hidden, hidden]; `Nextn` owns it because it is
             // not part of a decoder layer's weight set.
-            const eh_proj = try exec.loadLinear(tname(&b1, "blk.{d}.nextn.eh_proj.weight", idx));
+            const eh_proj = try e.loadLin(tname(&b1, "blk.{d}.nextn.eh_proj.weight", idx));
             errdefer exec.freeLinear(eh_proj);
             e.nextn = Nextn{
                 .input = try exec.allocBuf(2 * cfg.hidden),
                 .eh_proj = eh_proj,
-                .enorm = try exec.loadVecF32(tname(&b2, "blk.{d}.nextn.enorm.weight", idx)),
-                .hnorm = try exec.loadVecF32(tname(&b1, "blk.{d}.nextn.hnorm.weight", idx)),
-                .shared_head_norm = try exec.loadVecF32(tname(&b2, "blk.{d}.nextn.shared_head_norm.weight", idx)),
+                .enorm = try e.loadVec(tname(&b2, "blk.{d}.nextn.enorm.weight", idx)),
+                .hnorm = try e.loadVec(tname(&b1, "blk.{d}.nextn.hnorm.weight", idx)),
+                .shared_head_norm = try e.loadVec(tname(&b2, "blk.{d}.nextn.shared_head_norm.weight", idx)),
                 .li = li,
             };
         }
@@ -1573,6 +1589,59 @@ pub const Engine = struct {
         return std.fmt.bufPrint(buf, fmt, .{idx}) catch unreachable;
     }
 
+    fn loadLin(self: *Engine, name: []const u8) backend.LoadError!LinearW {
+        if (self.source == .safetensors_dir) {
+            const mapped = hf_map.resolveTensorName(self.alloc, self.loaded, name) catch return error.OutOfMemory;
+            return self.exec.loadLinear(mapped);
+        }
+        return self.exec.loadLinear(name);
+    }
+
+    fn loadVec(self: *Engine, name: []const u8) backend.LoadError!backend.Buf {
+        if (self.source == .safetensors_dir) {
+            const mapped = hf_map.resolveTensorName(self.alloc, self.loaded, name) catch return error.OutOfMemory;
+            const raw = @import("../backends/cpu/backend.zig").loadTensorF32Source(self.alloc, &self.g, self.loaded, mapped) catch |err| return switch (err) {
+                error.MissingTensor => error.MissingTensor,
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.UnsupportedTensorType,
+            };
+            // HF 权重与 GGUF 的导出约定不同：
+            //  * Qwen3_5RMSNorm 家族在 GGUF 中已经折入 (1+w)，HF 存的是原值 w；
+            //  * GGUF 的 ssm_a 是 -exp(A_log)，HF 存原始 A_log；
+            //  * GGUF 的 ssm_conv1d 是通道优先 [4, conv_dim]，HF conv1d 是
+            //    [conv_dim, 1, K] 的逐通道连续排列，需转置为通道优先。
+            const fold_plus_one = std.mem.endsWith(u8, mapped, "input_layernorm.weight") or
+                std.mem.endsWith(u8, mapped, "post_attention_layernorm.weight") or
+                std.mem.endsWith(u8, mapped, "q_norm.weight") or
+                std.mem.endsWith(u8, mapped, "k_norm.weight") or
+                std.mem.endsWith(u8, mapped, "model.language_model.norm.weight") or
+                std.mem.endsWith(u8, mapped, "mtp.pre_fc_norm_embedding.weight") or
+                std.mem.endsWith(u8, mapped, "mtp.pre_fc_norm_hidden.weight") or
+                std.mem.endsWith(u8, mapped, "mtp.norm.weight");
+            if (fold_plus_one) {
+                for (raw) |*v| v.* += 1.0;
+            } else if (std.mem.endsWith(u8, mapped, "A_log")) {
+                for (raw) |*v| v.* = -@exp(v.*);
+            }
+            return self.uploadBufFromF32(raw);
+        }
+        return self.exec.loadVecF32(name);
+    }
+
+    /// 把主机 f32 向量上传/登记为后端 Buf；CPU 直接包 slice，CUDA 通过
+    /// `loadVecF32` 不可复用（没有名字），因此构造一个临时 Buf 走 copyFromHost。
+    /// 目前仅 CPU safetensors 路径使用，CUDA 会走 copyFromHost 上传。
+    fn uploadBufFromF32(self: *Engine, data: []f32) backend.LoadError!backend.Buf {
+        // CPU backend 的 Buf 是 host slice；CUDA 需要上传，下面通过 allocBuf + copyFromHost。
+        if (self.source == .safetensors_dir and self.backend_kind == .cpu) {
+            return backend.Buf.wrap(data);
+        }
+        const buf = self.exec.allocBuf(data.len) catch return error.OutOfMemory;
+        self.exec.copyFromHost(self.gctx, buf, data);
+        self.alloc.free(data);
+        return buf;
+    }
+
 
     pub fn attachAdapterFile(self: *Engine, io: std.Io, path: []const u8) !void {
         var ad = try adapter_mod.Adapter.load(self.alloc, io, path);
@@ -1584,13 +1653,17 @@ pub const Engine = struct {
     /// 此会被后端复制/上传，因此调用方随后可释放 adapter 内存。目标名无法
     /// 匹配（未知层、非 LoRA 类型、维度不符）会清空本次已挂句柄并报错。
     pub fn attachAdapter(self: *Engine, ad: *const adapter_mod.Adapter) !void {
-        const model_quant: ?[]const u8 = if (self.g.getUint("general.file_type")) |ft|
-            adapter_mod.fileTypeQuantName(ft)
+        const model_quant: ?[]const u8 = if (self.source == .gguf)
+            (if (self.g.getUint("general.file_type")) |ft| adapter_mod.fileTypeQuantName(ft) else null)
         else
             null;
         if (ad.base_sha256 != null) {
             var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(self.mm.memory, &digest, .{});
+            if (self.source == .gguf) {
+                std.crypto.hash.sha2.Sha256.hash(self.mm.memory, &digest, .{});
+            } else {
+                @memset(&digest, 0);
+            }
             const hex_chars = "0123456789abcdef";
             var hex: [64]u8 = undefined;
             for (digest, 0..) |b, i| {
@@ -1853,9 +1926,9 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         self.freeAll();
-        self.g.deinit();
-        self.mm.destroy(self.io);
-        self.file.close(self.io);
+        // 资源和元数据都由 ModelSource 统一释放（GGUF 的 mmap 也归它）。
+        self.source.deinit(self.io);
+        self.alloc.destroy(self.loaded);
         // destroy the Threaded instance iff `load` created it
         if (self.owns_io) |t| {
             self.alloc.destroy(t);
@@ -3915,7 +3988,7 @@ pub const Engine = struct {
         // 27B IQ3_XXS 的验证宽度在 2–4 行之间，连续高接受率时扩展到三枚草稿。
         const gguf_mostly_iq3_xxs = 23;
         const tune_27b = e.backendKind() == .cuda and cfg.hidden == 5120 and cfg.n_layers == 64 and
-            e.g.getUint("general.file_type") == gguf_mostly_iq3_xxs;
+            e.source == .gguf and e.g.getUint("general.file_type") == gguf_mostly_iq3_xxs;
         e.verify_graphs = tune_27b and e.token_embd == .quant;
         // 固定长度 3 + 置信度早停（p_min=0.70）比自适应长度更稳：adaptive 在
         // 首枚命中率 EMA 上抖动，实测 27B 短提示 256 token 115.7 → 120.5 tok/s，
@@ -4491,6 +4564,8 @@ test "convStep: causal left-pad semantics" {
     var eng = Engine{
         .alloc = alloc,
         .cfg = .{},
+        .source = undefined,
+        .loaded = undefined,
         .g = undefined,
         .mm = undefined,
         .file = undefined,

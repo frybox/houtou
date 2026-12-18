@@ -1,6 +1,7 @@
 //! 根据 GGUF 声明的架构加载模型，并统一管理推理期间的模型生命周期。
 const std = @import("std");
 const gguf = @import("gguf.zig");
+const model_source = @import("model_source.zig");
 const backend = @import("backend.zig");
 const qwen3 = @import("engines/qwen3.zig");
 const qwen35 = @import("engines/qwen35.zig");
@@ -12,20 +13,38 @@ pub const Architecture = enum { qwen3, qwen35, qwen4exp, inkling2_loop, deepseek
 
 pub const Probe = union(enum) { known: Architecture, unknown: []const u8 };
 
-pub fn probeArch(arena: std.mem.Allocator, io: std.Io, path: []const u8) !Probe {
-    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const st = try file.stat(io);
-    if (st.size == 0) return error.EmptyFile;
-    // 探测只读 GGUF 元数据，单文件模型也可能包含很大的嵌入表。
-    var mm = try file.createMemoryMap(io, .{ .len = @intCast(st.size), .populate = false, .protection = .{ .read = true } });
-    defer mm.destroy(io);
-    var g = try gguf.parse(arena, mm.memory);
-    defer g.deinit();
-    const name = g.getString("general.architecture") orelse return error.MissingArchitecture;
-    if (std.meta.stringToEnum(Architecture, name)) |arch| return .{ .known = arch };
-    // 映射在返回时释放，未知架构名还要交给调用方输出诊断。
+fn architectureFromName(name: []const u8) ?Architecture {
+    if (std.meta.stringToEnum(Architecture, name)) |arch| return arch;
+    // HF `config.json` 写的是 Python 类名，而不是 GGUF 的短名。
+    if (std.mem.eql(u8, name, "Qwen4MoeForConditionalGeneration") or std.mem.eql(u8, name, "Qwen4MoEForConditionalGeneration") or std.mem.eql(u8, name, "qwen4_moe")) return .qwen4exp;
+    if (std.mem.eql(u8, name, "Qwen3ForCausalLM") or std.mem.eql(u8, name, "qwen3")) return .qwen3;
+    if (std.mem.eql(u8, name, "Qwen35ForConditionalGeneration") or std.mem.eql(u8, name, "Qwen3_5ForConditionalGeneration") or std.mem.eql(u8, name, "qwen3_5") or std.mem.eql(u8, name, "qwen3_5_text")) return .qwen35;
+    if (std.mem.eql(u8, name, "DeepseekV41ForCausalLM") or std.mem.eql(u8, name, "deepseek41")) return .deepseek41;
+    if (std.mem.eql(u8, name, "Inkling2LoopForConditionalGeneration")) return .inkling2_loop;
+    return null;
+}
+
+/// 从统一模型源探测架构。支持 GGUF 文件和 safetensors 目录（HF config.json /
+/// Mistral params.json）；映射在返回前释放，未知名称复制到 arena。
+pub fn probe(arena: std.mem.Allocator, io: std.Io, path: []const u8) !Probe {
+    var scratch = std.heap.ArenaAllocator.init(arena);
+    defer scratch.deinit();
+    var loaded = model_source.load(scratch.allocator(), io, path) catch |err| {
+        if (err == error.UnsupportedModel and path.len > 0) {
+            // 旧行为：GGUF 文件缺少 architecture 时返回 MissingArchitecture；
+            // 其它文件格式错误仍保留原始错误名。
+            return error.UnsupportedModel;
+        }
+        return err;
+    };
+    defer loaded.source.deinit(io);
+    const name = loaded.architecture;
+    if (architectureFromName(name)) |arch| return .{ .known = arch };
     return .{ .unknown = try arena.dupe(u8, name) };
+}
+
+pub fn probeArch(arena: std.mem.Allocator, io: std.Io, path: []const u8) !Probe {
+    return probe(arena, io, path);
 }
 
 pub const Options = struct {
@@ -100,6 +119,50 @@ pub const Engine = union(Architecture) {
     pub fn metadata(self: *Engine) *const gguf.File {
         return switch (self.*) {
             inline else => |*e| &e.g,
+        };
+    }
+
+    /// 当前引擎的模型源（GGUF 或 safetensors 目录）。
+    pub fn modelSource(self: *Engine) *const model_source.ModelSource {
+        return switch (self.*) {
+            inline else => |*e| &e.source,
+        };
+    }
+
+    /// 能提供 ModelSource 的引擎（目前是 qwen35）；其它引擎暂未迁移时返回 null。
+    pub fn loadedSource(self: *Engine) ?*const model_source.ModelSource.Loaded {
+        return switch (self.*) {
+            .qwen35 => |*e| e.loaded,
+            .qwen3 => |*e| e.loaded,
+            .qwen4exp => |*e| e.loaded,
+            else => null,
+        };
+    }
+
+    pub fn modelName(self: *Engine) []const u8 {
+        return switch (self.*) {
+            .qwen35 => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
+            .qwen3 => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
+            .qwen4exp => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
+            inline else => |*e| if (e.g.getString("general.name")) |n| n else "",
+        };
+    }
+
+    pub fn chatTemplate(self: *Engine) ?[]const u8 {
+        return switch (self.*) {
+            .qwen35 => |*e| if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template"),
+            .qwen3 => |*e| if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template"),
+            .qwen4exp => |*e| if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template"),
+            inline else => |*e| e.g.getString("tokenizer.chat_template"),
+        };
+    }
+
+    pub fn archName(self: *Engine) []const u8 {
+        return switch (self.*) {
+            .qwen35 => |*e| if (e.loaded.architecture.len > 0) e.loaded.architecture else (e.g.getString("general.architecture") orelse ""),
+            .qwen3 => |*e| if (e.loaded.architecture.len > 0) e.loaded.architecture else (e.g.getString("general.architecture") orelse ""),
+            .qwen4exp => |*e| if (e.loaded.architecture.len > 0) e.loaded.architecture else (e.g.getString("general.architecture") orelse ""),
+            inline else => |*e| e.g.getString("general.architecture") orelse "",
         };
     }
 

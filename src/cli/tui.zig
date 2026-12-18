@@ -352,6 +352,27 @@ fn loadThread(job: *LoadJob) void {
     app.shared.unlock();
 }
 
+fn engineStatsLayers(e: *houtou.engine.Engine, arch_name: []const u8) ?u64 {
+    _ = arch_name;
+    return switch (e.*) {
+        .qwen35 => |*x| x.cfg.n_layers,
+        .qwen3 => |*x| x.cfg.n_layers,
+        .qwen4exp => |*x| @intCast(x.layers.len),
+        .inkling2_loop => |*x| @intCast(x.layers.len),
+        .deepseek41 => |*x| @intCast(x.cfg.n_layers),
+    };
+}
+fn engineStatsHidden(e: *houtou.engine.Engine, arch_name: []const u8) ?u64 {
+    _ = arch_name;
+    return switch (e.*) {
+        .qwen35 => |*x| x.cfg.hidden,
+        .qwen3 => |*x| x.cfg.hidden,
+        .qwen4exp => |*x| @intCast(x.d),
+        .inkling2_loop => |*x| @intCast(x.d),
+        .deepseek41 => |*x| @intCast(x.cfg.dim),
+    };
+}
+
 fn loadModel(job: *LoadJob) !void {
     const app = job.app;
     const opts = job.opts;
@@ -373,16 +394,13 @@ fn loadModel(job: *LoadJob) !void {
     try app.engine_ptr.load(arch, a, io, opts.path, load);
     app.engine_valid = true;
 
-    app.tok = try houtou.tokenizer.Tokenizer.initFromGguf(a, app.engine_ptr.metadata());
+    app.tok = if (app.engine_ptr.loadedSource()) |src| try houtou.tokenizer.Tokenizer.initFromSource(a, io, src) else try houtou.tokenizer.Tokenizer.initFromGguf(a, app.engine_ptr.metadata());
     app.tok_valid = true;
 
-    const meta = app.engine_ptr.metadata();
     app.model_path = opts.path;
     app.model_name = std.fs.path.basename(opts.path);
-    if (meta.getString("general.name")) |name| {
-        if (name.len > 0) app.model_name = name;
-    }
-    const arch_name = meta.getString("general.architecture") orelse @tagName(arch);
+    if (app.engine_ptr.modelName().len > 0) app.model_name = app.engine_ptr.modelName();
+    const arch_name = app.engine_ptr.archName();
     app.arch_label = switch (arch) {
         .qwen35 => if (std.mem.eql(u8, arch_name, "qwen35")) "Qwen3.5" else arch_name,
         .qwen3 => "Qwen3",
@@ -397,12 +415,10 @@ fn loadModel(job: *LoadJob) !void {
         const threads = if (opts.load.threads == 0) 8 else opts.load.threads;
         app.device_label = try std.fmt.allocPrint(a, "{d} threads", .{threads});
     }
-    const key_layers = try std.fmt.allocPrint(a, "{s}.block_count", .{arch_name});
-    app.layers = meta.getUint(key_layers);
-    const key_hidden = try std.fmt.allocPrint(a, "{s}.embedding_length", .{arch_name});
-    app.hidden = meta.getUint(key_hidden);
+    app.layers = engineStatsLayers(app.engine_ptr, arch_name);
+    app.hidden = engineStatsHidden(app.engine_ptr, arch_name);
     if (arch != .qwen3 and arch != .deepseek41) {
-        const source = meta.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate;
+        const source = app.engine_ptr.chatTemplate() orelse return error.MissingChatTemplate;
         var diag: houtou.chat_template.Diagnostic = .{};
         app.template = houtou.chat_template.Template.compile(a, source, &diag) catch |e| return e;
     }

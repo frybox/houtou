@@ -25,6 +25,8 @@
 const std = @import("std");
 const process_env = @import("../process_env.zig");
 const gguf = @import("../gguf.zig");
+const model_source = @import("../model_source.zig");
+const hf_map = @import("hf_map.zig");
 const backend = @import("../backend.zig");
 const backend_cpu = @import("../backends/cpu/backend.zig");
 const sampler = @import("../sampler.zig");
@@ -55,6 +57,8 @@ pub const Config = struct {
 pub const Engine = struct {
     alloc: std.mem.Allocator,
     cfg: Config,
+    source: model_source.ModelSource,
+    loaded: *const model_source.ModelSource.Loaded,
     g: gguf.File,
     mm: std.Io.File.MemoryMap,
     file: std.Io.File,
@@ -182,29 +186,42 @@ pub const Engine = struct {
     /// Read `qwen3.*` metadata.  Every field the layer body needs is required:
     /// a missing key means the file is not this architecture, and guessing a
     /// default would produce a plausible but wrong model.
-    fn parseConfig(g: *const gguf.File) !Config {
+    fn parseConfig(v: hf_map.ConfigView, source: *const model_source.ModelSource.Loaded) !Config {
         const req = struct {
-            fn u(gg: *const gguf.File, key: []const u8) !u32 {
-                return @intCast(gg.getUint(key) orelse return error.BadConfig);
+            fn u(view: hf_map.ConfigView, key: []const u8) !u32 {
+                const x = view.getUint(key) orelse return error.BadConfig;
+                if (x > std.math.maxInt(u32) or x == 0) return error.BadConfig;
+                return @intCast(x);
             }
         };
         var c = Config{};
-        c.n_layers = try req.u(g, "qwen3.block_count");
-        c.hidden = try req.u(g, "qwen3.embedding_length");
-        c.n_heads = try req.u(g, "qwen3.attention.head_count");
-        c.n_kv_heads = try req.u(g, "qwen3.attention.head_count_kv");
-        c.n_ff = try req.u(g, "qwen3.feed_forward_length");
-        c.head_dim = if (g.getUint("qwen3.attention.key_length")) |v| @intCast(v) else c.hidden / c.n_heads;
+        c.n_layers = try req.u(v, "qwen3.block_count");
+        c.hidden = try req.u(v, "qwen3.embedding_length");
+        c.n_heads = try req.u(v, "qwen3.attention.head_count");
+        c.n_kv_heads = try req.u(v, "qwen3.attention.head_count_kv");
+        c.n_ff = try req.u(v, "qwen3.feed_forward_length");
+        c.head_dim = if (v.getUint("qwen3.attention.key_length")) |x| @intCast(x) else c.hidden / c.n_heads;
         // The rotary span: this family rotates whole heads.  If a future
         // variant carries an explicit count, honour it.
-        c.rotary_dim = if (g.getUint("qwen3.rope.dimension_count")) |v| @intCast(v) else c.head_dim;
-        c.rope_freq_base = if (g.getFloat("qwen3.rope.freq_base")) |v| @floatCast(v) else 1e6;
-        c.rms_eps = if (g.getFloat("qwen3.attention.layer_norm_rms_epsilon")) |v| @floatCast(v) else 1e-6;
-        c.vocab = @intCast((g.findTensor("token_embd.weight") orelse return error.BadConfig).dims[1]);
-        if (g.getUint("tokenizer.ggml.eos_token_id")) |v| c.eos_token_id = @intCast(v);
+        c.rotary_dim = if (v.getUint("qwen3.rope.dimension_count")) |x| @intCast(x) else c.head_dim;
+        c.rope_freq_base = if (v.getFloat("qwen3.rope.freq_base")) |x| @floatCast(x) else 1e6;
+        c.rms_eps = if (v.getFloat("qwen3.attention.layer_norm_rms_epsilon")) |x| @floatCast(x) else 1e-6;
+        const vocab = source.vocabSize() orelse return error.BadConfig;
+        c.vocab = @intCast(vocab);
+        if (source.eosTokenId()) |x| c.eos_token_id = x;
         if (c.n_heads == 0 or c.n_kv_heads == 0 or c.n_heads % c.n_kv_heads != 0) return error.BadConfig;
         if (c.rotary_dim > c.head_dim or c.rotary_dim % 2 != 0) return error.BadConfig;
         return c;
+    }
+
+    fn loadLin(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, exec: backend.Exec, name: []const u8) backend.LoadError!LinearW {
+        const mapped = if (loaded.source == .safetensors_dir) (hf_map.resolveTensorName(alloc, loaded, name) catch return error.OutOfMemory) else name;
+        return exec.loadLinear(mapped);
+    }
+
+    fn loadVec(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, exec: backend.Exec, name: []const u8) backend.LoadError!backend.Buf {
+        const mapped = if (loaded.source == .safetensors_dir) (hf_map.resolveTensorName(alloc, loaded, name) catch return error.OutOfMemory) else name;
+        return exec.loadVecF32(mapped);
     }
 
     pub fn load(
@@ -222,37 +239,42 @@ pub const Engine = struct {
             const ncpu = std.Thread.getCpuCount() catch 1;
             nt = @min(16, ncpu);
         }
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.OpenFailed;
-        errdefer file.close(io);
-        const stat = file.stat(io) catch return error.OpenFailed;
-        var mm = std.Io.File.MemoryMap.create(io, file, .{
-            .len = @intCast(stat.size),
-            .protection = .{ .read = true },
-        }) catch |e| {
-            file.close(io);
-            return e;
+        const loaded_source = try model_source.load(alloc, io, path);
+        const loaded_ptr = try alloc.create(model_source.ModelSource.Loaded);
+        errdefer alloc.destroy(loaded_ptr);
+        loaded_ptr.* = loaded_source;
+        errdefer {
+            var ms = loaded_ptr.source;
+            ms.deinit(io);
+        }
+        var g: gguf.File = undefined;
+        switch (loaded_ptr.source) {
+            .gguf => |*srcg| {
+                g = srcg.file;
+            },
+            .safetensors_dir => {},
+        }
+        const cfg_view: hf_map.ConfigView = switch (loaded_ptr.source) {
+            .gguf => .{ .gguf = &g },
+            .safetensors_dir => .{ .json = loaded_ptr },
         };
-        errdefer mm.destroy(io);
-
-        var g = try gguf.parse(alloc, mm.memory);
-        errdefer g.deinit();
 
         const exec = switch (backend_kind) {
             .cpu => blk: {
                 const cb = try alloc.create(backend_cpu.CpuBackend);
-                cb.* = backend_cpu.CpuBackend.init(alloc, &g);
+                cb.* = backend_cpu.CpuBackend.initFromSource(alloc, &g, loaded_ptr);
                 cb.exec().setThreads(io, nt);
                 break :blk cb.exec();
             },
             .cuda => blk: {
                 const cb = try alloc.create(@import("../backends/cuda/backend.zig").CudaBackend);
-                cb.* = @import("../backends/cuda/backend.zig").CudaBackend.init(alloc, &g);
+                cb.* = @import("../backends/cuda/backend.zig").CudaBackend.initFromSource(alloc, &g, loaded_ptr);
                 cb.exec().setThreads(io, nt);
                 break :blk cb.exec();
             },
         };
 
-        const cfg = try parseConfig(&g);
+        const cfg = parseConfig(cfg_view, loaded_ptr) catch return error.BadConfig;
         const hidden: usize = cfg.hidden;
         const q_dim: usize = @as(usize, cfg.n_heads) * cfg.head_dim;
         const kv_dim: usize = @as(usize, cfg.n_kv_heads) * cfg.head_dim;
@@ -261,19 +283,21 @@ pub const Engine = struct {
         var e = Engine{
             .alloc = alloc,
             .cfg = cfg,
+            .source = loaded_ptr.source,
+            .loaded = loaded_ptr,
             .g = g,
-            .mm = mm,
-            .file = file,
+            .mm = undefined,
+            .file = undefined,
             .io = io,
             .exec = exec,
             .backend_kind = backend_kind,
-            .token_embd = try exec.loadLinear("token_embd.weight"),
-            // `findTensor`, not `findKey`: `output.weight` is a TENSOR, and
-            // `findKey` only walks the KV metadata (it always returned null
-            // here, so the untied head was never loaded and the terminal
-            // projection silently used the embedding table instead).
-            .output_weight = if (g.findTensor("output.weight") != null) try exec.loadLinear("output.weight") else null,
-            .output_norm = try exec.loadVecF32("output_norm.weight"),
+            .token_embd = try loadLin(alloc, loaded_ptr, exec, "token_embd.weight"),
+            // 未共享 lm_head 时加载；共享时缺省为 null（与 GGUF 语义相同）。
+            .output_weight = loadLin(alloc, loaded_ptr, exec, "output.weight") catch |err| switch (err) {
+                error.MissingTensor => null,
+                else => return err,
+            },
+            .output_norm = try loadVec(alloc, loaded_ptr, exec, "output_norm.weight"),
             .layers = try alloc.alloc(LayerWeights, cfg.n_layers),
             .kv = try alloc.alloc(KvCache, cfg.n_layers),
             .x = try exec.allocBuf(hidden),
@@ -348,17 +372,17 @@ pub const Engine = struct {
             };
             const l = &e.layers[i];
             l.* = undefined;
-            l.attn_norm = try exec.loadVecF32(nm.f(&b, "blk.{d}.attn_norm.weight", i));
-            l.post_attention_norm = try exec.loadVecF32(nm.f(&b, "blk.{d}.ffn_norm.weight", i));
-            l.attn_q = try exec.loadLinear(nm.f(&b, "blk.{d}.attn_q.weight", i));
-            l.attn_k = try exec.loadLinear(nm.f(&b, "blk.{d}.attn_k.weight", i));
-            l.attn_v = try exec.loadLinear(nm.f(&b, "blk.{d}.attn_v.weight", i));
-            l.attn_output = try exec.loadLinear(nm.f(&b, "blk.{d}.attn_output.weight", i));
-            l.attn_q_norm = try exec.loadVecF32(nm.f(&b, "blk.{d}.attn_q_norm.weight", i));
-            l.attn_k_norm = try exec.loadVecF32(nm.f(&b, "blk.{d}.attn_k_norm.weight", i));
-            l.ffn_gate = try exec.loadLinear(nm.f(&b, "blk.{d}.ffn_gate.weight", i));
-            l.ffn_up = try exec.loadLinear(nm.f(&b, "blk.{d}.ffn_up.weight", i));
-            l.ffn_down = try exec.loadLinear(nm.f(&b, "blk.{d}.ffn_down.weight", i));
+            l.attn_norm = try loadVec(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.attn_norm.weight", i));
+            l.post_attention_norm = try loadVec(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.ffn_norm.weight", i));
+            l.attn_q = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.attn_q.weight", i));
+            l.attn_k = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.attn_k.weight", i));
+            l.attn_v = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.attn_v.weight", i));
+            l.attn_output = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.attn_output.weight", i));
+            l.attn_q_norm = try loadVec(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.attn_q_norm.weight", i));
+            l.attn_k_norm = try loadVec(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.attn_k_norm.weight", i));
+            l.ffn_gate = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.ffn_gate.weight", i));
+            l.ffn_up = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.ffn_up.weight", i));
+            l.ffn_down = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.ffn_down.weight", i));
             const region = try exec.allocKv(kv_dim, max_seq);
             e.kv[i] = .{ .k = region.k, .v = region.v, .len = 0 };
         }
@@ -368,6 +392,8 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         if (self.owns_io) |t| t.deinit();
+        self.source.deinit(self.io);
+        self.alloc.destroy(self.loaded);
         self.* = undefined;
     }
 

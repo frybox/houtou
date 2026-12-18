@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const gguf = @import("../../gguf.zig");
+const model_source = @import("../../model_source.zig");
 const backend = @import("../../backend.zig");
 const quant = @import("../../quant_dequant.zig");
 const pool_mod = @import("pool.zig");
@@ -640,6 +641,77 @@ fn loadLinear(g: *const gguf.File, name: []const u8) backend.LoadError!LinearW {
     }
 }
 
+/// FP8 E4M3 单字节转 f32（与 host_ops.c 的 host_e4m3_value 一致）。
+fn f8e4m3ToF32(v: u8) f32 {
+    const sign: u32 = @as(u32, v >> 7) << 31;
+    const exp: u32 = (v >> 3) & 0xf;
+    const mant: u32 = v & 0x7;
+    if (exp == 0) {
+        if (mant == 0) return @bitCast(sign);
+        return @bitCast(sign | (@as(u32, 127 - 6) << 23) | (mant << 20));
+    }
+    return @bitCast(sign | ((exp + 127 - 7) << 23) | (mant << 20));
+}
+
+/// 从 safetensors 目录读取一个张量并拓宽成 f32（与 GGUF 路径的语义相同）。
+pub fn loadTensorF32Source(alloc: std.mem.Allocator, g: *const gguf.File, source: *const model_source.ModelSource.Loaded, name: []const u8) ![]f32 {
+    if (source.source == .gguf) return loadTensorF32(alloc, g, name);
+    const st = source.source.safetensors_dir.store;
+    const t = st.findTensor(name) orelse return error.MissingTensor;
+    const n: usize = @intCast(t.nElems());
+    const out = try alloc.alloc(f32, n);
+    errdefer alloc.free(out);
+    const data = try st.tensorData(t);
+    switch (t.dtype) {
+        .f32 => {
+            if (data.len != n * 4) return error.InvalidTensorShape;
+            @memcpy(out, @as([*]const f32, @ptrCast(@alignCast(data.ptr)))[0..n]);
+        },
+        .f16 => {
+            if (data.len != n * 2) return error.InvalidTensorShape;
+            const src: [*]const u16 = @ptrCast(@alignCast(data.ptr));
+            for (0..n) |i| out[i] = @floatCast(@as(f16, @bitCast(src[i])));
+        },
+        .bf16 => {
+            if (data.len != n * 2) return error.InvalidTensorShape;
+            const src: [*]const u16 = @ptrCast(@alignCast(data.ptr));
+            for (0..n) |i| out[i] = @as(f32, @bitCast(@as(u32, @intCast(src[i])) << 16));
+        },
+        .f8_e4m3 => {
+            if (data.len != n) return error.InvalidTensorShape;
+            for (0..n) |i| out[i] = f8e4m3ToF32(data[i]);
+        },
+        .i64 => {
+            if (data.len != n * 8) return error.InvalidTensorShape;
+            for (0..n) |i| out[i] = @floatFromInt(std.mem.readInt(i64, data[i * 8 ..][0..8], .little));
+        },
+        .i32 => {
+            if (data.len != n * 4) return error.InvalidTensorShape;
+            for (0..n) |i| out[i] = @floatFromInt(std.mem.readInt(i32, data[i * 4 ..][0..4], .little));
+        },
+        else => return error.UnsupportedTensorType,
+    }
+    return out;
+}
+
+/// safetensors 的二维权重：BF16/F16 保持原生 2 字节（按 GGUF 的 256 元素
+/// row-block 布局喂给现有 w16 kernel），F32 直接作为 f32 视图。
+pub fn loadLinearSource(g: *const gguf.File, source: *const model_source.ModelSource.Loaded, name: []const u8) backend.LoadError!LinearW {
+    if (source.source == .gguf) return loadLinear(g, name);
+    const st = source.source.safetensors_dir.store;
+    const t = st.findTensor(name) orelse return error.MissingTensor;
+    if (t.shape.len < 2) return error.UnsupportedTensorType;
+    const ncols: usize = @intCast(t.shape[t.shape.len - 1]);
+    const n_elems: usize = @intCast(t.nElems());
+    const data = st.tensorData(t) catch return error.MissingTensor;
+    switch (t.dtype) {
+        .bf16 => return .{ .quant = QuantRow{ .data = data, .ttype = .bf16, .rows = n_elems / ncols, .blocks_per_row = ncols / gguf.rowBlockElems(.bf16) } },
+        .f16 => return .{ .quant = QuantRow{ .data = data, .ttype = .f16, .rows = n_elems / ncols, .blocks_per_row = ncols / gguf.rowBlockElems(.f16) } },
+        .f32 => return .{ .f32 = @as([*]const f32, @ptrCast(@alignCast(data.ptr)))[0..n_elems] },
+        else => return error.UnsupportedTensorType,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Backend state + Exec implementation
 // ---------------------------------------------------------------------------
@@ -790,6 +862,8 @@ const LoraEntry = struct {
 pub const CpuBackend = struct {
     alloc: std.mem.Allocator,
     g: *const gguf.File,
+    /// 非 GGUF 来源（目前是 safetensors 目录）的模型源；GGUF 走 `g`。
+    source: ?*const model_source.ModelSource.Loaded = null,
     /// `sample` 的返回值。CPU 侧采样是普通调用，没有 D2H 要搬家，所以
     /// `vSample` 存下结果、`vSampledToken` 原样交回（`backend.zig` 的
     /// `VTable.sampledToken` 说明了这个拆分存在的理由）。
@@ -832,6 +906,14 @@ pub const CpuBackend = struct {
         // baseline scalar implementations.
         simd.init();
         return .{ .alloc = alloc, .g = g };
+    }
+
+    /// 从统一模型源创建 CPU 后端。GGUF 仍由 `g` 解析；safetensors 时会按
+    /// `source` 的张量表加载权重。
+    pub fn initFromSource(alloc: std.mem.Allocator, g: *const gguf.File, source: *const model_source.ModelSource.Loaded) CpuBackend {
+        var self = init(alloc, g);
+        self.source = source;
+        return self;
     }
 
     pub fn exec(self: *CpuBackend) backend.Exec {
@@ -877,6 +959,7 @@ pub const CpuBackend = struct {
 
     fn vLoadLinear(ctx: *anyopaque, name: []const u8) backend.LoadError!LinearW {
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        if (self.source) |src| return loadLinearSource(self.g, src, name);
         return loadLinear(self.g, name);
     }
 
@@ -1085,8 +1168,8 @@ pub const CpuBackend = struct {
         // Allocate the f32-aligned size (last <= 3 bytes are padding) so the
         // `[]f32` view below is exactly the allocation.
         const total = 4 * flen;
-        const kb = try self.alloc.alloc(u8, total);
-        const vb = self.alloc.alloc(u8, total) catch {
+        const kb = self.alloc.alignedAlloc(u8, .of(f32), total) catch return error.OutOfMemory;
+        const vb = self.alloc.alignedAlloc(u8, .of(f32), total) catch {
             self.alloc.free(kb);
             return error.OutOfMemory;
         };
@@ -1739,7 +1822,7 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         // other failure (bad magic, unexpected EOF, a row that is not a whole
         // block, ...) means "this tensor is unusable as a 1-D vector", which
         // is reported as unsupported rather than silently truncated.
-        const s = loadTensorF32(self.alloc, self.g, name) catch |err| {
+        const s = (if (self.source) |src| loadTensorF32Source(self.alloc, self.g, src, name) else loadTensorF32(self.alloc, self.g, name)) catch |err| {
             return switch (err) {
                 error.MissingTensor => error.MissingTensor,
                 error.OutOfMemory => error.OutOfMemory,

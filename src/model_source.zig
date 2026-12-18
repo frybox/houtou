@@ -33,6 +33,8 @@ pub const Error = error{
 pub const GGUF = struct {
     /// 第一片；GPU/引擎有权按需要打开后续分片。
     file: gguf.File,
+    /// 第一片的只读 mmap，`file` 的字符串与数据都借用它；由 `deinit` 负责释放。
+    map: Io.File.MemoryMap,
     /// 第一片文件路径。
     path: []const u8,
     /// 整个 GGUF split 的分片数（`split.count`，单文件为 1）。
@@ -85,6 +87,230 @@ pub const ModelSource = union(ContainerFormat) {
         /// 张量数量。
         tensor_count: usize,
         started_maps: bool = false,
+        pub fn isGguf(self: *const Loaded) bool {
+            return self.source == .gguf;
+        }
+
+        pub fn isSafetensors(self: *const Loaded) bool {
+            return self.source == .safetensors_dir;
+        }
+
+        pub fn ggufFile(self: *const Loaded) ?*const gguf.File {
+            return switch (self.source) {
+                .gguf => |*g| &g.file,
+                .safetensors_dir => null,
+            };
+        }
+
+        pub fn safetensorsStore(self: *const Loaded) ?*const safetensors.FileSet {
+            return switch (self.source) {
+                .safetensors_dir => |*s| &s.store,
+                .gguf => null,
+            };
+        }
+
+        pub fn configUint(self: *const Loaded, key: []const u8) ?u64 {
+            return switch (self.source) {
+                .gguf => |*g| g.file.getUint(key),
+                .safetensors_dir => |*s| if (s.config == .object) valueUint(s.config.object.get(key) orelse .null) else null,
+            };
+        }
+
+        pub fn configFloat(self: *const Loaded, key: []const u8) ?f64 {
+            return switch (self.source) {
+                .gguf => |*g| g.file.getFloat(key),
+                .safetensors_dir => |*s| if (s.config == .object) blk: {
+                    const v = s.config.object.get(key) orelse break :blk null;
+                    break :blk switch (v) {
+                        .float => |x| x,
+                        .integer => |x| @floatFromInt(x),
+                        else => null,
+                    };
+                } else null,
+            };
+        }
+
+        pub fn configString(self: *const Loaded, key: []const u8) ?[]const u8 {
+            return switch (self.source) {
+                .gguf => |*g| g.file.getString(key),
+                .safetensors_dir => |*s| if (s.config == .object) valueString(s.config.object.get(key) orelse .null) else null,
+            };
+        }
+
+        /// 读取顶层 JSON 中某个对象下的整型字段（例如 HF `text_config`、
+        /// `rope_parameters`、`rope_scaling`、`moe`）；GGUF 返回 null。
+        pub fn configSectionUint(self: *const Loaded, section: []const u8, key: []const u8) ?u64 {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| if (s.config == .object and s.config.object.get(section) != null and s.config.object.get(section).? == .object)
+                    valueUint(s.config.object.get(section).?.object.get(key) orelse .null)
+                else
+                    null,
+            };
+        }
+
+        pub fn configSectionFloat(self: *const Loaded, section: []const u8, key: []const u8) ?f64 {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| if (s.config == .object and s.config.object.get(section) != null and s.config.object.get(section).? == .object) blk: {
+                    const v = s.config.object.get(section).?.object.get(key) orelse break :blk null;
+                    break :blk switch (v) {
+                        .float => |x| x,
+                        .integer => |x| @floatFromInt(x),
+                        else => null,
+                    };
+                } else null,
+            };
+        }
+
+        pub fn configSectionString(self: *const Loaded, section: []const u8, key: []const u8) ?[]const u8 {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| if (s.config == .object and s.config.object.get(section) != null and s.config.object.get(section).? == .object)
+                    valueString(s.config.object.get(section).?.object.get(key) orelse .null)
+                else
+                    null,
+            };
+        }
+
+        pub fn configValue(self: *const Loaded, key: []const u8) ?std.json.Value {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| if (s.config == .object) s.config.object.get(key) else null,
+            };
+        }
+
+        /// 读取文本配置段（HF `text_config`，否则根对象）下的整型字段；GGUF 返回 null。
+        pub fn textUint(self: *const Loaded, key: []const u8) ?u64 {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    break :blk if (tc == .object) valueUint(tc.object.get(key) orelse .null) else null;
+                },
+            };
+        }
+
+        pub fn textInt(self: *const Loaded, key: []const u8) ?i64 {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    break :blk if (tc == .object) blk2: {
+                        const v = tc.object.get(key) orelse break :blk2 null;
+                        break :blk2 switch (v) {
+                            .integer => |x| x,
+                            else => null,
+                        };
+                    } else null;
+                },
+            };
+        }
+
+        pub fn textFloat(self: *const Loaded, key: []const u8) ?f64 {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    break :blk if (tc == .object) blk2: {
+                        const v = tc.object.get(key) orelse break :blk2 null;
+                        break :blk2 switch (v) {
+                            .float => |x| x,
+                            .integer => |x| @floatFromInt(x),
+                            else => null,
+                        };
+                    } else null;
+                },
+            };
+        }
+
+        pub fn textBool(self: *const Loaded, key: []const u8) ?bool {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    break :blk if (tc == .object) blk2: {
+                        const v = tc.object.get(key) orelse break :blk2 null;
+                        break :blk2 if (v == .bool) v.bool else null;
+                    } else null;
+                },
+            };
+        }
+
+        pub fn textString(self: *const Loaded, key: []const u8) ?[]const u8 {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    break :blk if (tc == .object) valueString(tc.object.get(key) orelse .null) else null;
+                },
+            };
+        }
+
+        pub fn textValue(self: *const Loaded, key: []const u8) ?std.json.Value {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    break :blk if (tc == .object) tc.object.get(key) else null;
+                },
+            };
+        }
+
+        /// 读取 `text_config.<section>.<key>`（例如 `rope_parameters.rope_theta`、`mtp.num_hidden_layers`）。
+        pub fn textSectionUint(self: *const Loaded, section: []const u8, key: []const u8) ?u64 {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    if (tc != .object) break :blk null;
+                    const sec = tc.object.get(section) orelse break :blk null;
+                    break :blk if (sec == .object) valueUint(sec.object.get(key) orelse .null) else null;
+                },
+            };
+        }
+
+        pub fn textSectionFloat(self: *const Loaded, section: []const u8, key: []const u8) ?f64 {
+            return switch (self.source) {
+                .gguf => null,
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    if (tc != .object) break :blk null;
+                    const sec = tc.object.get(section) orelse break :blk null;
+                    if (sec != .object) break :blk null;
+                    const v = sec.object.get(key) orelse break :blk null;
+                    break :blk switch (v) {
+                        .float => |x| x,
+                        .integer => |x| @floatFromInt(x),
+                        else => null,
+                    };
+                },
+            };
+        }
+
+        pub fn vocabSize(self: *const Loaded) ?u64 {
+            return switch (self.source) {
+                .gguf => |*g| g.file.getUint("tokenizer.ggml.vocab_size") orelse
+                    (if (g.file.findKey("tokenizer.ggml.tokens")) |v| if (v.* == .array) v.array.count else null else null),
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    break :blk if (tc == .object) valueUint(tc.object.get("vocab_size") orelse .null) else null;
+                },
+            };
+        }
+
+        pub fn eosTokenId(self: *const Loaded) ?u32 {
+            return switch (self.source) {
+                .gguf => |*g| if (g.file.getUint("tokenizer.ggml.eos_token_id")) |v| @intCast(v) else null,
+                .safetensors_dir => |*s| blk: {
+                    const tc = textConfig(s.config);
+                    if (tc != .object) break :blk null;
+                    if (valueUint(tc.object.get("eos_token_id") orelse .null)) |v| break :blk @intCast(v);
+                    if (tc.object.get("eos_token_id")) |v| if (v == .array and v.array.items.len > 0 and v.array.items[0] == .integer) break :blk @intCast(v.array.items[0].integer);
+                    break :blk null;
+                },
+            };
+        }
     };
 
     pub fn deinit(self: *ModelSource, io: Io) void {
@@ -92,6 +318,7 @@ pub const ModelSource = union(ContainerFormat) {
             .gguf => |*g| {
                 var f = g.file;
                 f.deinit();
+                g.map.destroy(io);
             },
             .safetensors_dir => |*s| {
                 s.store.deinit(io);
@@ -103,6 +330,27 @@ pub const ModelSource = union(ContainerFormat) {
         return switch (self.*) {
             .gguf => |*g| g.file.tensors.len,
             .safetensors_dir => |*s| s.store.tensors.len,
+        };
+    }
+    pub fn isGguf(self: *const ModelSource) bool {
+        return self.* == .gguf;
+    }
+
+    pub fn isSafetensors(self: *const ModelSource) bool {
+        return self.* == .safetensors_dir;
+    }
+
+    pub fn ggufFile(self: *const ModelSource) ?*const gguf.File {
+        return switch (self.*) {
+            .gguf => |*g| &g.file,
+            .safetensors_dir => null,
+        };
+    }
+
+    pub fn safetensorsStore(self: *const ModelSource) ?*const safetensors.FileSet {
+        return switch (self.*) {
+            .safetensors_dir => |*s| &s.store,
+            .gguf => null,
         };
     }
 };
@@ -157,6 +405,78 @@ fn valueUint(v: std.json.Value) ?u64 {
         .integer => if (v.integer >= 0) @intCast(v.integer) else null,
         else => null,
     };
+}
+
+/// JSON 对象中读取整型字段；非对象或字段缺失/类型不符都返回 null。
+pub fn jsonUint(obj: std.json.Value, key: []const u8) ?u64 {
+    if (obj != .object) return null;
+    return valueUint(obj.object.get(key) orelse .null);
+}
+pub fn jsonInt(obj: std.json.Value, key: []const u8) ?i64 {
+    if (obj != .object) return null;
+    const v = obj.object.get(key) orelse return null;
+    return switch (v) {
+        .integer => |x| x,
+        else => null,
+    };
+}
+pub fn jsonFloat(obj: std.json.Value, key: []const u8) ?f64 {
+    if (obj != .object) return null;
+    const v = obj.object.get(key) orelse return null;
+    return switch (v) {
+        .float => |x| x,
+        .integer => |x| @floatFromInt(x),
+        else => null,
+    };
+}
+pub fn jsonBool(obj: std.json.Value, key: []const u8) ?bool {
+    if (obj != .object) return null;
+    const v = obj.object.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+pub fn jsonString(obj: std.json.Value, key: []const u8) ?[]const u8 {
+    if (obj != .object) return null;
+    return valueString(obj.object.get(key) orelse .null);
+}
+pub fn jsonArray(obj: std.json.Value, key: []const u8) ?[]const std.json.Value {
+    if (obj != .object) return null;
+    const v = obj.object.get(key) orelse return null;
+    return if (v == .array) v.array.items else null;
+}
+pub fn jsonObject(obj: std.json.Value, key: []const u8) ?std.json.Value {
+    if (obj != .object) return null;
+    const v = obj.object.get(key) orelse return null;
+    return if (v == .object) v else null;
+}
+/// HF `config.json` 的文本配置段：优先返回 `text_config`，没有则返回整个根对象。
+pub fn textConfig(root: std.json.Value) std.json.Value {
+    if (root == .object) {
+        if (root.object.get("text_config")) |tc| if (tc == .object) return tc;
+    }
+    return root;
+}
+/// 把 JSON 值数组转成 u64 切片，元素必须是整数或浮点整数值。
+pub fn jsonU64List(a: Allocator, v: std.json.Value) ![]u64 {
+    if (v != .array) return error.InvalidConfig;
+    const items = v.array.items;
+    const out = try a.alloc(u64, items.len);
+    for (items, 0..) |item, i| out[i] = switch (item) {
+        .integer => |x| if (x >= 0) @as(u64, @intCast(x)) else return error.InvalidConfig,
+        .float => |x| if (x >= 0 and @floor(x) == x) @as(u64, @intFromFloat(x)) else return error.InvalidConfig,
+        else => return error.InvalidConfig,
+    };
+    return out;
+}
+pub fn jsonF32List(a: Allocator, v: std.json.Value) ![]f32 {
+    if (v != .array) return error.InvalidConfig;
+    const items = v.array.items;
+    const out = try a.alloc(f32, items.len);
+    for (items, 0..) |item, i| out[i] = switch (item) {
+        .integer => |x| @floatFromInt(x),
+        .float => |x| @floatCast(x),
+        else => return error.InvalidConfig,
+    };
+    return out;
 }
 
 fn ggufArchitecture(g: *const gguf.File) ![]const u8 {
@@ -309,9 +629,9 @@ fn loadGguf(arena: Allocator, io: Io, path: []const u8) !ModelSource.Loaded {
     if (shard.no != 0) return error.UnsupportedModel;
     const template = if (g.getString("tokenizer.chat_template")) |s| try arena.dupe(u8, s) else null;
     const name = if (g.getString("general.name")) |s| try arena.dupe(u8, s) else try arena.dupe(u8, path);
-    // file 持有 memory map 的仅 data 切片；g 的 deinit 在 source.deinit 中处理。
+    // mmap 由 ModelSource.GGUF 持有，直到 source.deinit 才销毁；g 借用它的字节。
     return .{
-        .source = .{ .gguf = .{ .file = g, .path = try arena.dupe(u8, path), .shard_count = shard.count, .first_shard = true } },
+        .source = .{ .gguf = .{ .file = g, .map = mm, .path = try arena.dupe(u8, path), .shard_count = shard.count, .first_shard = true } },
         .config_format = .gguf_kv,
         .tokenizer = ggufTokenizer(&g),
         .architecture = arch,

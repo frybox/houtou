@@ -43,6 +43,7 @@ const backend = @import("../../backend.zig");
 const xd = @import("xd.zig");
 const cpu_mod = @import("../cpu/backend.zig");
 const gguf = @import("../../gguf.zig");
+const model_source = @import("../../model_source.zig");
 const cudart = @import("cudart.zig");
 const sampler = @import("../../sampler.zig");
 
@@ -1095,6 +1096,8 @@ pub const CudaBackend = struct {
     /// geometry, and the device launches need `cols`.  Every quant row -- f16
     /// and bf16 included -- carries its own rows/cols, so none of them uses this.
     g: *const gguf.File,
+    /// 非 GGUF 模型源（safetensors 目录）；GGUF 路径为 null。
+    source: ?*const model_source.ModelSource.Loaded = null,
     /// KV cache storage format for this load (`setKvType` before the first
     /// `allocKv`): `allocKv` sizes, `kvAppend` writes, attention reads.
     /// Mirrored into the embedded CPU fallback (it reads the same cache on
@@ -1687,10 +1690,16 @@ pub const CudaBackend = struct {
     /// gets a backend whose `allocScratch` fails with a named error -- that is
     /// where `Engine.load` can turn it into a load failure.
     pub fn init(alloc: std.mem.Allocator, g: *const gguf.File) CudaBackend {
+        return initFromSource(alloc, g, null);
+    }
+
+    /// 从统一模型源构造 CUDA 后端；`source == null` 时退回旧 GGUF 路径。
+    pub fn initFromSource(alloc: std.mem.Allocator, g: *const gguf.File, source: ?*const model_source.ModelSource.Loaded) CudaBackend {
         var self = CudaBackend{
             .alloc = alloc,
-            .cpu = cpu_mod.CpuBackend.init(alloc, g),
+            .cpu = if (source) |src| cpu_mod.CpuBackend.initFromSource(alloc, g, src) else cpu_mod.CpuBackend.init(alloc, g),
             .g = g,
+            .source = source,
         };
         // Ask cudart for the device before touching weights, so a host with no GPU
         // fails here (and `allocScratch` reports it) rather than after a partial
@@ -2728,7 +2737,7 @@ pub const CudaBackend = struct {
     /// fit on the device, and if not, say so loudly.
     fn vLoadLinear_body(ctx: *anyopaque, name: []const u8) backend.LoadError!backend.LinearW {
         const self = self_(ctx);
-        const w = try self.cpu.exec().loadLinear(name);
+        const w = if (self.source) |src| try cpu_mod.loadLinearSource(self.g, src, name) else try self.cpu.exec().loadLinear(name);
         errdefer self.cpu.exec().freeLinear(w);
 
         if (!self.gpuReady()) {
@@ -2762,13 +2771,18 @@ pub const CudaBackend = struct {
             // from the matvec assert rather than silently using the wrong cols.
             // f16/bf16 never land here: they are `QuantRow`s with the GGUF
             // 256-element row framing, so `.quant` above already gives the shape.
-            .f32 => |m| if (self.g.findTensor(name)) |t|
-                Geometry{
+            .f32 => |m| blk: {
+                if (self.source) |src| {
+                    if (src.source.safetensors_dir.store.findTensor(name)) |t| {
+                        if (t.shape.len > 1) break :blk Geometry{ .rows = @intCast(@as(u64, t.nElems()) / @max(t.shape[t.shape.len - 1], 1)), .cols = @intCast(t.shape[t.shape.len - 1]) };
+                    }
+                }
+                if (self.g.findTensor(name)) |t| break :blk Geometry{
                     .rows = if (t.dims.len > 1) @intCast(t.nElems() / @max(t.dims[0], 1)) else 1,
                     .cols = @intCast(t.dims[0]),
-                }
-            else
-                Geometry{ .rows = 1, .cols = m.len },
+                };
+                break :blk Geometry{ .rows = 1, .cols = m.len };
+            },
         };
         const bytes = holder.len;
         if (bytes == 0) return error.MissingTensor;
@@ -2861,7 +2875,14 @@ pub const CudaBackend = struct {
     /// the weight lives only on the device from here on.
     fn vLoadVecF32(ctx: *anyopaque, name: []const u8) backend.LoadError!backend.Buf {
         const self = self_(ctx);
-        const host = self.cpu.exec().loadVecF32(name) catch |err| return err;
+        const host = if (self.source) |src| blk: {
+            const s = cpu_mod.loadTensorF32Source(self.alloc, self.g, src, name) catch |err| return switch (err) {
+                error.MissingTensor => error.MissingTensor,
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.UnsupportedTensorType,
+            };
+            break :blk backend.Buf.wrap(s);
+        } else self.cpu.exec().loadVecF32(name) catch |err| return err;
         errdefer self.cpu.exec().freeVec(host);
         if (host.len == 0) return backend.Buf.empty;
         if (!self.gpuReady()) {

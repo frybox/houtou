@@ -16,6 +16,8 @@
 const std = @import("std");
 const nfc = @import("nfc_table.zig");
 const gguf = @import("../gguf.zig");
+const model_source = @import("../model_source.zig");
+const Io = std.Io;
 
 pub const TokenizerError = error{
     MissingTokenizerData,
@@ -331,6 +333,8 @@ pub const Tokenizer = struct {
     token_to_id: std.StringHashMapUnmanaged(u32) = .empty,
     /// Special token id, or null when not found at this position.
     special_map: std.StringHashMapUnmanaged(u32) = .empty,
+    /// 由 initFromSource 加载的 merges key 内存（deinit 负责释放）；GGUF 路径为空。
+    merge_keys: std.ArrayList([]const u8) = .empty,
     vocab_size: u32,
     inkling: bool = false,
     qwen4: bool = false,
@@ -409,7 +413,123 @@ pub const Tokenizer = struct {
         return self;
     }
 
+    /// 从统一模型源创建分词器：GGUF 走 `initFromGguf`；HF safetensors 目录读取
+    /// `tokenizer.json` 的 BPE 词表、merges 与 added_tokens。
+    pub fn initFromSource(allocator: std.mem.Allocator, io: std.Io, source: *const model_source.ModelSource.Loaded) !Tokenizer {
+        switch (source.source) {
+            .gguf => |*g| return initFromGguf(allocator, &g.file),
+            .safetensors_dir => {
+                const tok_path = source.tokenizer.path orelse return error.MissingTokenizerData;
+                const raw = Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .limited(256 << 20)) catch return error.MissingTokenizerData;
+                defer allocator.free(raw);
+                var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always }) catch return error.InvalidVocab;
+                defer parsed.deinit();
+                if (parsed.value != .object) return error.InvalidVocab;
+                const root = parsed.value.object;
+                const model_v = root.get("model") orelse return error.InvalidVocab;
+                if (model_v != .object) return error.InvalidVocab;
+                const vocab_v = model_v.object.get("vocab") orelse return error.InvalidVocab;
+                if (vocab_v != .object) return error.InvalidVocab;
+                var max_id: usize = 0;
+                var it0 = vocab_v.object.iterator();
+                while (it0.next()) |e| {
+                    if (e.value_ptr.* != .integer or e.value_ptr.*.integer < 0) return error.InvalidVocab;
+                    max_id = @max(max_id, @as(usize, @intCast(e.value_ptr.*.integer)));
+                }
+                // added_tokens 可能比 vocab 的最大 id 更大（例如 Qwen3 的 248044..248071）。
+                if (root.get("added_tokens")) |at_v| {
+                    if (at_v == .array) for (at_v.array.items) |item| {
+                        if (item != .object) continue;
+                        const id_v = item.object.get("id") orelse continue;
+                        if (id_v == .integer and id_v.integer >= 0) max_id = @max(max_id, @as(usize, @intCast(id_v.integer)));
+                    };
+                }
+                const n = max_id + 1;
+                const vocab = try allocator.alloc([]const u8, n);
+                errdefer allocator.free(vocab);
+                @memset(vocab, "");
+                var filled: usize = 0;
+                errdefer for (vocab[0..filled]) |tok| if (tok.len > 0) allocator.free(tok);
+                var it = vocab_v.object.iterator();
+                while (it.next()) |e| {
+                    if (e.value_ptr.* != .integer or e.value_ptr.*.integer < 0) return error.InvalidVocab;
+                    const id: usize = @intCast(e.value_ptr.*.integer);
+                    vocab[id] = try allocator.dupe(u8, e.key_ptr.*);
+                    filled = @max(filled, id + 1);
+                }
+                var special_map: std.StringHashMapUnmanaged(u32) = .empty;
+                errdefer special_map.deinit(allocator);
+                if (root.get("added_tokens")) |at_v| {
+                    if (at_v == .array) for (at_v.array.items) |item| {
+                        if (item != .object) continue;
+                        const id_v = item.object.get("id") orelse continue;
+                        const content_v = item.object.get("content") orelse continue;
+                        if (id_v != .integer or id_v.integer < 0 or content_v != .string) continue;
+                        const id: usize = @intCast(id_v.integer);
+                        // added_tokens 与 vocab 重复时保留已有词（例如 <|endoftext|>）；空位补上。
+                        if (vocab[id].len == 0) {
+                            vocab[id] = try allocator.dupe(u8, content_v.string);
+                            filled = @max(filled, id + 1);
+                        }
+                        // HF tokenizer.json 中不少 ChatML 控制符（如 <think>）标为
+                        // special=false 但仍是 added_tokens；GGUF 导出把它们都视为特殊词元。
+                        const special_v = item.object.get("special");
+                        if (special_v == null or (special_v.? == .bool and special_v.?.bool)) {
+                            try special_map.put(allocator, vocab[id], @intCast(id));
+                        } else if (std.mem.startsWith(u8, content_v.string, "<") and std.mem.endsWith(u8, content_v.string, ">")) {
+                            try special_map.put(allocator, vocab[id], @intCast(id));
+                        }
+                    };
+                }
+                var self = Tokenizer{
+                    .allocator = allocator,
+                    .vocab = vocab,
+                    .vocab_size = @intCast(vocab.len),
+                    .qwen4 = source.tokenizer.pre != null and std.mem.eql(u8, source.tokenizer.pre.?, "qwen4"),
+                    .inkling = source.tokenizer.pre != null and std.mem.eql(u8, source.tokenizer.pre.?, "inkling2"),
+                    .joyai = source.tokenizer.pre != null and std.mem.eql(u8, source.tokenizer.pre.?, "joyai-llm"),
+                    .special_map = special_map,
+                };
+                errdefer {
+                    self.merge_rank.deinit(allocator);
+                    self.token_to_id.deinit(allocator);
+                    self.special_map.deinit(allocator);
+                    for (self.vocab) |tok| if (tok.len > 0) allocator.free(tok);
+                    allocator.free(self.vocab);
+                }
+                for (self.vocab, 0..) |tok, i| {
+                    if (tok.len == 0) continue;
+                    try self.token_to_id.put(allocator, tok, @intCast(i));
+                }
+                try self.loadMergesJson(allocator, model_v.object.get("merges"));
+                return self;
+            },
+        }
+    }
+
+    fn loadMergesJson(self: *Tokenizer, allocator: std.mem.Allocator, merges_v: ?std.json.Value) !void {
+        const mv = merges_v orelse return error.InvalidMerge;
+        if (mv != .array) return error.InvalidMerge;
+        for (mv.array.items, 0..) |item, rank| {
+            var key: []const u8 = undefined;
+            switch (item) {
+                .string => |str| key = try allocator.dupe(u8, str),
+                .array => |arr| {
+                    if (arr.items.len != 2 or arr.items[0] != .string or arr.items[1] != .string) return error.InvalidMerge;
+                    key = try std.mem.concat(allocator, u8, &.{ arr.items[0].string, " ", arr.items[1].string });
+                },
+                else => return error.InvalidMerge,
+            }
+            // merge_rank 的 key 与 token 字符串一样，需要在 deinit 时释放；当前 Tokenizer.deinit
+            // 只释放 map 不释放 key，因此使用 arena 语义会泄漏。改为把 key 存进专用列表由 deinit 释放。
+            try self.merge_keys.append(allocator, key);
+            try self.merge_rank.put(allocator, key, @intCast(rank));
+        }
+    }
+
     pub fn deinit(self: *Tokenizer) void {
+        for (self.merge_keys.items) |k| self.allocator.free(k);
+        self.merge_keys.deinit(self.allocator);
         self.allocator.free(self.vocab);
         self.merge_rank.deinit(self.allocator);
         self.token_to_id.deinit(self.allocator);

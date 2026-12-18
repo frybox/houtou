@@ -75,7 +75,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         .known => |arch| arch,
         .unknown => |name| {
             defer arena.free(name);
-            try err_out.print("error: '{s}' declares unsupported general.architecture = \"{s}\"\n", .{ opts.path, name });
+            try err_out.print("error: '{s}' declares unsupported architecture = \"{s}\"\n", .{ opts.path, name });
             return error.UnsupportedArchitecture;
         },
     };
@@ -114,12 +114,12 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
     };
     defer engine.deinit();
     const meta = engine.metadata();
-    var tok = try houtou.tokenizer.Tokenizer.initFromGguf(arena, meta);
+    var tok = if (engine.loadedSource()) |src| try houtou.tokenizer.Tokenizer.initFromSource(arena, io, src) else try houtou.tokenizer.Tokenizer.initFromGguf(arena, meta);
     defer tok.deinit();
     if (opts.mode != .run) switch (engine) {
         .qwen3 => unreachable,
         inline else => |*e| {
-            if (opts.mode == .chat) return runStructuredChat(arena, io, e, &tok, opts.text, opts.n_predict, opts.timings, out, err_out) catch |err| {
+            if (opts.mode == .chat) return runStructuredChat(arena, io, e, &tok, opts.text, opts.n_predict, opts.timings, out, err_out, engine.chatTemplate()) catch |err| {
                 try err_out.print("chat: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -140,11 +140,10 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         const data = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 << 20));
         var ids: std.ArrayList(u32) = .empty;
         var it = std.mem.tokenizeAny(u8, data, ", \t\r\n");
-        const vocab = meta.findKey("tokenizer.ggml.tokens") orelse return error.MissingConfig;
-        if (vocab.* != .array) return error.InvalidConfig;
+        const vocab_len: u32 = @intCast(tok.vocab_size);
         while (it.next()) |item| {
             const id = std.fmt.parseInt(u32, item, 10) catch return error.InvalidTokenId;
-            if (id >= vocab.array.count) return error.InvalidTokenId;
+            if (id >= vocab_len) return error.InvalidTokenId;
             try ids.append(arena, id);
         }
         if (ids.items.len == 0) return error.EmptyPrompt;
@@ -157,11 +156,11 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
             return err;
         };
         break :prompt try tok.encodeParts(arena, parts);
-    } else if (arch != .qwen3 and meta.getString("tokenizer.chat_template") != null) prompt: {
+    } else if (arch != .qwen3 and engine.chatTemplate() != null) prompt: {
         const context = try std.json.Stringify.valueAlloc(arena, .{ .messages = .{.{ .role = "user", .content = opts.text }}, .add_generation_prompt = true }, .{});
         var value = try std.json.parseFromSliceLeaky(std.json.Value, arena, context, .{});
         if (arch == .qwen35) try value.object.put(arena, "enable_thinking", .{ .bool = false });
-        break :prompt try tok.encodeParts(arena, try chat.render(arena, meta.getString("tokenizer.chat_template").?, value, err_out));
+        break :prompt try tok.encodeParts(arena, try chat.render(arena, engine.chatTemplate().?, value, err_out));
     } else if (arch == .inkling2_loop) return error.MissingChatTemplate else try tok.encode(arena, try houtou.tokenizer.Tokenizer.renderChatTurn(arena, opts.text, false));
     if (arch != .inkling2_loop) try out.print("[prompt: {d} tokens]\n", .{prompt.len});
     switch (engine) {
@@ -297,7 +296,7 @@ fn printTimings(out: *Io.Writer, input_tokens: usize, res: houtou.engines.common
         "Stop reason: max tokens reached"});
 }
 
-fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.tokenizer.Tokenizer, path: []const u8, n_predict: usize, timings: bool, out: *Io.Writer, err_out: *Io.Writer) !void {
+fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.tokenizer.Tokenizer, path: []const u8, n_predict: usize, timings: bool, out: *Io.Writer, err_out: *Io.Writer, template_source: ?[]const u8) !void {
     const data = try Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
     var context = try std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{});
     if (context != .object) return error.ExpectedChatContext;
@@ -307,7 +306,7 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.
     const parts = if (@TypeOf(e.*) == houtou.engines.deepseek41.Engine)
         try houtou.chat_template.renderDeepseek41(arena, context)
     else
-        try chat.render(arena, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, context, err_out);
+        try chat.render(arena, template_source orelse return error.MissingChatTemplate, context, err_out);
     const prompt = try tok.encodeParts(arena, parts);
     const thinking = context.object.get("enable_thinking") orelse std.json.Value.null;
     var nonce: [16]u8 = undefined;

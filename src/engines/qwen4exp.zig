@@ -1,6 +1,8 @@
 //! Qwen4 MoE 与 Flash-Next 的 GGUF 文本主干，对应 llama.cpp 的 qwen4exp.cpp。
 const std = @import("std");
 const gguf = @import("../gguf.zig");
+const model_source = @import("../model_source.zig");
+const hf_map = @import("hf_map.zig");
 const backend = @import("../backend.zig");
 const common = @import("common.zig");
 const ops = backend.host_ops;
@@ -377,15 +379,77 @@ fn projected(a: A, o: *backend.MatvecContext, m: Matrix, x: []const f32, plane: 
 fn rms(x: []f32, y: []const f32, w: []const f32, eps: f32) void {
     ops.wk_host_rms_norm(x.ptr, y.ptr, w.ptr, ci(x.len), eps);
 }
-const Source = struct { g: *const gguf.File, t: *const gguf.Tensor };
+/// safetensors 张量 -> backend.Matrix。dims 为 HF 顺序（最外层在前）；对 2D 张量
+/// 期望 [rows, cols]（即源维度的最后一维是列），对 3D 专家张量按 planes 平面。
+fn hfMatrix(o: *backend.MatvecContext, data: []const u8, ttype: gguf.TensorType, dims: []const u64, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
+    var total: usize = 1;
+    for (dims) |d| total *= @intCast(d);
+    const need = if (planes == 1) rows * cols else planes * rows * cols;
+    if (total < need) return error.InvalidMatrixShape;
+    if (ttype == .f32 and data.len < need * 4) return error.InvalidMatrixShape;
+    if ((ttype == .bf16 or ttype == .f16) and data.len < need * 2) return error.InvalidMatrixShape;
+    const slice = data[0..need * gguf.blockBytes(ttype)];
+    const dev = if (upload) try o.upload(slice) else null;
+    return .{ .bytes = slice, .cols = cols, .rows = rows, .planes = planes, .kind = ttype, .device = dev };
+}
+
+fn widenBytes(out: []f32, data: []const u8, ttype: gguf.TensorType) void {
+    switch (ttype) {
+        .f32 => {
+            const src: [*]const f32 = @ptrCast(@alignCast(data.ptr));
+            @memcpy(out, src[0..out.len]);
+        },
+        .f16 => {
+            const src: [*]const u16 = @ptrCast(@alignCast(data.ptr));
+            for (0..out.len) |i| out[i] = @floatCast(@as(f16, @bitCast(src[i])));
+        },
+        .bf16 => {
+            const src: [*]const u16 = @ptrCast(@alignCast(data.ptr));
+            for (0..out.len) |i| out[i] = @as(f32, @bitCast(@as(u32, @intCast(src[i])) << 16));
+        },
+        else => {},
+    }
+}
+
+const Source = struct {
+    g: *const gguf.File = undefined,
+    t: *const gguf.Tensor = undefined,
+    /// safetensors 源时的零拷贝字节与元数据。
+    hf: ?struct { data: []const u8, ttype: gguf.TensorType, dims: []const u64 } = null,
+    fn nElems(self: Source) usize {
+        if (self.hf) |h| {
+            var n: usize = 1;
+            for (h.dims) |d| n *= @intCast(d);
+            return n;
+        }
+        return @intCast(self.t.nElems());
+    }
+};
 const Loader = struct {
     a: A,
     o: *backend.MatvecContext,
     files: []const gguf.File,
+    loaded: ?*const model_source.ModelSource.Loaded = null,
     base: Bytes = "",
     fn find(l: Loader, name: Bytes) !?Source {
         var buf: [160]u8 = undefined;
         const key = try std.fmt.bufPrint(&buf, "{s}{s}", .{ l.base, name });
+        if (l.loaded) |msrc| {
+            if (msrc.source == .safetensors_dir) {
+                const st = msrc.source.safetensors_dir.store;
+                const hf_name = try hf_map.qwen4TensorName(l.a, key) orelse key;
+                const t = st.findTensor(hf_name) orelse return null;
+                const tt: gguf.TensorType = switch (t.dtype) {
+                    .bf16 => .bf16,
+                    .f16 => .f16,
+                    .f32 => .f32,
+                    .f8_e4m3 => .f8_e4m3,
+                    else => return error.UnsupportedTensorType,
+                };
+                const data = st.tensorData(t) catch return error.MissingTensor;
+                return .{ .hf = .{ .data = data, .ttype = tt, .dims = t.shape } };
+            }
+        }
         for (l.files) |*g| if (g.findTensor(key)) |t| return .{ .g = g, .t = t };
         return null;
     }
@@ -394,16 +458,23 @@ const Loader = struct {
     }
     fn matrix(l: Loader, name: Bytes, n: usize, m: usize, planes: usize) !Matrix {
         const s = try l.src(name);
+        if (s.hf) |h| return hfMatrix(l.o, h.data, h.ttype, h.dims, n, m, planes, true);
         return Matrix.load(l.o, s.g, s.t, n, m, planes, true);
     }
     /// 与 `matrix` 相同，但只保留 mmap 主机视图，不申请显存。
     fn matrixHost(l: Loader, name: Bytes, n: usize, m: usize, planes: usize) !Matrix {
         const s = try l.src(name);
+        if (s.hf) |h| return hfMatrix(l.o, h.data, h.ttype, h.dims, n, m, planes, false);
         return Matrix.load(l.o, s.g, s.t, n, m, planes, false);
     }
     fn vec(l: Loader, name: Bytes, n: usize) ![]const f32 {
         const s = try l.src(name);
-        if (s.t.nElems() != n) return error.InvalidVectorShape;
+        if (s.nElems() != n) return error.InvalidVectorShape;
+        if (s.hf) |h| {
+            const raw = try l.a.alloc(f32, n);
+            widenBytes(raw, h.data, h.ttype);
+            return raw;
+        }
         return @import("../backends/cpu/backend.zig").loadTensorF32(l.a, s.g, s.t.name);
     }
     fn pair(l: Loader, comptime fused: Bytes, comptime first: Bytes, comptime second: Bytes, n: usize, p: usize, q: usize, planes: usize) !Pair {
@@ -657,6 +728,8 @@ pub const Engine = struct {
     arena: std.heap.ArenaAllocator,
     io: std.Io,
     maps: []std.Io.File.MemoryMap,
+    source: model_source.ModelSource = undefined,
+    loaded: *const model_source.ModelSource.Loaded = undefined,
     g: gguf.File,
     o: backend.MatvecContext,
     /// 专家留在主机时使用；稠密权重仍由 `o`（CUDA）计算。
@@ -761,6 +834,86 @@ pub const Engine = struct {
         return e.loadWithVram(parent, path, io, threads, kind, kt, want_mtp, null, null);
     }
 
+    fn loadFromSafetensors(e: *Engine, a: A, loaded: *const model_source.ModelSource.Loaded, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32) !void {
+        _ = want_mtp;
+        _ = max_vram;
+        if (kind != .cpu) return error.UnsupportedBackend;
+        const cfg = model_source.textConfig(loaded.source.safetensors_dir.config);
+        const cfg_u = struct {
+            fn get(c: std.json.Value, key: []const u8) !usize {
+                const v = model_source.jsonUint(c, key) orelse return error.MissingConfig;
+                if (v == 0 or v > std.math.maxInt(i32)) return error.InvalidConfig;
+                return @intCast(v);
+            }
+            fn getOpt(c: std.json.Value, key: []const u8) ?usize {
+                const v = model_source.jsonUint(c, key) orelse return null;
+                if (v == 0 or v > std.math.maxInt(i32)) return null;
+                return @intCast(v);
+            }
+        };
+        e.d = try cfg_u.get(cfg, "hidden_size");
+        e.hc = try cfg_u.get(cfg, "hc_count");
+        const rank = try cfg_u.get(cfg, "hc_lowrank");
+        e.heads = try cfg_u.get(cfg, "num_attention_heads");
+        e.kv = try cfg_u.get(cfg, "num_key_value_heads");
+        e.hd = try cfg_u.get(cfg, "head_dim");
+        const prf = (model_source.jsonFloat(cfg, "partial_rotary_factor") orelse 0.25);
+        e.rd = @intFromFloat(@as(f64, @floatFromInt(e.hd)) * prf);
+        e.nk = try cfg_u.get(cfg, "linear_num_key_heads");
+        e.nv = try cfg_u.get(cfg, "linear_num_value_heads");
+        e.dim = try cfg_u.get(cfg, "linear_value_head_dim");
+        e.taps = try cfg_u.get(cfg, "linear_conv_kernel_dim");
+        e.ih = try cfg_u.get(cfg, "indexer_n_heads");
+        e.idim = try cfg_u.get(cfg, "indexer_head_dim");
+        e.budget = try cfg_u.get(cfg, "indexer_budget");
+        e.top = try cfg_u.get(cfg, "num_experts_per_tok");
+        const ne = try cfg_u.get(cfg, "num_experts");
+        const ff = try cfg_u.get(cfg, "moe_intermediate_size");
+        const sf = try cfg_u.get(cfg, "shared_expert_intermediate_size");
+        e.eps = @floatCast(model_source.jsonFloat(cfg, "rms_norm_eps") orelse return error.MissingConfig);
+        e.theta = @floatCast((model_source.jsonFloat(cfg, "rope_theta") orelse
+            (if (model_source.jsonObject(cfg, "rope_parameters")) |rp| model_source.jsonFloat(rp, "rope_theta") orelse 10000000 else 10000000)));
+        e.expert_scale = 1.0;
+        e.eos = loaded.eosTokenId() orelse return error.MissingConfig;
+        const model_limit = try cfg_u.get(cfg, "max_position_embeddings");
+        e.limit = model_limit;
+        if (context_size) |size| {
+            if (size == 0 or size > model_limit) return error.ContextLengthExceeded;
+            e.limit = size;
+        }
+        const base_layers = try cfg_u.get(cfg, "num_hidden_layers");
+        const mtp = model_source.jsonUint(cfg, "mtp_num_hidden_layers") orelse 0;
+        const all = base_layers + mtp;
+        if (mtp >= all) return error.InvalidConfig;
+        // 构造与 GGUF 等价的递推/压缩比例数组：每 full_attention_interval 层是
+        // full attention（indexer_compress_ratio），其余是 GDN 递推层（0）。
+        const ratios = try a.alloc(u64, all);
+        const recur = try a.alloc(u64, all);
+        const interval = try cfg_u.get(cfg, "full_attention_interval");
+        const full_ratio = try cfg_u.get(cfg, "indexer_compress_ratio");
+        for (0..all) |i| {
+            const is_full = (i % interval) == interval - 1;
+            ratios[i] = if (is_full) full_ratio else 0;
+            recur[i] = if (is_full) 0 else 1;
+        }
+        if (ratios.len != all or e.hc < 2 or e.top > ne or e.rd % 2 != 0 or e.rd > @min(e.idim, e.hd) or e.heads % e.kv != 0 or e.nv % e.nk != 0 or !backend.kvTypeFits(e.hd * e.kv, kt)) return error.InvalidConfig;
+        const vocab: usize = @intCast(loaded.vocabSize() orelse return error.MissingConfig);
+        const wide = e.hc * e.d;
+        const conv = (2 * e.nk + e.nv) * e.dim;
+        e.o = try backend.MatvecContext.init(a, io, kind, threads, @max(wide, conv, ff, sf, e.nv * e.dim, e.heads * e.hd), @max(vocab, conv + e.nv * e.dim, wide, ne, 2 * ff));
+        errdefer e.o.deinit();
+        var l = Loader{ .a = a, .o = &e.o, .files = &.{}, .loaded = loaded };
+        // HF qwen4 的线性层名：embed_tokens/lm_head/norm；专家是 3D 张量，需映射。
+        e.embed = try hfMatrix(&e.o, (try l.src("model.language_model.embed_tokens.weight")).hf.?.data, .bf16, &.{ @intCast(vocab), @intCast(e.d) }, e.d, vocab, 1, false);
+        e.head = try hfMatrix(&e.o, (try l.src("lm_head.weight")).hf.?.data, .bf16, &.{ @intCast(vocab), @intCast(e.d) }, e.d, vocab, 1, false);
+        e.final.norm = try l.vec("model.language_model.hyper_connection_mixer.hc_norm.weight", e.d * e.hc);
+        e.final.up = try hfMatrix(&e.o, (try l.src("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")).hf.?.data, .bf16, &.{ @intCast(rank), @intCast(e.d * e.hc) }, rank, e.d * e.hc, 1, false);
+        e.final.down = .{ .a = try hfMatrix(&e.o, (try l.src("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")).hf.?.data, .bf16, &.{ @intCast(rank), @intCast(e.d * e.hc) }, e.d * e.hc, rank, 1, false), .split = rank };
+        // 完整层加载留给后续实现；当前对 HF 目录只验证配置/嵌入/head。
+        e.layers = &.{};
+        return error.UnsupportedSafetensorsArchitecture;
+    }
+
     pub fn loadWithVram(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32) !void {
         if (max_vram != null and (kind != .cuda or !backend.cuda_built)) return error.UnsupportedVramLimit;
         e.nextn = null;
@@ -823,21 +976,31 @@ pub const Engine = struct {
         e.io = io;
         e.kt = kt;
         e.ple = null;
-        var first = try mapFile(io, path);
-        errdefer first.destroy(io);
-        e.g = try gguf.parse(a, first.memory);
-        const g = &e.g;
-        const arch = g.getString("general.architecture") orelse return error.MissingArchitecture;
-        if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedArchitecture;
-        const count = g.getUint("split.count") orelse 1;
-        if (count == 0 or count > 99999 or (g.getUint("split.no") orelse 0) != 0) return error.ExpectedFirstShard;
-        e.maps = try a.alloc(std.Io.File.MemoryMap, count);
-        const files = try a.alloc(gguf.File, count);
-        files[0] = g.*;
-        e.maps[0] = first;
-        var opened: usize = 1;
-        errdefer for (e.maps[1..opened]) |*m| m.destroy(io);
-        if (count > 1) {
+        const loaded_source = try model_source.load(a, io, path);
+        const loaded_ptr = try a.create(model_source.ModelSource.Loaded);
+        loaded_ptr.* = loaded_source;
+        e.source = loaded_ptr.source;
+        e.loaded = loaded_ptr;
+        var first_mm: ?std.Io.File.MemoryMap = null;
+        var files: []gguf.File = &.{};
+        var g: *gguf.File = undefined;
+        if (loaded_ptr.source == .gguf) {
+            var first = try mapFile(io, path);
+            errdefer first.destroy(io);
+            e.g = try gguf.parse(a, first.memory);
+            g = &e.g;
+            const arch = g.getString("general.architecture") orelse return error.MissingArchitecture;
+            if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedArchitecture;
+            const count = g.getUint("split.count") orelse 1;
+            if (count == 0 or count > 99999 or (g.getUint("split.no") orelse 0) != 0) return error.ExpectedFirstShard;
+            e.maps = try a.alloc(std.Io.File.MemoryMap, count);
+            files = try a.alloc(gguf.File, count);
+            files[0] = g.*;
+            e.maps[0] = first;
+            first_mm = first;
+            var opened: usize = 1;
+            errdefer for (e.maps[1..opened]) |*m| m.destroy(io);
+            if (count > 1) {
             const suffix = try std.fmt.allocPrint(a, "-00001-of-{d:0>5}.gguf", .{count});
             if (!std.mem.endsWith(u8, path, suffix)) return error.InvalidShardName;
             var total = g.tensors.len;
@@ -850,6 +1013,16 @@ pub const Engine = struct {
                 total += files[i].tensors.len;
             }
             if (g.getUint("split.tensors.count") != total) return error.InvalidShard;
+            }
+        } else {
+            // safetensors 目录：qwen4 的配置在 HF config.json 的 text_config 中。
+            e.g = undefined;
+            g = undefined;
+            files = &.{};
+            e.maps = &.{};
+        }
+        if (e.source == .safetensors_dir) {
+            return e.loadFromSafetensors(a, loaded_ptr, io, threads, kind, kt, want_mtp, max_vram, context_size);
         }
         e.d = try uint(g, "embedding_length");
         e.hc = try uint(g, "hyper_connection.count");
