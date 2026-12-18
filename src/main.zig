@@ -54,17 +54,18 @@ fn run(
         try err_out.print(
             \\usage: {s} <file.gguf> [--full | --chat-template | --render-chat <context.json> | --chat-ids <context.json>]
             \\       {s} run <file.gguf> <prompt> [-n N]
+            \\       {s} tui <file.gguf> [-n N] [--ctx-size N] [sampling/backend options]
             \\       {s} chat <file.gguf> <context.json> [-n N] [--ctx-size N] [--timings]
             \\       {s} serve <file.gguf> [--host IP] [--port N] [--model NAME] [--mmproj FILE]
             \\       {s} caps [--json]
             \\       {s} adapter list|promote|rollback|active [--root DIR]
             \\
-        , .{ args[0], args[0], args[0], args[0], args[0], args[0] });
+        , .{ args[0], args[0], args[0], args[0], args[0], args[0], args[0] });
         try err_out.flush();
         return error.MissingArgument;
     }
 
-    if (std.mem.eql(u8, args[1], "run") or std.mem.eql(u8, args[1], "chat") or std.mem.eql(u8, args[1], "serve")) {
+    if (std.mem.eql(u8, args[1], "run") or std.mem.eql(u8, args[1], "chat") or std.mem.eql(u8, args[1], "serve") or std.mem.eql(u8, args[1], "tui")) {
         return inference_args.run(arena, io, args, out, err_out);
     }
     if (std.mem.eql(u8, args[1], "caps")) {

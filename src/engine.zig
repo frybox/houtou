@@ -107,6 +107,31 @@ pub const Engine = union(Architecture) {
         };
     }
 
+    /// 交互式 TUI 用：支持通过 `halt` 提前结束生成（Ctrl+C/滚动取消）。
+    pub fn generateWithHalt(self: *Engine, a: std.mem.Allocator, prompt: []const u32, n: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !common.GenResult {
+        return switch (self.*) {
+            .qwen3 => |*e| common.generateUntil(e.driver(), a, e.io, prompt, n, on_token, ctx, halt),
+            .qwen35 => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
+            inline .qwen4exp, .inkling2_loop => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
+        };
+    }
+
+    /// 当前引擎实际可用的上下文 token 上限。
+    pub fn maxContext(self: *Engine) usize {
+        return switch (self.*) {
+            .qwen3 => qwen3.Engine.max_seq,
+            .qwen35 => |*e| e.limit,
+            inline .qwen4exp, .inkling2_loop => |*e| e.limit,
+        };
+    }
+
+    /// 交互中修改采样参数后重置采样器。
+    pub fn setSampling(self: *Engine, cfg: Sampler.Config) void {
+        switch (self.*) {
+            inline else => |*e| e.sampler = Sampler.init(cfg),
+        }
+    }
+
     pub fn deinit(self: *Engine) void {
         switch (self.*) {
             inline else => |*e| e.deinit(),

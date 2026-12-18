@@ -107,6 +107,20 @@ pub fn generate(
     progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
     progress_ctx: ?*anyopaque,
 ) !GenResult {
+    return generateUntil(drv, alloc, io, prompt, n_predict, progress, progress_ctx, null);
+}
+
+/// 与 `generate` 相同，但每个 token 之前检查 `halt`，供交互式取消使用。
+pub fn generateUntil(
+    drv: Driver,
+    alloc: std.mem.Allocator,
+    io: Io,
+    prompt: []const u32,
+    n_predict: usize,
+    progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
+    progress_ctx: ?*anyopaque,
+    halt: ?*const bool,
+) !GenResult {
     const ctx_max = drv.maxSeq();
     if (prompt.len >= ctx_max) {
         std.debug.print(
@@ -145,7 +159,7 @@ pub fn generate(
     var hit_context_limit = false;
 
     var next: u32 = pre_sampled orelse drv.sample();
-    while (generated < n_predict) {
+    while (generated < n_predict and (halt == null or !halt.?.*)) {
         if (pos >= ctx_max) {
             hit_context_limit = true;
             break;

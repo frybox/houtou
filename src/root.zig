@@ -38,6 +38,9 @@ pub const spec_rollback = @import("spec_rollback.zig");
 /// 见 docs/cuda-backend-brief.md 的「显式计算图」一节与 plan §1。
 pub const xd = @import("backends/cuda/xd.zig");
 
+/// 交互式终端界面（纯渲染、按键解析与宽字符工具）。
+pub const tui = @import("tui/root.zig");
+
 // The IQ lookup tables are defined here once and consumed by the C kernels via
 // `extern const` (src/backends/cpu/x86/iq_tables.h).  Importing them from the root
 // module guarantees the symbols are emitted into the final binary regardless of
@@ -46,6 +49,10 @@ pub const iq_tables = @import("iq_tables.zig");
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test {
+    _ = @import("tui/root.zig");
 }
 
 test {

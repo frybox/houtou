@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const houtou = @import("houtou");
 const inference = @import("inference.zig");
+const tui = @import("tui.zig");
 
 fn parseVram(value: []const u8) !usize {
     const digits = std.mem.indexOfNone(u8, value, "0123456789") orelse value.len;
@@ -29,9 +30,11 @@ pub fn run(
     err_out: *Io.Writer,
 ) !void {
     const serving = std.mem.eql(u8, args[1], "serve");
-    if (args.len < (if (serving) @as(usize, 3) else 4)) {
+    const tui_cmd = std.mem.eql(u8, args[1], "tui");
+    if (args.len < (if (serving or tui_cmd) @as(usize, 3) else 4)) {
         try err_out.print(
             "usage: {s} run <file.gguf> <prompt> [-n N] [-t TEMPERATURE] [-k K] [-p P] [-s SEED]\n" ++
+                "       {s} tui <file.gguf> [same sampling/backend options; interactive chat]\n" ++
                 "  -n  predict N new tokens (default: until the context fills)\n" ++
                 "  -t  temperature; 0 (default) = greedy argmax\n" ++
                 "  -k  top-k cutoff (0 = off, default)\n" ++
@@ -48,7 +51,7 @@ pub fn run(
                 "      full-attention layers (default: f16)\n" ++
                 "  --adapter FILE|active  LoRA adapter GGUF，或从活动指针目录解析 active（当前仅 qwen35）\n" ++
                 "  --tuning-root DIR  调推状态根目录（默认 $WUKONG_HOME/tuning 或平台状态目录）\n",
-            .{args[0]},
+            .{args[0], args[0]},
         );
         try err_out.flush();
         return error.MissingArgument;
@@ -56,7 +59,7 @@ pub fn run(
     var opts: inference.Options = .{
         .mode = if (serving) .serve else if (std.mem.eql(u8, args[1], "chat")) .chat else .run,
         .path = args[2],
-        .text = if (serving) "" else args[3],
+        .text = if (serving or tui_cmd) "" else args[3],
         .model = std.fs.path.basename(args[2]),
     };
     const backend_name = houtou.process_env.get("WUKONG_BACKEND") orelse if (houtou.backend.cuda_built) "cuda" else "cpu";
@@ -66,13 +69,13 @@ pub fn run(
     };
     opts.speculate = !std.mem.eql(u8, houtou.process_env.get("WUKONG_SPEC") orelse "1", "0");
     var tuning_root: ?[]const u8 = null;
-    var i: usize = if (serving) 3 else 4;
+    var i: usize = if (serving or tui_cmd) 3 else 4;
     while (i < args.len) : (i += 1) {
-        if (opts.mode == .chat and std.mem.eql(u8, args[i], "--timings")) {
+        if ((opts.mode == .chat or tui_cmd) and std.mem.eql(u8, args[i], "--timings")) {
             opts.timings = true;
             continue;
         }
-        if (opts.mode == .chat and std.mem.eql(u8, args[i], "--ctx-size")) {
+        if ((opts.mode == .chat or tui_cmd) and std.mem.eql(u8, args[i], "--ctx-size")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.load.context_size = try std.fmt.parseInt(u32, args[i], 10);
@@ -231,5 +234,6 @@ pub fn run(
         }
     }
 
+    if (tui_cmd) return tui.run(arena, io, opts, out, err_out);
     return inference.run(arena, io, opts, out, err_out);
 }

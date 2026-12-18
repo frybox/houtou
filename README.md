@@ -151,3 +151,31 @@ CLI 对以下情况给出可读信息并以 `rc=1` 退出，不 panic、不打�
 3. **`dims` 最内维在前**，与 PyTorch 相反。
 4. **混合精度**：同一个文件里 norm 是 F32、权重是 Q8_0，必须逐张量按 `tensor_type` 算字节数。
 5. **`offset` 语义**：规范里是相对数据区，gguf-py 暴露的是绝对值。
+
+## 交互式终端界面（TUI）
+
+`houtou tui` 提供一个仿 Strata 监控风格的交互式对话终端：深色/浅色主题、圆角面板、流式输出、
+实时会话与性能面板、上下文占用条和输出趋势图，推理与取消都在工作线程里执行。
+
+```bash
+./zig-out/bin/houtou tui <file.gguf> [-n N] [--ctx-size N] [-t T] [-k K] [-p P] [-s SEED] \
+    [--threads N] [--backend cpu|cuda] [--kv-type f16] [--adapter FILE|active] [--no-spec]
+```
+
+操作方式：
+
+| 按键 | 作用 |
+|---|---|
+| `Enter` | 发送消息 |
+| `Ctrl+C` | 生成中停止；空闲时清空输入，空输入时退出 |
+| `↑` / `↓` | 浏览已发送消息历史 |
+| `PgUp` / `PgDn` | 滚动对话记录 |
+| `Ctrl+T` | 切换深色 / 浅色主题 |
+| `Ctrl+L` | 清空对话与上下文 |
+| `F1` | 打开/关闭帮助浮层（也可输入 `/help`） |
+| `Ctrl+U` / `Ctrl+W` | 删除光标前内容 / 删除前一个词 |
+
+斜杠命令：`/clear`、`/system TEXT`、`/temp F`、`/topk N`、`/topp F`、`/seed N`、`/n N`、`/stats`、`/help`、`/quit`。
+终端宽度不足 100 列时自动折叠右侧信息栏，把速率与上下文显示在对话标题行；设置
+`HOUTOU_TUI_ASCII=1` 可强制使用 ASCII 边框与符号。TUI 需要 stdin/stdout 都是交互式终端；
+重定向输入时会给出明确报错，不会破坏管道用法。
