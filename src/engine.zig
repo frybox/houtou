@@ -60,12 +60,8 @@ pub const Engine = union(Architecture) {
             },
             .qwen4exp => {
                 self.* = .{ .qwen4exp = undefined };
-                try self.qwen4exp.loadWithVram(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp, opts.max_vram);
+                try self.qwen4exp.loadWithVram(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp, opts.max_vram, opts.context_size);
                 errdefer self.qwen4exp.deinit();
-                if (opts.context_size) |size| {
-                    if (size > self.qwen4exp.limit) return error.ContextLengthExceeded;
-                    self.qwen4exp.limit = size;
-                }
             },
             .inkling2_loop => {
                 if (opts.mtp) return error.UnsupportedOption;

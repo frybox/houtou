@@ -664,6 +664,10 @@ pub const Engine = struct {
     vram_budget: ?*backend.VramBudget = null,
     low_vram: bool = false,
     cache: ?ExpertCache = null,
+    /// 按最大上下文预先占住的会话显存：生成前释放给本轮图/会话使用，
+    /// 结束后立即重新占回，避免热专家槽或其它进程抢占导致生成中途 OOM。
+    ctx_reserve: ?[*]u8 = null,
+    ctx_reserve_bytes: usize = 0,
     /// 全体热专家槽共用一块连续设备分配；整块申请/释放避免上百次 cudaMalloc。
     cache_slab: ?[*]u8 = null,
     /// 预填充专家波次上传槽：整层复用同一份设备缓冲，不占热专家槽预算。
@@ -754,16 +758,18 @@ pub const Engine = struct {
     ple: ?Ple,
     nextn: ?struct { layer: Layer, proj: Matrix, enorm: []const f32, hnorm: []const f32, final: HC } = null,
     pub fn load(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool) !void {
-        return e.loadWithVram(parent, path, io, threads, kind, kt, want_mtp, null);
+        return e.loadWithVram(parent, path, io, threads, kind, kt, want_mtp, null, null);
     }
 
-    pub fn loadWithVram(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize) !void {
+    pub fn loadWithVram(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32) !void {
         if (max_vram != null and (kind != .cuda or !backend.cuda_built)) return error.UnsupportedVramLimit;
         e.nextn = null;
         e.host_o = null;
         e.vram_budget = null;
         e.low_vram = false;
         e.cache = null;
+        e.ctx_reserve = null;
+        e.ctx_reserve_bytes = 0;
         e.cache_slab = null;
         e.stage_base = null;
         e.stage_gate_dev = null;
@@ -867,7 +873,12 @@ pub const Engine = struct {
         e.theta = @floatCast(g.getFloat("qwen4exp.rope.freq_base") orelse return error.MissingConfig);
         e.expert_scale = @floatCast(g.getFloat("qwen4exp.expert_weights_scale") orelse 1);
         e.eos = @intCast(g.getUint("tokenizer.ggml.eos_token_id") orelse return error.MissingConfig);
-        e.limit = try uint(g, "context_length");
+        const model_limit = try uint(g, "context_length");
+        e.limit = model_limit;
+        if (context_size) |size| {
+            if (size == 0 or size > model_limit) return error.ContextLengthExceeded;
+            e.limit = size;
+        }
         const all = try uint(g, "block_count");
         const mtp = g.getUint("qwen4exp.nextn_predict_layers") orelse 0;
         const ratios = try arr(a, g, "attention.compress_ratios");
@@ -1504,8 +1515,138 @@ pub const Engine = struct {
             c.resident_capacity = resident;
         }
     }
+    fn align256(n: usize) usize {
+        return std.mem.alignForward(usize, @max(n, 1), 256);
+    }
+    fn maxPrefillBatchFor(e: *const Engine, cap: usize) usize {
+        if (e.expertsOffloaded()) {
+            if (e.low_vram) return 528;
+            return @max(@as(usize, 512), @min(cap, 8192));
+        }
+        return @max(@as(usize, 1024), @min(cap, 4096));
+    }
+    fn attentionCacheBytes(e: *const Engine, w: Layer, cap: usize) usize {
+        const kv_row = backend.kvRowBytes(e.hd * e.kv, e.kt);
+        const nfloats = (cap * kv_row + 3) / 4;
+        var total = align256(nfloats * 4) * 2;
+        if (cap > e.budget) {
+            const at = w.mixer.attn;
+            total += align256(cap * e.idim * 4);
+            total += align256((cap / at.ratio) * e.idim * 4);
+        }
+        return total;
+    }
+    fn linearCacheBytes(e: *const Engine, verify: bool) usize {
+        const state = e.nv * e.dim * e.dim;
+        const hist = (e.taps - 1) * (2 * e.nk + e.nv) * e.dim;
+        var total = align256(state * 4) + align256(hist * 4);
+        if (verify) total += align256(state * 4) + align256(hist * 4);
+        return total;
+    }
+    fn scratchBytesFor(e: *const Engine, batch: usize) usize {
+        const n = @max(batch, 1);
+        const mix = n * e.d * e.hc * 4 + n * e.d * 8;
+        const splits = @min(@as(usize, 33), @max(@as(usize, 2), 768 / n));
+        const qg = n * 2 * e.heads * e.hd * 4;
+        const partial = n * e.heads * splits * (e.hd + 2) * 4;
+        const attn = 2 * qg + partial + n * e.d * 8 + n * e.idim * 8;
+        var moe: usize = 0;
+        var shared: usize = 0;
+        for (e.layers) |w| {
+            const hidden = w.experts.a.rows;
+            const cand = n * e.top * (e.d + hidden) * 4 + n * e.d * 8 + n * w.sg.rows * 16;
+            moe = @max(moe, cand);
+            shared = @max(shared, n * w.sg.rows * 16);
+        }
+        const peak = @max(@max(mix, attn), @max(moe, shared));
+        return peak + align256(32 << 20);
+    }
+    fn sessionVramBytes(e: *const Engine, cap: usize, batch: usize, verify: bool) usize {
+        var total: usize = 0;
+        for (e.layers) |w| {
+            total += switch (w.mixer) {
+                .attn => attentionCacheBytes(e, w, cap),
+                .linear => linearCacheBytes(e, verify),
+            };
+        }
+        if (e.nextn) |m| total += attentionCacheBytes(e, m.layer, cap);
+        const capacity = @max(batch, if (verify) @as(usize, 8) else 2);
+        const wide = e.d * e.hc;
+        if (e.nextn != null) total += align256((capacity + 1) * wide * 4);
+        total += align256(capacity * e.d * 4) * 2;
+        if (e.expertsOffloaded()) total += align256(capacity * e.top * 4);
+        total += align256(capacity * e.d * 4);
+        if (e.ple) |p| {
+            const ph = (p.taps - 1) * p.mul.len * e.d * e.hc;
+            total += align256(ph * 4);
+            if (verify) total += align256(ph * 4);
+        }
+        total += scratchBytesFor(e, batch);
+        return total + align256(128 << 20);
+    }
+    /// 加载完成后按最大上下文计算并实际占住会话显存；显存放不下时下调 e.limit。
+    fn reserveContextMemory(e: *Engine) !void {
+        if (comptime !backend.cuda_built) return;
+        if (e.o != .cuda) return;
+        const verify = e.nextn != null or e.suffix_ngram != 0;
+        const margin: usize = if (e.expertsOffloaded()) (1536 << 20) else (768 << 20);
+        const free0 = e.availableVram();
+        if (free0 <= margin) return error.CudaOutOfMemory;
+        const usable = free0 - margin;
+        var limit = e.limit;
+        if (sessionVramBytes(e, limit, maxPrefillBatchFor(e, limit), verify) > usable) {
+            var lo: usize = 1;
+            var hi: usize = limit;
+            while (lo < hi) {
+                const mid = (lo + hi + 1) / 2;
+                if (sessionVramBytes(e, mid, maxPrefillBatchFor(e, mid), verify) <= usable) lo = mid else hi = mid - 1;
+            }
+            if (lo < 2) return error.CudaOutOfMemory;
+            std.debug.print("[qwen4exp] 按最大上下文预留会话显存：上下文上限 {d} -> {d}（可用 {d} MiB）\n", .{ e.limit, lo, usable >> 20 });
+            e.limit = lo;
+            limit = lo;
+        }
+        var reserve = sessionVramBytes(e, limit, maxPrefillBatchFor(e, limit), verify);
+        var tries: usize = 0;
+        while (tries < 10) : (tries += 1) {
+            if (e.o.allocDevice(reserve)) |ptr| {
+                e.ctx_reserve = ptr;
+                e.ctx_reserve_bytes = reserve;
+                std.debug.print("[qwen4exp] 上下文预留 {d} MiB（上限 {d} tokens，预填充批宽 {d}）\n", .{ reserve >> 20, limit, maxPrefillBatchFor(e, limit) });
+                return;
+            } else |_| {
+                if (limit <= 1024) break;
+                limit = (limit * 3) / 4;
+                e.limit = limit;
+                reserve = sessionVramBytes(e, limit, maxPrefillBatchFor(e, limit), verify);
+            }
+        }
+        return error.CudaOutOfMemory;
+    }
+    fn releaseContextReserve(e: *Engine) void {
+        if (comptime !backend.cuda_built) return;
+        if (e.o != .cuda) return;
+        if (e.ctx_reserve) |ptr| {
+            e.o.freeDevice(ptr);
+            e.ctx_reserve = null;
+        }
+    }
+    fn restoreContextReserve(e: *Engine) void {
+        if (comptime !backend.cuda_built) return;
+        if (e.o != .cuda or e.ctx_reserve != null or e.ctx_reserve_bytes == 0) return;
+        if (e.o.allocDevice(e.ctx_reserve_bytes)) |ptr| {
+            e.ctx_reserve = ptr;
+        } else |_| {
+            std.debug.print("[qwen4exp] 警告：上下文预留 {d} MiB 未能重新占回（可能被其它进程占用）\n", .{e.ctx_reserve_bytes >> 20});
+        }
+    }
+
     fn initCache(e: *Engine, a: A) !void {
-        if (!backend.cuda_built or !e.expertsOffloaded()) return;
+        if (comptime !backend.cuda_built) return;
+        if (!e.expertsOffloaded()) {
+            try e.reserveContextMemory();
+            return;
+        }
         const reserve_mib: usize = if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_RESERVE_MIB")) |value|
             std.fmt.parseInt(usize, value, 10) catch return error.InvalidExpertCacheReserve
         else if (e.low_vram)
@@ -1517,6 +1658,7 @@ pub const Engine = struct {
             1024;
         const reserve = std.math.mul(usize, @max(256, reserve_mib), 1 << 20) catch return error.InvalidExpertCacheReserve;
         try e.initStage(reserve);
+        try e.reserveContextMemory();
         const free = e.availableVram();
         if (free <= reserve) return;
         // 默认把余量做成热专家槽；显存更小的机器按实际余量缩小。
@@ -2174,6 +2316,8 @@ pub const Engine = struct {
     pub fn deinit(e: *Engine) void {
         if (e.host_o) |*h| h.deinit();
         if (backend.cuda_built) e.cleanupPrefillStream();
+        e.ctx_reserve = null;
+        e.ctx_reserve_bytes = 0;
         e.o.deinit();
         e.deinitStage();
         if (backend.cuda_built) e.unpinExpertMappings();
@@ -2484,6 +2628,9 @@ pub const Engine = struct {
         // 宿主专家模型（24 GB 卡上的 Flash-Next）默认走设备批量前向：
         // 逐 token 的主机前向无法复用量化激活，预填充会慢一个数量级。
         const hybrid_ok = e.nextn != null or !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_HYBRID_BATCH") orelse "1", "0");
+        const had_reserve = backend.cuda_built and e.o == .cuda and e.ctx_reserve != null;
+        if (had_reserve) e.releaseContextReserve();
+        defer if (had_reserve) e.restoreContextReserve();
         if (backend.cuda_built and e.o == .cuda and (!e.expertsOffloaded() or hybrid_ok) and e.budget <= 8192 and e.layers[0].router.rows <= 8192 and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_NO_BATCH") orelse "0", "1"))
             return CudaGraph.generate(e, a, prompt, count, n, progress, ctx, halt);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
