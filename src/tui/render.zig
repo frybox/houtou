@@ -387,7 +387,6 @@ const VisualLine = struct {
     text: []const u8,
     style: grid.Style,
     spans: []Span = &.{},
-    cursor: bool = false,
 };
 
 const CodeLang = enum { plain, generic, python, c, zig, js, rust, go, java, bash, sql, json, yaml };
@@ -795,7 +794,6 @@ fn appendPrefixedContentLines(
             .text = merged,
             .style = ln.style,
             .spans = out_spans,
-            .cursor = ln.cursor,
         });
     }
 }
@@ -904,11 +902,9 @@ fn buildTranscript(
             try appendPrefixedContentLines(allocator, &lines, scene.live_reasoning, cols, rstyle, p, "  ");
         }
         if (scene.live_content.len > 0) {
-            const before = lines.items.len;
             try appendContentLines(allocator, &lines, scene.live_content, cols, base, p);
-            if (lines.items.len > before) lines.items[lines.items.len - 1].cursor = true;
         } else {
-            try lines.append(allocator, .{ .text = try allocator.dupe(u8, ""), .style = base, .cursor = true });
+            try lines.append(allocator, .{ .text = try allocator.dupe(u8, ""), .style = base });
         }
         for (scene.live_tools) |tool| {
             const wrapped = try wrapLines(allocator, tool, cols);
@@ -1024,10 +1020,7 @@ fn drawChatPanel(
     var row: usize = 0;
     while (row < count) : (row += 1) {
         const ln = lines.items[start + row];
-        const cols = drawVisualLine(g, chat_ix, chat_iy + row, chat_iw, ln);
-        if (ln.cursor and cols < chat_iw) {
-            _ = g.putText(chat_ix + cols, chat_iy + row, chat_iw - cols, glyphs.cursor(), sBold(p, p.accent));
-        }
+        _ = drawVisualLine(g, chat_ix, chat_iy + row, chat_iw, ln);
     }
 }
 
