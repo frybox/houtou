@@ -46,6 +46,9 @@ pub const Grid = struct {
     w: usize,
     h: usize,
     cells: []Cell,
+    /// 输入光标所在单元；终端据此显示硬件光标并把输入法候选窗放在附近。
+    cursor_x: ?usize = null,
+    cursor_y: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator, w: usize, h: usize) !Grid {
         const cells = try allocator.alloc(Cell, w * h);

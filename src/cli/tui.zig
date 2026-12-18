@@ -1158,6 +1158,14 @@ fn drawFrame(app: *App) !void {
         app.last_h = sz.h;
     }
     try writeOut(app.io, ansi);
+    // 把终端硬件光标移到输入框插入点并显示：输入法（IME）会把候选栏/预编辑
+    // 放在硬件光标附近；纯 loading 画面没有输入位置时隐藏光标。
+    var cursor_buf: [64]u8 = undefined;
+    const cursor_seq = if (g.cursor_x != null and g.cursor_y != null)
+        std.fmt.bufPrint(&cursor_buf, "\x1b[{d};{d}H\x1b[?25h", .{ g.cursor_y.? + 1, g.cursor_x.? + 1 }) catch "\x1b[?25l"
+    else
+        "\x1b[?25l";
+    try writeOut(app.io, cursor_seq);
 }
 
 fn readKeys(app: *App, timeout_ms: i32) !void {

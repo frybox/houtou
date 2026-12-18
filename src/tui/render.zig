@@ -377,11 +377,447 @@ fn fmtTokens(allocator: std.mem.Allocator, n: usize) ![]u8 {
     return fmtFloat(allocator, "{d:.2}M", .{@as(f64, @floatFromInt(n)) / 1_000_000.0});
 }
 
+const Span = struct {
+    start: usize,
+    end: usize,
+    style: grid.Style,
+};
+
 const VisualLine = struct {
     text: []const u8,
     style: grid.Style,
+    spans: []Span = &.{},
     cursor: bool = false,
 };
+
+const CodeLang = enum { plain, generic, python, c, zig, js, rust, go, java, bash, sql, json, yaml };
+
+const KW_PYTHON = [_][]const u8{
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
+    "is", "lambda", "match", "case", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+    "while", "with", "yield", "self",
+};
+const KW_C = [_][]const u8{
+    "auto", "bool", "break", "case", "char", "class", "const", "constexpr", "continue", "default",
+    "delete", "do", "double", "else", "enum", "explicit", "extern", "false", "float", "for", "friend",
+    "goto", "if", "inline", "int", "long", "namespace", "new", "noexcept", "nullptr", "NULL", "operator",
+    "private", "protected", "public", "register", "restrict", "return", "short", "signed", "sizeof",
+    "static", "struct", "switch", "template", "this", "throw", "true", "try", "typedef", "typename",
+    "union", "unsigned", "using", "virtual", "void", "volatile", "while", "__global__", "__device__",
+    "__shared__", "__host__", "__constant__", "__launch_bounds__", "uint", "uint8_t", "uint16_t",
+    "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "size_t", "auto",
+};
+const KW_ZIG = [_][]const u8{
+    "align", "allowzero", "and", "anyframe", "anytype", "asm", "async", "await", "break", "callconv",
+    "catch", "comptime", "const", "continue", "defer", "else", "enum", "errdefer", "error", "export",
+    "extern", "false", "fn", "for", "if", "inline", "noalias", "noinline", "null", "opaque", "or",
+    "orelse", "packed", "pub", "return", "struct", "suspend", "switch", "test", "threadlocal", "true",
+    "try", "undefined", "union", "unreachable", "var", "volatile", "while",
+};
+const KW_JS = [_][]const u8{
+    "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+    "delete", "do", "else", "export", "extends", "false", "finally", "for", "from", "function", "if",
+    "import", "in", "instanceof", "let", "new", "null", "of", "return", "static", "super", "switch",
+    "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield",
+};
+const KW_RUST = [_][]const u8{
+    "Self", "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+    "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true", "type", "unsafe",
+    "use", "where", "while", "Some", "None", "Ok", "Err",
+};
+const KW_GO = [_][]const u8{
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "false",
+    "for", "func", "go", "goto", "if", "import", "interface", "map", "nil", "package", "range",
+    "return", "select", "struct", "switch", "true", "type", "var", "make", "new",
+};
+const KW_JAVA = [_][]const u8{
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const",
+    "continue", "default", "do", "double", "else", "enum", "extends", "false", "final", "finally",
+    "float", "for", "if", "implements", "import", "instanceof", "int", "interface", "long", "native",
+    "new", "null", "package", "private", "protected", "public", "return", "short", "static", "strictfp",
+    "super", "switch", "synchronized", "this", "throw", "throws", "transient", "true", "try", "void",
+    "volatile", "while",
+};
+const KW_BASH = [_][]const u8{
+    "case", "declare", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function", "if",
+    "in", "local", "readonly", "return", "select", "then", "until", "while", "true", "false",
+};
+const KW_SQL = [_][]const u8{
+    "all", "alter", "and", "as", "asc", "between", "by", "case", "create", "delete", "desc", "distinct",
+    "drop", "else", "end", "from", "group", "having", "in", "index", "inner", "insert", "into", "is",
+    "join", "left", "like", "limit", "not", "null", "offset", "on", "or", "order", "outer", "primary",
+    "right", "select", "set", "table", "then", "union", "update", "values", "view", "when", "where",
+};
+const KW_COMMON = [_][]const u8{
+    "break", "case", "catch", "class", "const", "continue", "def", "default", "else", "elif", "export",
+    "false", "fn", "for", "from", "func", "function", "if", "import", "in", "let", "match", "new",
+    "nil", "None", "null", "package", "pub", "return", "static", "struct", "switch", "then", "this",
+    "true", "try", "type", "undefined", "var", "while",
+};
+
+fn wordIn(word: []const u8, list: []const []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, word, item)) return true;
+    }
+    return false;
+}
+
+fn parseCodeLang(info: []const u8) CodeLang {
+    var end: usize = 0;
+    while (end < info.len and info[end] != ' ' and info[end] != '\t' and info[end] != ',' and info[end] != '{') end += 1;
+    const tok = info[0..end];
+    if (tok.len == 0) return .generic;
+    const pairs = [_]struct { name: []const u8, lang: CodeLang }{
+        .{ .name = "python", .lang = .python }, .{ .name = "py", .lang = .python },
+        .{ .name = "c", .lang = .c },          .{ .name = "h", .lang = .c },
+        .{ .name = "cpp", .lang = .c },        .{ .name = "c++", .lang = .c },
+        .{ .name = "cc", .lang = .c },         .{ .name = "cxx", .lang = .c },
+        .{ .name = "cuda", .lang = .c },       .{ .name = "cu", .lang = .c },
+        .{ .name = "zig", .lang = .zig },
+        .{ .name = "js", .lang = .js },        .{ .name = "javascript", .lang = .js },
+        .{ .name = "ts", .lang = .js },        .{ .name = "typescript", .lang = .js },
+        .{ .name = "rust", .lang = .rust },    .{ .name = "rs", .lang = .rust },
+        .{ .name = "go", .lang = .go },        .{ .name = "golang", .lang = .go },
+        .{ .name = "java", .lang = .java },    .{ .name = "kotlin", .lang = .java },
+        .{ .name = "bash", .lang = .bash },    .{ .name = "sh", .lang = .bash },
+        .{ .name = "shell", .lang = .bash },   .{ .name = "zsh", .lang = .bash },
+        .{ .name = "sql", .lang = .sql },
+        .{ .name = "json", .lang = .json },
+        .{ .name = "yaml", .lang = .yaml },    .{ .name = "yml", .lang = .yaml },
+        .{ .name = "text", .lang = .plain },   .{ .name = "txt", .lang = .plain },
+        .{ .name = "plain", .lang = .plain },  .{ .name = "markdown", .lang = .plain },
+        .{ .name = "md", .lang = .plain },
+    };
+    for (pairs) |pair| {
+        if (std.ascii.eqlIgnoreCase(tok, pair.name)) return pair.lang;
+    }
+    return .generic;
+}
+
+fn isCodeKeyword(lang: CodeLang, word: []const u8) bool {
+    return switch (lang) {
+        .python => wordIn(word, &KW_PYTHON),
+        .c => wordIn(word, &KW_C),
+        .zig => wordIn(word, &KW_ZIG),
+        .js => wordIn(word, &KW_JS),
+        .rust => wordIn(word, &KW_RUST),
+        .go => wordIn(word, &KW_GO),
+        .java => wordIn(word, &KW_JAVA),
+        .bash => wordIn(word, &KW_BASH),
+        .sql => wordIn(word, &KW_SQL),
+        .json => wordIn(word, &.{ "true", "false", "null" }),
+        .yaml => wordIn(word, &.{ "true", "false", "null", "yes", "no", "on", "off" }),
+        .plain, .generic => wordIn(word, &KW_COMMON),
+    };
+}
+
+fn addSpan(allocator: std.mem.Allocator, list: *std.ArrayList(Span), start: usize, end: usize, style: grid.Style) !void {
+    if (end <= start) return;
+    if (list.items.len > 0) {
+        const last = &list.items[list.items.len - 1];
+        if (last.end == start and last.style.eql(style)) {
+            last.end = end;
+            return;
+        }
+    }
+    try list.append(allocator, .{ .start = start, .end = end, .style = style });
+}
+
+fn commentPrefix(line: []const u8, i: usize, lang: CodeLang) ?usize {
+    const r = line[i..];
+    if (r.len == 0) return null;
+    switch (lang) {
+        .python, .bash, .yaml => return if (r[0] == '#') 1 else null,
+        .sql => {
+            if (std.mem.startsWith(u8, r, "--")) return 2;
+            return if (r[0] == '#') 1 else null;
+        },
+        .c, .zig, .js, .rust, .go, .java => return if (std.mem.startsWith(u8, r, "//")) 2 else null,
+        .generic => {
+            if (std.mem.startsWith(u8, r, "//")) return 2;
+            return if (r[0] == '#') 1 else null;
+        },
+        else => return null,
+    }
+}
+
+fn onlySpacePrefix(line: []const u8, end: usize) bool {
+    for (line[0..end]) |c| {
+        if (c != ' ' and c != '\t') return false;
+    }
+    return true;
+}
+
+fn isIdentStart(b: u8) bool {
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_' or b == '$';
+}
+fn isIdentCont(b: u8) bool {
+    return isIdentStart(b) or (b >= '0' and b <= '9');
+}
+
+fn highlightCodeLine(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    lang: CodeLang,
+    base: grid.Style,
+    p: *const Palette,
+) ![]Span {
+    var spans: std.ArrayList(Span) = .empty;
+    errdefer spans.deinit(allocator);
+    if (line.len == 0 or lang == .plain) {
+        spans.deinit(allocator);
+        return &.{};
+    }
+    const kw_style = grid.Style{ .fg = p.violet, .bg = base.bg, .bold = true };
+    const str_style = grid.Style{ .fg = p.accent, .bg = base.bg };
+    const num_style = grid.Style{ .fg = p.warn, .bg = base.bg };
+    const com_style = grid.Style{ .fg = p.mute, .bg = base.bg, .italic = true };
+    const fn_style = grid.Style{ .fg = p.cyan, .bg = base.bg };
+    const pre_style = grid.Style{ .fg = p.violet, .bg = base.bg };
+    var i: usize = 0;
+    while (i < line.len) {
+        const b = line[i];
+        if (lang == .c and b == '#' and onlySpacePrefix(line, i)) {
+            try addSpan(allocator, &spans, i, line.len, pre_style);
+            break;
+        }
+        if (commentPrefix(line, i, lang)) |clen| {
+            try addSpan(allocator, &spans, i, line.len, com_style);
+            _ = clen;
+            break;
+        }
+        if (b == '"' or b == '\'' or (b == '`' and (lang == .js or lang == .go or lang == .bash))) {
+            const triple = lang == .python and i + 3 <= line.len and line[i + 1] == b and line[i + 2] == b;
+            var j: usize = if (triple) i + 3 else i + 1;
+            if (triple) {
+                var closed = false;
+                while (j + 2 < line.len) : (j += 1) {
+                    if (line[j] == b and line[j + 1] == b and line[j + 2] == b) {
+                        j += 3;
+                        closed = true;
+                        break;
+                    }
+                }
+                if (!closed) j = line.len;
+            } else {
+                while (j < line.len) {
+                    if (line[j] == '\\' and j + 1 < line.len) {
+                        j += 2;
+                        continue;
+                    }
+                    if (line[j] == b) {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            try addSpan(allocator, &spans, i, j, str_style);
+            i = j;
+            continue;
+        }
+        if (b >= '0' and b <= '9') {
+            var j = i + 1;
+            while (j < line.len and (isIdentCont(line[j]) or line[j] == '.')) j += 1;
+            try addSpan(allocator, &spans, i, j, num_style);
+            i = j;
+            continue;
+        }
+        if (isIdentStart(b)) {
+            var j = i + 1;
+            while (j < line.len and isIdentCont(line[j])) j += 1;
+            const word = line[i..j];
+            var style = base;
+            if (isCodeKeyword(lang, word)) {
+                style = kw_style;
+            } else {
+                var k = j;
+                while (k < line.len and (line[k] == ' ' or line[k] == '\t')) k += 1;
+                if (k < line.len and line[k] == '(') style = fn_style;
+            }
+            try addSpan(allocator, &spans, i, j, style);
+            i = j;
+            continue;
+        }
+        // 非 ASCII 或其他符号按码点前进，保证 UTF-8 边界不被切开。
+        const d = width.decodeNext(line, i);
+        const n = if (d.len == 0) 1 else d.len;
+        try addSpan(allocator, &spans, i, i + n, base);
+        i += n;
+    }
+    return spans.toOwnedSlice(allocator);
+}
+
+fn appendWrappedSpans(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(VisualLine),
+    text: []const u8,
+    spans: []const Span,
+    max_cols: usize,
+    base: grid.Style,
+) !void {
+    if (text.len == 0 or max_cols == 0) {
+        try lines.append(allocator, .{ .text = try allocator.dupe(u8, ""), .style = base });
+        return;
+    }
+    var start: usize = 0;
+    while (start < text.len) {
+        var cols: usize = 0;
+        var i = start;
+        while (i < text.len) {
+            const d = width.decodeNext(text, i);
+            if (d.len == 0) break;
+            const cw = width.codepointWidth(d.cp);
+            if (cols + cw > max_cols) break;
+            cols += cw;
+            i += d.len;
+        }
+        if (i == start) {
+            const d = width.decodeNext(text, start);
+            i = start + @max(d.len, 1);
+        }
+        const chunk = text[start..i];
+        var count: usize = 0;
+        for (spans) |sp| {
+            if (sp.end > start and sp.start < i) count += 1;
+        }
+        var clipped: []Span = &.{};
+        if (count > 0) {
+            clipped = try allocator.alloc(Span, count);
+            var k: usize = 0;
+            for (spans) |sp| {
+                const a = @max(sp.start, start);
+                const b = @min(sp.end, i);
+                if (a < b) {
+                    clipped[k] = .{ .start = a - start, .end = b - start, .style = sp.style };
+                    k += 1;
+                }
+            }
+        }
+        try lines.append(allocator, .{
+            .text = try allocator.dupe(u8, chunk),
+            .style = base,
+            .spans = clipped,
+        });
+        start = i;
+    }
+}
+
+fn appendPlainWrapped(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(VisualLine),
+    text: []const u8,
+    cols: usize,
+    style: grid.Style,
+) !void {
+    const wrapped = try wrapLines(allocator, text, cols);
+    defer allocator.free(wrapped);
+    for (wrapped) |ln| try lines.append(allocator, .{ .text = ln, .style = style });
+}
+
+/// 按显式换行拆分，识别 ``` 围栏代码块并按语言着色；普通文本保持原有折行行为。
+fn appendContentLines(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(VisualLine),
+    text: []const u8,
+    cols: usize,
+    base: grid.Style,
+    p: *const Palette,
+) !void {
+    var in_code = false;
+    var lang: CodeLang = .generic;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        const lt = std.mem.trimStart(u8, line, " \t");
+        if (!in_code) {
+            if (std.mem.startsWith(u8, lt, "```")) {
+                lang = parseCodeLang(std.mem.trim(u8, lt[3..], " \t"));
+                in_code = true;
+                const fence_style = grid.Style{ .fg = p.mute, .bg = base.bg, .italic = true };
+                try appendPlainWrapped(allocator, lines, line, cols, fence_style);
+                continue;
+            }
+            try appendPlainWrapped(allocator, lines, line, cols, base);
+        } else {
+            if (std.mem.startsWith(u8, lt, "```") and std.mem.trim(u8, lt[3..], " \t").len == 0) {
+                in_code = false;
+                const fence_style = grid.Style{ .fg = p.mute, .bg = base.bg, .italic = true };
+                try appendPlainWrapped(allocator, lines, line, cols, fence_style);
+                continue;
+            }
+            const spans = try highlightCodeLine(allocator, line, lang, base, p);
+            defer if (spans.len > 0) allocator.free(spans);
+            try appendWrappedSpans(allocator, lines, line, spans, cols, base);
+        }
+    }
+}
+
+/// 给每一行加固定前缀（推理内容缩进），同时平移语法高亮 span 偏移。
+fn appendPrefixedContentLines(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(VisualLine),
+    text: []const u8,
+    cols: usize,
+    base: grid.Style,
+    p: *const Palette,
+    prefix: []const u8,
+) !void {
+    const pw = width.utf8Width(prefix);
+    const content_cols = if (cols > pw) cols - pw else cols;
+    var temp: std.ArrayList(VisualLine) = .empty;
+    defer temp.deinit(allocator);
+    try appendContentLines(allocator, &temp, text, content_cols, base, p);
+    var freed: usize = 0;
+    errdefer {
+        while (freed < temp.items.len) : (freed += 1) freeVisualLine(allocator, temp.items[freed]);
+    }
+    for (temp.items) |ln| {
+        const merged = try std.mem.concat(allocator, u8, &.{ prefix, ln.text });
+        var out_spans: []Span = &.{};
+        if (ln.spans.len > 0) {
+            out_spans = try allocator.alloc(Span, ln.spans.len + 1);
+            out_spans[0] = .{ .start = 0, .end = prefix.len, .style = base };
+            for (ln.spans, 0..) |sp, k| {
+                out_spans[k + 1] = .{
+                    .start = sp.start + prefix.len,
+                    .end = sp.end + prefix.len,
+                    .style = sp.style,
+                };
+            }
+        }
+        allocator.free(ln.text);
+        if (ln.spans.len > 0) allocator.free(ln.spans);
+        freed += 1;
+        try lines.append(allocator, .{
+            .text = merged,
+            .style = ln.style,
+            .spans = out_spans,
+            .cursor = ln.cursor,
+        });
+    }
+}
+
+fn freeVisualLine(allocator: std.mem.Allocator, ln: VisualLine) void {
+    allocator.free(ln.text);
+    if (ln.spans.len > 0) allocator.free(ln.spans);
+}
+
+fn drawVisualLine(g: *grid.Grid, x: usize, y: usize, max_cols: usize, ln: VisualLine) usize {
+    if (ln.spans.len == 0) return g.putText(x, y, max_cols, ln.text, ln.style);
+    var cols: usize = 0;
+    for (ln.spans) |sp| {
+        if (cols >= max_cols) break;
+        if (sp.start >= ln.text.len) break;
+        const end = @min(sp.end, ln.text.len);
+        if (end <= sp.start) continue;
+        const used = g.putText(x + cols, y, max_cols - cols, ln.text[sp.start..end], sp.style);
+        cols += used;
+    }
+    return cols;
+}
 
 const PanelLine = struct {
     a: []const u8,
@@ -423,19 +859,15 @@ fn buildTranscript(
         };
         try lines.append(allocator, .{ .text = header_text, .style = header_style });
         if (entry.reasoning.len > 0) {
-            const wrapped = try wrapLines(allocator, entry.reasoning, cols);
-            defer freeLines(allocator, wrapped);
-            for (wrapped) |ln| {
-                const pref = try std.mem.concat(allocator, u8, &.{ "  ", ln });
-                try lines.append(allocator, .{ .text = pref, .style = .{ .fg = p.mute, .bg = p.panel, .italic = true } });
-            }
+            const rstyle = grid.Style{ .fg = p.mute, .bg = p.panel, .italic = true };
+            try appendPrefixedContentLines(allocator, &lines, entry.reasoning, cols, rstyle, p, "  ");
         }
         if (entry.content.len > 0) {
-            const wrapped = try wrapLines(allocator, entry.content, cols);
-            defer freeLines(allocator, wrapped);
             const style = if (entry.role == .err) sFg(p, p.bad) else base;
-            for (wrapped) |ln| {
-                try lines.append(allocator, .{ .text = try allocator.dupe(u8, ln), .style = style });
+            if (entry.role == .err) {
+                try appendPlainWrapped(allocator, &lines, entry.content, cols, style);
+            } else {
+                try appendContentLines(allocator, &lines, entry.content, cols, style, p);
             }
         }
         for (entry.tool_lines) |tool| {
@@ -468,23 +900,13 @@ fn buildTranscript(
         };
         try lines.append(allocator, .{ .text = head, .style = sBold(p, p.cyan) });
         if (scene.live_reasoning.len > 0) {
-            const wrapped = try wrapLines(allocator, scene.live_reasoning, cols);
-            defer freeLines(allocator, wrapped);
-            for (wrapped) |ln| {
-                const pref = try std.mem.concat(allocator, u8, &.{ "  ", ln });
-                try lines.append(allocator, .{ .text = pref, .style = .{ .fg = p.mute, .bg = p.panel, .italic = true } });
-            }
+            const rstyle = grid.Style{ .fg = p.mute, .bg = p.panel, .italic = true };
+            try appendPrefixedContentLines(allocator, &lines, scene.live_reasoning, cols, rstyle, p, "  ");
         }
         if (scene.live_content.len > 0) {
-            const wrapped = try wrapLines(allocator, scene.live_content, cols);
-            defer freeLines(allocator, wrapped);
-            for (wrapped, 0..) |ln, k| {
-                try lines.append(allocator, .{
-                    .text = try allocator.dupe(u8, ln),
-                    .style = base,
-                    .cursor = (k == wrapped.len - 1),
-                });
-            }
+            const before = lines.items.len;
+            try appendContentLines(allocator, &lines, scene.live_content, cols, base, p);
+            if (lines.items.len > before) lines.items[lines.items.len - 1].cursor = true;
         } else {
             try lines.append(allocator, .{ .text = try allocator.dupe(u8, ""), .style = base, .cursor = true });
         }
@@ -583,7 +1005,7 @@ fn drawChatPanel(
     }
     var lines = try buildTranscript(allocator, scene, chat_iw, p, glyphs);
     defer {
-        for (lines.items) |ln| allocator.free(ln.text);
+        for (lines.items) |ln| freeVisualLine(allocator, ln);
         lines.deinit(allocator);
     }
     const total = lines.items.len;
@@ -602,7 +1024,7 @@ fn drawChatPanel(
     var row: usize = 0;
     while (row < count) : (row += 1) {
         const ln = lines.items[start + row];
-        const cols = g.putText(chat_ix, chat_iy + row, chat_iw, ln.text, ln.style);
+        const cols = drawVisualLine(g, chat_ix, chat_iy + row, chat_iw, ln);
         if (ln.cursor and cols < chat_iw) {
             _ = g.putText(chat_ix + cols, chat_iy + row, chat_iw - cols, glyphs.cursor(), sBold(p, p.accent));
         }
@@ -807,6 +1229,8 @@ fn drawInput(
     if (scene.input.len == 0) {
         _ = g.putText(x, y, avail, glyphs.cursor(), sBold(p, p.accent));
         if (avail > 1) _ = putEllipsized(g, x + 1, y, avail - 1, " Send a message...", sFg(p, p.mute), glyphs.ellipsis());
+        g.cursor_x = @min(x, g.w - 1);
+        g.cursor_y = y;
         return;
     }
     const cur = @min(scene.cursor, scene.input.len);
@@ -823,6 +1247,8 @@ fn drawInput(
     const room = if (start > 0 and before_cols >= avail) 0 else avail;
     const cols = g.putText(x, y, room, scene.input[start..cur], sBase(p));
     const cx = x + cols;
+    g.cursor_x = @min(cx, g.w - 1);
+    g.cursor_y = y;
     if (cur < scene.input.len) {
         const d = width.decodeNext(scene.input, cur);
         if (d.cp != '\n' and d.cp != '\r') {
@@ -946,8 +1372,11 @@ fn buildSessionLines(
     const used = scene.stats.context_used;
     const maxc = scene.stats.context_max;
     const ctx_meter = try meter(allocator, @floatFromInt(used), @floatFromInt(maxc), meter_w, glyphs);
-    const pct: usize = if (maxc > 0) used * 100 / maxc else 0;
-    const ctx_text = try std.fmt.allocPrint(allocator, "  {d}/{d}  {d}%", .{ used, maxc, pct });
+    const pct: f64 = if (maxc > 0)
+        @as(f64, @floatFromInt(used)) * 100.0 / @as(f64, @floatFromInt(maxc))
+    else
+        0;
+    const ctx_text = try std.fmt.allocPrint(allocator, "  {d}/{d}  {d:.1}%", .{ used, maxc, pct });
     try lines.append(allocator, .{
         .a = try labelAlloc(allocator, "Context", 9),
         .a_style = lbl,
@@ -1356,4 +1785,73 @@ test "对话滚动在流式增长时保持顶行并夹紧边界" {
     st.scroll = 0;
     try std.testing.expectEqual(@as(usize, 0), resolveChatScroll(scene, 80, 20));
     try std.testing.expectEqual(@as(usize, 0), resolveChatScroll(scene, 5, 20));
+}
+
+test "代码围栏按语言着色并保持缩进" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const p = palette(.dark);
+    const base = sBase(p);
+    const spans = try highlightCodeLine(aa, "def calc(x):  # note\n", .python, base, p);
+    defer aa.free(spans);
+    try std.testing.expect(spans.len >= 4);
+    var has_kw = false;
+    var has_fn = false;
+    var has_num = false;
+    var has_com = false;
+    for (spans) |sp| {
+        if (sp.style.fg != null and sp.style.fg.?.r == p.violet.r and sp.style.fg.?.g == p.violet.g) has_kw = true;
+        if (sp.style.fg != null and sp.style.fg.?.r == p.cyan.r and sp.style.fg.?.g == p.cyan.g) has_fn = true;
+        if (sp.style.fg != null and sp.style.fg.?.r == p.warn.r and sp.style.fg.?.g == p.warn.g) has_num = true;
+        if (sp.style.fg != null and sp.style.fg.?.r == p.mute.r and sp.style.fg.?.g == p.mute.g) has_com = true;
+    }
+    try std.testing.expect(has_kw and has_fn and has_com);
+    // 数字检查另起一行，避免注释吞掉它。
+    const spans2 = try highlightCodeLine(aa, "value = 12345", .python, base, p);
+    for (spans2) |sp| {
+        if (sp.style.fg != null and sp.style.fg.?.r == p.warn.r and sp.style.fg.?.g == p.warn.g) has_num = true;
+    }
+    try std.testing.expect(has_num);
+
+    var lines: std.ArrayList(VisualLine) = .empty;
+    defer {
+        for (lines.items) |ln| freeVisualLine(aa, ln);
+        lines.deinit(aa);
+    }
+    try appendContentLines(aa, &lines, "```python\ndef f():\n    return 1\n```", 20, base, p);
+    var found_indent = false;
+    var found_code_span = false;
+    for (lines.items) |ln| {
+        if (std.mem.startsWith(u8, ln.text, "    return")) found_indent = true;
+        if (ln.spans.len > 0) found_code_span = true;
+    }
+    try std.testing.expect(found_indent and found_code_span);
+}
+
+test "上下文百分比显示一位小数且输入框设置硬件光标位置" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var g = try grid.Grid.init(a, 120, 34);
+    defer g.deinit();
+    const scene = Scene{
+        .model_name = "m.gguf",
+        .state = .idle,
+        .stats = .{ .context_used = 30, .context_max = 4096 },
+        .input = "你好",
+        .cursor = 6,
+        .glyphs = .{ .unicode = true },
+    };
+    try render(aa, &g, scene);
+    const plain = try g.plainAlloc(a);
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "0.7%") != null);
+    // 输入框在底部第三行，光标跟在 "› 你好" 之后。
+    try std.testing.expect(g.cursor_y != null);
+    try std.testing.expect(g.cursor_x != null);
+    try std.testing.expectEqual(@as(usize, 31), g.cursor_y.?);
+    try std.testing.expectEqual(@as(usize, 9), g.cursor_x.?);
 }
