@@ -47,15 +47,15 @@ const Terminal = struct {
         raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
         raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
         try std.posix.tcsetattr(0, .FLUSH, raw);
-        // 备选屏幕、隐藏光标、关闭自动换行（宽字符贴边不会把画面顶上去）、开启括号粘贴。
-        try writeOut(io, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[2J\x1b[H");
+        // 备选屏幕、隐藏光标、关闭自动换行（宽字符贴边不会把画面顶上去）、开启括号粘贴与滚轮上报。
+        try writeOut(io, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
         return .{ .saved = saved, .entered = true };
     }
 
     fn leave(self: *Terminal, io: Io) void {
         if (!self.entered) return;
         self.entered = false;
-        writeOut(io, "\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
+        writeOut(io, "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
         std.posix.tcsetattr(0, .FLUSH, self.saved) catch {};
     }
 };
@@ -443,7 +443,7 @@ const App = struct {
 
     editor: input.LineEditor,
     key_parser: input.KeyParser,
-    scroll: usize = 0,
+    scroll_state: render.ScrollState = .{},
     show_help: bool = false,
     theme: render.Theme = .dark,
     glyphs: render.Glyphs = .{},
@@ -581,7 +581,7 @@ const App = struct {
         self.stats.total_generated = 0;
         self.stats.context_used = 0;
         self.stats.turn_tokens = 0;
-        self.scroll = 0;
+        self.scroll_state = .{};
         self.dirty = true;
     }
 
@@ -984,7 +984,7 @@ const App = struct {
         }
         try self.addUserEntry(user_text);
         self.clearStatus();
-        self.scroll = 0;
+        self.scroll_state = .{};
         self.show_help = false;
 
         job.prompt = prompt.ids;
@@ -1037,8 +1037,10 @@ const App = struct {
             .ctrl_w => self.editor.killWordBefore(),
             .up => if (!busy) try self.editor.historyUp(),
             .down => if (!busy) try self.editor.historyDown(),
-            .page_up => self.scroll +|= 5,
-            .page_down => self.scroll -|= 5,
+            .page_up => self.scroll_state.scroll +|= scrollPageStep(),
+            .page_down => self.scroll_state.scroll -|= scrollPageStep(),
+            .scroll_up => self.scroll_state.scroll +|= 3,
+            .scroll_down => self.scroll_state.scroll -|= 3,
             .ctrl_l => {
                 if (!busy) {
                     self.clearConversation();
@@ -1123,7 +1125,8 @@ const App = struct {
             .live_reasoning = live_reasoning,
             .input = self.editor.value(),
             .cursor = self.editor.cursor,
-            .scroll = self.scroll,
+            .scroll = self.scroll_state.scroll,
+            .scroll_state = &self.scroll_state,
             .show_help = self.show_help,
             .theme = self.theme,
             .glyphs = self.glyphs,
@@ -1134,6 +1137,11 @@ const App = struct {
 };
 
 // ==== 渲染循环 ====
+
+fn scrollPageStep() usize {
+    const h = terminalSize().h;
+    return if (h > 12) h - 10 else 5;
+}
 
 fn drawFrame(app: *App) !void {
     _ = app.frame_arena.reset(.retain_capacity);

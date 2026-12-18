@@ -14,6 +14,8 @@ pub const Key = union(enum) {
     end,
     page_up,
     page_down,
+    scroll_up,
+    scroll_down,
     ctrl_c,
     ctrl_d,
     ctrl_l,
@@ -89,24 +91,50 @@ pub const KeyParser = struct {
         return null;
     }
 
+    fn leadingInt(text: []const u8) ?usize {
+        var i: usize = 0;
+        while (i < text.len and text[i] >= '0' and text[i] <= '9') i += 1;
+        if (i == 0) return null;
+        return std.fmt.parseInt(usize, text[0..i], 10) catch null;
+    }
+
     fn mapCsi(params: []const u8, final: u8) ?Key {
-        if (final == 'A') return .up;
-        if (final == 'B') return .down;
+        if (final == 'A' or final == 'B') {
+            // 普通上下键保持输入历史语义；带 Shift/Alt/Ctrl 修饰时用于滚动对话。
+            if (std.mem.indexOfScalar(u8, params, ';') != null) return if (final == 'A') .scroll_up else .scroll_down;
+            return if (final == 'A') .up else .down;
+        }
         if (final == 'C') return .right;
         if (final == 'D') return .left;
         if (final == 'H') return .home;
         if (final == 'F') return .end;
         if (final == 'P') return .f1;
         if (final == '~') {
-            if (std.mem.eql(u8, params, "1") or std.mem.eql(u8, params, "7")) return .home;
-            if (std.mem.eql(u8, params, "4") or std.mem.eql(u8, params, "8")) return .end;
-            if (std.mem.eql(u8, params, "3")) return .delete;
-            if (std.mem.eql(u8, params, "5")) return .page_up;
-            if (std.mem.eql(u8, params, "6")) return .page_down;
-            if (std.mem.eql(u8, params, "11")) return .f1;
-            return null;
+            const code = leadingInt(params) orelse return null;
+            return switch (code) {
+                1, 7 => .home,
+                4, 8 => .end,
+                3 => .delete,
+                5 => .page_up,
+                6 => .page_down,
+                11 => .f1,
+                else => null,
+            };
         }
         return null;
+    }
+
+    fn mapSgrMouse(params: []const u8, final: u8) ?Key {
+        if (final != 'M' or params.len < 2 or params[0] != '<') return null;
+        var end: usize = 1;
+        while (end < params.len and params[end] != ';') end += 1;
+        const b = std.fmt.parseInt(usize, params[1..end], 10) catch return null;
+        if ((b & 64) == 0) return null;
+        return switch (b & 3) {
+            0 => .scroll_up,
+            1 => .scroll_down,
+            else => null,
+        };
     }
 
     pub fn next(self: *KeyParser) ?Key {
@@ -149,6 +177,18 @@ pub const KeyParser = struct {
                 0x1b => {
                     if (rem.len < 2) return null;
                     if (rem[1] == '[') {
+                        // X10 鼠标上报是 ESC [ M + 3 字节；开启 SGR 后通常不会收到，
+                        // 但部分终端仍可能回退到这种格式。
+                        if (rem.len >= 3 and rem[2] == 'M') {
+                            if (rem.len < 6) return null;
+                            const btn = rem[3] -% 32;
+                            self.consume(6);
+                            if ((btn & 64) != 0) {
+                                if ((btn & 3) == 0) return .scroll_up;
+                                if ((btn & 3) == 1) return .scroll_down;
+                            }
+                            continue;
+                        }
                         var idx: usize = 2;
                         var found: ?usize = null;
                         while (idx < rem.len) : (idx += 1) {
@@ -166,6 +206,7 @@ pub const KeyParser = struct {
                             return .paste_begin;
                         }
                         if (final == '~' and std.mem.eql(u8, params, "201")) return .paste_end;
+                        if (mapSgrMouse(params, final)) |k| return k;
                         if (mapCsi(params, final)) |k| return k;
                         continue;
                     }
@@ -456,6 +497,21 @@ test "按键解析：方向键、CSI 修饰键、Ctrl 组合与悬挂 Esc" {
     try std.testing.expectEqual(Key.ctrl_c, p.next().?);
     try std.testing.expect(p.next() == null);
     try std.testing.expectEqual(Key.escape, p.flushTimeout().?);
+    try std.testing.expect(p.next() == null);
+}
+
+test "按键解析：滚轮、修饰方向键与带修饰的翻页键" {
+    const a = std.testing.allocator;
+    var p = KeyParser.init(a);
+    defer p.deinit();
+    try p.push("\x1b[<64;12;8M\x1b[<65;12;8M\x1b[1;2A\x1b[1;5B\x1b[5;2~\x1b[6~\x1b[M`!!");
+    try std.testing.expectEqual(Key.scroll_up, p.next().?);
+    try std.testing.expectEqual(Key.scroll_down, p.next().?);
+    try std.testing.expectEqual(Key.scroll_up, p.next().?);
+    try std.testing.expectEqual(Key.scroll_down, p.next().?);
+    try std.testing.expectEqual(Key.page_up, p.next().?);
+    try std.testing.expectEqual(Key.page_down, p.next().?);
+    try std.testing.expectEqual(Key.scroll_up, p.next().?);
     try std.testing.expect(p.next() == null);
 }
 

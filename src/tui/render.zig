@@ -143,6 +143,13 @@ pub const Stats = struct {
     total_generated_last: usize = 0,
 };
 
+/// 跨帧保留的对话滚动状态。渲染时若总行数因流式输出增长，
+/// 已上滚的视口会自动补上增量，保持当前顶行不被新输出推走。
+pub const ScrollState = struct {
+    scroll: usize = 0,
+    total: usize = 0,
+};
+
 pub const Scene = struct {
     model_name: []const u8 = "",
     model_path: []const u8 = "",
@@ -164,6 +171,7 @@ pub const Scene = struct {
     input: []const u8 = "",
     cursor: usize = 0,
     scroll: usize = 0,
+    scroll_state: ?*ScrollState = null,
     show_help: bool = false,
     theme: Theme = .dark,
     glyphs: Glyphs = .{},
@@ -533,6 +541,74 @@ fn drawPanelLines(g: *grid.Grid, x: usize, y: usize, w: usize, h: usize, lines: 
     }
 }
 
+fn resolveChatScroll(scene: Scene, total: usize, visible: usize) usize {
+    const max_scroll = if (total > visible) total - visible else 0;
+    var scroll = if (scene.scroll_state) |st| st.scroll else scene.scroll;
+    if (scene.scroll_state) |st| {
+        if (st.total != 0 and total > st.total and scroll > 0) {
+            scroll +|= total - st.total;
+        }
+        scroll = @min(scroll, max_scroll);
+        st.total = total;
+        st.scroll = scroll;
+    } else {
+        scroll = @min(scroll, max_scroll);
+    }
+    return scroll;
+}
+
+fn drawChatPanel(
+    allocator: std.mem.Allocator,
+    g: *grid.Grid,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    scene: Scene,
+    p: *const Palette,
+    glyphs: Glyphs,
+    compact_extra: ?[]const u8,
+) !void {
+    const chat_ix = x + 2;
+    const chat_iy = y + 1;
+    const chat_iw = if (w > 4) w - 4 else 0;
+    const chat_ih = if (h > 2) h - 2 else 0;
+    if (chat_iw == 0 or chat_ih == 0) {
+        const title = if (compact_extra) |extra|
+            try fmtFloat(allocator, "CHAT{s}", .{extra})
+        else
+            "CHAT";
+        drawPanel(g, x, y, w, h, title, p, glyphs, p.rule);
+        return;
+    }
+    var lines = try buildTranscript(allocator, scene, chat_iw, p, glyphs);
+    defer {
+        for (lines.items) |ln| allocator.free(ln.text);
+        lines.deinit(allocator);
+    }
+    const total = lines.items.len;
+    const scroll = resolveChatScroll(scene, total, chat_ih);
+    const suffix: []const u8 = if (scroll > 0)
+        try fmtFloat(allocator, "  {s} {d}", .{ glyphs.updown(), scroll })
+    else
+        "";
+    const title = if (compact_extra) |extra|
+        try fmtFloat(allocator, "CHAT{s}{s}", .{ extra, suffix })
+    else
+        try fmtFloat(allocator, "CHAT{s}", .{suffix});
+    drawPanel(g, x, y, w, h, title, p, glyphs, p.rule);
+    const start = if (total > chat_ih) total - chat_ih - scroll else 0;
+    const count = @min(chat_ih, total - @min(start, total));
+    var row: usize = 0;
+    while (row < count) : (row += 1) {
+        const ln = lines.items[start + row];
+        const cols = g.putText(chat_ix, chat_iy + row, chat_iw, ln.text, ln.style);
+        if (ln.cursor and cols < chat_iw) {
+            _ = g.putText(chat_ix + cols, chat_iy + row, chat_iw - cols, glyphs.cursor(), sBold(p, p.accent));
+        }
+    }
+}
+
 pub fn render(allocator: std.mem.Allocator, g: *grid.Grid, scene: Scene) !void {
     const p = palette(scene.theme);
     const glyphs = scene.glyphs;
@@ -607,35 +683,7 @@ pub fn render(allocator: std.mem.Allocator, g: *grid.Grid, scene: Scene) !void {
             const right_x = inner_x + left_w_eff + gap;
 
             // 左侧对话
-            const chat_title = if (scene.scroll > 0)
-                try fmtFloat(allocator, "CHAT  {s} {d}", .{ glyphs.updown(), scene.scroll })
-            else
-                "CHAT";
-            drawPanel(g, inner_x, main_y, left_w_eff, main_h, chat_title, p, glyphs, p.rule);
-            const chat_ix = inner_x + 2;
-            const chat_iy = main_y + 1;
-            const chat_iw = left_w_eff - 4;
-            const chat_ih = main_h - 2;
-            if (chat_iw > 0 and chat_ih > 0) {
-                var lines = try buildTranscript(allocator, scene, chat_iw, p, glyphs);
-                defer {
-                    for (lines.items) |ln| allocator.free(ln.text);
-                    lines.deinit(allocator);
-                }
-                const total = lines.items.len;
-                const max_scroll = if (total > chat_ih) total - chat_ih else 0;
-                const scroll = @min(scene.scroll, max_scroll);
-                const start = if (total > chat_ih) total - chat_ih - scroll else 0;
-                const count = @min(chat_ih, total - @min(start, total));
-                var row: usize = 0;
-                while (row < count) : (row += 1) {
-                    const ln = lines.items[start + row];
-                    const cols = g.putText(chat_ix, chat_iy + row, chat_iw, ln.text, ln.style);
-                    if (ln.cursor and cols < chat_iw) {
-                        _ = g.putText(chat_ix + cols, chat_iy + row, chat_iw - cols, glyphs.cursor(), sBold(p, p.accent));
-                    }
-                }
-            }
+            try drawChatPanel(allocator, g, inner_x, main_y, left_w_eff, main_h, scene, p, glyphs, null);
 
             // 右侧信息面板
             if (right_w >= 24) {
@@ -681,32 +729,7 @@ pub fn render(allocator: std.mem.Allocator, g: *grid.Grid, scene: Scene) !void {
                 try fmtFloat(allocator, "  {s} {s}  {s} ctx {d}/{d}", .{ glyphs.dot(), scene.model_name, glyphs.dot(), scene.stats.context_used, scene.stats.context_max })
             else
                 try allocator.dupe(u8, "");
-            const chat_title = try fmtFloat(allocator, "CHAT{s}", .{compact_extra});
-            drawPanel(g, inner_x, main_y, inner_w, main_h, chat_title, p, glyphs, p.rule);
-            const chat_ix = inner_x + 2;
-            const chat_iy = main_y + 1;
-            const chat_iw = inner_w - 4;
-            const chat_ih = main_h - 2;
-            if (chat_iw > 0 and chat_ih > 0) {
-                var lines = try buildTranscript(allocator, scene, chat_iw, p, glyphs);
-                defer {
-                    for (lines.items) |ln| allocator.free(ln.text);
-                    lines.deinit(allocator);
-                }
-                const total = lines.items.len;
-                const max_scroll = if (total > chat_ih) total - chat_ih else 0;
-                const scroll = @min(scene.scroll, max_scroll);
-                const start = if (total > chat_ih) total - chat_ih - scroll else 0;
-                const count = @min(chat_ih, total - @min(start, total));
-                var row: usize = 0;
-                while (row < count) : (row += 1) {
-                    const ln = lines.items[start + row];
-                    const cols = g.putText(chat_ix, chat_iy + row, chat_iw, ln.text, ln.style);
-                    if (ln.cursor and cols < chat_iw) {
-                        _ = g.putText(chat_ix + cols, chat_iy + row, chat_iw - cols, glyphs.cursor(), sBold(p, p.accent));
-                    }
-                }
-            }
+            try drawChatPanel(allocator, g, inner_x, main_y, inner_w, main_h, scene, p, glyphs, compact_extra);
         }
     }
 
@@ -1317,4 +1340,20 @@ test "加载画面显示旋转指示符和模型路径" {
     try std.testing.expect(std.mem.indexOf(u8, plain, "Loading model") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "Qwen3.8-27B-UD-IQ3_XXS.gguf") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "elapsed 1.7s") != null);
+}
+
+test "对话滚动在流式增长时保持顶行并夹紧边界" {
+    var st = ScrollState{ .scroll = 10, .total = 50 };
+    var scene = Scene{ .scroll = 10, .scroll_state = &st };
+    try std.testing.expectEqual(@as(usize, 10), resolveChatScroll(scene, 50, 20));
+    scene.scroll = st.scroll;
+    // 总行数从 50 增到 55，顶部行号保持 50-20-10 == 20，需要把偏移同步加 5。
+    try std.testing.expectEqual(@as(usize, 15), resolveChatScroll(scene, 55, 20));
+    try std.testing.expectEqual(@as(usize, 55), st.total);
+    // 超过最大偏移时夹到底部，回到 scroll==0 后跟随最新输出。
+    st.scroll = 100;
+    try std.testing.expectEqual(@as(usize, 35), resolveChatScroll(scene, 55, 20));
+    st.scroll = 0;
+    try std.testing.expectEqual(@as(usize, 0), resolveChatScroll(scene, 80, 20));
+    try std.testing.expectEqual(@as(usize, 0), resolveChatScroll(scene, 5, 20));
 }
