@@ -42,6 +42,7 @@ extern fn wk_graph_q8_packed_group([*]const Q8Projection, c_int, c_int, F, c_int
 extern fn wk_graph_q8_packed_pretok([*]const u8, [*]const u8, F, c_int, c_int, c_int, c_int, P) c_int;
 extern fn wk_q6k_soa_pack_inplace([*]u8, c_int, c_int, P) c_int;
 extern fn wk_launch_q6k_soa_f32([*]const u8, [*]const f32, F, c_int, c_int, [*]u8, P) c_int;
+extern fn wk_launch_q6k_soa_f32_tokens([*]const u8, [*]const f32, F, c_int, c_int, [*]u8, c_int, P) c_int;
 extern fn wk_graph_q6k_soa_group([*]const [*]const u8, [*]const F, [*]const c_int, c_int, c_int, C, [*]u8, P) c_int;
 extern fn wk_project_q8_gate_mean_packed([*]const u8, [*]const u8, F, F, c_int, c_int, P) c_int;
 extern fn wk_stream_norm_q8(F, C, F, [*]u8, c_int, c_int, f32, c_int, P) c_int;
@@ -284,6 +285,14 @@ pub const Graph = struct {
     /// 录制阶段只查表；内存不足或形状不满足时返回 null 并回退原始布局。
     pub fn canPackQ8(g: *Graph, m: b.Matrix) bool {
         return g.q8PackedFor(m) != null;
+    }
+    /// 仅查询已存在的紧凑权重，不在规划/录制阶段触发新分配。
+    pub fn q8PackedPeek(g: *Graph, m: b.Matrix) ?F {
+        if (g.q8_pack_disabled or m.kind != .q8_0 or m.planes != 1 or
+            m.cols < 256 or m.cols % 256 != 0 or m.rows == 0) return null;
+        const raw = m.device orelse return null;
+        if (g.q8_packed.get(@intFromPtr(raw))) |p| return @as(F, @ptrFromInt(p));
+        return null;
     }
     pub fn q8PackedFor(g: *Graph, m: b.Matrix) ?F {
         if (g.q8_pack_disabled or m.kind != .q8_0 or m.planes != 1 or
@@ -714,8 +723,15 @@ pub const Graph = struct {
         std.debug.assert(split > 0 and split <= rows);
         const tokens = x.len / m.cols;
         std.debug.assert(x.len == tokens * m.cols and tokens > 0);
-        const packed_q8 = if ((tokens == 1 or tokens == 2) and m.planes == 1 and m.kind == .q8_0 and
-            m.cols >= 256 and m.cols % 256 == 0) g.q8PackedFor(m) else null;
+        // 小批（解码/验证，最多 8 token）使用紧凑激活内核；已原地重排的大批
+        // 按 8 token 分块复用同一路径，未重排的走原始布局。
+        const packed_q8 = if (m.planes == 1 and m.kind == .q8_0 and
+            m.cols >= 256 and m.cols % 256 == 0)
+            (if (tokens <= 8) g.q8PackedFor(m) else g.q8PackedPeek(m))
+        else
+            null;
+        const q6_packed_any = m.kind == .q6_k and m.planes == 1 and m.cols == 2048 and
+            m.device != null and g.q6_soa.contains(@intFromPtr(m.device.?));
         // $WUKONG_MVLIST：只在实际录制的那一轮打印，重放不执行主机代码，
         // 所以每个节点恰好一行，用来统计每 token 的权重流量与重复读取。
         if (g.recording) {
@@ -744,6 +760,7 @@ pub const Graph = struct {
         // 不再每次投影都展开成 BF16（展开总量约 9 GiB，24 GB 卡放不下，缓存
         // 未命中时会每层重复展开）。激活先量化成 q8_K / q8_0，与 mmq 相同。
         if (ready_input == null and split == rows and tokens >= 128 and m.planes == 1 and
+            packed_q8 == null and !q6_packed_any and
             !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_MMQ_DENSE") orelse "0", "0") and
             m.cols % 256 == 0 and m.cols >= 256 and (m.kind == .q6_k or (m.kind == .q8_0 and rows >= 256)) and
             (m.kind == .q6_k or tokens <= 64 * 65535))
@@ -780,7 +797,7 @@ pub const Graph = struct {
         };
         // 冷启动的短批次在对齐形状上直接用张量核，省去首次创建句柄的时间。
         const short_tile = !skip_short_tile and !dense_batch and @min(tokens, g.batch_tokens) >= 128 and m.cols % 16 == 0 and rows % 16 == 0;
-        if ((dense_batch or short_tile) and dense_shape and kernelComputeCapability() >= 800) {
+        if ((dense_batch or short_tile) and dense_shape and kernelComputeCapability() >= 800 and packed_q8 == null and !q6_packed_any) {
             if (dense_batch) try g.initDense();
             // 每次最多展开 16 MiB 权重，临时区可供下一次投影复用。
             const tile_limit = @max(1, (8 * 1024 * 1024) / m.cols);
@@ -825,11 +842,18 @@ pub const Graph = struct {
             const q = g.tmp(x.len + 64);
             if (g.recording) {
                 const kind = @backingInt(m.kind);
-                const q6_packed = m.kind == .q6_k and m.planes == 1 and m.cols == 2048 and m.device != null and g.q6_soa.contains(@intFromPtr(m.device.?));
+                const q6_packed = q6_packed_any;
                 if (packed_q8) |pk| {
-                    try check(wk_graph_q8_packed(@ptrCast(pk), x.ptr, out.ptr, ci(m.cols), ci(rows), @ptrCast(q.ptr), ci(tokens), g.stream));
+                    var done: usize = 0;
+                    while (done < tokens) {
+                        const n = @min(tokens - done, 8);
+                        try check(wk_graph_q8_packed(@ptrCast(pk), x[done * m.cols ..].ptr, out[done * rows ..].ptr, ci(m.cols), ci(rows), @ptrCast(q.ptr), ci(n), g.stream));
+                        done += n;
+                    }
                 } else if (tokens == 1 and q6_packed) {
                     try check(wk_launch_q6k_soa_f32(m.device.?, x.ptr, out.ptr, ci(rows), ci(m.cols), @as([*]u8, @ptrCast(q.ptr)), g.stream));
+                } else if (q6_packed) {
+                    try check(wk_launch_q6k_soa_f32_tokens(m.device.?, x.ptr, out.ptr, ci(rows), ci(m.cols), @as([*]u8, @ptrCast(q.ptr)), ci(tokens), g.stream));
                 } else if (tokens == 1) {
                     try check(wk_graph_matvec(m.device.?, x.ptr, out.ptr, ci(m.cols), ci(rows), @intCast(kind), q.ptr, g.stream));
                 } else if (m.kind == .q8_0 and tokens <= 8 and m.cols >= 256) {
@@ -891,7 +915,7 @@ pub const Graph = struct {
         }
         var group: [6]Q8Projection = undefined;
         var packed_ptrs: [6]?F = @splat(null);
-        var all_packed = tokens == 1 or tokens == 2;
+        var all_packed = tokens <= 8;
         var count: usize = 0;
         // 同一输入矩阵被多个稠密投影复用时，FP32→BF16 只转换一次。
         var prepared: [6]?Vec = @splat(null);
@@ -918,9 +942,9 @@ pub const Graph = struct {
         }
         for (matrices, inputs, &out, 0..) |m, x, *dst, i| {
             if (done[i]) continue;
-            if (m.kind == .q8_0 and tokens < 16 and x.len == tokens * cols and m.cols == cols and cols >= 256) {
+            if (m.kind == .q8_0 and tokens <= 8 and x.len == tokens * cols and m.cols == cols and cols >= 256) {
                 dst.* = g.tmp(tokens * m.rows);
-                const pk = if (tokens == 1 or tokens == 2) g.q8PackedFor(m) else null;
+                const pk = g.q8PackedFor(m);
                 if (pk == null) all_packed = false;
                 packed_ptrs[count] = pk;
                 if (g.recording) group[count] = .{ .weights = m.device.?, .input = x.ptr, .output = dst.ptr, .rows = ci(m.rows) };
@@ -4155,4 +4179,91 @@ test "q8_0 紧凑重排投影与原始布局一致" {
     try g.get(std.mem.asBytes(&got), pack_out);
     for (ref, got) |r, p| try std.testing.expectApproxEqAbs(r, p, 5e-3);
     try std.testing.expect(@abs(ref[0]) > 1e-3);
+}
+
+test "Q6_K SoA 双词元投影与单 token 逐位一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const a = std.testing.allocator;
+    const cols = 2048;
+    const rows = 16;
+    var raw: [rows * (cols / 256) * 210]u8 = undefined;
+    for (&raw, 0..) |*byte, i| byte.* = @truncate((i * 37 + 11) & 0xff);
+    // 每个 210 字节块末尾是 fp16 的 d，统一设成 1.0，避免随机位模式形成 NaN。
+    for (0..rows * (cols / 256)) |blk| {
+        const off = blk * 210 + 208;
+        raw[off] = 0x00;
+        raw[off + 1] = 0x3c;
+    }
+    var inputs: [2 * cols]f32 = undefined;
+    for (&inputs, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 13) % 29)) / 8 - 1.6;
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const wdev = try g.upload(&raw);
+    const x = try g.upload(std.mem.sliceAsBytes(&inputs));
+    const q = try g.alloc(2048);
+    const out2 = try g.alloc(2 * rows);
+    const out0 = try g.alloc(rows);
+    const out1 = try g.alloc(rows);
+    try check(wk_q6k_soa_pack_inplace(@ptrCast(wdev.ptr), cols, rows, g.stream));
+    try check(wk_launch_q6k_soa_f32_tokens(@ptrCast(wdev.ptr), x.ptr, out0.ptr, rows, cols, @ptrCast(q.ptr), 1, g.stream));
+    try check(wk_launch_q6k_soa_f32_tokens(@ptrCast(wdev.ptr), x.ptr, out2.ptr, rows, cols, @ptrCast(q.ptr), 2, g.stream));
+    try check(wk_launch_q6k_soa_f32_tokens(@ptrCast(wdev.ptr), x.ptr + cols, out1.ptr, rows, cols, @ptrCast(q.ptr), 1, g.stream));
+    try g.sync();
+    var single0: [rows]f32 = undefined;
+    var single1: [rows]f32 = undefined;
+    var both: [2 * rows]f32 = undefined;
+    try g.get(std.mem.asBytes(&single0), out0);
+    try g.get(std.mem.asBytes(&single1), out1);
+    try g.get(std.mem.asBytes(&both), out2);
+    try std.testing.expect(@abs(single0[0]) > 1e-6);
+    for (0..rows) |j| {
+        try std.testing.expectEqual(@as(u32, @bitCast(single0[j])), @as(u32, @bitCast(both[j])));
+        try std.testing.expectEqual(@as(u32, @bitCast(single1[j])), @as(u32, @bitCast(both[rows + j])));
+    }
+}
+
+test "q8_0 紧凑重排投影支持三到八词元" {
+    if (!@import("build_options").cuda_linked) return;
+    const a = std.testing.allocator;
+    const cols = 256;
+    const rows = 8;
+    const blocks = cols / 32;
+    var raw: [rows * blocks * 34]u8 = undefined;
+    for (0..rows * blocks) |bi| {
+        const blk = raw[bi * 34 ..][0..34];
+        std.mem.writeInt(u16, blk[0..2], @bitCast(@as(f16, 0x1p-8)), .little);
+        for (blk[2..], 0..) |*byte, j| byte.* = @bitCast(@as(i8, @intCast((j * 3 + bi) % 17)) - 8);
+    }
+    var inputs: [8 * cols]f32 = undefined;
+    for (&inputs, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 7) % 23)) / 16 - 0.7;
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const wdev = try g.upload(std.mem.sliceAsBytes(&raw));
+    const m = b.Matrix{ .bytes = &raw, .device = @ptrCast(wdev.ptr), .cols = cols, .rows = rows, .planes = 1, .kind = .q8_0 };
+    const work = try g.alloc(8192);
+    g.base = work.ptr;
+    for ([_]usize{ 3, 8 }) |tokens| {
+        const x = try g.upload(std.mem.sliceAsBytes(inputs[0 .. tokens * cols]));
+        var ref: [8 * rows]f32 = undefined;
+        var got: [8 * rows]f32 = undefined;
+        g.q8_pack_disabled = true;
+        g.cursor = 0;
+        g.recording = true;
+        const raw_out = try g.proj(m, x, rows);
+        try g.get(std.mem.sliceAsBytes(ref[0 .. tokens * rows]), raw_out);
+        g.recording = false;
+        g.q8_pack_disabled = false;
+        try g.sync();
+        if (tokens == 3) try std.testing.expect(g.canPackQ8(m));
+        try g.sync();
+        g.cursor = 0;
+        g.recording = true;
+        const pack_out = try g.proj(m, x, rows);
+        try g.get(std.mem.sliceAsBytes(got[0 .. tokens * rows]), pack_out);
+        for (ref[0 .. tokens * rows], got[0 .. tokens * rows]) |r, p|
+            try std.testing.expectApproxEqAbs(r, p, 5e-3);
+        try std.testing.expect(@abs(ref[0]) > 1e-3);
+        g.recording = false;
+        try g.sync();
+    }
 }

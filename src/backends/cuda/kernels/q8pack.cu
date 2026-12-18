@@ -354,13 +354,21 @@ extern "C" int wk_q8_pack_inplace(unsigned char *data, int cols, int rows, cudaS
 }
 extern "C" int wk_graph_q8_packed_group(const Q8ProjectionP *matrices, int count, int cols, unsigned char *q,
                                         int tokens, cudaStream_t stream) {
-    if (count < 1 || count > 6 || cols < 256 || cols % 256 != 0 || tokens < 1 || tokens > 2)
+    if (count < 1 || count > 6 || cols < 256 || cols % 256 != 0 || tokens < 1 || tokens > 8)
         return cudaErrorInvalidValue;
     Q8GroupP group{};
     for (int i = 0; i < count; ++i) group.matrix[i] = matrices[i];
     const int blocks = cols / 32, stride = (blocks * 34 + 7) & ~7;
-    if (tokens == 1) return dispatch_packed<1>(group, count, cols, blocks, q, stride, tokens, stream);
-    return dispatch_packed<2>(group, count, cols, blocks, q, stride, tokens, stream);
+    switch (tokens) {
+        case 1: return dispatch_packed<1>(group, count, cols, blocks, q, stride, tokens, stream);
+        case 2: return dispatch_packed<2>(group, count, cols, blocks, q, stride, tokens, stream);
+        case 3: return dispatch_packed<3>(group, count, cols, blocks, q, stride, tokens, stream);
+        case 4: return dispatch_packed<4>(group, count, cols, blocks, q, stride, tokens, stream);
+        case 5: return dispatch_packed<5>(group, count, cols, blocks, q, stride, tokens, stream);
+        case 6: return dispatch_packed<6>(group, count, cols, blocks, q, stride, tokens, stream);
+        case 7: return dispatch_packed<7>(group, count, cols, blocks, q, stride, tokens, stream);
+        default: return dispatch_packed<8>(group, count, cols, blocks, q, stride, tokens, stream);
+    }
 }
 extern "C" int wk_graph_q8_packed(const unsigned char *w, const float *x, float *out, int cols, int rows,
                                   unsigned char *q, int tokens, cudaStream_t stream) {
@@ -732,6 +740,141 @@ __global__ void q6k_soa_dot_kernel(const unsigned char *__restrict__ w,
         }
         if (lane == 0) out[row] = acc;
     }
+}
+
+// 两个 token 共用一次权重读取：权重行只搬进共享内存一次，两个激活各自算点积。
+// 与单 token 内核逐 token 的累加顺序与归约树完全相同。
+template <int WARPS>
+__global__ void q6k_soa_dot_kernel_tok2(const unsigned char *__restrict__ w,
+                                        const unsigned char *__restrict__ xq,
+                                        float *__restrict__ out, int rows) {
+    constexpr int ACTW = 2080, ROWB = 1680, TOK = 2;
+    extern __shared__ unsigned char smem[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nthreads = WARPS * 32;
+    unsigned int *actt[TOK];
+    float *actd[TOK];
+#pragma unroll
+    for (int t = 0; t < TOK; ++t) {
+        actt[t] = reinterpret_cast<unsigned int *>(smem + t * ACTW);
+        actd[t] = reinterpret_cast<float *>(smem + t * ACTW + 2048);
+    }
+    unsigned char *rows_sm = smem + TOK * ACTW;
+    unsigned int *raw = reinterpret_cast<unsigned int *>(rows_sm);
+#pragma unroll
+    for (int pass = 0; pass < 5; ++pass) {
+        const int i = tid + pass * nthreads;
+        if (i < TOK * 584) raw[i] = reinterpret_cast<const unsigned int *>(xq)[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int idx = tid + pass * nthreads;
+        if (idx < TOK * 512) {
+            const int t = idx >> 9, local = idx & 511;
+            const int b = local & 7, part = (local >> 3) & 3, ki = local >> 5;
+            actt[t][local] = raw[t * 584 + b * 73 + 1 + part * 16 + ki];
+        }
+    }
+    if (tid < TOK * 8) {
+        const int t = tid >> 3, b = tid & 7;
+        actd[t][b] = __uint_as_float(raw[t * 584 + b * 73]);
+    }
+    __syncthreads();
+    const int batches = (rows + WARPS - 1) / WARPS;
+    for (int batch = blockIdx.x; batch < batches; batch += gridDim.x) {
+        const int row = batch * WARPS + warp;
+        unsigned char *sbuf = rows_sm + warp * ROWB;
+        if (row < rows) {
+            const uint4 *vs = reinterpret_cast<const uint4 *>(w + (size_t)row * ROWB);
+            uint4 *vd = reinterpret_cast<uint4 *>(sbuf);
+#pragma unroll
+            for (int i = lane; i < 105; i += 32) vd[i] = vs[i];
+        }
+        __syncwarp();
+        if (row >= rows) continue;
+        const int part = lane & 3, h = part >> 1, hi = part & 1, ql_shift = hi ? 4 : 0;
+        const int b = lane >> 2;
+        const unsigned int *ql = reinterpret_cast<const unsigned int *>(sbuf);
+        const unsigned int *qh = reinterpret_cast<const unsigned int *>(sbuf + 1024);
+        const float dw = pk_f16(sbuf + 1664 + b * 2);
+        const int qh_shift = 4 * hi;
+        int lo0[TOK] = {}, hi0[TOK] = {}, lo1[TOK] = {}, hi1[TOK] = {};
+#pragma unroll
+        for (int k4 = 0; k4 < 8; ++k4) {
+            const unsigned int qh4 = qh[k4 * 16 + h * 8 + b];
+            const unsigned int ql4_0 = ql[k4 * 32 + (h * 2) * 8 + b];
+            const unsigned int ql4_1 = ql[k4 * 32 + (h * 2 + 1) * 8 + b];
+            const unsigned int val0 = ((ql4_0 >> ql_shift) & 0x0f0f0f0fu) |
+                                      (((qh4 >> qh_shift) & 0x03030303u) << 4);
+            const unsigned int val1 = ((ql4_1 >> ql_shift) & 0x0f0f0f0fu) |
+                                      (((qh4 >> (qh_shift + 2)) & 0x03030303u) << 4);
+            const int wv0 = (int)(((val0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            const int wv1 = (int)(((val1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+#pragma unroll
+            for (int t = 0; t < TOK; ++t) {
+                const unsigned int a4_0 = actt[t][k4 * 32 + part * 8 + b];
+                const unsigned int a4_1 = actt[t][(k4 + 8) * 32 + part * 8 + b];
+                if (k4 < 4) {
+                    lo0[t] = wk_dp4a(wv0, (int)a4_0, lo0[t]);
+                    lo1[t] = wk_dp4a(wv1, (int)a4_1, lo1[t]);
+                } else {
+                    hi0[t] = wk_dp4a(wv0, (int)a4_0, hi0[t]);
+                    hi1[t] = wk_dp4a(wv1, (int)a4_1, hi1[t]);
+                }
+            }
+        }
+        const uint32_t scw = *reinterpret_cast<const uint32_t *>(sbuf + 1536 + b * 16 + 4 * part);
+        const signed char *sc = reinterpret_cast<const signed char *>(&scw);
+        float blk[TOK] = {};
+#pragma unroll
+        for (int t = 0; t < TOK; ++t) {
+            int isum = lo0[t] * (int)sc[0] + hi0[t] * (int)sc[1] + lo1[t] * (int)sc[2] + hi1[t] * (int)sc[3];
+            isum += __shfl_down_sync(0xffffffffu, isum, 2, 4);
+            isum += __shfl_down_sync(0xffffffffu, isum, 1, 4);
+            if (part == 0)
+                blk[t] = __fmul_rn(__fmul_rn(dw, actd[t][b]), (float)isum);
+        }
+        float acc[TOK] = {};
+#pragma unroll
+        for (int t = 0; t < TOK; ++t) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float bi = __shfl_sync(0xffffffffu, blk[t], 4 * i);
+                acc[t] = __fadd_rn(acc[t], bi);
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int t = 0; t < TOK; ++t) out[(size_t)t * rows + row] = acc[t];
+        }
+    }
+}
+extern "C" int wk_launch_q6k_soa_f32_tokens(const unsigned char *w, const float *x, float *out,
+                                            int rows, int cols, unsigned char *q, int tokens,
+                                            cudaStream_t stream) {
+    if (!w || !x || !out || !q || cols != 2048 || rows <= 0 || tokens <= 0) return cudaErrorInvalidValue;
+    int rc = wk_launch_quantize_q8_K(x, q, tokens * (cols / 256), stream);
+    if (rc) return rc;
+    const size_t qstride = (size_t)(cols / 256) * 292;
+    if (tokens == 1) {
+        const size_t shmem = 2080 + 8 * 1680;
+        q6k_soa_dot_kernel<8><<<q6k_grid(rows), 256, shmem, stream>>>(w, q, out, rows);
+        return cudaGetLastError();
+    }
+    if (tokens == 2) {
+        const size_t shmem = 2 * 2080 + 8 * 1680;
+        q6k_soa_dot_kernel_tok2<8><<<q6k_grid(rows), 256, shmem, stream>>>(w, q, out, rows);
+        return cudaGetLastError();
+    }
+    const size_t shmem = 2080 + 8 * 1680;
+    for (int t = 0; t < tokens; ++t) {
+        q6k_soa_dot_kernel<8><<<q6k_grid(rows), 256, shmem, stream>>>(
+            w, q + (size_t)t * qstride, out + (size_t)t * rows, rows);
+        rc = cudaGetLastError();
+        if (rc) return rc;
+    }
+    return cudaGetLastError();
 }
 
 extern "C" int wk_q6k_soa_pack_inplace(unsigned char *data, int cols, int rows, cudaStream_t stream) {

@@ -5348,7 +5348,9 @@ const CudaGraph = struct {
             var res: V = undefined;
             if (drafting) {
                 const m = s.nextn.?;
-                const hn = try s.norm(g, if (accepted_draft) s.hidden[0..wide] else s.shifted_hidden[0 .. n * wide], m.hnorm, d);
+                // MTP 的 hnorm 是对整个 hc*n_embd 残差做一次 RMSNorm（llama.cpp graph_mtp 的注释），
+                // 与层内按流分组的 HC norm 不同；width 传 wide 即 streams == 1 的全局归一化。
+                const hn = try s.norm(g, if (accepted_draft) s.hidden[0..wide] else s.shifted_hidden[0 .. n * wide], m.hnorm, wide);
                 const en = g.tmp(emb.len);
                 try g.norm(en, emb, m.enorm, d, e.eps);
                 const cat = g.tmp(2 * n * wide);
