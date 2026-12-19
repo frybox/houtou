@@ -36,7 +36,6 @@ pub var cudart_debug_rollback = false;
 pub var spec_dummy_alloc = false;
 const gguf = @import("../gguf.zig");
 const model_source = @import("../model_source.zig");
-const hf_map = @import("hf_map.zig");
 const backend = @import("../backend.zig");
 const adapter_mod = @import("../adapter.zig");
 const backend_cpu = @import("../backends/cpu/backend.zig");
@@ -561,12 +560,8 @@ pub const Engine = struct {
     alloc: std.mem.Allocator,
     cfg: Config,
     /// 统一模型源：GGUF 或 safetensors 目录；引擎持有它的 mmap 生命周期。
-    source: model_source.ModelSource,
-    /// 包含配置、分词器信息与模板的完整探测结果；随 ModelSource 内存存活。
-    loaded: *const model_source.ModelSource.Loaded,
-    g: gguf.File,
-    mm: std.Io.File.MemoryMap,
-    file: std.Io.File,
+    /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
+    loaded: *model_source.ModelSource.Loaded,
     io: std.Io,
     /// 由 `load` 在创建 Threaded 实例时设置；在 deinit 里释放。
     owns_io: ?*std.Io.Threaded = null,
@@ -1095,46 +1090,22 @@ pub const Engine = struct {
             nt = @min(16, ncpu);
         }
         const loaded_source = try model_source.load(alloc, io, path);
-        const cfg_view: hf_map.ConfigView = switch (loaded_source.source) {
-            .gguf => .{ .gguf = &loaded_source.source.gguf.file },
-            .safetensors_dir => .{ .json = &loaded_source },
-        };
-        var g: gguf.File = undefined;
-        var mm: std.Io.File.MemoryMap = undefined;
-        const file: ?std.Io.File = null;
-        switch (loaded_source.source) {
-            .gguf => |*srcg| {
-                // 复用 ModelSource 已经映射好的第一片 GGUF 元数据，避免重复打开。
-                g = srcg.file;
-                mm = srcg.map;
-            },
-            .safetensors_dir => {},
-        }
+        const loaded_ptr = try alloc.create(model_source.ModelSource.Loaded);
+        errdefer alloc.destroy(loaded_ptr);
+        loaded_ptr.* = loaded_source;
+        errdefer loaded_ptr.deinit(io);
 
         if (context_size) |size| {
             // attn.cu 的 WK_ATTN_MAX_ROWS 决定每个头的概率缓冲区跨距。
             if (backend_kind == .cuda and size > 8192) return error.CudaAttentionContextExceeds8192;
-            const model_ctx = cfg_view.getUint("qwen35.context_length") orelse cfg_view.getUint("qwen35.max_position_embeddings") orelse max_seq;
+            const model_ctx = loaded_ptr.infoUint("context_length") orelse loaded_ptr.infoUint("max_position_embeddings") orelse max_seq;
             if (size > model_ctx) return error.ContextLengthExceeded;
         }
 
-        const loaded_ptr = try alloc.create(model_source.ModelSource.Loaded);
-        errdefer alloc.destroy(loaded_ptr);
-        loaded_ptr.* = loaded_source;
-        errdefer {
-            var ms = loaded_ptr.source;
-            ms.deinit(io);
-        }
-
-        // Create the hardware backend now that the file is parsed: the CPU
-        // backend keeps `&g` to resolve tensor names into mmap views.  Its
-        // allocation lives in the same arena as the engine.
-        //
-        // `switch` because the concrete type depends on the *runtime* kind:
-        // `selectBackend` returns a `type`, which cannot be produced at
-        // runtime, so each prong instantiates its own backend.  `inline else`
-        // means a new `Kind` is handled automatically, and a missing entry in
-        // `BackendTypes` is then a compile error rather than a silent fallback.
+        // Create the hardware backend now that the model source is parsed.
+        // `switch` because the concrete type depends on the *runtime* kind;
+        // `inline else` means a new `Kind` is handled automatically, and the
+        // missing entry in `BackendTypes` is a compile error.
         //
         // The struct itself is not kept: `exec` is all the engine needs, and
         // its `ptr` keeps the box alive (same arena as the engine).
@@ -1142,11 +1113,7 @@ pub const Engine = struct {
             inline else => |k| blk: {
                 const BackendImpl = backendImplFor(k);
                 const p = try alloc.create(BackendImpl);
-                if (@hasDecl(BackendImpl, "initFromSource")) {
-                    p.* = BackendImpl.initFromSource(alloc, &g, loaded_ptr);
-                } else {
-                    p.* = BackendImpl.init(alloc, &g);
-                }
+                p.* = BackendImpl.initWithLoaded(alloc, loaded_ptr);
                 break :blk p.exec();
             },
         };
@@ -1167,37 +1134,41 @@ pub const Engine = struct {
         // index `cfg.n_layers`.  `cfg.n_layers` stays 64 so every existing
         // loop, cache sizing and `isFullAttention` call keeps its meaning.
         var n_nextn: u32 = 0;
-        if (cfg_view.getUint("qwen35.block_count")) |v| {
+        if (loaded_ptr.infoUint("block_count")) |v| {
             cfg.n_layers = @intCast(v);
-            if (cfg_view.getUint("qwen35.nextn_predict_layers")) |n| n_nextn = @intCast(n);
+            if (loaded_ptr.infoUint("nextn_predict_layers")) |n| n_nextn = @intCast(n);
         }
         const spec = request_spec and n_nextn > 0;
         if (n_nextn > 0 and n_nextn < cfg.n_layers) cfg.n_layers -= n_nextn;
-        if (cfg_view.getUint("qwen35.embedding_length")) |v| cfg.hidden = @intCast(v);
-        if (cfg_view.getUint("qwen35.feed_forward_length")) |v| cfg.n_ff = @intCast(v);
-        if (cfg_view.getUint("qwen35.attention.head_count")) |v| cfg.n_heads = @intCast(v);
-        if (cfg_view.getUint("qwen35.attention.head_count_kv")) |v| cfg.n_kv_heads = @intCast(v);
-        if (cfg_view.getUint("qwen35.attention.key_length")) |v| cfg.head_dim = @intCast(v);
-        if (cfg_view.getUint("qwen35.full_attention_interval")) |v| cfg.full_attention_interval = @intCast(v);
-        if (cfg_view.getFloat("qwen35.attention.layer_norm_rms_epsilon")) |v| cfg.rms_eps = @floatCast(v);
-        if (cfg_view.getUint("qwen35.ssm.state_size")) |v| cfg.gdn_head_dim = @intCast(v);
-        if (cfg_view.getUint("qwen35.ssm.time_step_rank")) |_| {} // informational
-        if (cfg_view.getUint("qwen35.ssm.conv_kernel")) |v| cfg.conv_kernel = @intCast(v);
+        if (loaded_ptr.infoUint("embedding_length")) |v| cfg.hidden = @intCast(v);
+        if (loaded_ptr.infoUint("feed_forward_length")) |v| cfg.n_ff = @intCast(v);
+        if (loaded_ptr.infoUint("attention.head_count")) |v| cfg.n_heads = @intCast(v);
+        if (loaded_ptr.infoUint("attention.head_count_kv")) |v| cfg.n_kv_heads = @intCast(v);
+        if (loaded_ptr.infoUint("attention.key_length")) |v| cfg.head_dim = @intCast(v);
+        if (loaded_ptr.infoUint("full_attention_interval")) |v| cfg.full_attention_interval = @intCast(v);
+        if (loaded_ptr.infoFloat("attention.layer_norm_rms_epsilon")) |v| cfg.rms_eps = @floatCast(v);
+        if (loaded_ptr.infoUint("ssm.state_size")) |v| cfg.gdn_head_dim = @intCast(v);
+        if (loaded_ptr.infoUint("ssm.time_step_rank")) |_| {} // informational
+        if (loaded_ptr.infoUint("ssm.conv_kernel")) |v| cfg.conv_kernel = @intCast(v);
         // qwen35.ssm.inner_size = value_dim = num_v_heads * head_dim
-        if (cfg_view.getUint("qwen35.ssm.inner_size")) |v| {
+        if (loaded_ptr.infoUint("ssm.inner_size")) |v| {
             cfg.gdn_n_heads = @intCast(v / cfg.gdn_head_dim);
         }
         // qwen35.ssm.group_count = k/q head count (== v heads on 0.8B, half on 4B)
-        if (cfg_view.getUint("qwen35.ssm.group_count")) |v| {
+        if (loaded_ptr.infoUint("ssm.group_count")) |v| {
             cfg.gdn_num_k_heads = @intCast(v);
         }
-        if (cfg_view.getFloat("qwen35.rope.freq_base")) |v| cfg.rope_freq_base = @floatCast(v);
-        if (cfg_view.getUint("qwen35.rope.dimension_count")) |v| {
+        if (loaded_ptr.infoFloat("rope.freq_base")) |v| cfg.rope_freq_base = @floatCast(v);
+        if (loaded_ptr.infoUint("rope.dimension_count")) |v| {
             cfg.rotary_dim = @intCast(v);
         }
-        if (cfg_view.ropeSections()) |secs| cfg.rope_sections = secs;
-        if (loaded_source.eosTokenId()) |v| cfg.eos_token_id = @intCast(v);
-        if (loaded_source.vocabSize()) |v| cfg.vocab = @intCast(v);
+        if (try loaded_ptr.infoUintList(alloc, "rope.dimension_sections")) |secs| {
+            var out_secs: [4]u32 = .{ 0, 0, 0, 0 };
+            for (0..@min(secs.len, 4)) |i| out_secs[i] = @intCast(secs[i]);
+            cfg.rope_sections = out_secs;
+        }
+        if (loaded_ptr.eosTokenId()) |v| cfg.eos_token_id = @intCast(v);
+        if (loaded_ptr.vocabSize()) |v| cfg.vocab = @intCast(v);
 
         const e = out;
         out.loaded = loaded_ptr;
@@ -1207,11 +1178,7 @@ pub const Engine = struct {
             .alloc = alloc,
             .cfg = cfg,
             .backend_kind = backend_kind,
-            .source = loaded_ptr.source,
             .loaded = loaded_ptr,
-            .g = g,
-            .mm = mm,
-            .file = file orelse undefined,
             .io = io,
             .owns_io = null,
             .token_embd = .{ .f32 = &.{} },
@@ -1590,56 +1557,11 @@ pub const Engine = struct {
     }
 
     fn loadLin(self: *Engine, name: []const u8) backend.LoadError!LinearW {
-        if (self.source == .safetensors_dir) {
-            const mapped = hf_map.resolveTensorName(self.alloc, self.loaded, name) catch return error.OutOfMemory;
-            return self.exec.loadLinear(mapped);
-        }
         return self.exec.loadLinear(name);
     }
 
     fn loadVec(self: *Engine, name: []const u8) backend.LoadError!backend.Buf {
-        if (self.source == .safetensors_dir) {
-            const mapped = hf_map.resolveTensorName(self.alloc, self.loaded, name) catch return error.OutOfMemory;
-            const raw = @import("../backends/cpu/backend.zig").loadTensorF32Source(self.alloc, &self.g, self.loaded, mapped) catch |err| return switch (err) {
-                error.MissingTensor => error.MissingTensor,
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.UnsupportedTensorType,
-            };
-            // HF 权重与 GGUF 的导出约定不同：
-            //  * Qwen3_5RMSNorm 家族在 GGUF 中已经折入 (1+w)，HF 存的是原值 w；
-            //  * GGUF 的 ssm_a 是 -exp(A_log)，HF 存原始 A_log；
-            //  * GGUF 的 ssm_conv1d 是通道优先 [4, conv_dim]，HF conv1d 是
-            //    [conv_dim, 1, K] 的逐通道连续排列，需转置为通道优先。
-            const fold_plus_one = std.mem.endsWith(u8, mapped, "input_layernorm.weight") or
-                std.mem.endsWith(u8, mapped, "post_attention_layernorm.weight") or
-                std.mem.endsWith(u8, mapped, "q_norm.weight") or
-                std.mem.endsWith(u8, mapped, "k_norm.weight") or
-                std.mem.endsWith(u8, mapped, "model.language_model.norm.weight") or
-                std.mem.endsWith(u8, mapped, "mtp.pre_fc_norm_embedding.weight") or
-                std.mem.endsWith(u8, mapped, "mtp.pre_fc_norm_hidden.weight") or
-                std.mem.endsWith(u8, mapped, "mtp.norm.weight");
-            if (fold_plus_one) {
-                for (raw) |*v| v.* += 1.0;
-            } else if (std.mem.endsWith(u8, mapped, "A_log")) {
-                for (raw) |*v| v.* = -@exp(v.*);
-            }
-            return self.uploadBufFromF32(raw);
-        }
         return self.exec.loadVecF32(name);
-    }
-
-    /// 把主机 f32 向量上传/登记为后端 Buf；CPU 直接包 slice，CUDA 通过
-    /// `loadVecF32` 不可复用（没有名字），因此构造一个临时 Buf 走 copyFromHost。
-    /// 目前仅 CPU safetensors 路径使用，CUDA 会走 copyFromHost 上传。
-    fn uploadBufFromF32(self: *Engine, data: []f32) backend.LoadError!backend.Buf {
-        // CPU backend 的 Buf 是 host slice；CUDA 需要上传，下面通过 allocBuf + copyFromHost。
-        if (self.source == .safetensors_dir and self.backend_kind == .cpu) {
-            return backend.Buf.wrap(data);
-        }
-        const buf = self.exec.allocBuf(data.len) catch return error.OutOfMemory;
-        self.exec.copyFromHost(self.gctx, buf, data);
-        self.alloc.free(data);
-        return buf;
     }
 
 
@@ -1653,14 +1575,11 @@ pub const Engine = struct {
     /// 此会被后端复制/上传，因此调用方随后可释放 adapter 内存。目标名无法
     /// 匹配（未知层、非 LoRA 类型、维度不符）会清空本次已挂句柄并报错。
     pub fn attachAdapter(self: *Engine, ad: *const adapter_mod.Adapter) !void {
-        const model_quant: ?[]const u8 = if (self.source == .gguf)
-            (if (self.g.getUint("general.file_type")) |ft| adapter_mod.fileTypeQuantName(ft) else null)
-        else
-            null;
+        const model_quant: ?[]const u8 = if (self.loaded.fileType()) |ft| adapter_mod.fileTypeQuantName(ft) else null;
         if (ad.base_sha256 != null) {
             var digest: [32]u8 = undefined;
-            if (self.source == .gguf) {
-                std.crypto.hash.sha2.Sha256.hash(self.mm.memory, &digest, .{});
+            if (self.loaded.firstShardBytes()) |bytes| {
+                std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
             } else {
                 @memset(&digest, 0);
             }
@@ -1927,7 +1846,7 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         self.freeAll();
         // 资源和元数据都由 ModelSource 统一释放（GGUF 的 mmap 也归它）。
-        self.source.deinit(self.io);
+        self.loaded.deinit(self.io);
         self.alloc.destroy(self.loaded);
         // destroy the Threaded instance iff `load` created it
         if (self.owns_io) |t| {
@@ -3988,7 +3907,7 @@ pub const Engine = struct {
         // 27B IQ3_XXS 的验证宽度在 2–4 行之间，连续高接受率时扩展到三枚草稿。
         const gguf_mostly_iq3_xxs = 23;
         const tune_27b = e.backendKind() == .cuda and cfg.hidden == 5120 and cfg.n_layers == 64 and
-            e.source == .gguf and e.g.getUint("general.file_type") == gguf_mostly_iq3_xxs;
+            e.loaded.fileType() == gguf_mostly_iq3_xxs;
         e.verify_graphs = tune_27b and e.token_embd == .quant;
         // 固定长度 3 + 置信度早停（p_min=0.70）比自适应长度更稳：adaptive 在
         // 首枚命中率 EMA 上抖动，实测 27B 短提示 256 token 115.7 → 120.5 tok/s，
@@ -4564,11 +4483,7 @@ test "convStep: causal left-pad semantics" {
     var eng = Engine{
         .alloc = alloc,
         .cfg = .{},
-        .source = undefined,
         .loaded = undefined,
-        .g = undefined,
-        .mm = undefined,
-        .file = undefined,
         .io = undefined,
         .token_embd = .{ .f32 = &.{} },
         .output_weight = null,

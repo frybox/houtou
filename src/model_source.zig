@@ -321,6 +321,22 @@ pub const ModelSource = union(ContainerFormat) {
             return self.source.weightBytes(exclude);
         }
 
+        /// GGUF 的 `general.file_type`（量化类型编号）；非 GGUF 源返回 null。
+        pub fn fileType(self: *const Loaded) ?u64 {
+            return switch (self.source) {
+                .gguf => |*g| g.file.getUint("general.file_type"),
+                .safetensors_dir => null,
+            };
+        }
+
+        /// 首片文件映射的字节（adapter 校验 base sha256 用）；非 GGUF 源返回 null。
+        pub fn firstShardBytes(self: *const Loaded) ?[]const u8 {
+            return switch (self.source) {
+                .gguf => |*g| g.map.memory,
+                .safetensors_dir => null,
+            };
+        }
+
         /// 全部文件映射（锁页等按地址归属判断用）。
         pub fn fileMappings(self: *const Loaded) []const Io.File.MemoryMap {
             return self.source.fileMappings();
@@ -330,7 +346,24 @@ pub const ModelSource = union(ContainerFormat) {
         pub fn isArch(self: *const Loaded, gguf_arch: []const u8) bool {
             return switch (self.source) {
                 .gguf => std.mem.eql(u8, self.architecture, gguf_arch),
-                .safetensors_dir => std.mem.eql(u8, gguf_arch, "qwen4exp") and adapters.isQwen4(self.architecture, self.model_type),
+                .safetensors_dir => (std.mem.eql(u8, gguf_arch, "qwen4exp") and adapters.isQwen4(self.architecture, self.model_type)) or
+                    (std.mem.eql(u8, gguf_arch, "qwen35") and adapters.isQwen35(self.architecture, self.model_type)) or
+                    (std.mem.eql(u8, gguf_arch, "qwen3") and adapters.isQwen3(self.architecture, self.model_type)),
+            };
+        }
+
+        const QwenKind = enum { none, qwen4, qwen35, qwen3 };
+        fn adapterKind(self: *const Loaded) QwenKind {
+            return switch (self.source) {
+                .gguf => .none,
+                .safetensors_dir => if (adapters.isQwen4(self.architecture, self.model_type))
+                    .qwen4
+                else if (adapters.isQwen35(self.architecture, self.model_type))
+                    .qwen35
+                else if (adapters.isQwen3(self.architecture, self.model_type))
+                    .qwen3
+                else
+                    .none,
             };
         }
 
@@ -356,10 +389,12 @@ pub const ModelSource = union(ContainerFormat) {
                     const k = self.logicalKey(&buf, key) orelse break :blk null;
                     break :blk g.file.getUint(k);
                 },
-                .safetensors_dir => |*s| if (adapters.isQwen4(self.architecture, self.model_type))
-                    adapters.qwen4ConfigUint(&s.store, s.config, key)
-                else
-                    null,
+                .safetensors_dir => |*s| switch (self.adapterKind()) {
+                    .qwen4 => adapters.qwen4ConfigUint(&s.store, s.config, key),
+                    .qwen35 => adapters.qwenConfigUint(&s.store, s.config, key, true),
+                    .qwen3 => adapters.qwenConfigUint(&s.store, s.config, key, false),
+                    .none => null,
+                },
             };
         }
 
@@ -370,10 +405,11 @@ pub const ModelSource = union(ContainerFormat) {
                     const k = self.logicalKey(&buf, key) orelse break :blk null;
                     break :blk g.file.getFloat(k);
                 },
-                .safetensors_dir => |*s| if (adapters.isQwen4(self.architecture, self.model_type))
-                    adapters.qwen4ConfigFloat(&s.store, s.config, key)
-                else
-                    null,
+                .safetensors_dir => |*s| switch (self.adapterKind()) {
+                    .qwen4 => adapters.qwen4ConfigFloat(&s.store, s.config, key),
+                    .qwen35, .qwen3 => adapters.qwenConfigFloat(&s.store, s.config, key),
+                    .none => null,
+                },
             };
         }
 
@@ -385,10 +421,10 @@ pub const ModelSource = union(ContainerFormat) {
                     const v = g.file.findKey(k) orelse break :blk null;
                     break :blk if (v.* == .boolean) v.boolean else null;
                 },
-                .safetensors_dir => |*s| if (adapters.isQwen4(self.architecture, self.model_type))
-                    adapters.qwen4ConfigBool(&s.store, s.config, key)
-                else
-                    null,
+                .safetensors_dir => |*s| switch (self.adapterKind()) {
+                    .qwen4 => adapters.qwen4ConfigBool(&s.store, s.config, key),
+                    else => null,
+                },
             };
         }
 
@@ -399,16 +435,16 @@ pub const ModelSource = union(ContainerFormat) {
                     const k = self.logicalKey(&buf, key) orelse break :blk null;
                     break :blk g.file.getString(k);
                 },
-                .safetensors_dir => |*s| if (adapters.isQwen4(self.architecture, self.model_type))
-                    adapters.qwen4ConfigString(&s.store, s.config, key)
-                else
-                    null,
+                .safetensors_dir => |*s| switch (self.adapterKind()) {
+                    .qwen4 => adapters.qwen4ConfigString(&s.store, s.config, key),
+                    else => null,
+                },
             };
         }
 
         /// 逻辑数组配置（GGUF 的 ARRAY 值 / HF 适配层推导的列表）。
         pub fn infoUintList(self: *const Loaded, a: Allocator, key: []const u8) !?[]u64 {
-            switch (self.source) {
+            return switch (self.source) {
                 .gguf => |*g| {
                     var buf: [128]u8 = undefined;
                     const k = self.logicalKey(&buf, key) orelse return null;
@@ -419,11 +455,12 @@ pub const ModelSource = union(ContainerFormat) {
                     for (out) |*z| z.* = try gguf.arrayElemU64(&r, v.array.element_type);
                     return out;
                 },
-                .safetensors_dir => |*s| {
-                    if (!adapters.isQwen4(self.architecture, self.model_type)) return null;
-                    return try adapters.qwen4ConfigUintList(a, &s.store, s.config, key);
+                .safetensors_dir => |*s| switch (self.adapterKind()) {
+                    .qwen4 => try adapters.qwen4ConfigUintList(a, &s.store, s.config, key),
+                    .qwen35, .qwen3 => try adapters.qwenConfigUintList(a, &s.store, s.config, key),
+                    .none => null,
                 },
-            }
+            };
         }
 
         /// 逻辑张量（GGUF 张量名）访问。GGUF 在所有分片中查找；HF 目录由适配层
@@ -439,9 +476,11 @@ pub const ModelSource = union(ContainerFormat) {
                     }
                     break :blk null;
                 },
-                .safetensors_dir => |*s| blk: {
-                    if (!adapters.isQwen4(self.architecture, self.model_type)) break :blk null;
-                    break :blk try adapters.qwen4Tensor(a, &s.store, s.config, name);
+                .safetensors_dir => |*s| switch (self.adapterKind()) {
+                    .qwen4 => try adapters.qwen4Tensor(a, &s.store, s.config, name),
+                    .qwen35 => try adapters.qwenTensor(a, &s.store, s.config, name, true),
+                    .qwen3 => try adapters.qwenTensor(a, &s.store, s.config, name, false),
+                    .none => null,
                 },
             };
         }

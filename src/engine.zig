@@ -118,6 +118,8 @@ pub const Engine = union(Architecture) {
 
     pub fn metadata(self: *Engine) ?*const gguf.File {
         return switch (self.*) {
+            .qwen35 => |*e| e.loaded.ggufFile(),
+            .qwen3 => |*e| e.loaded.ggufFile(),
             .qwen4exp => |*e| e.loaded.ggufFile(),
             inline else => |*e| &e.g,
         };
@@ -126,6 +128,8 @@ pub const Engine = union(Architecture) {
     /// 当前引擎的模型源（GGUF 或 safetensors 目录）。
     pub fn modelSource(self: *Engine) ?*const model_source.ModelSource {
         return switch (self.*) {
+            .qwen35 => |*e| &e.loaded.source,
+            .qwen3 => |*e| &e.loaded.source,
             .qwen4exp => |*e| &e.loaded.source,
             inline else => |*e| &e.source,
         };
@@ -152,8 +156,8 @@ pub const Engine = union(Architecture) {
 
     pub fn chatTemplate(self: *Engine) ?[]const u8 {
         return switch (self.*) {
-            .qwen35 => |*e| if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template"),
-            .qwen3 => |*e| if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template"),
+            .qwen35 => |*e| e.loaded.chat_template,
+            .qwen3 => |*e| e.loaded.chat_template,
             .qwen4exp => |*e| e.loaded.chat_template,
             inline else => |*e| e.g.getString("tokenizer.chat_template"),
         };
@@ -161,8 +165,8 @@ pub const Engine = union(Architecture) {
 
     pub fn archName(self: *Engine) []const u8 {
         return switch (self.*) {
-            .qwen35 => |*e| if (e.loaded.architecture.len > 0) e.loaded.architecture else (e.g.getString("general.architecture") orelse ""),
-            .qwen3 => |*e| if (e.loaded.architecture.len > 0) e.loaded.architecture else (e.g.getString("general.architecture") orelse ""),
+            .qwen35 => |*e| e.loaded.architecture,
+            .qwen3 => |*e| e.loaded.architecture,
             .qwen4exp => |*e| e.loaded.architecture,
             inline else => |*e| e.g.getString("general.architecture") orelse "",
         };

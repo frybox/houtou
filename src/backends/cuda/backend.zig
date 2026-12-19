@@ -1693,6 +1693,13 @@ pub const CudaBackend = struct {
         return initFromSource(alloc, g, null);
     }
 
+    /// 从统一模型源构造 CUDA 后端（引擎只经 ModelSource 加载张量）。
+    pub fn initWithLoaded(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded) CudaBackend {
+        var self = initFromSource(alloc, undefined, loaded);
+        self.g = undefined;
+        return self;
+    }
+
     /// 从统一模型源构造 CUDA 后端；`source == null` 时退回旧 GGUF 路径。
     pub fn initFromSource(alloc: std.mem.Allocator, g: *const gguf.File, source: ?*const model_source.ModelSource.Loaded) CudaBackend {
         var self = CudaBackend{
@@ -2737,7 +2744,7 @@ pub const CudaBackend = struct {
     /// fit on the device, and if not, say so loudly.
     fn vLoadLinear_body(ctx: *anyopaque, name: []const u8) backend.LoadError!backend.LinearW {
         const self = self_(ctx);
-        const w = if (self.source) |src| try cpu_mod.loadLinearSource(self.g, src, name) else try self.cpu.exec().loadLinear(name);
+        const w = if (self.source) |src| try cpu_mod.loadLinearView(self.alloc, src, name) else try self.cpu.exec().loadLinear(name);
         errdefer self.cpu.exec().freeLinear(w);
 
         if (!self.gpuReady()) {
@@ -2773,8 +2780,8 @@ pub const CudaBackend = struct {
             // 256-element row framing, so `.quant` above already gives the shape.
             .f32 => |m| blk: {
                 if (self.source) |src| {
-                    if (src.source.safetensors_dir.store.findTensor(name)) |t| {
-                        if (t.shape.len > 1) break :blk Geometry{ .rows = @intCast(@as(u64, t.nElems()) / @max(t.shape[t.shape.len - 1], 1)), .cols = @intCast(t.shape[t.shape.len - 1]) };
+                    if (src.tensor(self.alloc, name) catch null) |tv| {
+                        if (tv.dims.len > 1) break :blk Geometry{ .rows = @intCast(tv.nElems() / @max(tv.dims[0], 1)), .cols = @intCast(tv.dims[0]) };
                     }
                 }
                 if (self.g.findTensor(name)) |t| break :blk Geometry{
@@ -2876,7 +2883,7 @@ pub const CudaBackend = struct {
     fn vLoadVecF32(ctx: *anyopaque, name: []const u8) backend.LoadError!backend.Buf {
         const self = self_(ctx);
         const host = if (self.source) |src| blk: {
-            const s = cpu_mod.loadTensorF32Source(self.alloc, self.g, src, name) catch |err| return switch (err) {
+            const s = cpu_mod.loadTensorF32View(self.alloc, src, name) catch |err| return switch (err) {
                 error.MissingTensor => error.MissingTensor,
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.UnsupportedTensorType,

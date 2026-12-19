@@ -800,3 +800,208 @@ fn pleTable(a: Allocator, st: *const safetensors.FileSet, cfg: std.json.Value) !
     dims[1] = total_rows;
     return .{ .data = bytes, .ttype = .bf16, .dims = dims };
 }
+
+// ---------------------------------------------------------------------------
+// Qwen3.5 / Qwen3 HF 适配
+// ---------------------------------------------------------------------------
+
+pub fn isQwen35(architecture: []const u8, model_type: ?[]const u8) bool {
+    if (std.mem.eql(u8, architecture, "qwen35") or std.mem.eql(u8, architecture, "qwen3_5") or
+        std.mem.eql(u8, architecture, "qwen3_5_text") or std.mem.startsWith(u8, architecture, "Qwen3_5")) return true;
+    if (model_type) |mt| return std.mem.startsWith(u8, mt, "qwen3_5");
+    return false;
+}
+
+pub fn isQwen3(architecture: []const u8, model_type: ?[]const u8) bool {
+    if (std.mem.eql(u8, architecture, "qwen3") or std.mem.eql(u8, architecture, "Qwen3ForCausalLM")) return true;
+    if (model_type) |mt| return std.mem.eql(u8, mt, "qwen3");
+    return false;
+}
+
+pub fn qwenConfigUint(st: *const safetensors.FileSet, root: std.json.Value, key: []const u8, is35: bool) ?u64 {
+    _ = st;
+    const cfg = textConfig(root);
+    if (std.mem.eql(u8, key, "block_count")) {
+        const base = cfgUint(cfg, "num_hidden_layers") orelse return null;
+        const mtp = cfgUint(cfg, "mtp_num_hidden_layers") orelse (if (cfgObject(cfg, "mtp")) |m| cfgUint(m, "num_hidden_layers") orelse 0 else 0);
+        return base + mtp;
+    }
+    if (std.mem.eql(u8, key, "nextn_predict_layers")) {
+        return cfgUint(cfg, "mtp_num_hidden_layers") orelse (if (cfgObject(cfg, "mtp")) |m| cfgUint(m, "num_hidden_layers") else null);
+    }
+    if (std.mem.eql(u8, key, "embedding_length")) return cfgUint(cfg, "hidden_size");
+    if (std.mem.eql(u8, key, "feed_forward_length")) return cfgUint(cfg, "intermediate_size") orelse cfgUint(cfg, "dense_intermediate_size");
+    if (std.mem.eql(u8, key, "attention.head_count")) return cfgUint(cfg, "num_attention_heads");
+    if (std.mem.eql(u8, key, "attention.head_count_kv")) return cfgUint(cfg, "num_key_value_heads");
+    if (std.mem.eql(u8, key, "attention.key_length")) return cfgUint(cfg, "head_dim");
+    if (std.mem.eql(u8, key, "full_attention_interval")) return cfgUint(cfg, "full_attention_interval");
+    if (std.mem.eql(u8, key, "ssm.state_size")) return cfgUint(cfg, "linear_value_head_dim");
+    if (std.mem.eql(u8, key, "ssm.conv_kernel")) return cfgUint(cfg, "linear_conv_kernel_dim");
+    if (std.mem.eql(u8, key, "ssm.inner_size")) {
+        const nv = cfgUint(cfg, "linear_num_value_heads") orelse return null;
+        const vd = cfgUint(cfg, "linear_value_head_dim") orelse return null;
+        return nv * vd;
+    }
+    if (std.mem.eql(u8, key, "ssm.group_count")) return cfgUint(cfg, "linear_num_key_heads");
+    if (std.mem.eql(u8, key, "ssm.time_step_rank")) return cfgUint(cfg, "linear_num_value_heads");
+    if (std.mem.eql(u8, key, "rope.dimension_count")) {
+        if (cfgUint(cfg, "rotary_dim")) |v| return v;
+        const hd = cfgUint(cfg, "head_dim") orelse return null;
+        const prf = (if (cfgObject(cfg, "rope_parameters")) |rp| cfgFloat(rp, "partial_rotary_factor") orelse cfgFloat(cfg, "partial_rotary_factor") else cfgFloat(cfg, "partial_rotary_factor")) orelse (if (is35) @as(f64, 0.25) else @as(f64, 1.0));
+        return @intFromFloat(@as(f64, @floatFromInt(hd)) * prf);
+    }
+    if (std.mem.eql(u8, key, "context_length")) return cfgUint(cfg, "max_position_embeddings");
+    if (std.mem.eql(u8, key, "attention.indexer.top_k")) return cfgUint(cfg, "indexer_budget");
+    return null;
+}
+
+pub fn qwenConfigFloat(st: *const safetensors.FileSet, root: std.json.Value, key: []const u8) ?f64 {
+    _ = st;
+    const cfg = textConfig(root);
+    if (std.mem.eql(u8, key, "attention.layer_norm_rms_epsilon")) return cfgFloat(cfg, "rms_norm_eps");
+    if (std.mem.eql(u8, key, "attention.layer_norm_epsilon")) return cfgFloat(cfg, "rms_norm_eps");
+    if (std.mem.eql(u8, key, "rope.freq_base")) {
+        if (cfgObject(cfg, "rope_parameters")) |rp| if (cfgFloat(rp, "rope_theta")) |v| return v;
+        return cfgFloat(cfg, "rope_theta");
+    }
+    return null;
+}
+
+pub fn qwenConfigUintList(a: Allocator, st: *const safetensors.FileSet, root: std.json.Value, key: []const u8) !?[]u64 {
+    _ = st;
+    if (std.mem.eql(u8, key, "rope.dimension_sections")) {
+        // GGUF 侧固定 4 段 [a, b, c, 0]；HF 写 3 段（文本/高/宽）。
+        const tc = textConfig(root);
+        const params = cfgObject(tc, "rope_parameters") orelse return null;
+        const arr_v = cfgArray(params, "mrope_section") orelse return null;
+        if (arr_v.len == 0) return null;
+        const out = try a.alloc(u64, 4);
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+        for (0..@min(arr_v.len, 4)) |i| {
+            const v = arr_v[i];
+            out[i] = switch (v) {
+                .integer => |x| @intCast(x),
+                .float => |x| @intFromFloat(x),
+                else => 0,
+            };
+        }
+        return out;
+    }
+    return null;
+}
+
+fn qwenName(a: Allocator, name: []const u8, is35: bool, num_layers: ?u64) !?[]u8 {
+    if (std.mem.eql(u8, name, "token_embd.weight")) return try a.dupe(u8, if (is35) "model.language_model.embed_tokens.weight" else "model.embed_tokens.weight");
+    if (std.mem.eql(u8, name, "output_norm.weight")) return try a.dupe(u8, if (is35) "model.language_model.norm.weight" else "model.norm.weight");
+    if (std.mem.eql(u8, name, "output.weight")) return try a.dupe(u8, "lm_head.weight");
+    if (!std.mem.startsWith(u8, name, "blk.")) return null;
+    const rest0 = name[4..];
+    const dot = std.mem.indexOfScalar(u8, rest0, '.') orelse return null;
+    const layer_s = rest0[0..dot];
+    const rest = rest0[dot + 1 ..];
+    if (!is35) {
+        // Qwen3 是纯 full-attention 模型，层名前缀只有 model.layers.N。
+        var out: std.Io.Writer.Allocating = .init(a);
+        errdefer out.deinit();
+        const w = &out.writer;
+        try w.print("model.layers.{s}.", .{layer_s});
+        if (std.mem.eql(u8, rest, "attn_norm.weight")) try w.writeAll("input_layernorm.weight")
+        else if (std.mem.eql(u8, rest, "ffn_norm.weight")) try w.writeAll("post_attention_layernorm.weight")
+        else if (std.mem.eql(u8, rest, "ffn_gate.weight")) try w.writeAll("mlp.gate_proj.weight")
+        else if (std.mem.eql(u8, rest, "ffn_up.weight")) try w.writeAll("mlp.up_proj.weight")
+        else if (std.mem.eql(u8, rest, "ffn_down.weight")) try w.writeAll("mlp.down_proj.weight")
+        else if (std.mem.eql(u8, rest, "attn_q.weight")) try w.writeAll("self_attn.q_proj.weight")
+        else if (std.mem.eql(u8, rest, "attn_k.weight")) try w.writeAll("self_attn.k_proj.weight")
+        else if (std.mem.eql(u8, rest, "attn_v.weight")) try w.writeAll("self_attn.v_proj.weight")
+        else if (std.mem.eql(u8, rest, "attn_output.weight")) try w.writeAll("self_attn.o_proj.weight")
+        else if (std.mem.eql(u8, rest, "attn_q_norm.weight")) try w.writeAll("self_attn.q_norm.weight")
+        else if (std.mem.eql(u8, rest, "attn_k_norm.weight")) try w.writeAll("self_attn.k_norm.weight")
+        else return null;
+        return try a.dupe(u8, out.written());
+    }
+    // HF 目录的 MTP/nextn 块使用顶层 `mtp.layers.0.*` 命名。
+    if (std.mem.eql(u8, rest, "nextn.eh_proj.weight")) return try a.dupe(u8, "mtp.fc.weight");
+    if (std.mem.eql(u8, rest, "nextn.enorm.weight")) return try a.dupe(u8, "mtp.pre_fc_norm_embedding.weight");
+    if (std.mem.eql(u8, rest, "nextn.hnorm.weight")) return try a.dupe(u8, "mtp.pre_fc_norm_hidden.weight");
+    if (std.mem.eql(u8, rest, "nextn.shared_head_norm.weight")) return try a.dupe(u8, "mtp.norm.weight");
+    if (std.mem.startsWith(u8, rest, "nextn.")) {
+        return try std.fmt.allocPrint(a, "mtp.layers.0.{s}", .{rest["nextn.".len..]});
+    }
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    const w = &out.writer;
+    const li = std.fmt.parseInt(u64, layer_s, 10) catch std.math.maxInt(u64);
+    if (num_layers) |nl| {
+        if (li == nl) {
+            try w.writeAll("mtp.layers.0.");
+        } else {
+            try w.print("model.language_model.layers.{s}.", .{layer_s});
+        }
+    } else {
+        try w.print("model.language_model.layers.{s}.", .{layer_s});
+    }
+    if (std.mem.eql(u8, rest, "attn_norm.weight")) try w.writeAll("input_layernorm.weight")
+    else if (std.mem.eql(u8, rest, "post_attention_norm.weight")) try w.writeAll("post_attention_layernorm.weight")
+    else if (std.mem.eql(u8, rest, "ffn_gate.weight")) try w.writeAll("mlp.gate_proj.weight")
+    else if (std.mem.eql(u8, rest, "ffn_up.weight")) try w.writeAll("mlp.up_proj.weight")
+    else if (std.mem.eql(u8, rest, "ffn_down.weight")) try w.writeAll("mlp.down_proj.weight")
+    else if (std.mem.eql(u8, rest, "attn_q.weight")) try w.writeAll("self_attn.q_proj.weight")
+    else if (std.mem.eql(u8, rest, "attn_k.weight")) try w.writeAll("self_attn.k_proj.weight")
+    else if (std.mem.eql(u8, rest, "attn_v.weight")) try w.writeAll("self_attn.v_proj.weight")
+    else if (std.mem.eql(u8, rest, "attn_output.weight")) try w.writeAll("self_attn.o_proj.weight")
+    else if (std.mem.eql(u8, rest, "attn_q_norm.weight")) try w.writeAll("self_attn.q_norm.weight")
+    else if (std.mem.eql(u8, rest, "attn_k_norm.weight")) try w.writeAll("self_attn.k_norm.weight")
+    else if (std.mem.eql(u8, rest, "ssm_a")) try w.writeAll("linear_attn.A_log")
+    else if (std.mem.eql(u8, rest, "ssm_dt.bias")) try w.writeAll("linear_attn.dt_bias")
+    else if (std.mem.eql(u8, rest, "ssm_norm.weight")) try w.writeAll("linear_attn.norm.weight")
+    else if (std.mem.eql(u8, rest, "ssm_conv1d.weight")) try w.writeAll("linear_attn.conv1d.weight")
+    else if (std.mem.eql(u8, rest, "ssm_out.weight")) try w.writeAll("linear_attn.out_proj.weight")
+    else if (std.mem.eql(u8, rest, "attn_qkv.weight")) try w.writeAll("linear_attn.in_proj_qkv.weight")
+    else if (std.mem.eql(u8, rest, "attn_gate.weight")) try w.writeAll("linear_attn.in_proj_z.weight")
+    else if (std.mem.eql(u8, rest, "ssm_alpha.weight")) try w.writeAll("linear_attn.in_proj_a.weight")
+    else if (std.mem.eql(u8, rest, "ssm_beta.weight")) try w.writeAll("linear_attn.in_proj_b.weight")
+    else return null;
+    return try a.dupe(u8, out.written());
+}
+
+fn qwenNormPlusOne(hf_name: []const u8) bool {
+    return std.mem.endsWith(u8, hf_name, "input_layernorm.weight") or
+        std.mem.endsWith(u8, hf_name, "post_attention_layernorm.weight") or
+        std.mem.endsWith(u8, hf_name, "q_norm.weight") or
+        std.mem.endsWith(u8, hf_name, "k_norm.weight") or
+        std.mem.endsWith(u8, hf_name, "model.language_model.norm.weight") or
+        std.mem.endsWith(u8, hf_name, "mtp.pre_fc_norm_embedding.weight") or
+        std.mem.endsWith(u8, hf_name, "mtp.pre_fc_norm_hidden.weight") or
+        std.mem.endsWith(u8, hf_name, "mtp.norm.weight");
+}
+
+pub fn qwenTensor(a: Allocator, st: *const safetensors.FileSet, root: std.json.Value, name: []const u8, is35: bool) !?TensorView {
+    const cfg = textConfig(root);
+    const num_layers = cfgUint(cfg, "num_hidden_layers");
+    const hf_name = (try qwenName(a, name, is35, num_layers)) orelse return null;
+    const t = st.findTensor(hf_name) orelse return null;
+    const tt = try sfType(t.dtype);
+    const data = try st.tensorData(t);
+    if (t.shape.len == 1) {
+        const n: usize = @intCast(t.shape[0]);
+        const out = try a.alloc(f32, n);
+        widen(out, data, tt);
+        if (is35) {
+            if (qwenNormPlusOne(hf_name)) {
+                for (out) |*v| v.* += 1.0;
+            } else if (std.mem.endsWith(u8, hf_name, "A_log")) {
+                for (out) |*v| v.* = -@exp(v.*);
+            }
+        }
+        const dims = try a.alloc(u64, 1);
+        dims[0] = n;
+        return .{ .data = std.mem.sliceAsBytes(out), .ttype = .f32, .dims = dims };
+    }
+    // 矩阵：维度反转成 GGUF 顺序 [cols, rows(, planes)]。
+    const dims = try a.alloc(u64, t.shape.len);
+    for (0..t.shape.len) |i| dims[i] = t.shape[t.shape.len - 1 - i];
+    return .{ .data = data, .ttype = tt, .dims = dims };
+}

@@ -26,7 +26,6 @@ const std = @import("std");
 const process_env = @import("../process_env.zig");
 const gguf = @import("../gguf.zig");
 const model_source = @import("../model_source.zig");
-const hf_map = @import("hf_map.zig");
 const backend = @import("../backend.zig");
 const backend_cpu = @import("../backends/cpu/backend.zig");
 const sampler = @import("../sampler.zig");
@@ -57,11 +56,8 @@ pub const Config = struct {
 pub const Engine = struct {
     alloc: std.mem.Allocator,
     cfg: Config,
-    source: model_source.ModelSource,
-    loaded: *const model_source.ModelSource.Loaded,
-    g: gguf.File,
-    mm: std.Io.File.MemoryMap,
-    file: std.Io.File,
+    /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
+    loaded: *model_source.ModelSource.Loaded,
     io: std.Io,
     owns_io: ?*std.Io.Threaded = null,
 
@@ -186,42 +182,44 @@ pub const Engine = struct {
     /// Read `qwen3.*` metadata.  Every field the layer body needs is required:
     /// a missing key means the file is not this architecture, and guessing a
     /// default would produce a plausible but wrong model.
-    fn parseConfig(v: hf_map.ConfigView, source: *const model_source.ModelSource.Loaded) !Config {
+    fn parseConfig(loaded: *const model_source.ModelSource.Loaded) !Config {
         const req = struct {
-            fn u(view: hf_map.ConfigView, key: []const u8) !u32 {
-                const x = view.getUint(key) orelse return error.BadConfig;
+            fn u(m: *const model_source.ModelSource.Loaded, key: []const u8) !u32 {
+                const x = m.infoUint(key) orelse return error.BadConfig;
                 if (x > std.math.maxInt(u32) or x == 0) return error.BadConfig;
                 return @intCast(x);
             }
         };
         var c = Config{};
-        c.n_layers = try req.u(v, "qwen3.block_count");
-        c.hidden = try req.u(v, "qwen3.embedding_length");
-        c.n_heads = try req.u(v, "qwen3.attention.head_count");
-        c.n_kv_heads = try req.u(v, "qwen3.attention.head_count_kv");
-        c.n_ff = try req.u(v, "qwen3.feed_forward_length");
-        c.head_dim = if (v.getUint("qwen3.attention.key_length")) |x| @intCast(x) else c.hidden / c.n_heads;
+        c.n_layers = try req.u(loaded, "block_count");
+        c.hidden = try req.u(loaded, "embedding_length");
+        c.n_heads = try req.u(loaded, "attention.head_count");
+        c.n_kv_heads = try req.u(loaded, "attention.head_count_kv");
+        c.n_ff = try req.u(loaded, "feed_forward_length");
+        c.head_dim = if (loaded.infoUint("attention.key_length")) |x| @intCast(x) else c.hidden / c.n_heads;
         // The rotary span: this family rotates whole heads.  If a future
         // variant carries an explicit count, honour it.
-        c.rotary_dim = if (v.getUint("qwen3.rope.dimension_count")) |x| @intCast(x) else c.head_dim;
-        c.rope_freq_base = if (v.getFloat("qwen3.rope.freq_base")) |x| @floatCast(x) else 1e6;
-        c.rms_eps = if (v.getFloat("qwen3.attention.layer_norm_rms_epsilon")) |x| @floatCast(x) else 1e-6;
-        const vocab = source.vocabSize() orelse return error.BadConfig;
+        c.rotary_dim = if (loaded.infoUint("rope.dimension_count")) |x| @intCast(x) else c.head_dim;
+        c.rope_freq_base = if (loaded.infoFloat("rope.freq_base")) |x| @floatCast(x) else 1e6;
+        c.rms_eps = if (loaded.infoFloat("attention.layer_norm_rms_epsilon")) |x| @floatCast(x) else 1e-6;
+        const vocab = loaded.vocabSize() orelse return error.BadConfig;
         c.vocab = @intCast(vocab);
-        if (source.eosTokenId()) |x| c.eos_token_id = x;
+        if (loaded.stopTokenId()) |x| c.eos_token_id = x;
         if (c.n_heads == 0 or c.n_kv_heads == 0 or c.n_heads % c.n_kv_heads != 0) return error.BadConfig;
         if (c.rotary_dim > c.head_dim or c.rotary_dim % 2 != 0) return error.BadConfig;
         return c;
     }
 
     fn loadLin(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, exec: backend.Exec, name: []const u8) backend.LoadError!LinearW {
-        const mapped = if (loaded.source == .safetensors_dir) (hf_map.resolveTensorName(alloc, loaded, name) catch return error.OutOfMemory) else name;
-        return exec.loadLinear(mapped);
+        _ = alloc;
+        _ = loaded;
+        return exec.loadLinear(name);
     }
 
     fn loadVec(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, exec: backend.Exec, name: []const u8) backend.LoadError!backend.Buf {
-        const mapped = if (loaded.source == .safetensors_dir) (hf_map.resolveTensorName(alloc, loaded, name) catch return error.OutOfMemory) else name;
-        return exec.loadVecF32(mapped);
+        _ = alloc;
+        _ = loaded;
+        return exec.loadVecF32(name);
     }
 
     pub fn load(
@@ -243,38 +241,24 @@ pub const Engine = struct {
         const loaded_ptr = try alloc.create(model_source.ModelSource.Loaded);
         errdefer alloc.destroy(loaded_ptr);
         loaded_ptr.* = loaded_source;
-        errdefer {
-            var ms = loaded_ptr.source;
-            ms.deinit(io);
-        }
-        var g: gguf.File = undefined;
-        switch (loaded_ptr.source) {
-            .gguf => |*srcg| {
-                g = srcg.file;
-            },
-            .safetensors_dir => {},
-        }
-        const cfg_view: hf_map.ConfigView = switch (loaded_ptr.source) {
-            .gguf => .{ .gguf = &g },
-            .safetensors_dir => .{ .json = loaded_ptr },
-        };
+        errdefer loaded_ptr.deinit(io);
 
         const exec = switch (backend_kind) {
             .cpu => blk: {
                 const cb = try alloc.create(backend_cpu.CpuBackend);
-                cb.* = backend_cpu.CpuBackend.initFromSource(alloc, &g, loaded_ptr);
+                cb.* = backend_cpu.CpuBackend.initWithLoaded(alloc, loaded_ptr);
                 cb.exec().setThreads(io, nt);
                 break :blk cb.exec();
             },
             .cuda => blk: {
                 const cb = try alloc.create(@import("../backends/cuda/backend.zig").CudaBackend);
-                cb.* = @import("../backends/cuda/backend.zig").CudaBackend.initFromSource(alloc, &g, loaded_ptr);
+                cb.* = @import("../backends/cuda/backend.zig").CudaBackend.initWithLoaded(alloc, loaded_ptr);
                 cb.exec().setThreads(io, nt);
                 break :blk cb.exec();
             },
         };
 
-        const cfg = parseConfig(cfg_view, loaded_ptr) catch return error.BadConfig;
+        const cfg = parseConfig(loaded_ptr) catch return error.BadConfig;
         const hidden: usize = cfg.hidden;
         const q_dim: usize = @as(usize, cfg.n_heads) * cfg.head_dim;
         const kv_dim: usize = @as(usize, cfg.n_kv_heads) * cfg.head_dim;
@@ -283,11 +267,7 @@ pub const Engine = struct {
         var e = Engine{
             .alloc = alloc,
             .cfg = cfg,
-            .source = loaded_ptr.source,
             .loaded = loaded_ptr,
-            .g = g,
-            .mm = undefined,
-            .file = undefined,
             .io = io,
             .exec = exec,
             .backend_kind = backend_kind,
@@ -392,7 +372,7 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         if (self.owns_io) |t| t.deinit();
-        self.source.deinit(self.io);
+        self.loaded.deinit(self.io);
         self.alloc.destroy(self.loaded);
         self.* = undefined;
     }
