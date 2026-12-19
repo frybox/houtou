@@ -152,7 +152,7 @@ pub const Engine = union(Architecture) {
         return switch (self.*) {
             .qwen35 => |*e| if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template"),
             .qwen3 => |*e| if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template"),
-            .qwen4exp => |*e| if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template"),
+            .qwen4exp => |*e| if (e.loaded.chat_template) |t| t else if (e.source == .gguf) e.g.getString("tokenizer.chat_template") else null,
             inline else => |*e| e.g.getString("tokenizer.chat_template"),
         };
     }
@@ -161,7 +161,7 @@ pub const Engine = union(Architecture) {
         return switch (self.*) {
             .qwen35 => |*e| if (e.loaded.architecture.len > 0) e.loaded.architecture else (e.g.getString("general.architecture") orelse ""),
             .qwen3 => |*e| if (e.loaded.architecture.len > 0) e.loaded.architecture else (e.g.getString("general.architecture") orelse ""),
-            .qwen4exp => |*e| if (e.loaded.architecture.len > 0) e.loaded.architecture else (e.g.getString("general.architecture") orelse ""),
+            .qwen4exp => |*e| if (e.loaded.architecture.len > 0) e.loaded.architecture else if (e.source == .gguf) (e.g.getString("general.architecture") orelse "") else "",
             inline else => |*e| e.g.getString("general.architecture") orelse "",
         };
     }

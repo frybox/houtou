@@ -84,6 +84,12 @@ pub const ModelSource = union(ContainerFormat) {
         /// 可选 chat template 原文（GGUF `tokenizer.chat_template` 或目录的
         /// `chat_template.jinja` / `tokenizer_config.json` 内嵌模板）。
         chat_template: ?[]const u8 = null,
+        /// safetensors 目录的 tokenizer 自身声明的 eos 词元 id（来自
+        /// `tokenizer_config.json` 的 `eos_token` 在 tokenizer.json 中的 id）。
+        /// GGUF 的 `tokenizer.ggml.eos_token_id` 就是同一个来源；Qwen4 等模型
+        /// 的 `config.json` 里 eos_token_id 可能是 PLE 哈希用的 EOS（<|endoftext|>），
+        /// 与生成长度停止用的 <|im_end|> 不同，所以单独记录。
+        tokenizer_eos_token_id: ?u32 = null,
         /// 张量数量。
         tensor_count: usize,
         started_maps: bool = false,
@@ -546,7 +552,9 @@ fn findOptionalFile(a: Allocator, io: Io, dir: []const u8, names: []const []cons
 }
 
 fn detectTokenizer(a: Allocator, io: Io, dir: []const u8) !TokenizerInfo {
-    if (try findOptionalFile(a, io, dir, &.{ "tekken.json", "tokenizer.model.v3", "tokenizer.json" })) |p| {
+    // Qwen4 的 HF 目录把兼容 tokenizer.json 放在 tokenizer-compat/ 子目录。
+    if (try findOptionalFile(a, io, dir, &.{ "tekken.json", "tokenizer.model.v3", "tokenizer.json", "tokenizer-compat/tokenizer.json" })) |p| {
+        if (std.mem.indexOf(u8, p, "tokenizer-compat/") != null) return .{ .format = .hf_tokenizer_json, .path = p, .pre = "qwen4" };
         if (std.mem.endsWith(u8, p, "tekken.json")) {
             return .{ .format = .tekken_json, .path = p, .pre = "tekken-num3" };
         }
@@ -561,10 +569,12 @@ fn detectTokenizer(a: Allocator, io: Io, dir: []const u8) !TokenizerInfo {
 }
 
 fn detectChatTemplate(a: Allocator, io: Io, dir: []const u8) !?[]const u8 {
-    if (try findOptionalFile(a, io, dir, &.{"chat_template.jinja"})) |p| {
+    // Qwen4 的 HF 目录把兼容 tokenizer/模板放在 tokenizer-compat/ 子目录，
+    // 先查根目录再查该兼容子目录，与 detectTokenizer 的探测顺序一致。
+    if (try findOptionalFile(a, io, dir, &.{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" })) |p| {
         return Io.Dir.cwd().readFileAlloc(io, p, a, .limited(4 << 20)) catch null;
     }
-    if (try findOptionalFile(a, io, dir, &.{"chat_template.json"})) |p| {
+    if (try findOptionalFile(a, io, dir, &.{ "chat_template.json", "tokenizer-compat/chat_template.json" })) |p| {
         if (readJsonValue(a, io, p)) |v| {
             if (v == .object) {
                 const ct = v.object.get("chat_template") orelse return null;
@@ -572,13 +582,49 @@ fn detectChatTemplate(a: Allocator, io: Io, dir: []const u8) !?[]const u8 {
             }
         } else |_| {}
     }
-    if (try findOptionalFile(a, io, dir, &.{"tokenizer_config.json"})) |p| {
+    if (try findOptionalFile(a, io, dir, &.{ "tokenizer_config.json", "tokenizer-compat/tokenizer_config.json" })) |p| {
         if (readJsonValue(a, io, p)) |v| {
             if (v == .object) {
                 const ct = v.object.get("chat_template") orelse return null;
                 if (valueString(ct)) |s| return try a.dupe(u8, s);
             }
         } else |_| {}
+    }
+    return null;
+}
+
+/// 从 tokenizer_config.json 的 `eos_token` 与 tokenizer.json 的 added_tokens /
+/// vocab 解析 tokenizer 自身声明的 eos id（对应 GGUF 的
+/// `tokenizer.ggml.eos_token_id`）。解析失败返回 null，不视为配置错误。
+fn detectTokenizerEosId(a: Allocator, io: Io, dir: []const u8, tok: TokenizerInfo) !?u32 {
+    // 词表 id 查找需要 tokenizer.json；优先用已探测到的那个文件（Qwen4 在
+    // tokenizer-compat/ 子目录），根目录 tokenizer_config.json 与它可能不在同一层。
+    const tok_path = tok.path orelse
+        (try findOptionalFile(a, io, dir, &.{ "tokenizer.json", "tokenizer-compat/tokenizer.json" })) orelse return null;
+    const eos_cfg = (try findOptionalFile(a, io, dir, &.{ "tokenizer_config.json", "tokenizer-compat/tokenizer_config.json" })) orelse return null;
+    const cfg_val = readJsonValue(a, io, eos_cfg) catch return null;
+    if (cfg_val != .object) return null;
+    const eos_v = cfg_val.object.get("eos_token") orelse return null;
+    // eos_token 可能是纯字符串，也可能是 {"content": ..., "special": true}。
+    const eos = if (valueString(eos_v)) |s| s else if (eos_v == .object) (valueString(eos_v.object.get("content") orelse .null) orelse return null) else return null;
+    if (eos.len == 0) return null;
+    const tok_val = readJsonValue(a, io, tok_path) catch return null;
+    if (tok_val != .object) return null;
+    // 1) added_tokens: [{id, content, ...}]
+    if (tok_val.object.get("added_tokens")) |at| {
+        if (at == .array) for (at.array.items) |item| {
+            if (item != .object) continue;
+            const content = valueString(item.object.get("content") orelse .null) orelse continue;
+            if (std.mem.eql(u8, content, eos)) {
+                if (valueUint(item.object.get("id") orelse .null)) |id| return @intCast(id);
+            }
+        };
+    }
+    // 2) model.vocab: { token: id }
+    if (tok_val.object.get("model")) |model_v| {
+        if (model_v == .object) if (model_v.object.get("vocab")) |vocab_v| {
+            if (vocab_v == .object) if (valueUint(vocab_v.object.get(eos) orelse .null)) |id| return @intCast(id);
+        };
     }
     return null;
 }
@@ -655,6 +701,7 @@ fn loadDirectory(arena: Allocator, io: Io, dir: []const u8) !ModelSource.Loaded 
     var store = safetensors.loadDir(arena, io, dir) catch return error.UnsupportedModel;
     errdefer store.deinit(io);
     const tok = try detectTokenizer(arena, io, dir);
+    const tok_eos = try detectTokenizerEosId(arena, io, dir, tok);
     const template = try detectChatTemplate(arena, io, dir);
     const name = try detectModelName(arena, &cfg.value);
     const model_type: ?[]const u8 = if (cfg.format == .mistral_params_json and cfg.value == .object)
@@ -680,6 +727,7 @@ fn loadDirectory(arena: Allocator, io: Io, dir: []const u8) !ModelSource.Loaded 
         .name = if (name.len != 0) name else try arena.dupe(u8, dir),
         .path = try arena.dupe(u8, dir),
         .chat_template = template,
+        .tokenizer_eos_token_id = tok_eos,
         .tensor_count = store.tensors.len,
     };
 }
@@ -748,6 +796,35 @@ test "model_source: GGUF 与 safetensors 目录探测及配置格式" {
         try std.testing.expectEqual(@as(usize, 1), l.tensor_count);
         const t = findSafetensorsTensor(&l, "w") orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(safetensors.DType.f32, t.dtype);
+    }
+
+    // Qwen4 风格目录：tokenizer/template 都在 tokenizer-compat/ 子目录。
+    try tmp.dir.createDirPath(io, "q4/tokenizer-compat");
+    try tmp.dir.writeFile(io, .{ .sub_path = "q4/config.json", .data = "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"text_config\":{\"model_type\":\"qwen4_moe_text\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "q4/tokenizer_config.json", .data = "{\"eos_token\":\"<|im_end|>\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "q4/tokenizer-compat/tokenizer.json", .data = "{\"added_tokens\":[{\"id\":7,\"content\":\"<|im_end|>\"}],\"model\":{\"vocab\":{\"<|im_end|>\":7}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "q4/tokenizer-compat/chat_template.jinja", .data = "{{ messages }}" });
+    {
+        var header_buf: [128]u8 = undefined;
+        const header = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+        std.mem.writeInt(u64, header_buf[0..8], header.len, .little);
+        @memcpy(header_buf[8 .. 8 + header.len], header);
+        var st_data: [8 + 128 + 4]u8 = undefined;
+        const hlen = 8 + header.len;
+        @memcpy(st_data[0..hlen], header_buf[0..hlen]);
+        @memcpy(st_data[hlen..][0..4], &[_]u8{ 0x00, 0x00, 0x80, 0x3f });
+        try tmp.dir.writeFile(io, .{ .sub_path = "q4/model.safetensors", .data = st_data[0 .. hlen + 4] });
+        const q4dir = try std.fmt.allocPrint(a, "{s}/q4", .{buf[0..n]});
+        defer a.free(q4dir);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var l = try load(arena.allocator(), io, q4dir);
+        defer l.source.deinit(io);
+        try std.testing.expectEqual(TokenizerFormat.hf_tokenizer_json, l.tokenizer.format);
+        try std.testing.expectEqualStrings("qwen4", l.tokenizer.pre.?);
+        try std.testing.expect(std.mem.endsWith(u8, l.tokenizer.path.?, "tokenizer-compat/tokenizer.json"));
+        try std.testing.expectEqual(@as(u32, 7), l.tokenizer_eos_token_id.?);
+        try std.testing.expectEqualStrings("{{ messages }}", l.chat_template.?);
     }
 
     // Mistral 原生目录：params.json + tekken.json + safetensors。

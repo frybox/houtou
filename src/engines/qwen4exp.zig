@@ -411,70 +411,130 @@ fn widenBytes(out: []f32, data: []const u8, ttype: gguf.TensorType) void {
     }
 }
 
+fn hfElemBytes(t: gguf.TensorType) usize {
+    return switch (t) {
+        .f32 => 4,
+        .f16, .bf16 => 2,
+        .f8_e4m3, .i8 => 1,
+        else => gguf.blockBytes(t),
+    };
+}
+
+fn widenHF(out: []f32, data: []const u8, ttype: gguf.TensorType) void {
+    switch (ttype) {
+        .f32 => {
+            const src: [*]const f32 = @ptrCast(@alignCast(data.ptr));
+            @memcpy(out, src[0..out.len]);
+        },
+        .f16 => {
+            const src: [*]const u16 = @ptrCast(@alignCast(data.ptr));
+            for (0..out.len) |i| out[i] = @floatCast(@as(f16, @bitCast(src[i])));
+        },
+        .bf16 => {
+            const src: [*]const u16 = @ptrCast(@alignCast(data.ptr));
+            for (0..out.len) |i| out[i] = @as(f32, @bitCast(@as(u32, @intCast(src[i])) << 16));
+        },
+        else => {},
+    }
+}
+
+fn reorderHeadsF32(buf: []f32, nk: usize, v_per_k: usize, per: usize) void {
+    if (nk == 0 or v_per_k <= 1) return;
+    const tmp = std.heap.page_allocator.dupe(f32, buf) catch return;
+    defer std.heap.page_allocator.free(tmp);
+    var dst: usize = 0;
+    for (0..v_per_k) |vp| {
+        for (0..nk) |k| {
+            const src = (k * v_per_k + vp) * per;
+            var j: usize = 0;
+            while (j < per) : (j += 1) buf[dst + j] = tmp[src + j];
+            dst += per;
+        }
+    }
+}
+
+const HfTensorView = struct {
+    data: []const u8,
+    ttype: gguf.TensorType,
+    dims: []const u64,
+    fn nElems(self: HfTensorView) usize {
+        var n: usize = 1;
+        for (self.dims) |d| n *= @intCast(d);
+        return n;
+    }
+};
 const Source = struct {
     g: *const gguf.File = undefined,
     t: *const gguf.Tensor = undefined,
     /// safetensors 源时的零拷贝字节与元数据。
-    hf: ?struct { data: []const u8, ttype: gguf.TensorType, dims: []const u64 } = null,
+    hf: ?HfTensorView = null,
     fn nElems(self: Source) usize {
-        if (self.hf) |h| {
-            var n: usize = 1;
-            for (h.dims) |d| n *= @intCast(d);
-            return n;
-        }
+        if (self.hf) |h| return h.nElems();
         return @intCast(self.t.nElems());
     }
 };
+fn hfSourceFromTensor(t: *const @import("../safetensors.zig").Tensor, st: *const @import("../safetensors.zig").FileSet) !Source {
+    const tt: gguf.TensorType = switch (t.dtype) {
+        .bf16 => .bf16,
+        .f16 => .f16,
+        .f32 => .f32,
+        .f8_e4m3 => .f8_e4m3,
+        .i64 => .i64,
+        else => return error.UnsupportedTensorType,
+    };
+    const data = st.tensorData(t) catch return error.MissingTensor;
+    return .{ .hf = .{ .data = data, .ttype = tt, .dims = t.shape } };
+}
+
 const Loader = struct {
     a: A,
     o: *backend.MatvecContext,
     files: []const gguf.File,
     loaded: ?*const model_source.ModelSource.Loaded = null,
     base: Bytes = "",
+    hf_dims: HfDims = .{ .nk = 0, .nv = 0, .dim = 0, .taps = 0, .ih = 0, .idim = 0 },
+
+    fn hfMode(l: Loader) bool {
+        return l.loaded != null and l.loaded.?.source == .safetensors_dir;
+    }
+
     fn find(l: Loader, name: Bytes) !?Source {
         var buf: [160]u8 = undefined;
         const key = try std.fmt.bufPrint(&buf, "{s}{s}", .{ l.base, name });
-        if (l.loaded) |msrc| {
-            if (msrc.source == .safetensors_dir) {
-                const st = msrc.source.safetensors_dir.store;
-                const hf_name = try hf_map.qwen4TensorName(l.a, key) orelse key;
-                const t = st.findTensor(hf_name) orelse return null;
-                const tt: gguf.TensorType = switch (t.dtype) {
-                    .bf16 => .bf16,
-                    .f16 => .f16,
-                    .f32 => .f32,
-                    .f8_e4m3 => .f8_e4m3,
-                    else => return error.UnsupportedTensorType,
-                };
-                const data = st.tensorData(t) catch return error.MissingTensor;
-                return .{ .hf = .{ .data = data, .ttype = tt, .dims = t.shape } };
+        if (l.hfMode()) {
+            const st = &l.loaded.?.source.safetensors_dir.store;
+            if (hf_map.qwen4TensorName(l.a, key) catch null) |raw_name| {
+                var nm_buf: [256]u8 = undefined;
+                var hf_name: []const u8 = raw_name;
+                if (l.hf_dims.mtp_layer != std.math.maxInt(usize)) {
+                    const pfx = try std.fmt.bufPrint(&nm_buf, "model.language_model.layers.{d}.", .{l.hf_dims.mtp_layer});
+                    if (std.mem.startsWith(u8, raw_name, pfx)) hf_name = try std.fmt.bufPrint(&nm_buf, "mtp.layers.0.{s}", .{raw_name[pfx.len..]});
+                }
+                if (st.findTensor(hf_name)) |t| return try hfSourceFromTensor(t, st);
             }
+            return null;
         }
-        for (l.files) |*g| if (g.findTensor(key)) |t| return .{ .g = g, .t = t };
+        for (l.files) |*g| if (g.findTensor(key)) |t| return .{ .g = g, .t = t, .hf = null };
         return null;
     }
     fn src(l: Loader, name: Bytes) !Source {
         return try l.find(name) orelse error.MissingTensor;
     }
     fn matrix(l: Loader, name: Bytes, n: usize, m: usize, planes: usize) !Matrix {
+        if (l.hfMode()) return l.hfMatrixByName(name, n, m, planes, true);
         const s = try l.src(name);
-        if (s.hf) |h| return hfMatrix(l.o, h.data, h.ttype, h.dims, n, m, planes, true);
         return Matrix.load(l.o, s.g, s.t, n, m, planes, true);
     }
     /// 与 `matrix` 相同，但只保留 mmap 主机视图，不申请显存。
     fn matrixHost(l: Loader, name: Bytes, n: usize, m: usize, planes: usize) !Matrix {
+        if (l.hfMode()) return l.hfMatrixByName(name, n, m, planes, false);
         const s = try l.src(name);
-        if (s.hf) |h| return hfMatrix(l.o, h.data, h.ttype, h.dims, n, m, planes, false);
         return Matrix.load(l.o, s.g, s.t, n, m, planes, false);
     }
     fn vec(l: Loader, name: Bytes, n: usize) ![]const f32 {
+        if (l.hfMode()) return l.hfVecByName(name, n);
         const s = try l.src(name);
         if (s.nElems() != n) return error.InvalidVectorShape;
-        if (s.hf) |h| {
-            const raw = try l.a.alloc(f32, n);
-            widenBytes(raw, h.data, h.ttype);
-            return raw;
-        }
         return @import("../backends/cpu/backend.zig").loadTensorF32(l.a, s.g, s.t.name);
     }
     fn pair(l: Loader, comptime fused: Bytes, comptime first: Bytes, comptime second: Bytes, n: usize, p: usize, q: usize, planes: usize) !Pair {
@@ -486,7 +546,358 @@ const Loader = struct {
         if (try l.find(fused ++ ".weight") != null) return .{ .a = try l.matrixHost(fused ++ ".weight", n, p + q, planes), .split = p };
         return .{ .a = try l.matrixHost(first ++ ".weight", n, p, planes), .b = try l.matrixHost(second ++ ".weight", n, q, planes), .split = p };
     }
+
+    fn hfTensor(l: Loader, full_name: Bytes) !Source {
+        const st = &l.loaded.?.source.safetensors_dir.store;
+        var name_buf: [256]u8 = undefined;
+        var lookup_name: []const u8 = full_name;
+        if (l.hf_dims.mtp_layer != std.math.maxInt(usize)) {
+            const trunk_prefix = try std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.", .{l.hf_dims.mtp_layer});
+            if (std.mem.startsWith(u8, full_name, trunk_prefix)) {
+                // MTP 层在 HF 位于顶层 mtp.layers.0.*，修名前缀后查询。
+                var nb2: [256]u8 = undefined;
+                lookup_name = try std.fmt.bufPrint(&nb2, "mtp.layers.0.{s}", .{full_name[trunk_prefix.len..]});
+                const t2 = st.findTensor(lookup_name) orelse {
+                    return error.MissingTensor;
+                };
+                return hfSourceFromTensor(t2, st);
+            }
+        }
+        const t = st.findTensor(lookup_name) orelse {
+            return error.MissingTensor;
+        };
+        return hfSourceFromTensor(t, st);
+    }
+
+    fn parseLayerRest(l: Loader, key: []const u8) struct { mtp: bool, layer: usize, rest: []const u8 } {
+        _ = l;
+        // key 形如 blk.N.rest 或 blk.N.nextn.rest
+        const r0 = key[4..];
+        const dot = std.mem.indexOfScalar(u8, r0, '.').?;
+        const layer = std.fmt.parseInt(usize, r0[0..dot], 10) catch 0;
+        const rest0 = r0[dot + 1 ..];
+        if (std.mem.startsWith(u8, rest0, "nextn.")) return .{ .mtp = true, .layer = layer, .rest = rest0["nextn.".len..] };
+        return .{ .mtp = false, .layer = layer, .rest = rest0 };
+    }
+
+    fn hfMatrixByName(l: Loader, name: Bytes, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
+        var buf: [160]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "{s}{s}", .{ l.base, name });
+        // 1) 特殊拼接/拆分命名：
+        if (std.mem.startsWith(u8, key, "blk.")) {
+            const pl = l.parseLayerRest(key);
+            if (!pl.mtp and std.mem.eql(u8, pl.rest, "hc_attn_down_inject.weight")) return l.hfConcatHC(pl.layer, "attn_hyper_connection", cols, rows, planes, upload);
+            if (!pl.mtp and std.mem.eql(u8, pl.rest, "hc_ffn_down_inject.weight")) return l.hfConcatHC(pl.layer, "mlp_hyper_connection", cols, rows, planes, upload);
+            if (!pl.mtp and std.mem.eql(u8, pl.rest, "indexer.q_proj.weight")) return l.hfIndexerPart(pl.layer, true, cols, rows, upload);
+            if (!pl.mtp and std.mem.eql(u8, pl.rest, "indexer.k_proj.weight")) return l.hfIndexerPart(pl.layer, false, cols, rows, upload);
+            if (pl.mtp and std.mem.eql(u8, pl.rest, "eh_proj.weight")) return l.hfConcatEh(pl.layer, cols, rows, upload);
+            // HF 线性注意力 V 头顺序修正（HF 分组 -> GGUF tiled）。
+            if (!pl.mtp) {
+                if (std.mem.eql(u8, pl.rest, "attn_qkv_gate.weight")) return l.hfConcatQkvGate(pl.layer, cols, rows, upload);
+                if (std.mem.eql(u8, pl.rest, "attn_gate.weight") or std.mem.eql(u8, pl.rest, "ssm_alpha.weight") or std.mem.eql(u8, pl.rest, "ssm_beta.weight")) {
+                    // pair() 用 attn_qkv_gate（合并 qkvz）或单独 attn_gate；本引擎 pair 会先找 fused attn_qkv_gate
+                    // 整张 merged 张量 [conv + nv*dim]；这里只处理拆分后的小矩阵。
+                    const hf_name = if (std.mem.eql(u8, pl.rest, "attn_gate.weight")) "linear_attn.in_proj_z.weight" else if (std.mem.eql(u8, pl.rest, "ssm_alpha.weight")) "linear_attn.in_proj_a.weight" else "linear_attn.in_proj_b.weight";
+                    return l.hfReorderRows(pl.layer, hf_name, cols, rows, planes, upload, if (std.mem.eql(u8, pl.rest, "attn_gate.weight")) l.hf_dims.dim else 1);
+                }
+                if (std.mem.eql(u8, pl.rest, "ssm_out.weight")) return l.hfLinearOut(pl.layer, cols, rows, planes, upload);
+            }
+        }
+        // 2) 普通命名：经 hf_map 映射后取张量；线性注意力 A_log 等向量由 vec 处理。
+        const hf_name = (hf_map.qwen4TensorName(l.a, key) catch return error.OutOfMemory) orelse {
+            return error.MissingTensor;
+        };
+        const s = try l.hfTensor(hf_name);
+        const h = s.hf.?;
+        var out = try hfMatrix(l.o, h.data, h.ttype, h.dims, cols, rows, planes, upload);
+        if (upload and out.device != null) out.device = try l.o.upload(out.bytes);
+        return out;
+    }
+
+    const QkvKind = enum { qkv };
+    fn hfFindLayerTensor(l: Loader, layer: usize, suffix: []const u8) !Source {
+        const name = if (layer == l.hf_dims.mtp_layer)
+            try std.fmt.allocPrint(l.a, "mtp.layers.0.{s}", .{suffix})
+        else
+            try std.fmt.allocPrint(l.a, "model.language_model.layers.{d}.{s}", .{ layer, suffix });
+        return l.hfTensor(name);
+    }
+
+    fn hfConcatQkvGate(l: Loader, layer: usize, cols: usize, rows: usize, upload: bool) !Matrix {
+        // GGUF 的 attn_qkv_gate.weight = [attn_qkv (2*nk+nv)*dim | attn_gate nv*dim]，
+        // 即 HF 的 in_proj_qkv 与 in_proj_z 拼接（两者都需要 V 头重排）。
+        const qkv = try l.hfLinearMatrix(layer, "linear_attn.in_proj_qkv.weight", cols, rows - l.hf_dims.nv * l.hf_dims.dim, 1, false, .qkv);
+        const z = try l.hfLinearMatrix(layer, "linear_attn.in_proj_z.weight", cols, l.hf_dims.nv * l.hf_dims.dim, 1, false, .qkv);
+        if (qkv.bytes.len + z.bytes.len != rows * cols * hfElemBytes(qkv.kind)) return error.InvalidMatrixShape;
+        const out = try l.a.alloc(u8, qkv.bytes.len + z.bytes.len);
+        @memcpy(out[0..qkv.bytes.len], qkv.bytes);
+        @memcpy(out[qkv.bytes.len..], z.bytes);
+        const dev = if (upload) try l.o.upload(out) else null;
+        return .{ .bytes = out, .cols = cols, .rows = rows, .planes = 1, .kind = qkv.kind, .device = dev };
+    }
+
+    /// 从 HF 读矩阵并做 V 头重排（分组 -> tiled）。用于 in_proj_qkv/in_proj_z。
+    fn hfLinearMatrix(l: Loader, layer: usize, suffix: []const u8, cols: usize, rows: usize, planes: usize, upload: bool, kind: QkvKind) !Matrix {
+        _ = kind;
+        const s = try l.hfFindLayerTensor(layer, suffix);
+        const h = s.hf.?;
+        if (h.ttype != .bf16 and h.ttype != .f16 and h.ttype != .f32) return error.UnsupportedTensorType;
+        const nk = l.hf_dims.nk;
+        const nv = l.hf_dims.nv;
+        const dim = l.hf_dims.dim;
+        const v_per_k = nv / nk;
+        const elem_bytes = hfElemBytes(h.ttype);
+        const row_bytes = cols * elem_bytes;
+        if (h.data.len != rows * row_bytes) return error.InvalidMatrixShape;
+        const out = try l.a.alloc(u8, rows * row_bytes);
+        @memcpy(out, h.data);
+        const vbuf = try l.a.alloc(u8, rows * row_bytes);
+        defer l.a.free(vbuf);
+        if (std.mem.indexOf(u8, suffix, "in_proj_qkv") != null) {
+            const v_start = 2 * nk * dim;
+            const v_rows = nv * dim;
+            var dst_i: usize = 0;
+            for (0..v_per_k) |vp| {
+                for (0..nk) |k| {
+                    for (0..dim) |r| {
+                        const src_row = v_start + (k * v_per_k + vp) * dim + r;
+                        @memcpy(vbuf[dst_i * row_bytes ..][0..row_bytes], h.data[src_row * row_bytes ..][0..row_bytes]);
+                        dst_i += 1;
+                    }
+                }
+            }
+            @memcpy(out[v_start * row_bytes ..][0 .. v_rows * row_bytes], vbuf[0 .. v_rows * row_bytes]);
+        } else {
+            var dst_i: usize = 0;
+            for (0..v_per_k) |vp| {
+                for (0..nk) |k| {
+                    for (0..dim) |r| {
+                        const src_row = (k * v_per_k + vp) * dim + r;
+                        @memcpy(vbuf[dst_i * row_bytes ..][0..row_bytes], h.data[src_row * row_bytes ..][0..row_bytes]);
+                        dst_i += 1;
+                    }
+                }
+            }
+            @memcpy(out, vbuf);
+        }
+        const dev = if (upload) try l.o.upload(out) else null;
+        return .{ .bytes = out, .cols = cols, .rows = rows, .planes = planes, .kind = h.ttype, .device = dev };
+    }
+
+    fn hfReorderRows(l: Loader, layer: usize, suffix: []const u8, cols: usize, rows: usize, planes: usize, upload: bool, per_head_elems: usize) !Matrix {
+        const s = try l.hfFindLayerTensor(layer, suffix);
+        const h = s.hf.?;
+        const nk = l.hf_dims.nk;
+        const nv = l.hf_dims.nv;
+        const v_per_k = nv / nk;
+        const elem_bytes = hfElemBytes(h.ttype);
+        const row_bytes = cols * elem_bytes;
+        const out = try l.a.alloc(u8, rows * row_bytes);
+        @memcpy(out, h.data);
+        const vbuf = try l.a.alloc(u8, rows * row_bytes);
+        defer l.a.free(vbuf);
+        if (per_head_elems == 1) {
+            var dst: usize = 0;
+            for (0..v_per_k) |vp| {
+                for (0..nk) |k| {
+                    const si = k * v_per_k + vp;
+                    @memcpy(vbuf[dst * row_bytes ..][0..row_bytes], h.data[si * row_bytes ..][0..row_bytes]);
+                    dst += 1;
+                }
+            }
+            @memcpy(out, vbuf[0 .. rows * row_bytes]);
+        } else {
+            const dim = per_head_elems;
+            var dst_row: usize = 0;
+            for (0..v_per_k) |vp| {
+                for (0..nk) |k| {
+                    for (0..dim) |r| {
+                        const si = (k * v_per_k + vp) * dim + r;
+                        @memcpy(vbuf[dst_row * row_bytes ..][0..row_bytes], h.data[si * row_bytes ..][0..row_bytes]);
+                        dst_row += 1;
+                    }
+                }
+            }
+            @memcpy(out[0 .. rows * row_bytes], vbuf[0 .. rows * row_bytes]);
+        }
+        const dev = if (upload) try l.o.upload(out) else null;
+        return .{ .bytes = out, .cols = cols, .rows = rows, .planes = planes, .kind = h.ttype, .device = dev };
+    }
+
+    fn hfLinearOut(l: Loader, layer: usize, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
+        const s = try l.hfFindLayerTensor(layer, "linear_attn.out_proj.weight");
+        const h = s.hf.?;
+        const nk = l.hf_dims.nk;
+        const nv = l.hf_dims.nv;
+        const dim = l.hf_dims.dim;
+        const v_per_k = nv / nk;
+        const elem_bytes = hfElemBytes(h.ttype);
+        const row_bytes = cols * elem_bytes;
+        const out = try l.a.alloc(u8, rows * row_bytes);
+        @memcpy(out, h.data);
+        for (0..rows) |row| {
+            const src_row = h.data[row * row_bytes ..][0..row_bytes];
+            const dst_row = out[row * row_bytes ..][0..row_bytes];
+            var dst_elem: usize = 0;
+            // HF 分组顺序 [k][vp] -> GGUF 平铺顺序 [vp][k]（与 converter 的
+            // `_reorder_v_heads(dim=1)` 一致：dst[(vp*nk+k)*dim+r] = src[(k*vpk+vp)*dim+r]）。
+            // nk != vpk 时这个置换不是对合，方向写反会算错，不能按对称交换处理。
+            for (0..v_per_k) |vp| {
+                for (0..nk) |k| {
+                    const src_elem = (k * v_per_k + vp) * dim;
+                    @memcpy(dst_row[dst_elem * elem_bytes ..][0 .. dim * elem_bytes], src_row[src_elem * elem_bytes ..][0 .. dim * elem_bytes]);
+                    dst_elem += dim;
+                }
+            }
+        }
+        const dev = if (upload) try l.o.upload(out) else null;
+        return .{ .bytes = out, .cols = cols, .rows = rows, .planes = planes, .kind = h.ttype, .device = dev };
+    }
+
+    fn hfConcatHC(l: Loader, layer: usize, prefix: []const u8, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
+        // 拼接 input_mix_weight_down [rank, hc_dim] 与 block_inject_weight [hc, hc_dim]
+        const pfx = if (layer == l.hf_dims.mtp_layer) "mtp.layers.0." else try std.fmt.allocPrint(l.a, "model.language_model.layers.{d}.", .{layer});
+        const down_name = try std.fmt.allocPrint(l.a, "{s}{s}.input_mix_weight_down.weight", .{ pfx, prefix });
+        const inj_name = try std.fmt.allocPrint(l.a, "{s}{s}.block_inject_weight.weight", .{ pfx, prefix });
+        const a_ = try l.hfTensor(down_name);
+        const b_ = try l.hfTensor(inj_name);
+        const ha = a_.hf.?;
+        const hb = b_.hf.?;
+        if (ha.ttype != hb.ttype) return error.InvalidMatrixShape;
+        const eb = hfElemBytes(ha.ttype);
+        const row_bytes = cols * eb;
+        const ra_: usize = @intCast(ha.dims[0]);
+        const rb: usize = @intCast(hb.dims[0]);
+        if (ra_ + rb != rows) return error.InvalidMatrixShape;
+        if (ha.data.len != ra_ * row_bytes or hb.data.len != rb * row_bytes) return error.InvalidMatrixShape;
+        const out = try l.a.alloc(u8, (ra_ + rb) * row_bytes);
+        @memcpy(out[0 .. ra_ * row_bytes], ha.data);
+        @memcpy(out[ra_ * row_bytes ..], hb.data);
+        const dev = if (upload) try l.o.upload(out) else null;
+        return .{ .bytes = out, .cols = cols, .rows = rows, .planes = planes, .kind = ha.ttype, .device = dev };
+    }
+
+    fn hfConcatEh(l: Loader, layer: usize, cols: usize, rows: usize, upload: bool) !Matrix {
+        _ = layer;
+        // HF 的 MTP eh_proj = [fc_embedding | fc_hidden]：每个 [hidden, hidden]，沿输入列拼接。
+        const emb_name = try std.fmt.allocPrint(l.a, "mtp.fc_embedding.weight", .{});
+        const hid_name = try std.fmt.allocPrint(l.a, "mtp.fc_hidden.weight", .{});
+        const a_ = try l.hfTensor(emb_name);
+        const b_ = try l.hfTensor(hid_name);
+        const ha = a_.hf.?;
+        const hb = b_.hf.?;
+        if (ha.ttype != hb.ttype) return error.InvalidMatrixShape;
+        const eb = hfElemBytes(ha.ttype);
+        const half_cols = cols / 2;
+        if (ha.dims[0] != half_cols or ha.dims[1] != rows or hb.dims[0] != half_cols or hb.dims[1] != rows) return error.InvalidMatrixShape;
+        const out = try l.a.alloc(u8, rows * cols * eb);
+        for (0..rows) |r| {
+            @memcpy(out[r * cols * eb ..][0 .. half_cols * eb], ha.data[r * half_cols * eb ..][0 .. half_cols * eb]);
+            @memcpy(out[r * cols * eb + half_cols * eb ..][0 .. half_cols * eb], hb.data[r * half_cols * eb ..][0 .. half_cols * eb]);
+        }
+        const dev = if (upload) try l.o.upload(out) else null;
+        return .{ .bytes = out, .cols = cols, .rows = rows, .planes = 1, .kind = ha.ttype, .device = dev };
+    }
+
+    fn hfIndexerPart(l: Loader, layer: usize, is_q: bool, cols: usize, rows: usize, upload: bool) !Matrix {
+        const name = if (layer == l.hf_dims.mtp_layer)
+            try std.fmt.allocPrint(l.a, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", .{})
+        else
+            try std.fmt.allocPrint(l.a, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{layer});
+        const s = try l.hfTensor(name);
+        const h = s.hf.?;
+        const eb = hfElemBytes(h.ttype);
+        const row_bytes = cols * eb;
+        const q_rows = l.hf_dims.ih * l.hf_dims.idim;
+        if ((q_rows + l.hf_dims.idim) != h.dims[0]) return error.InvalidMatrixShape;
+        const slice = if (is_q) h.data[0 .. q_rows * row_bytes] else h.data[q_rows * row_bytes ..][0 .. l.hf_dims.idim * row_bytes];
+        const dev = if (upload) try l.o.upload(slice) else null;
+        return .{ .bytes = slice, .cols = cols, .rows = rows, .planes = 1, .kind = h.ttype, .device = dev };
+    }
+
+    fn hfVecByName(l: Loader, name: Bytes, n: usize) ![]const f32 {
+        var buf: [160]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "{s}{s}", .{ l.base, name });
+        // 特殊向量：
+        if (std.mem.endsWith(u8, key, ".ssm_a")) {
+            const s = try l.hfFindLayerTensor(l.parseLayerRest(key).layer, "linear_attn.A_log");
+            const h = s.hf.?;
+            if (h.ttype != .bf16 and h.ttype != .f16 and h.ttype != .f32) return error.UnsupportedTensorType;
+            const raw = try l.a.alloc(f32, n);
+            widenHF(raw, h.data, h.ttype);
+            for (raw) |*v| v.* = -@exp(v.*);
+            reorderHeadsF32(raw, l.hf_dims.nk, l.hf_dims.nv / l.hf_dims.nk, 1);
+            return raw;
+        }
+        if (std.mem.endsWith(u8, key, ".ssm_dt.bias")) {
+            const s = try l.hfFindLayerTensor(l.parseLayerRest(key).layer, "linear_attn.dt_bias");
+            const h = s.hf.?;
+            if (h.ttype != .bf16 and h.ttype != .f16 and h.ttype != .f32) return error.UnsupportedTensorType;
+            const raw = try l.a.alloc(f32, n);
+            widenHF(raw, h.data, h.ttype);
+            reorderHeadsF32(raw, l.hf_dims.nk, l.hf_dims.nv / l.hf_dims.nk, 1);
+            return raw;
+        }
+        if (std.mem.endsWith(u8, key, ".ssm_conv1d.weight")) {
+            const s = try l.hfFindLayerTensor(l.parseLayerRest(key).layer, "linear_attn.conv1d.weight");
+            const h = s.hf.?;
+            // HF [conv_dim,1,taps] 与 GGUF 的通道优先排列一致；只需重排 V 通道部分。
+            const eb = hfElemBytes(h.ttype);
+            if (h.data.len != n * eb) return error.InvalidTensorShape;
+            const out = try l.a.alloc(f32, n);
+            widenHF(out, h.data, h.ttype);
+            const qk = 2 * l.hf_dims.nk * l.hf_dims.dim;
+            const dim = l.hf_dims.dim;
+            const nk = l.hf_dims.nk;
+            const v_per_k = l.hf_dims.nv / nk;
+            const taps = l.hf_dims.taps;
+            const orig = try l.a.dupe(f32, out);
+            defer l.a.free(orig);
+            var dst_ch: usize = qk;
+            for (0..v_per_k) |vp| {
+                for (0..nk) |k| {
+                    for (0..dim) |r| {
+                        const sc = qk + (k * v_per_k + vp) * dim + r;
+                        var t: usize = 0;
+                        while (t < taps) : (t += 1) out[dst_ch * taps + t] = orig[sc * taps + t];
+                        dst_ch += 1;
+                    }
+                }
+            }
+            // 转置到 GGUF [taps, conv_dim]（GGUF 内存 ch*taps+t，其实和 [conv_dim,taps] 一致）
+            return out;
+        }
+        const hf_name = (hf_map.qwen4TensorName(l.a, key) catch return error.OutOfMemory) orelse {
+            return error.MissingTensor;
+        };
+        const s = try l.hfTensor(hf_name);
+        const h = s.hf.?;
+        if (h.nElems() != n) return error.InvalidVectorShape;
+        const raw = try l.a.alloc(f32, n);
+        widenHF(raw, h.data, h.ttype);
+        // Qwen3_5RMSNorm 家族 +1（hc_norm、q/k norm、ple norm_*、indexer layernorm），
+        // 但 linear_attn.norm / ss_m_norm 例外。
+        const plus_one = std.mem.endsWith(u8, hf_name, ".hc_norm.weight") or
+            std.mem.endsWith(u8, hf_name, ".q_norm.weight") or
+            std.mem.endsWith(u8, hf_name, ".k_norm.weight") or
+            std.mem.endsWith(u8, hf_name, "q_layernorm.weight") or
+            std.mem.endsWith(u8, hf_name, "k_layernorm.weight") or
+            std.mem.endsWith(u8, hf_name, ".norm_key.weight") or
+            std.mem.endsWith(u8, hf_name, ".norm_query.weight") or
+            std.mem.endsWith(u8, hf_name, ".norm_conv.weight") or
+            std.mem.endsWith(u8, hf_name, "pre_fc_norm_embedding.weight") or
+            std.mem.endsWith(u8, hf_name, "pre_fc_norm_hidden.weight") or
+            std.mem.endsWith(u8, hf_name, "hyper_connection_mixer.hc_norm.weight") or
+            std.mem.endsWith(u8, hf_name, "mtp.hyper_connection_mixer.hc_norm.weight");
+        if (plus_one) {
+            for (raw) |*v| v.* += 1.0;
+        }
+        return raw;
+    }
+
 };
+
+const HfDims = struct { nk: usize, nv: usize, dim: usize, taps: usize, ih: usize, idim: usize, mtp_layer: usize = std.math.maxInt(usize) };
 const HcGate = struct {
     y: [*]f32,
     x: [*]const f32,
@@ -834,20 +1245,61 @@ pub const Engine = struct {
         return e.loadWithVram(parent, path, io, threads, kind, kt, want_mtp, null, null);
     }
 
+    /// 初始化后端上下文：显存预算、MatvecContext，以及 CUDA 路径需要的
+    /// 主机并行池与设备暂存缓冲。GGUF 与 safetensors 目录两条加载路径共用。
+    /// 返回专家是否需要卸载到主机（仅 CUDA 且权重装不下时）。
+    fn initMatvec(e: *Engine, a: A, io: std.Io, threads: usize, kind: backend.Kind, wide: usize, conv: usize, ff: usize, sf: usize, vocab: usize, ne: usize, max_vram: ?usize, weight_bytes: usize) !bool {
+        if (max_vram) |limit| {
+            if (limit <= backend.VramBudget.runtime_reserve) return error.VramLimitExceeded;
+            e.vram_budget = try a.create(backend.VramBudget);
+            e.vram_budget.?.* = .{ .limit = limit };
+        }
+        e.o = try backend.MatvecContext.initWithBudget(a, io, kind, threads, @max(wide, conv, ff, sf, e.nv * e.dim, e.heads * e.hd), @max(vocab, conv + e.nv * e.dim, wide, ne, 2 * ff), e.vram_budget);
+        errdefer e.o.deinit();
+        const cuda = kind == .cuda and backend.cuda_built;
+        const available = if (cuda) e.availableVram() else 0;
+        e.low_vram = cuda and available <= (8 << 30);
+        const offload = cuda and !fitsResidentExperts(available, weight_bytes);
+        if (cuda) std.debug.print("[qwen4exp] CUDA 可用预算 {d} MiB，路由专家{s}\n", .{
+            available >> 20, if (offload) "使用 CPU/GPU 混合放置" else "全部驻留显卡",
+        });
+        if (cuda) {
+            // 即使专家全部驻留，GDN/HC 的主机并行循环也需要一个 CPU 线程池。
+            // 专家卸载到 CPU 时需要更高的内存并行度；仅自动模式选取最多 32 个线程，
+            // 显式 --threads 始终优先。其他执行路径继续沿用原来的默认值。
+            const host_threads = if (offload and threads == 0)
+                @min(std.Thread.getCpuCount() catch 8, 32)
+            else
+                threads;
+            e.host_o = try backend.initCpuMatvec(a, io, host_threads, wide);
+            errdefer if (e.host_o) |*h| h.deinit();
+            e.gdn_qkv_dev = @ptrCast(@alignCast(try e.o.allocDevice(conv * @sizeOf(f32))));
+            e.gdn_out_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
+            e.gdn_km_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
+            e.gdn_delta_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
+            e.gdn_gb_dev = @ptrCast(@alignCast(try e.o.allocDevice(2 * e.nv * @sizeOf(f32))));
+            e.hc_xn_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.hc * e.d * @sizeOf(f32))));
+            e.hc_gates_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.hc * e.d * @sizeOf(f32))));
+            e.hc_y_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.d * @sizeOf(f32))));
+            const aw = e.kv * e.hd;
+            const aq = e.heads * e.hd;
+            e.attn_k_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.budget * aw * @sizeOf(f32))));
+            e.attn_v_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.budget * aw * @sizeOf(f32))));
+            e.attn_q_dev = @ptrCast(@alignCast(try e.o.allocDevice(aq * @sizeOf(f32))));
+            e.attn_gate_dev = @ptrCast(@alignCast(try e.o.allocDevice(aq * @sizeOf(f32))));
+            e.attn_out_dev = @ptrCast(@alignCast(try e.o.allocDevice(aq * @sizeOf(f32))));
+            e.attn_att_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.budget * @sizeOf(f32))));
+        }
+        return offload;
+    }
+
     fn loadFromSafetensors(e: *Engine, a: A, loaded: *const model_source.ModelSource.Loaded, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32) !void {
-        _ = want_mtp;
-        _ = max_vram;
-        if (kind != .cpu) return error.UnsupportedBackend;
         const cfg = model_source.textConfig(loaded.source.safetensors_dir.config);
+        const st_ = &loaded.source.safetensors_dir.store;
         const cfg_u = struct {
             fn get(c: std.json.Value, key: []const u8) !usize {
                 const v = model_source.jsonUint(c, key) orelse return error.MissingConfig;
                 if (v == 0 or v > std.math.maxInt(i32)) return error.InvalidConfig;
-                return @intCast(v);
-            }
-            fn getOpt(c: std.json.Value, key: []const u8) ?usize {
-                const v = model_source.jsonUint(c, key) orelse return null;
-                if (v == 0 or v > std.math.maxInt(i32)) return null;
                 return @intCast(v);
             }
         };
@@ -857,7 +1309,7 @@ pub const Engine = struct {
         e.heads = try cfg_u.get(cfg, "num_attention_heads");
         e.kv = try cfg_u.get(cfg, "num_key_value_heads");
         e.hd = try cfg_u.get(cfg, "head_dim");
-        const prf = (model_source.jsonFloat(cfg, "partial_rotary_factor") orelse 0.25);
+        const prf = model_source.jsonFloat(cfg, "partial_rotary_factor") orelse 0.25;
         e.rd = @intFromFloat(@as(f64, @floatFromInt(e.hd)) * prf);
         e.nk = try cfg_u.get(cfg, "linear_num_key_heads");
         e.nv = try cfg_u.get(cfg, "linear_num_value_heads");
@@ -874,7 +1326,10 @@ pub const Engine = struct {
         e.theta = @floatCast((model_source.jsonFloat(cfg, "rope_theta") orelse
             (if (model_source.jsonObject(cfg, "rope_parameters")) |rp| model_source.jsonFloat(rp, "rope_theta") orelse 10000000 else 10000000)));
         e.expert_scale = 1.0;
-        e.eos = loaded.eosTokenId() orelse return error.MissingConfig;
+        // 生成停止用的 eos 与 GGUF 的 tokenizer.ggml.eos_token_id 对齐
+        // （HF tokenizer_config 的 eos_token，如 <|im_end|>=248046）；PLE 哈希
+        // 用的 eos 是 config 的 text_config.eos_token_id（如 <|endoftext|>=248044）。
+        e.eos = loaded.tokenizer_eos_token_id orelse loaded.eosTokenId() orelse return error.MissingConfig;
         const model_limit = try cfg_u.get(cfg, "max_position_embeddings");
         e.limit = model_limit;
         if (context_size) |size| {
@@ -884,34 +1339,186 @@ pub const Engine = struct {
         const base_layers = try cfg_u.get(cfg, "num_hidden_layers");
         const mtp = model_source.jsonUint(cfg, "mtp_num_hidden_layers") orelse 0;
         const all = base_layers + mtp;
-        if (mtp >= all) return error.InvalidConfig;
-        // 构造与 GGUF 等价的递推/压缩比例数组：每 full_attention_interval 层是
-        // full attention（indexer_compress_ratio），其余是 GDN 递推层（0）。
-        const ratios = try a.alloc(u64, all);
-        const recur = try a.alloc(u64, all);
+        if (mtp >= base_layers) return error.InvalidConfig;
         const interval = try cfg_u.get(cfg, "full_attention_interval");
         const full_ratio = try cfg_u.get(cfg, "indexer_compress_ratio");
+        const ratios = try a.alloc(u64, all);
+        const recur = try a.alloc(u64, all);
         for (0..all) |i| {
-            const is_full = (i % interval) == interval - 1;
-            ratios[i] = if (is_full) full_ratio else 0;
+            // MTP 块始终是 full attention；主干按 full_attention_interval 周期。
+            const is_full = i >= base_layers or (i % interval) == interval - 1;
+            ratios[i] = if (is_full and i < base_layers) full_ratio else if (is_full) full_ratio else 0;
             recur[i] = if (is_full) 0 else 1;
         }
-        if (ratios.len != all or e.hc < 2 or e.top > ne or e.rd % 2 != 0 or e.rd > @min(e.idim, e.hd) or e.heads % e.kv != 0 or e.nv % e.nk != 0 or !backend.kvTypeFits(e.hd * e.kv, kt)) return error.InvalidConfig;
+        if (e.hc < 2 or e.top > ne or e.rd % 2 != 0 or e.rd > @min(e.idim, e.hd) or e.heads % e.kv != 0 or e.nv % e.nk != 0 or !backend.kvTypeFits(e.hd * e.kv, kt)) return error.InvalidConfig;
         const vocab: usize = @intCast(loaded.vocabSize() orelse return error.MissingConfig);
         const wide = e.hc * e.d;
         const conv = (2 * e.nk + e.nv) * e.dim;
-        e.o = try backend.MatvecContext.init(a, io, kind, threads, @max(wide, conv, ff, sf, e.nv * e.dim, e.heads * e.hd), @max(vocab, conv + e.nv * e.dim, wide, ne, 2 * ff));
-        errdefer e.o.deinit();
-        var l = Loader{ .a = a, .o = &e.o, .files = &.{}, .loaded = loaded };
-        // HF qwen4 的线性层名：embed_tokens/lm_head/norm；专家是 3D 张量，需映射。
-        e.embed = try hfMatrix(&e.o, (try l.src("model.language_model.embed_tokens.weight")).hf.?.data, .bf16, &.{ @intCast(vocab), @intCast(e.d) }, e.d, vocab, 1, false);
-        e.head = try hfMatrix(&e.o, (try l.src("lm_head.weight")).hf.?.data, .bf16, &.{ @intCast(vocab), @intCast(e.d) }, e.d, vocab, 1, false);
-        e.final.norm = try l.vec("model.language_model.hyper_connection_mixer.hc_norm.weight", e.d * e.hc);
-        e.final.up = try hfMatrix(&e.o, (try l.src("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")).hf.?.data, .bf16, &.{ @intCast(rank), @intCast(e.d * e.hc) }, rank, e.d * e.hc, 1, false);
-        e.final.down = .{ .a = try hfMatrix(&e.o, (try l.src("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")).hf.?.data, .bf16, &.{ @intCast(rank), @intCast(e.d * e.hc) }, e.d * e.hc, rank, 1, false), .split = rank };
-        // 完整层加载留给后续实现；当前对 HF 目录只验证配置/嵌入/head。
-        e.layers = &.{};
-        return error.UnsupportedSafetensorsArchitecture;
+        // 专家卸载判定的权重字节数：不含 PLE 词表 shard（与 GGUF 路径排除
+        // per_layer_token_embd 一致），否则 40 GiB 的词表会把专家全部挤到主机。
+        var weight_bytes: usize = 0;
+        for (st_.tensors) |t| {
+            if (std.mem.indexOf(u8, t.name, "ngram_embedding.shard_") != null) continue;
+            weight_bytes += @intCast(t.nbytes);
+        }
+        const offload = try e.initMatvec(a, io, threads, kind, wide, conv, ff, sf, vocab, ne, max_vram, weight_bytes);
+        // HF safetensors 的 qwen4 张量名字与 GGUF 不同，统一由 hf_map.qwen4TensorName 转换，
+        // 并在 Loader 内部处理 V 头顺序、norm +1、A_log=-exp、gate_up/indexer 拆分与 eh_proj 拼接。
+        var l = Loader{ .a = a, .o = &e.o, .files = &.{}, .loaded = loaded, .hf_dims = .{ .nk = e.nk, .nv = e.nv, .dim = e.dim, .taps = e.taps, .ih = e.ih, .idim = e.idim, .mtp_layer = base_layers } };
+
+        // 小显存下从主机读取命中的词嵌入行，把整表省下的显存给热专家；
+        // 卸载专家时词嵌入留在主机（与 GGUF 路径相同）。
+        const upload_embed = kind == .cuda and backend.cuda_built and !offload;
+        e.embed = try l.hfMatrixByName("token_embd.weight", e.d, vocab, 1, upload_embed);
+        if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
+
+        e.head = try l.matrix(if (try l.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, vocab, 1);
+        e.final = try HC.load(l, "output_hc", e.d, e.hc, rank, true);
+
+        const trunk = base_layers;
+        const use_mtp = want_mtp and kind == .cuda and backend.cuda_built and mtp == 1 and !offload;
+        const layers = try a.alloc(Layer, trunk + @intFromBool(use_mtp));
+        e.layers = layers[0..trunk];
+        for (layers, 0..) |*w, i| {
+            w.dec_a = null;
+            w.dec_up = null;
+            w.dec_down = null;
+            var buf: [40]u8 = undefined;
+            l.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{i});
+            w.pre = try HC.load(l, "hc_attn", e.d, e.hc, rank, false);
+            w.post = try HC.load(l, "hc_ffn", e.d, e.hc, rank, false);
+            w.router = try l.matrix("ffn_gate_inp.weight", e.d, ne, 1);
+            w.experts = if (offload)
+                try l.pairHost("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne)
+            else
+                try l.pair("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne);
+            w.down = if (offload) try l.matrixHost("ffn_down_exps.weight", ff, e.d, ne) else try l.matrix("ffn_down_exps.weight", ff, e.d, ne);
+            w.shared_gate = try l.vec("ffn_gate_inp_shexp.weight", e.d);
+            w.sg = try l.matrix("ffn_gate_shexp.weight", e.d, sf, 1);
+            w.su = try l.matrix("ffn_up_shexp.weight", e.d, sf, 1);
+            w.sd = try l.matrix("ffn_down_shexp.weight", sf, e.d, 1);
+            if (recur[i] != 0) {
+                w.mixer = .{
+                    .linear = .{
+                        .qkvz = try l.pair("attn_qkv_gate", "attn_qkv", "attn_gate", e.d, conv, e.nv * e.dim, 1),
+                        .ba = try l.pair("ssm_beta_alpha", "ssm_beta", "ssm_alpha", e.d, e.nv, e.nv, 1),
+                        .out = try l.matrix("ssm_out.weight", e.nv * e.dim, e.d, 1),
+                        .conv = try l.vec("ssm_conv1d.weight", conv * e.taps),
+                        .dt = try l.vec("ssm_dt.bias", e.nv),
+                        .decay = try l.vec("ssm_a", e.nv),
+                        .norm = try l.vec("ssm_norm.weight", e.dim),
+                    },
+                };
+            } else {
+                const ratio = ratios[i];
+                if (ratio < 2 or e.budget % ratio != 0) return error.InvalidConfig;
+                w.mixer = .{
+                    .attn = .{
+                        .ratio = ratio,
+                        .q = try l.matrix("attn_q.weight", e.d, 2 * e.heads * e.hd, 1),
+                        .k = try l.matrix("attn_k.weight", e.d, e.kv * e.hd, 1),
+                        .v = try l.matrix("attn_v.weight", e.d, e.kv * e.hd, 1),
+                        .out = try l.matrix("attn_output.weight", e.heads * e.hd, e.d, 1),
+                        .qn = try l.vec("attn_q_norm.weight", e.hd),
+                        .kn = try l.vec("attn_k_norm.weight", e.hd),
+                        .iq = try l.matrix("indexer.q_proj.weight", e.d, e.ih * e.idim, 1),
+                        .ik = try l.matrix("indexer.k_proj.weight", e.d, e.idim, 1),
+                        .iqn = try l.vec("indexer.q_norm.weight", e.idim),
+                        .ikn = try l.vec("indexer.k_norm.weight", e.idim),
+                    },
+                };
+            }
+        }
+        if (use_mtp) {
+            var buf: [40]u8 = undefined;
+            l.base = try std.fmt.bufPrint(&buf, "blk.{d}.nextn.", .{trunk});
+            if (layers[trunk].mixer != .attn) return error.InvalidConfig;
+            e.nextn = .{ .layer = layers[trunk], .proj = try l.matrix("eh_proj.weight", 2 * e.d, e.d, 1), .enorm = try l.vec("enorm.weight", e.d), .hnorm = try l.vec("hnorm.weight", wide), .final = try HC.load(l, "hc_head", e.d, e.hc, rank, true) };
+        }
+        // PLE：HF config 的 ple_layer_ids 是 1-based，GGUF 是 0-based。
+        const ple_ids_v = model_source.jsonArray(cfg, "ple_layer_ids");
+        if (ple_ids_v != null and ple_ids_v.?.len > 0) {
+            const ple_layer: usize = @intCast(ple_ids_v.?[0].integer - 1);
+            if (ple_layer >= e.layers.len) return error.InvalidConfig;
+            // HF ple_embed_dim=2048 是层输入宽度；ngram 表每行宽度 = GGUF 的
+            // embedding_length_per_layer_input = e.d / heads_total（35B 为 128）。
+            const per = try cfg_u.get(cfg, "heads_per_ngram");
+            const ngram = try cfg_u.get(cfg, "ngram_size");
+            const taps = try cfg_u.get(cfg, "ple_conv_kernel_size");
+            const splits = try cfg_u.get(cfg, "split_ngram_parts");
+            const layer_prefix = try std.fmt.allocPrint(a, "model.language_model.layers.{d}.ple.", .{ple_layer});
+            const lm = st_.findTensor(try std.mem.concat(a, u8, &.{ layer_prefix, "ple_embedding.layer_multipliers" })) orelse return error.MissingTensor;
+            const om = st_.findTensor(try std.mem.concat(a, u8, &.{ layer_prefix, "ple_embedding.ngram_heads_offsets" })) orelse return error.MissingTensor;
+            const sm = st_.findTensor(try std.mem.concat(a, u8, &.{ layer_prefix, "ple_embedding.ngram_heads_vocab_sizes" })) orelse return error.MissingTensor;
+            const mul = try readI64Tensor(a, st_, lm);
+            const offsets = try readI64Tensor(a, st_, om);
+            const sizes = try readI64Tensor(a, st_, sm);
+            if (sizes.len == 0 or e.d % sizes.len != 0) return error.InvalidConfig;
+            const width: usize = e.d / sizes.len;
+            if (mul.len != ngram or mul.len < 2 or sizes.len != (mul.len - 1) * per or offsets.len != sizes.len or sizes.len * width != e.d) return error.InvalidConfig;
+            // 拼接 ngram_embedding.shard_0..N-1 为一张连续 BF16 表（HF 按行分段存储）。
+            var total_rows: usize = 0;
+            var shard_tensors = try a.alloc(*const @import("../safetensors.zig").Tensor, splits);
+            for (0..splits) |si| {
+                const sname = try std.fmt.allocPrint(a, "{s}{d}.weight", .{ try std.mem.concat(a, u8, &.{ layer_prefix, "ple_embedding.ngram_embedding.shard_" }), si });
+                const t = st_.findTensor(sname) orelse return error.MissingTensor;
+                if (t.dtype != .bf16 or t.shape.len != 2 or t.shape[1] != width) return error.InvalidConfig;
+                shard_tensors[si] = t;
+                total_rows += @intCast(t.shape[0]);
+            }
+            for (sizes, offsets) |sz, off| if (sz == 0 or off > total_rows or sz > total_rows - off) return error.InvalidConfig;
+            const table_bytes = try a.alloc(u8, total_rows * width * 2);
+            var row_off: usize = 0;
+            for (shard_tensors) |t| {
+                const d = try st_.tensorData(t);
+                const rows: usize = @intCast(t.shape[0]);
+                @memcpy(table_bytes[row_off * width * 2 ..][0 .. rows * width * 2], d);
+                row_off += rows;
+            }
+            var buf: [40]u8 = undefined;
+            l.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{ple_layer});
+            e.ple = .{
+                .layer = ple_layer,
+                .scale = 1,
+                .mul = mul,
+                .sizes = sizes,
+                .offsets = offsets,
+                .table = .{ .bytes = table_bytes, .cols = width, .rows = total_rows, .planes = 1, .kind = .bf16 },
+                .per = per,
+                .eos = loaded.eosTokenId() orelse loaded.tokenizer_eos_token_id orelse 248044,
+                .taps = taps,
+                .key = try l.matrix("ple_key.weight", e.d, wide, 1),
+                .value = try l.matrix("ple_value.weight", e.d, e.d, 1),
+                .kn = try l.vec("ple_norm_key.weight", wide),
+                .qn = try l.vec("ple_norm_query.weight", wide),
+                .cn = try l.vec("ple_norm_conv.weight", wide),
+                .conv = try l.vec("ple_conv1d.weight", wide * taps),
+            };
+        }
+        if (offload and backend.cuda_built) {
+            try e.pinExpertMappings(a);
+            if (e.expert_arena == null) _ = try e.copyExpertArena(a);
+            e.prompt_cache = std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_PROMPT_CACHE") orelse "0", "1");
+            e.decodeHostIq3();
+        }
+        errdefer if (backend.cuda_built) e.unpinExpertMappings();
+        if (want_mtp and e.nextn == null and e.o == .cuda and backend.cuda_built) {
+            if (@import("../process_env.zig").get("WUKONG_QWEN4_SUFFIX_DRAFT")) |value| {
+                e.suffix_ngram = std.fmt.parseInt(usize, value, 10) catch return error.InvalidSuffixLength;
+                if (e.suffix_ngram > CudaGraph.max_suffix_match) return error.InvalidSuffixLength;
+            }
+        }
+        errdefer e.deinitStage();
+        try e.initCache(a);
+    }
+
+    fn readI64Tensor(a: A, st_: *const @import("../safetensors.zig").FileSet, t: *const @import("../safetensors.zig").Tensor) ![]u64 {
+        if (t.dtype != .i64) return error.InvalidConfig;
+        const n: usize = @intCast(t.nElems());
+        const d = try st_.tensorData(t);
+        const out = try a.alloc(u64, n);
+        for (0..n) |i| out[i] = @intCast(std.mem.readInt(i64, d[i * 8 ..][0..8], .little));
+        return out;
     }
 
     pub fn loadWithVram(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32) !void {
@@ -981,23 +1588,25 @@ pub const Engine = struct {
         loaded_ptr.* = loaded_source;
         e.source = loaded_ptr.source;
         e.loaded = loaded_ptr;
-        var first_mm: ?std.Io.File.MemoryMap = null;
+        errdefer e.source.deinit(io);
         var files: []gguf.File = &.{};
         var g: *gguf.File = undefined;
         if (loaded_ptr.source == .gguf) {
-            var first = try mapFile(io, path);
-            errdefer first.destroy(io);
-            e.g = try gguf.parse(a, first.memory);
+            // 第一片已经由 ModelSource 解析并 mmap；优先复用它的 `gguf.File`，
+            // 避免同一文件被映射两次（`source.gguf` 的字段也要读，所以取值拷贝）。
+            const src_gguf = &loaded_ptr.source.gguf;
+            e.g = src_gguf.file;
             g = &e.g;
             const arch = g.getString("general.architecture") orelse return error.MissingArchitecture;
             if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedArchitecture;
             const count = g.getUint("split.count") orelse 1;
             if (count == 0 or count > 99999 or (g.getUint("split.no") orelse 0) != 0) return error.ExpectedFirstShard;
+            // `e.maps[0]` 借用 `e.source.gguf.map` 的同一个 map（不重新映射），
+            // `deinit` 里对 `e.maps[1..]` 才调用 destroy，第一片由 `e.source.deinit` 释放。
             e.maps = try a.alloc(std.Io.File.MemoryMap, count);
             files = try a.alloc(gguf.File, count);
             files[0] = g.*;
-            e.maps[0] = first;
-            first_mm = first;
+            e.maps[0] = src_gguf.map;
             var opened: usize = 1;
             errdefer for (e.maps[1..opened]) |*m| m.destroy(io);
             if (count > 1) {
@@ -1062,51 +1671,11 @@ pub const Engine = struct {
         const vocab = tokens.array.count;
         const wide = e.hc * e.d;
         const conv = (2 * e.nk + e.nv) * e.dim;
-        const cuda = kind == .cuda and backend.cuda_built;
-        if (max_vram) |limit| {
-            if (limit <= backend.VramBudget.runtime_reserve) return error.VramLimitExceeded;
-            e.vram_budget = try a.create(backend.VramBudget);
-            e.vram_budget.?.* = .{ .limit = limit };
-        }
-        e.o = try backend.MatvecContext.initWithBudget(a, io, kind, threads, @max(wide, conv, ff, sf, e.nv * e.dim, e.heads * e.hd), @max(vocab, conv + e.nv * e.dim, wide, ne, 2 * ff), e.vram_budget);
-        errdefer e.o.deinit();
         var weight_bytes: usize = 0;
         for (files) |*f| for (f.tensors) |t| {
             if (!std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) weight_bytes += t.nbytes;
         };
-        const available = if (cuda) e.availableVram() else 0;
-        e.low_vram = cuda and available <= (8 << 30);
-        const offload = cuda and !fitsResidentExperts(available, weight_bytes);
-        if (cuda) std.debug.print("[qwen4exp] CUDA 可用预算 {d} MiB，路由专家{s}\n", .{
-            available >> 20, if (offload) "使用 CPU/GPU 混合放置" else "全部驻留显卡",
-        });
-        if (kind == .cuda and backend.cuda_built) {
-            // 即使专家全部驻留，GDN/HC 的主机并行循环也需要一个 CPU 线程池。
-            // 专家卸载到 CPU 时需要更高的内存并行度；仅自动模式选取最多 32 个线程，
-            // 显式 --threads 始终优先。其他执行路径继续沿用原来的默认值。
-            const host_threads = if (offload and threads == 0)
-                @min(std.Thread.getCpuCount() catch 8, 32)
-            else
-                threads;
-            e.host_o = try backend.initCpuMatvec(a, io, host_threads, wide);
-            errdefer if (e.host_o) |*h| h.deinit();
-            e.gdn_qkv_dev = @ptrCast(@alignCast(try e.o.allocDevice(conv * @sizeOf(f32))));
-            e.gdn_out_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
-            e.gdn_km_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
-            e.gdn_delta_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.nv * e.dim * @sizeOf(f32))));
-            e.gdn_gb_dev = @ptrCast(@alignCast(try e.o.allocDevice(2 * e.nv * @sizeOf(f32))));
-            e.hc_xn_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.hc * e.d * @sizeOf(f32))));
-            e.hc_gates_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.hc * e.d * @sizeOf(f32))));
-            e.hc_y_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.d * @sizeOf(f32))));
-            const aw = e.kv * e.hd;
-            const aq = e.heads * e.hd;
-            e.attn_k_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.budget * aw * @sizeOf(f32))));
-            e.attn_v_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.budget * aw * @sizeOf(f32))));
-            e.attn_q_dev = @ptrCast(@alignCast(try e.o.allocDevice(aq * @sizeOf(f32))));
-            e.attn_gate_dev = @ptrCast(@alignCast(try e.o.allocDevice(aq * @sizeOf(f32))));
-            e.attn_out_dev = @ptrCast(@alignCast(try e.o.allocDevice(aq * @sizeOf(f32))));
-            e.attn_att_dev = @ptrCast(@alignCast(try e.o.allocDevice(e.budget * @sizeOf(f32))));
-        }
+        const offload = try e.initMatvec(a, io, threads, kind, wide, conv, ff, sf, vocab, ne, max_vram, weight_bytes);
         var l = Loader{ .a = a, .o = &e.o, .files = files };
         const em = try l.src("token_embd.weight");
         // 小显存下从主机读取命中的词嵌入行，把整表省下的显存给热专家。
@@ -1213,7 +1782,7 @@ pub const Engine = struct {
                 .conv = try l.vec("ple_conv1d.weight", wide * taps),
             };
         }
-        if (offload) {
+        if (offload and backend.cuda_built) {
             try e.pinExpertMappings(a);
             if (e.expert_arena == null) _ = try e.copyExpertArena(a);
             e.prompt_cache = std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_PROMPT_CACHE") orelse "0", "1");
@@ -2494,7 +3063,9 @@ pub const Engine = struct {
         e.o.deinit();
         e.deinitStage();
         if (backend.cuda_built) e.unpinExpertMappings();
-        for (e.maps) |*m| m.destroy(e.io);
+        // 第一片的 mmap 由 e.source 持有（deinit 时释放）；这里只释放后续分片。
+        if (e.maps.len > 1) for (e.maps[1..]) |*m| m.destroy(e.io);
+        e.source.deinit(e.io);
         e.arena.deinit();
     }
     fn attention(e: *Engine, a: A, w: Attn, s: *State, x: []const f32, pos: usize) ![]f32 {
