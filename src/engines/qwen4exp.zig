@@ -1362,14 +1362,9 @@ pub const Engine = struct {
         if (devices_override) |ov| {
             for (ov) |d| if (d < 0 or d >= @as(c_int, @intCast(ndev))) return error.InvalidConfig;
             try dev_list.appendSlice(a, ov);
-        } else if (ndev < 2) return null else if (env.get("WUKONG_QWEN4_DEVICES")) |v| {
-            var it = std.mem.tokenizeAny(u8, v, ", \t");
-            while (it.next()) |tok| {
-                const d = std.fmt.parseInt(c_int, tok, 10) catch return error.InvalidConfig;
-                if (d < 0 or d >= @as(c_int, @intCast(ndev))) return error.InvalidConfig;
-                try dev_list.append(a, d);
-            }
         } else {
+            // 设备选择统一交给 CUDA_VISIBLE_DEVICES：可见设备号即 0..ndev-1，
+            // 不再另设模型专属的设备列表环境变量。
             for (0..ndev) |i| try dev_list.append(a, @intCast(i));
         }
         if (dev_list.items.len < 2) return null;
