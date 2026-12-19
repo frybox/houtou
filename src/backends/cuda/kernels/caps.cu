@@ -35,53 +35,57 @@ struct wkGpuCaps {
     int can_map_host;
     char name[256];
 };
-static wkGpuCaps wk_caps;
-static int wk_caps_state = 0;  // 0 = not probed, 1 = probed (result above)
+// Per-device cache (multi-GPU pipeline: each stage runs on its own device).
+static constexpr int kWkMaxCapsDevices = 16;
+static wkGpuCaps wk_caps[kWkMaxCapsDevices];
+static int wk_caps_state[kWkMaxCapsDevices] = {};  // 0 = not probed, 1 = probed
 
-static void wk_caps_probe(void) {
-    if (wk_caps_state) return;
-    wk_caps_state = 1;
-    cudaDeviceProp p;
-    if (cudaGetDeviceProperties(&p, 0) != cudaSuccess) {
-        // No usable device: report "unknown", and clear the sticky error so
-        // the next real launch's error check is clean.
-        cudaGetLastError();
-        memset(&wk_caps, 0, sizeof(wk_caps));
-        return;
+static wkGpuCaps &wk_caps_for_current(void) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kWkMaxCapsDevices) dev = 0;
+    if (!wk_caps_state[dev]) {
+        wk_caps_state[dev] = 1;
+        cudaDeviceProp p;
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            // No usable device: report "unknown", and clear the sticky error so
+            // the next real launch's error check is clean.
+            cudaGetLastError();
+            memset(&wk_caps[dev], 0, sizeof(wk_caps[dev]));
+        } else {
+            wk_caps[dev].cc_major = p.major;
+            wk_caps[dev].cc_minor = p.minor;
+            wk_caps[dev].sm_count = p.multiProcessorCount;
+            wk_caps[dev].max_threads_per_block = p.maxThreadsPerBlock;
+            wk_caps[dev].max_threads_per_sm = p.maxThreadsPerMultiProcessor;
+            wk_caps[dev].max_blocks_per_sm = p.maxBlocksPerMultiProcessor;
+            wk_caps[dev].can_map_host = p.canMapHostMemory;
+            snprintf(wk_caps[dev].name, sizeof(wk_caps[dev].name), "%s", p.name);
+        }
     }
-    wk_caps.cc_major = p.major;
-    wk_caps.cc_minor = p.minor;
-    wk_caps.sm_count = p.multiProcessorCount;
-    wk_caps.max_threads_per_block = p.maxThreadsPerBlock;
-    wk_caps.max_threads_per_sm = p.maxThreadsPerMultiProcessor;
-    wk_caps.max_blocks_per_sm = p.maxBlocksPerMultiProcessor;
-    wk_caps.can_map_host = p.canMapHostMemory;
-    snprintf(wk_caps.name, sizeof(wk_caps.name), "%s", p.name);
+    return wk_caps[dev];
 }
 
 // Compute capability as major*100 + minor (809 == sm_89, 900 == sm_90).
 // -1 when the probe found no device.
 extern "C" int wk_gpu_cc(void) {
-    wk_caps_probe();
-    if (wk_caps.cc_major == 0 && wk_caps.cc_minor == 0) return -1;
-    return wk_caps.cc_major * 100 + wk_caps.cc_minor;
+    const wkGpuCaps &c = wk_caps_for_current();
+    if (c.cc_major == 0 && c.cc_minor == 0) return -1;
+    return c.cc_major * 100 + c.cc_minor;
 }
 
 // SM count of device 0; 0 when the probe found no device.
 extern "C" int wk_gpu_sm_count(void) {
-    wk_caps_probe();
-    return wk_caps.sm_count;
+    return wk_caps_for_current().sm_count;
 }
 
 // 1 when this device can map host memory (`cudaHostAlloc` + `cudaHostGetDevicePointer`),
 // 0 otherwise or when the probe found no device.  See `wkGpuCaps.can_map_host`.
 extern "C" int wk_gpu_can_map_host(void) {
-    wk_caps_probe();
-    return wk_caps.can_map_host;
+    return wk_caps_for_current().can_map_host;
 }
 
 // Device name of device 0 ("unknown" when the probe found no device).
 extern "C" const char *wk_gpu_name(void) {
-    wk_caps_probe();
-    return wk_caps.name[0] ? wk_caps.name : "unknown";
+    const wkGpuCaps &c = wk_caps_for_current();
+    return c.name[0] ? c.name : "unknown";
 }

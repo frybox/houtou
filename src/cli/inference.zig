@@ -80,7 +80,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         },
     };
     if (arch == .qwen3 and opts.mode != .run) {
-        try err_out.writeAll("chat: structured generation supports qwen35, qwen4exp, inkling2_loop and deepseek41\n");
+        try err_out.writeAll("chat: structured generation supports qwen35, qwen4exp, inkling2_loop, deepseek41 and muse_glimmer\n");
         return error.UnsupportedArchitecture;
     }
     if (arch == .qwen4exp and opts.projector != null) return error.UnsupportedImageInput;
@@ -155,6 +155,15 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
             return err;
         };
         break :prompt try tok.encodeParts(arena, parts);
+    } else if (arch == .muse_glimmer) prompt: {
+        const context = try std.json.Stringify.valueAlloc(arena, .{ .messages = .{.{ .role = "user", .content = opts.text }}, .add_generation_prompt = true }, .{});
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, context, .{});
+        const bos: []const u8 = if (engine.loadedSource()) |src| (src.tokenizer_bos_token orelse "") else "";
+        const parts = houtou.chat_template.renderMuse(arena, value, bos) catch |err| {
+            try err_out.print("chat: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        break :prompt try tok.encodeParts(arena, parts);
     } else if (arch != .qwen3 and engine.chatTemplate() != null) prompt: {
         const context = try std.json.Stringify.valueAlloc(arena, .{ .messages = .{.{ .role = "user", .content = opts.text }}, .add_generation_prompt = true }, .{});
         var value = try std.json.parseFromSliceLeaky(std.json.Value, arena, context, .{});
@@ -174,7 +183,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
             try spec.check(e, arena, prompt, out, err_out);
             try out.writeAll("Output: ");
         },
-        .qwen4exp, .inkling2_loop, .deepseek41 => {},
+        .qwen4exp, .inkling2_loop, .deepseek41, .muse_glimmer => {},
     }
     try out.flush();
     var stream = StreamCtx{ .out = out, .tok = &tok, .arena = arena };
@@ -302,8 +311,11 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *houtou.
     try context.object.put(arena, "add_generation_prompt", .{ .bool = true });
     const tools = context.object.get("tools") orelse std.json.Value.null;
     if (tools != .array and tools != .null) return error.ExpectedToolArray;
+    const muse_bos: []const u8 = if (@TypeOf(e.*) == houtou.engines.muse_glimmer.Engine) (e.loaded.tokenizer_bos_token orelse "") else "";
     const parts = if (@TypeOf(e.*) == houtou.engines.deepseek41.Engine)
         try houtou.chat_template.renderDeepseek41(arena, context)
+    else if (@TypeOf(e.*) == houtou.engines.muse_glimmer.Engine)
+        try houtou.chat_template.renderMuse(arena, context, muse_bos)
     else
         try chat.render(arena, template_source orelse return error.MissingChatTemplate, context, err_out);
     const prompt = try tok.encodeParts(arena, parts);

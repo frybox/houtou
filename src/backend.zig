@@ -525,6 +525,8 @@ pub const Exec = struct {
         l2norm: *const fn (g: StepCtx, ctx: *anyopaque, x: Buf) void,
         /// x *= s
         scaleVec: *const fn (g: StepCtx, ctx: *anyopaque, x: Buf, s: f32) void,
+        /// 逐元素 `x[i] = cap * tanh(x[i] / cap)`（`cap <= 0` 时不动）。
+        softcap: *const fn (g: StepCtx, ctx: *anyopaque, x: Buf, cap: f32) void,
         /// The GDN q/k normalisation as ONE launch: `nk` q rows at `x[0..]` and
         /// `nk` k rows at `x[k_offset..]`, each an independent l2norm of `kd`
         /// floats (eps inside the sum), then the q rows scaled by `qscale`.
@@ -664,6 +666,17 @@ pub const Exec = struct {
         /// exactly that (`/tmp/gate_attn_chunk.cu`: 23 rows, bit-identical).
         attnChunk: *const fn (g: StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf,
             att: Buf, gout: Buf, slot0: usize, rows: usize, heads: usize, gqa: usize,
+            hd: usize, kv_dim: usize, scale: f32) void,
+        /// 与 `attnDecode` 相同，但只 attend 最近的 `window` 行（滑动窗口注意力）：
+        /// 观看 cache 行 `[max(0, slot+1-window), slot]`。`window == 0` 等价于
+        /// 不限制（即 `attnDecode`）。其余参数语义与 `attnDecode` 一致。
+        attnDecodeWindow: *const fn (g: StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf,
+            att: Buf, gout: Buf, slot: usize, window: usize, heads: usize, gqa: usize,
+            hd: usize, kv_dim: usize, scale: f32) void,
+        /// `attnChunk` 的滑动窗口版本：行 r 只 attend `[max(0, slot0+r+1-window), slot0+r]`。
+        /// `window == 0` 等价于 `attnChunk`。
+        attnChunkWindow: *const fn (g: StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf,
+            att: Buf, gout: Buf, slot0: usize, rows: usize, window: usize, heads: usize, gqa: usize,
             hd: usize, kv_dim: usize, scale: f32) void,
         /// GDN per-token beta/gamma from the raw a/b projections.
         gdnGamma: *const fn (g: StepCtx, ctx: *anyopaque, a_raw: Buf, b_raw: Buf, ssm_a: Buf, dt_bias: Buf, gamma: Buf, nv: usize) void,
@@ -987,6 +1000,10 @@ pub const Exec = struct {
     pub fn scaleVec(self: Exec, g: StepCtx, x: Buf, s: f32) void {
         self.vtable.scaleVec(g, self.ptr, x, s);
     }
+    /// 逐元素 `x[i] = cap * tanh(x[i] / cap)`（`cap <= 0` 时不动）。
+    pub fn softcap(self: Exec, g: StepCtx, x: Buf, cap: f32) void {
+        self.vtable.softcap(g, self.ptr, x, cap);
+    }
     /// One-launch form of `l2normRows(x[0..nk*kd], kd)`,
     /// `l2normRows(x[k_offset..k_offset+nk*kd], kd)` and
     /// `scaleVec(x[0..nk*kd], qscale)`.  The eps is the GDN one (1e-6), which
@@ -1049,6 +1066,18 @@ pub const Exec = struct {
                      slot0: usize, rows: usize, heads: usize, gqa: usize, hd: usize,
                      kv_dim: usize, scale: f32) void {
         self.vtable.attnChunk(g, self.ptr, q, gate, kcache, vcache, att, gout, slot0, rows, heads, gqa, hd, kv_dim, scale);
+    }
+    /// 滑动窗口 decode 注意力：只看最近 `window` 行（0 = 不限）。
+    pub fn attnDecodeWindow(self: Exec, g: StepCtx, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf, gout: Buf,
+                            slot: usize, window: usize, heads: usize, gqa: usize, hd: usize,
+                            kv_dim: usize, scale: f32) void {
+        self.vtable.attnDecodeWindow(g, self.ptr, q, gate, kcache, vcache, att, gout, slot, window, heads, gqa, hd, kv_dim, scale);
+    }
+    /// 滑动窗口 chunk 注意力（prefill）：行 r 只看最近 `window` 行（0 = 不限）。
+    pub fn attnChunkWindow(self: Exec, g: StepCtx, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf, gout: Buf,
+                           slot0: usize, rows: usize, window: usize, heads: usize, gqa: usize, hd: usize,
+                           kv_dim: usize, scale: f32) void {
+        self.vtable.attnChunkWindow(g, self.ptr, q, gate, kcache, vcache, att, gout, slot0, rows, window, heads, gqa, hd, kv_dim, scale);
     }
     /// beta = sigmoid(b_raw) written IN PLACE into `b_raw`, and
     /// gamma[h] = exp(ssm_a[h] * softplus(a_raw[h] + dt_bias[h])).
@@ -1395,6 +1424,21 @@ pub fn freeDeviceBytes() usize {
 pub fn availableDeviceBytes(budget: ?*const VramBudget) usize {
     if (comptime !cuda_built) return 0;
     return cuda_vram.available(budget);
+}
+
+/// 可见 CUDA 设备数（未编入 CUDA 时为 0）。
+pub fn cudaDeviceCount() usize {
+    if (comptime !cuda_built) return 0;
+    return cuda_ops.deviceCount();
+}
+
+pub const CudaDeviceInfo = struct { free: usize, total: usize, cc: u32 };
+
+/// 指定 CUDA 设备的空闲/总显存与计算能力（未编入 CUDA 或查询失败返回 null）。
+pub fn cudaDeviceInfo(device: c_int) ?CudaDeviceInfo {
+    if (comptime !cuda_built) return null;
+    const info = cuda_ops.deviceInfo(device) orelse return null;
+    return .{ .free = info.free, .total = info.total, .cc = info.cc };
 }
 pub const Matrix = struct {
     bytes: []const u8,

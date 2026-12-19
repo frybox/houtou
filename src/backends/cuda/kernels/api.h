@@ -177,6 +177,7 @@ int wk_launch_lora_apply(const float *x, const float *a, const float *b,
 int wk_launch_l2norm_qk_scale(float *d_x, int nk, int kd, int k_offset,
                                float eps, float qscale, void *stream);
 int wk_launch_scale_vec(float *d_x, float s, int n, void *stream);
+int wk_launch_softcap(float *d_x, float cap, int n, void *stream);
 // Prefill twin: `tokens` runs of `n` elements, consecutive runs `stride` floats
 // apart, `offset` floats into `d_x`.  One launch instead of one per token.
 int wk_launch_scale_vec_strided(float *d_x, int offset, float s, int n,

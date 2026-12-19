@@ -1005,3 +1005,165 @@ pub fn qwenTensor(a: Allocator, st: *const safetensors.FileSet, root: std.json.V
     for (0..t.shape.len) |i| dims[i] = t.shape[t.shape.len - 1 - i];
     return .{ .data = data, .ttype = tt, .dims = dims };
 }
+
+// ---------------------------------------------------------------------------
+// Muse-Glimmer 1.5 HF 适配（MuseGlimmerForConditionalGeneration / muse_glimmer）
+// ---------------------------------------------------------------------------
+
+pub fn isMuseGlimmer(architecture: []const u8, model_type: ?[]const u8) bool {
+    if (std.mem.startsWith(u8, architecture, "MuseGlimmer")) return true;
+    if (model_type) |mt| return std.mem.startsWith(u8, mt, "muse_glimmer");
+    return false;
+}
+
+pub fn museConfigUint(st: *const safetensors.FileSet, root: std.json.Value, key: []const u8) ?u64 {
+    _ = st;
+    const cfg = textConfig(root);
+    if (std.mem.eql(u8, key, "embedding_length")) return cfgUint(cfg, "hidden_size");
+    if (std.mem.eql(u8, key, "block_count")) return cfgUint(cfg, "num_hidden_layers");
+    if (std.mem.eql(u8, key, "attention.head_count")) return cfgUint(cfg, "num_attention_heads");
+    if (std.mem.eql(u8, key, "attention.head_count_kv")) return cfgUint(cfg, "num_key_value_heads");
+    if (std.mem.eql(u8, key, "attention.key_length")) return cfgUint(cfg, "head_dim");
+    if (std.mem.eql(u8, key, "attention.value_length")) return cfgUint(cfg, "head_dim");
+    if (std.mem.eql(u8, key, "feed_forward_length")) return cfgUint(cfg, "intermediate_size");
+    if (std.mem.eql(u8, key, "context_length")) return cfgUint(cfg, "max_position_embeddings");
+    if (std.mem.eql(u8, key, "vocab_size")) return cfgUint(cfg, "vocab_size");
+    if (std.mem.eql(u8, key, "attention.sliding_window")) return cfgUint(cfg, "sliding_window");
+    if (std.mem.eql(u8, key, "rope.dimension_count")) return cfgUint(cfg, "head_dim");
+    return null;
+}
+
+pub fn museConfigFloat(st: *const safetensors.FileSet, root: std.json.Value, key: []const u8) ?f64 {
+    _ = st;
+    const cfg = textConfig(root);
+    if (std.mem.eql(u8, key, "attention.layer_norm_rms_epsilon")) return cfgFloat(cfg, "rms_norm_eps");
+    if (std.mem.eql(u8, key, "attention.post_norm_epsilon")) return cfgFloat(cfg, "post_norm_eps");
+    if (std.mem.eql(u8, key, "rope.freq_base")) {
+        if (cfgObject(cfg, "rope_parameters")) |rp| if (cfgFloat(rp, "rope_theta")) |v| return v;
+        return cfgFloat(cfg, "rope_theta");
+    }
+    if (std.mem.eql(u8, key, "final_logit_softcapping")) return cfgFloat(cfg, "final_logit_softcapping");
+    if (std.mem.eql(u8, key, "logit_scale")) return cfgFloat(cfg, "output_multiplier");
+    if (std.mem.eql(u8, key, "attention.qk_scale_factor")) return cfgFloat(cfg, "qk_scale_factor");
+    return null;
+}
+
+pub fn museConfigBool(st: *const safetensors.FileSet, root: std.json.Value, key: []const u8) ?bool {
+    _ = st;
+    const cfg = textConfig(root);
+    if (std.mem.eql(u8, key, "tie_word_embeddings")) return cfgBool(cfg, "tie_word_embeddings");
+    return null;
+}
+
+/// `attention.sliding_window_pattern`：每层 1 = sliding_attention，0 = full_attention。
+pub fn museConfigUintList(a: Allocator, st: *const safetensors.FileSet, root: std.json.Value, key: []const u8) !?[]u64 {
+    _ = st;
+    if (std.mem.eql(u8, key, "attention.sliding_window_pattern")) {
+        const cfg = textConfig(root);
+        const lt = cfgArray(cfg, "layer_types") orelse return null;
+        const out = try a.alloc(u64, lt.len);
+        for (lt, 0..) |v, i| {
+            const t = vstr(v) orelse "";
+            out[i] = @intFromBool(std.mem.eql(u8, t, "sliding_attention"));
+        }
+        return out;
+    }
+    return null;
+}
+
+/// 在 HF 目录里按「可能的多模态前缀」查找：`model.language_model.X` 与 `model.X`。
+fn museLookup(st: *const safetensors.FileSet, suffix: []const u8) ?*const safetensors.Tensor {
+    const A = st.allocator;
+    const lm = std.fmt.allocPrint(A, "model.language_model.{s}", .{suffix}) catch return null;
+    if (st.findTensor(lm)) |t| return t;
+    const plain = std.fmt.allocPrint(A, "model.{s}", .{suffix}) catch return null;
+    if (st.findTensor(plain)) |t| return t;
+    // 无 model. 前缀的变体（顶层 transformer 命名）
+    return st.findTensor(suffix);
+}
+
+fn museVecF32(a: Allocator, data: []const u8, tt: gguf.TensorType, n: usize, shift: f32) !TensorView {
+    const out = try a.alloc(f32, n);
+    widen(out, data, tt);
+    if (shift != 0) {
+        for (out) |*v| v.* += shift;
+    }
+    const d1 = try a.alloc(u64, 1);
+    d1[0] = n;
+    return .{ .data = std.mem.sliceAsBytes(out), .ttype = .f32, .dims = d1 };
+}
+
+/// GGUF 逻辑张量名 → TensorView（MuseGlimmer）。
+pub fn museTensor(a: Allocator, st: *const safetensors.FileSet, root: std.json.Value, name: []const u8) !?TensorView {
+    const cfg = textConfig(root);
+    const n_layers = cfgUint(cfg, "num_hidden_layers") orelse return null;
+    const head_dim = cfgUint(cfg, "head_dim") orelse 128;
+    const qk_scale: f32 = @floatCast(cfgFloat(cfg, "qk_scale_factor") orelse 1.0);
+
+    // 顶层
+    if (std.mem.eql(u8, name, "token_embd.weight")) return try museRawMatrix(a, st, "embed_tokens.weight");
+    if (std.mem.eql(u8, name, "output_norm.weight")) return try museRawVec(a, st, "norm.weight", 0);
+    if (std.mem.eql(u8, name, "output.weight")) {
+        const t = st.findTensor("lm_head.weight") orelse return null;
+        const tt = try sfType(t.dtype);
+        const data = try st.tensorData(t);
+        // 权重是 [vocab, hidden]（HF 顺序），逻辑 GGUF 维度 [hidden, vocab]
+        const dims = try a.alloc(u64, 2);
+        dims[0] = t.shape[1];
+        dims[1] = t.shape[0];
+        return .{ .data = data, .ttype = tt, .dims = dims };
+    }
+
+    // 层内：blk.N.<rest>
+    if (!std.mem.startsWith(u8, name, "blk.")) return null;
+    const rest0 = name[4..];
+    const dot = std.mem.indexOfScalar(u8, rest0, '.') orelse return null;
+    const layer = std.fmt.parseInt(usize, rest0[0..dot], 10) catch return null;
+    if (layer >= n_layers) return null;
+    const rest = rest0[dot + 1 ..];
+    var lb: [256]u8 = undefined;
+
+    if (std.mem.eql(u8, rest, "attn_norm.weight")) return try museRawVec(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.input_layernorm.weight", .{layer}), 1.0);
+    if (std.mem.eql(u8, rest, "attn_post_norm.weight")) return try museRawVec(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.post_attention_layernorm.weight", .{layer}), 1.0);
+    if (std.mem.eql(u8, rest, "ffn_norm.weight")) return try museRawVec(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.pre_feedforward_layernorm.weight", .{layer}), 1.0);
+    if (std.mem.eql(u8, rest, "ffn_post_norm.weight")) return try museRawVec(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.post_feedforward_layernorm.weight", .{layer}), 1.0);
+    if (std.mem.eql(u8, rest, "attn_q.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.q_proj.weight", .{layer}));
+    if (std.mem.eql(u8, rest, "attn_k.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.k_proj.weight", .{layer}));
+    if (std.mem.eql(u8, rest, "attn_v.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.v_proj.weight", .{layer}));
+    if (std.mem.eql(u8, rest, "attn_output.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.o_proj.weight", .{layer}));
+    if (std.mem.eql(u8, rest, "attn_gate.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.gate_proj.weight", .{layer}));
+    if (std.mem.eql(u8, rest, "ffn_gate.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.mlp.gate_proj.weight", .{layer}));
+    if (std.mem.eql(u8, rest, "ffn_up.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.mlp.up_proj.weight", .{layer}));
+    if (std.mem.eql(u8, rest, "ffn_down.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.mlp.down_proj.weight", .{layer}));
+    // QK-norm：HF 用无权重 RMSNorm 再乘 qk_scale_factor；等价于常量权重
+    // （q_norm = qk_scale，k_norm = 1）。
+    if (std.mem.eql(u8, rest, "attn_q_norm.weight") or std.mem.eql(u8, rest, "attn_k_norm.weight")) {
+        const n: usize = @intCast(head_dim);
+        const out = try a.alloc(f32, n);
+        const val: f32 = if (std.mem.eql(u8, rest, "attn_q_norm.weight")) qk_scale else 1.0;
+        @memset(out, val);
+        const d1 = try a.alloc(u64, 1);
+        d1[0] = n;
+        return .{ .data = std.mem.sliceAsBytes(out), .ttype = .f32, .dims = d1 };
+    }
+    return null;
+}
+
+fn museRawMatrix(a: Allocator, st: *const safetensors.FileSet, suffix: []const u8) !?TensorView {
+    const t = museLookup(st, suffix) orelse return null;
+    const tt = try sfType(t.dtype);
+    const data = try st.tensorData(t);
+    if (t.shape.len < 2) return null;
+    const dims = try a.alloc(u64, t.shape.len);
+    for (0..t.shape.len) |i| dims[i] = t.shape[t.shape.len - 1 - i];
+    return .{ .data = data, .ttype = tt, .dims = dims };
+}
+
+fn museRawVec(a: Allocator, st: *const safetensors.FileSet, suffix: []const u8, shift: f32) !?TensorView {
+    const t = museLookup(st, suffix) orelse return null;
+    const tt = try sfType(t.dtype);
+    if (t.shape.len != 1) return null;
+    const n: usize = @intCast(t.shape[0]);
+    const data = try st.tensorData(t);
+    return try museVecF32(a, data, tt, n, shift);
+}

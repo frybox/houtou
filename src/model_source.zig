@@ -96,6 +96,9 @@ pub const ModelSource = union(ContainerFormat) {
         /// 的 `config.json` 里 eos_token_id 可能是 PLE 哈希用的 EOS（<|endoftext|>），
         /// 与生成长度停止用的 <|im_end|> 不同，所以单独记录。
         tokenizer_eos_token_id: ?u32 = null,
+        /// safetensors 目录 tokenizer_config.json 声明的 bos token 文本（chat 模板
+        /// 开头要逐字发出的特殊标记，如 Muse 的 `<|begin_of_text|>`）。
+        tokenizer_bos_token: ?[]const u8 = null,
         /// 张量数量。
         tensor_count: usize,
         started_maps: bool = false,
@@ -348,11 +351,12 @@ pub const ModelSource = union(ContainerFormat) {
                 .gguf => std.mem.eql(u8, self.architecture, gguf_arch),
                 .safetensors_dir => (std.mem.eql(u8, gguf_arch, "qwen4exp") and adapters.isQwen4(self.architecture, self.model_type)) or
                     (std.mem.eql(u8, gguf_arch, "qwen35") and adapters.isQwen35(self.architecture, self.model_type)) or
-                    (std.mem.eql(u8, gguf_arch, "qwen3") and adapters.isQwen3(self.architecture, self.model_type)),
+                    (std.mem.eql(u8, gguf_arch, "qwen3") and adapters.isQwen3(self.architecture, self.model_type)) or
+                    (std.mem.eql(u8, gguf_arch, "muse-glimmer") and adapters.isMuseGlimmer(self.architecture, self.model_type)),
             };
         }
 
-        const QwenKind = enum { none, qwen4, qwen35, qwen3 };
+        const QwenKind = enum { none, qwen4, qwen35, qwen3, muse };
         fn adapterKind(self: *const Loaded) QwenKind {
             return switch (self.source) {
                 .gguf => .none,
@@ -362,6 +366,8 @@ pub const ModelSource = union(ContainerFormat) {
                     .qwen35
                 else if (adapters.isQwen3(self.architecture, self.model_type))
                     .qwen3
+                else if (adapters.isMuseGlimmer(self.architecture, self.model_type))
+                    .muse
                 else
                     .none,
             };
@@ -405,6 +411,7 @@ pub const ModelSource = union(ContainerFormat) {
                     .qwen4 => adapters.qwen4ConfigUint(&s.store, s.config, key),
                     .qwen35 => adapters.qwenConfigUint(&s.store, s.config, key, true),
                     .qwen3 => adapters.qwenConfigUint(&s.store, s.config, key, false),
+                    .muse => adapters.museConfigUint(&s.store, s.config, key),
                     .none => null,
                 },
             };
@@ -420,6 +427,7 @@ pub const ModelSource = union(ContainerFormat) {
                 .safetensors_dir => |*s| switch (self.adapterKind()) {
                     .qwen4 => adapters.qwen4ConfigFloat(&s.store, s.config, key),
                     .qwen35, .qwen3 => adapters.qwenConfigFloat(&s.store, s.config, key),
+                    .muse => adapters.museConfigFloat(&s.store, s.config, key),
                     .none => null,
                 },
             };
@@ -435,6 +443,7 @@ pub const ModelSource = union(ContainerFormat) {
                 },
                 .safetensors_dir => |*s| switch (self.adapterKind()) {
                     .qwen4 => adapters.qwen4ConfigBool(&s.store, s.config, key),
+                    .muse => adapters.museConfigBool(&s.store, s.config, key),
                     else => null,
                 },
             };
@@ -470,6 +479,7 @@ pub const ModelSource = union(ContainerFormat) {
                 .safetensors_dir => |*s| switch (self.adapterKind()) {
                     .qwen4 => try adapters.qwen4ConfigUintList(a, &s.store, s.config, key),
                     .qwen35, .qwen3 => try adapters.qwenConfigUintList(a, &s.store, s.config, key),
+                    .muse => try adapters.museConfigUintList(a, &s.store, s.config, key),
                     .none => null,
                 },
             };
@@ -520,6 +530,7 @@ pub const ModelSource = union(ContainerFormat) {
                     .qwen4 => try adapters.qwen4Tensor(a, &s.store, s.config, name),
                     .qwen35 => try adapters.qwenTensor(a, &s.store, s.config, name, true),
                     .qwen3 => try adapters.qwenTensor(a, &s.store, s.config, name, false),
+                    .muse => try adapters.museTensor(a, &s.store, s.config, name),
                     .none => null,
                 },
             };
@@ -931,6 +942,17 @@ fn detectTokenizerEosId(a: Allocator, io: Io, dir: []const u8, tok: TokenizerInf
     return null;
 }
 
+/// 从 tokenizer_config.json 的 `bos_token` 取 bos 文本（字符串或 `{content}`）。
+fn detectTokenizerBos(a: Allocator, io: Io, dir: []const u8) !?[]const u8 {
+    const cfg = (try findOptionalFile(a, io, dir, &.{ "tokenizer_config.json", "tokenizer-compat/tokenizer_config.json" })) orelse return null;
+    const cfg_val = readJsonValue(a, io, cfg) catch return null;
+    if (cfg_val != .object) return null;
+    const bv = cfg_val.object.get("bos_token") orelse return null;
+    const bs = if (valueString(bv)) |s| s else if (bv == .object) (valueString(bv.object.get("content") orelse .null) orelse return null) else return null;
+    if (bs.len == 0) return null;
+    return try a.dupe(u8, bs);
+}
+
 fn detectModelName(a: Allocator, root: *const std.json.Value) ![]const u8 {
     if (root.* == .object) {
         if (root.object.get("_name_or_path")) |v| if (valueString(v)) |s| return try a.dupe(u8, s);
@@ -1068,6 +1090,7 @@ fn loadDirectory(arena: Allocator, io: Io, dir: []const u8) !ModelSource.Loaded 
     errdefer store.deinit(io);
     const tok = try detectTokenizer(arena, io, dir);
     const tok_eos = try detectTokenizerEosId(arena, io, dir, tok);
+    const tok_bos = try detectTokenizerBos(arena, io, dir);
     const template = try detectChatTemplate(arena, io, dir);
     const name = try detectModelName(arena, &cfg.value);
     const model_type: ?[]const u8 = if (cfg.format == .mistral_params_json and cfg.value == .object)
@@ -1094,6 +1117,7 @@ fn loadDirectory(arena: Allocator, io: Io, dir: []const u8) !ModelSource.Loaded 
         .path = try arena.dupe(u8, dir),
         .chat_template = template,
         .tokenizer_eos_token_id = tok_eos,
+        .tokenizer_bos_token = tok_bos,
         .tensor_count = store.tensors.len,
     };
 }

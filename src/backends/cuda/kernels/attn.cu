@@ -1110,6 +1110,240 @@ extern "C" int wk_launch_attn_decode(const float *d_q, const float *d_gate,
     return (int)cudaGetLastError();
 }
 
+
+// ---------------------------------------------------------------------------
+// 滑动窗口注意力（Muse-Glimmer 等的 sliding_attention 层）
+//
+// 只观看 cache 的最近 `window` 行：`first = (window==0 || window>=total) ? 0 :
+// total-window`，`total = slot+1`（decode）或 `slot0+r+1`（chunk 的行 r）。
+// 算法与上面的 `wk_attn_decode_kernel` / `wk_attn_chunk_kernel` 逐项一致，只是
+// 遍历范围从 `[0, n)` 换成 `[first, total)`，scores 在共享内存里的下标减掉
+// `first`。`window==0` 时结果与旧核逐位相同。
+// ---------------------------------------------------------------------------
+__global__ void wk_attn_decode_window_kernel(
+    const float *__restrict__ d_q,
+    const float *__restrict__ d_gate,
+    const float *__restrict__ d_kcache,
+    const float *__restrict__ d_vcache,
+    float *__restrict__ d_att,
+    float *__restrict__ d_gout,
+    int slot, int window, int heads, int gqa, int hd, int kv_dim, float scale, int kv_kind)
+{
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    if (h >= heads) return;
+    const int total = slot + 1;
+    const int first = (window == 0 || window >= total) ? 0 : (total - window);
+    const int n = total - first;
+    const int kvh = h / gqa;
+    const float *__restrict__ qs = d_q + (size_t)h * hd;
+    const unsigned char *kcache_b = (const unsigned char *)d_kcache;
+    const unsigned char *vcache_b = (const unsigned char *)d_vcache;
+    const size_t stride = (size_t)wk_kv_stride(kv_kind);
+    const size_t row_b = (size_t)(kv_dim / 32) * stride;
+
+    extern __shared__ float s_scores[];
+    float *const s_max = &s_scores[n];
+    float *const s_sum = &s_scores[n + 1];
+
+    for (int t = tid; t < n; t += nt) {
+        const int row = first + t;
+        float acc = 0.0f;
+        if (kv_kind < 0) {
+            const float *__restrict__ ks = d_kcache + (size_t)row * kv_dim + (size_t)kvh * hd;
+            for (int j = 0; j < hd; ++j) acc = __fadd_rn(acc, __fmul_rn(qs[j], ks[j]));
+        } else {
+            const unsigned char *krow = kcache_b + (size_t)row * row_b;
+            const int base = kvh * hd;
+            for (int j = 0; j < hd; ++j) {
+                const unsigned char *blk = krow + ((size_t)((base + j) / 32)) * stride;
+                acc = __fadd_rn(acc, __fmul_rn(qs[j], wk_kv_block_elem(blk, (base + j) % 32, kv_kind)));
+            }
+        }
+        s_scores[t] = __fmul_rn(acc, scale);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float m = -CUDART_INF_F;
+        for (int t = 0; t < n; ++t) m = fmaxf(m, s_scores[t]);
+        *s_max = m;
+    }
+    __syncthreads();
+    for (int t = tid; t < n; t += nt) s_scores[t] = expf(s_scores[t] - *s_max);
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int t = 0; t < n; ++t) s += s_scores[t];
+        *s_sum = s;
+    }
+    __syncthreads();
+    for (int t = tid; t < n; t += nt) s_scores[t] = s_scores[t] / *s_sum;
+    __syncthreads();
+
+    for (int t = tid; t < n; t += nt) d_att[t] = s_scores[t];
+    __syncthreads();
+
+    float *__restrict__ gout = d_gout + (size_t)h * hd;
+    for (int j = tid; j < hd; j += nt) {
+        float acc = 0.0f;
+        if (kv_kind < 0) {
+            for (int t = 0; t < n; ++t) {
+                const float w = s_scores[t];
+                const float vv = d_vcache[(size_t)(first + t) * kv_dim + (size_t)kvh * hd + j];
+                acc = __fadd_rn(acc, __fmul_rn(w, vv));
+            }
+        } else {
+            const int base = kvh * hd + j;
+            const int blk = base / 32;
+            const int off = base % 32;
+            for (int t = 0; t < n; ++t) {
+                const float w = s_scores[t];
+                const unsigned char *vrow = vcache_b + (size_t)(first + t) * row_b;
+                const float vv = wk_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
+                acc = __fadd_rn(acc, __fmul_rn(w, vv));
+            }
+        }
+        gout[j] = acc;
+    }
+}
+
+extern "C" int wk_launch_attn_decode_window(const float *d_q, const float *d_gate,
+                                            const float *d_kcache, const float *d_vcache,
+                                            float *d_att, float *d_gout, int slot, int window,
+                                            int heads, int gqa, int hd, int kv_dim, float scale,
+                                            int kv_kind, void *stream)
+{
+    if (heads <= 0 || hd <= 0) return (int)cudaSuccess;
+    const int total = slot + 1;
+    const int first = (window == 0 || window >= total) ? 0 : (total - window);
+    const int n = total - first;
+    if (n <= 0 || n > WK_ATTN_MAX_ROWS) return cudaErrorInvalidValue;
+    wk_attn_decode_window_kernel<<<heads, 128, (size_t)(n + 2) * sizeof(float), (cudaStream_t)stream>>>(
+        d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, slot, window, heads, gqa, hd,
+        kv_dim, scale, kv_kind);
+    int rc = (int)cudaGetLastError();
+    if (rc != (int)cudaSuccess) return rc;
+    const int total_el = heads * hd;
+    const int threads = 128;
+    const int blocks = (total_el + threads - 1) / threads;
+    wk_attn_gate_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(d_gout, d_gate, total_el);
+    return (int)cudaGetLastError();
+}
+
+// Chunk（prefill）版的滑动窗口注意力：grid=(rows, heads)，每 block 一行一个头。
+// 最大可见行数 = min(slot0+rows, window)（window==0 时为 slot0+rows），动态
+// 共享内存按它分配。
+__global__ void wk_attn_chunk_window_kernel(
+    const float *__restrict__ d_q,
+    const float *__restrict__ d_gate,
+    const float *__restrict__ d_kcache,
+    const float *__restrict__ d_vcache,
+    float *__restrict__ d_gout,
+    int slot0, int window, int heads, int gqa, int hd, int kv_dim, float scale, int kv_kind)
+{
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    if (h >= heads) return;
+    const int kvh = h / gqa;
+    const int total = slot0 + r + 1;
+    const int first = (window == 0 || window >= total) ? 0 : (total - window);
+    const int n = total - first;
+    const int row_len = heads * hd;
+    const float *__restrict__ qs = d_q + (size_t)r * row_len + (size_t)h * hd;
+    const unsigned char *kcache_b = (const unsigned char *)d_kcache;
+    const unsigned char *vcache_b = (const unsigned char *)d_vcache;
+    const size_t stride = (size_t)wk_kv_stride(kv_kind);
+    const size_t row_b = (size_t)(kv_dim / 32) * stride;
+
+    extern __shared__ float s_scores[];
+    float *const s_max = &s_scores[n];
+    float *const s_sum = &s_scores[n + 1];
+
+    for (int t = tid; t < n; t += nt) {
+        const int row = first + t;
+        float acc = 0.0f;
+        if (kv_kind < 0) {
+            const float *__restrict__ ks = d_kcache + (size_t)row * kv_dim + (size_t)kvh * hd;
+            for (int j = 0; j < hd; ++j) acc = __fadd_rn(acc, __fmul_rn(qs[j], ks[j]));
+        } else {
+            const unsigned char *krow = kcache_b + (size_t)row * row_b;
+            const int base = kvh * hd;
+            for (int j = 0; j < hd; ++j) {
+                const unsigned char *blk = krow + ((size_t)((base + j) / 32)) * stride;
+                acc = __fadd_rn(acc, __fmul_rn(qs[j], wk_kv_block_elem(blk, (base + j) % 32, kv_kind)));
+            }
+        }
+        s_scores[t] = __fmul_rn(acc, scale);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float m = -CUDART_INF_F;
+        for (int t = 0; t < n; ++t) m = fmaxf(m, s_scores[t]);
+        *s_max = m;
+    }
+    __syncthreads();
+    for (int t = tid; t < n; t += nt) s_scores[t] = expf(s_scores[t] - *s_max);
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int t = 0; t < n; ++t) s += s_scores[t];
+        *s_sum = s;
+    }
+    __syncthreads();
+    for (int t = tid; t < n; t += nt) s_scores[t] = s_scores[t] / *s_sum;
+    __syncthreads();
+
+    float *__restrict__ gout = d_gout + (size_t)r * row_len + (size_t)h * hd;
+    const float *__restrict__ gt = d_gate + (size_t)r * row_len + (size_t)h * hd;
+    for (int j = tid; j < hd; j += nt) {
+        float acc = 0.0f;
+        if (kv_kind < 0) {
+            for (int t = 0; t < n; ++t) {
+                const float w = s_scores[t];
+                const float vv = d_vcache[(size_t)(first + t) * kv_dim + (size_t)kvh * hd + j];
+                acc = __fadd_rn(acc, __fmul_rn(w, vv));
+            }
+        } else {
+            const int base = kvh * hd + j;
+            const int blk = base / 32;
+            const int off = base % 32;
+            for (int t = 0; t < n; ++t) {
+                const float w = s_scores[t];
+                const unsigned char *vrow = vcache_b + (size_t)(first + t) * row_b;
+                const float vv = wk_kv_block_elem(vrow + (size_t)blk * stride, off, kv_kind);
+                acc = __fadd_rn(acc, __fmul_rn(w, vv));
+            }
+        }
+        // chunk kernel 在块内做 gate：gout = acc * sigmoid(gate)（与
+        // `wk_attn_chunk_kernel` 的收尾一致）。
+        gout[j] = acc * (1.0f / (1.0f + expf(-gt[j])));
+    }
+}
+
+extern "C" int wk_launch_attn_chunk_window(const float *d_q, const float *d_gate,
+                                           const float *d_kcache, const float *d_vcache,
+                                           float *d_gout, int slot0, int rows, int window,
+                                           int heads, int gqa, int hd, int kv_dim, float scale,
+                                           int kv_kind, void *stream)
+{
+    if (rows <= 0 || heads <= 0 || hd <= 0) return (int)cudaSuccess;
+    const int max_total = slot0 + rows;
+    const int first = (window == 0 || window >= max_total) ? 0 : (max_total - window);
+    const int max_n = max_total - first;
+    if (max_n <= 0) return (int)cudaSuccess;
+    const size_t smem = (size_t)(max_n + 2) * sizeof(float);
+    if (smem > 48u * 1024u) return cudaErrorInvalidValue;
+    dim3 grid((unsigned)rows, (unsigned)heads);
+    wk_attn_chunk_window_kernel<<<grid, 128, smem, (cudaStream_t)stream>>>(
+        d_q, d_gate, d_kcache, d_vcache, d_gout, slot0, window, heads, gqa, hd, kv_dim, scale, kv_kind);
+    return (int)cudaGetLastError();
+}
+
 // Address of the device-slot kernel for the graph-capture path.
 extern "C" void *wk_func_attn_decode_dyn(void) { return (void *)&wk_attn_decode_kernel_dyn; }
 

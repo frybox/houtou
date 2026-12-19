@@ -110,6 +110,12 @@ const Kernels = struct {
     /// `d_w` 是 rows*cols 个 u16（每元素 2 B）—— 设备上**没有** f32 副本，反量化
     /// 在 kernel 内部完成（mmvq.cu 的 w16 头部）。
     extern fn wk_launch_mul_mat_vec_w16(d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    /// cuBLAS/wmma BF16 批量 GEMM（dense_gemm.cu）：`x` f32 转 bf16 后与 bf16 权重
+    /// 相乘；`handle` 为 null 时走内置的 `short_bf16_gemm`（wmma tile）。输出布局
+    /// `out[t*rows + r]`（`split = rows`，`tile >= rows` 时单段）。
+    extern fn wk_dense_create(handle: *?*anyopaque, stream: ?*anyopaque, work: ?*anyopaque, bytes: usize) callconv(.c) c_int;
+    extern fn wk_dense_destroy(handle: ?*anyopaque) callconv(.c) void;
+    extern fn wk_dense_project(handle: ?*anyopaque, w: ?[*]const u8, x: ?[*]const f32, out: ?[*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, tile: c_int, split: c_int, input: ?*anyopaque, weights: ?*anyopaque, stream: ?*anyopaque) callconv(.c) c_int;
 
     /// 把十二张 IQ 码本上传到设备（src/backends/cuda/kernels/iq_tables.cu）。在任何触及
     /// IQ 类型的 kernel 之前**必须**成功：那些 kernel 通过只有本调用才会填的
@@ -125,6 +131,7 @@ const Kernels = struct {
     /// **元素**个数，缓冲区连续，这四个都与 CPU 实现逐位相同 —— 为什么必须保持
     /// 这一点见该文件的注释。
     extern fn wk_launch_scale_vec(d_x: ?[*]f32, s: f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_softcap(d_x: ?[*]f32, cap: f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_l2norm_qk_scale(d_x: ?[*]f32, nk: c_int, kd: c_int, k_offset: c_int, eps: f32, qscale: f32, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_add_resid(d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_copy_range(d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
@@ -185,6 +192,8 @@ const Kernels = struct {
     extern fn wk_launch_scale_vec_strided(d_x: ?[*]f32, offset: c_int, s: f32, n: c_int, tokens: c_int, stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_attn_decode(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_attn_chunk(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_attn_decode_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_attn_chunk_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_attn_chunk_max_rows(slot0: c_int, hd: c_int, kv_kind: c_int) callconv(.c) c_int;
     /// warp 分块 / 切分的 decode attention（实测数字见 api.h）。
     extern fn wk_launch_attn_decode_coal(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
@@ -326,6 +335,9 @@ const Launch = if (cuda_linked) struct {
     const mul_mat_vec_f32 = Kernels.wk_launch_mul_mat_vec_f32;
     const lora_apply = Kernels.wk_launch_lora_apply;
     const mul_mat_vec_w16 = Kernels.wk_launch_mul_mat_vec_w16;
+    const dense_create = Kernels.wk_dense_create;
+    const dense_destroy = Kernels.wk_dense_destroy;
+    const dense_project = Kernels.wk_dense_project;
     const matvec_rows = Kernels.wk_launch_matvec_rows;
     const mul_mat_vec_id = Kernels.wk_launch_mul_mat_vec_id;
     const situ_rows = Kernels.wk_launch_situ_rows;
@@ -334,6 +346,7 @@ const Launch = if (cuda_linked) struct {
     const deinit_tables = Kernels.wk_launch_deinit_tables;
     const tables_bytes = Kernels.wk_iq_tables_bytes;
     const scale_vec = Kernels.wk_launch_scale_vec;
+    const softcap = Kernels.wk_launch_softcap;
     const l2norm_qk_scale = Kernels.wk_launch_l2norm_qk_scale;
     /// 是转发器，不是别名。`g` 决定这次发射是被录制、被重放还是直接执行（见
     /// `graphDispatch`）；其余参数就是 kernel 自己的参数，所以调用点上的
@@ -368,6 +381,8 @@ const Launch = if (cuda_linked) struct {
     const sample_ctl_ints = Kernels.wk_sample_ctl_ints;
     const attn_decode = Kernels.wk_launch_attn_decode;
     const attn_chunk = Kernels.wk_launch_attn_chunk;
+    const attn_decode_window = Kernels.wk_launch_attn_decode_window;
+    const attn_chunk_window = Kernels.wk_launch_attn_chunk_window;
     const attn_chunk_max_rows = Kernels.wk_attn_chunk_max_rows;
     const attn_decode_dyn = Kernels.wk_launch_attn_decode_dyn;
     const attn_decode_coal = Kernels.wk_launch_attn_decode_coal;
@@ -454,6 +469,17 @@ const Launch = if (cuda_linked) struct {
         _ = .{ d_w, d_x, d_out, rows, cols, tokens, ttype, stream };
         return stubNoCudaKernels();
     }
+    fn dense_create(handle: *?*anyopaque, stream: ?*anyopaque, work: ?*anyopaque, bytes: usize) c_int {
+        _ = .{ handle, stream, work, bytes };
+        return stubNoCudaKernels();
+    }
+    fn dense_destroy(handle: ?*anyopaque) void {
+        _ = handle;
+    }
+    fn dense_project(handle: ?*anyopaque, w: ?[*]const u8, x: ?[*]const f32, out: ?[*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, tile: c_int, split: c_int, input: ?*anyopaque, weights: ?*anyopaque, stream: ?*anyopaque) c_int {
+        _ = .{ handle, w, x, out, cols, rows, tokens, kind, tile, split, input, weights, stream };
+        return stubNoCudaKernels();
+    }
     fn matvec_rows(w: [*]const u8, x: [*]const f32, y: [*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, q: [*]u8) c_int {
         _ = .{ w, x, y, cols, rows, tokens, kind, q };
         return stubNoCudaKernels();
@@ -482,6 +508,10 @@ const Launch = if (cuda_linked) struct {
     }
     fn scale_vec(d_x: ?[*]f32, s: f32, n: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, s, n, stream };
+        return stubNoCudaKernels();
+    }
+    fn softcap(d_x: ?[*]f32, cap: f32, n: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_x, cap, n, stream };
         return stubNoCudaKernels();
     }
     fn add_resid(d_dst: ?[*]f32, d_src: ?[*]const f32, n: c_int, stream: ?*anyopaque) c_int {
@@ -594,6 +624,14 @@ const Launch = if (cuda_linked) struct {
     }
     fn attn_chunk(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_gout, slot0, rows, heads, gqa, hd, kv_dim, scale, kv_kind, stream };
+        return stubNoCudaKernels();
+    }
+    fn attn_decode_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_q, d_gate, d_kcache, d_vcache, d_att, d_gout, slot, window, heads, gqa, hd, kv_dim, scale, kv_kind, stream };
+        return stubNoCudaKernels();
+    }
+    fn attn_chunk_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_q, d_gate, d_kcache, d_vcache, d_gout, slot0, rows, window, heads, gqa, hd, kv_dim, scale, kv_kind, stream };
         return stubNoCudaKernels();
     }
     /// 没有 chunk kernel 就不分块：返回 0 让 `dAttnChunk` 把 `maxrows` 留成 0、
@@ -1104,6 +1142,11 @@ pub const CudaBackend = struct {
     /// the CPU net path).
     kv_type: backend.KvType = .f32,
     cu: ?cudart.Open = null,
+    /// 绑定的 CUDA 设备序号（多卡流水线每个 stage 一个后端，各绑一张卡）。
+    device: c_int = 0,
+    /// 多设备进程中为 true：每个 vtable op 入口都会把当前设备切回本后端的设备
+    ///（单卡时省掉这次调用，热路径零开销）。
+    multi_device: bool = false,
     /// Why device init failed; re-reported from `allocScratch` so `Engine.load`
     /// turns it into a load error instead of silently running on the CPU.
     init_error: []const u8 = "cuda backend: not initialized",
@@ -1460,6 +1503,12 @@ pub const CudaBackend = struct {
     /// f32 row-dequantization target (cols floats).
     d_deq: ?*anyopaque = null,
     d_deq_bytes: usize = 0,
+    /// BF16 批量 GEMM 的 bf16 激活与 cuBLAS 句柄/工作区（`matvecBatchK`，BF16 预填充）。
+    d_bf16_in: ?*anyopaque = null,
+    d_bf16_in_bytes: usize = 0,
+    d_dense_ws: ?*anyopaque = null,
+    d_dense_ws_bytes: usize = 0,
+    dense_handle: ?*anyopaque = null,
     /// Single `int` cell the argmax kernel writes its index into.  It has to be
     /// device memory (the launcher stores through `d_out`), and it is the only
     /// per-token download the greedy path makes: 4 bytes.
@@ -1693,26 +1742,42 @@ pub const CudaBackend = struct {
         return initFromSource(alloc, g, null);
     }
 
-    /// 从统一模型源构造 CUDA 后端（引擎只经 ModelSource 加载张量）。
+    /// 从统一模型源构造 CUDA 后端（引擎只经 ModelSource 加载张量），绑定设备 0。
     pub fn initWithLoaded(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded) CudaBackend {
-        var self = initFromSource(alloc, undefined, loaded);
+        return initWithLoadedOnDevice(alloc, loaded, 0);
+    }
+
+    /// 从统一模型源构造 CUDA 后端并绑定到指定设备（多卡流水线用）。
+    pub fn initWithLoadedOnDevice(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, device: c_int) CudaBackend {
+        return initWithLoadedOnDeviceReserve(alloc, loaded, device, 3 << 30);
+    }
+
+    /// 同 `initWithLoadedOnDevice`，但设备空闲显存的加载期检查用 `want_bytes`
+    ///（流水线按自己的划分规划显存，不要求每卡固定预留 3 GiB）。
+    pub fn initWithLoadedOnDeviceReserve(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, device: c_int, want_bytes: usize) CudaBackend {
+        var self = initOn(alloc, undefined, loaded, device, want_bytes);
         self.g = undefined;
         return self;
     }
 
     /// 从统一模型源构造 CUDA 后端；`source == null` 时退回旧 GGUF 路径。
     pub fn initFromSource(alloc: std.mem.Allocator, g: *const gguf.File, source: ?*const model_source.ModelSource.Loaded) CudaBackend {
+        return initOn(alloc, g, source, 0, 3 << 30);
+    }
+
+    pub fn initOn(alloc: std.mem.Allocator, g: *const gguf.File, source: ?*const model_source.ModelSource.Loaded, device: c_int, want_bytes: usize) CudaBackend {
         var self = CudaBackend{
             .alloc = alloc,
             .cpu = if (source) |src| cpu_mod.CpuBackend.initFromSource(alloc, g, src) else cpu_mod.CpuBackend.init(alloc, g),
             .g = g,
             .source = source,
+            .device = device,
         };
         // Ask cudart for the device before touching weights, so a host with no GPU
         // fails here (and `allocScratch` reports it) rather than after a partial
         // upload.
         var cand: cudart.Open = undefined;
-        cudart.open(&cand, 3 << 30) catch |e| {
+        cudart.openOn(&cand, device, want_bytes) catch |e| {
             self.init_error = std.fmt.bufPrint(
                 &msg_buf,
                 "cuda backend: device unavailable ({s}); use --backend cpu{s}{s}",
@@ -1761,6 +1826,7 @@ pub const CudaBackend = struct {
     }
 
     pub fn deinit(self: *CudaBackend) void {
+        if (self.cu != null) self.selectDevice();
         self.reportStats("deinit");
         // The graph's stream is a non-default stream and every object it owns
         // (exec, graph, stream) must die before the context is released below.
@@ -1779,6 +1845,12 @@ pub const CudaBackend = struct {
             if (self.d_xq) |p| _ = cu.lib.Free(p);
             if (self.d_out) |p| _ = cu.lib.Free(p);
             if (self.d_deq) |p| _ = cu.lib.Free(p);
+            if (self.d_bf16_in) |p| _ = cu.lib.Free(p);
+            if (self.dense_handle) |h| Launch.dense_destroy(h);
+            if (self.d_dense_ws) |p| _ = cu.lib.Free(p);
+            self.d_bf16_in = null;
+            self.dense_handle = null;
+            self.d_dense_ws = null;
             for (self.dev_bufs.items) |r| _ = cu.lib.Free(r.ptr);
             self.dev_bufs.clearRetainingCapacity();
             self.d_act = null;
@@ -1804,7 +1876,16 @@ pub const CudaBackend = struct {
     // ==== device plumbing ===================================================
 
     fn self_(ctx: *anyopaque) *CudaBackend {
-        return @ptrCast(@alignCast(ctx));
+        const self: *CudaBackend = @ptrCast(@alignCast(ctx));
+        if (self.multi_device) {
+            if (self.cu) |*cu| _ = cu.lib.SetDevice(self.device);
+        }
+        return self;
+    }
+
+    /// 在开始使用/释放本后端前把当前 CUDA 设备切到本后端绑定的设备。
+    pub fn selectDevice(self: *CudaBackend) void {
+        if (self.cu) |*cu| _ = cu.lib.SetDevice(self.device);
     }
 
     /// 每步的控制块（计划 §1.5 的 `cell`）。**一块**设备缓冲装着捕获下来的
@@ -1951,6 +2032,40 @@ pub const CudaBackend = struct {
         }
         buf.* = np;
         cur.* = want;
+    }
+
+    /// BF16 批量投影的 cuBLAS/wmma 路径。成功返回 true（已写 `d_out`）；任何
+    /// 条件不满足（句柄不可用、对齐等）返回 false，由调用方退回标量 w16 核。
+    fn tryDenseBf16(self: *CudaBackend, w_dev: *anyopaque, d_x: [*]const f32, d_out: [*]f32, rows: usize, cols: usize, tokens: usize) bool {
+        if (tokens < 8 or rows == 0 or cols == 0) return false;
+        if ((tokens * cols) % 4 != 0) return false;
+        const cu = &(self.cu orelse return false);
+        ensureBuf(&cu.lib, &self.d_bf16_in, &self.d_bf16_in_bytes, tokens * cols * @sizeOf(u16)) catch return false;
+        if (self.dense_handle == null) {
+            ensureBuf(&cu.lib, &self.d_dense_ws, &self.d_dense_ws_bytes, 4 << 20) catch return false;
+            var h: ?*anyopaque = null;
+            if (Launch.dense_create(&h, null, self.d_dense_ws, self.d_dense_ws_bytes) == 0) {
+                self.dense_handle = h;
+            } else {
+                self.dense_handle = null; // 没有 cuBLAS：wk_dense_project 会走 short_bf16_gemm
+            }
+        }
+        const rc = Launch.dense_project(
+            self.dense_handle,
+            @ptrCast(@alignCast(w_dev)),
+            d_x,
+            d_out,
+            @intCast(cols),
+            @intCast(rows),
+            @intCast(tokens),
+            30, // WK_TT_BF16
+            @intCast(rows),
+            @intCast(rows),
+            self.d_bf16_in,
+            null,
+            null,
+        );
+        return rc == 0;
     }
 
     fn findDev(self: *CudaBackend, host: [*]const u8) ?*DevRow {
@@ -3568,7 +3683,6 @@ pub const CudaBackend = struct {
     /// (`d_xq`, group `j` at `j * actBytes(ttype, cols)`), then a single launch
     /// computes `K*rows` outputs and one download returns them.
     fn vMatvecBatchK_body(g: backend.StepCtx, ctx: *anyopaque, outBuf: backend.Buf, w: backend.LinearW, xKBuf: backend.Buf, k: usize) void {
-        _ = g;
         const self = self_(ctx);
         if (!self.gpuReady()) {
             std.debug.print("cuda backend: matvecBatchK: {s}\n", .{self.needHelp()});
@@ -3691,21 +3805,30 @@ pub const CudaBackend = struct {
                         ensureBuf(&cu.lib, &self.d_out, &self.d_out_bytes, k * rows * @sizeOf(f32)) catch return oomMsg("batchK output");
                         d_out_w = @ptrCast(@alignCast(self.d_out.?));
                     }
-                    const rcw = Launch.mul_mat_vec_w16(e.dev,
-                        base_act,
-                        d_out_w,
-                        @intCast(rows),
-                        @intCast(cols),
-                        @intCast(k),
-                        @intCast(@backingInt(q.ttype)),
-                        self.launchStream(),
-                    );
-                    if (rcw != cudart.cudaSuccess) {
-                        std.debug.print("cuda backend: mul_mat_vec({s}, K={d}) launch failed: {s}\n", .{
-                            @tagName(q.ttype), k, std.mem.span(cu.lib.errStr(rcw)),
-                        });
-                        self.clearDevBuf(outBuf);
-                        return;
+                    var launched = false;
+                    // BF16 且批量较大：走 cuBLAS（无句柄时退回 wmma `short_bf16_gemm`）。
+                    // 只在直通路径用：cuBLAS 句柄/工作区的懒分配不能落在 capture 里，
+                    // 而且这条路径的收益只对 prefill（非捕获）有意义。
+                    if (q.ttype == .bf16 and g.phase == .direct) {
+                        launched = self.tryDenseBf16(e.dev, base_act, d_out_w, rows, cols, k);
+                    }
+                    if (!launched) {
+                        const rcw = Launch.mul_mat_vec_w16(e.dev,
+                            base_act,
+                            d_out_w,
+                            @intCast(rows),
+                            @intCast(cols),
+                            @intCast(k),
+                            @intCast(@backingInt(q.ttype)),
+                            self.launchStream(),
+                        );
+                        if (rcw != cudart.cudaSuccess) {
+                            std.debug.print("cuda backend: mul_mat_vec({s}, K={d}) launch failed: {s}\n", .{
+                                @tagName(q.ttype), k, std.mem.span(cu.lib.errStr(rcw)),
+                            });
+                            self.clearDevBuf(outBuf);
+                            return;
+                        }
                     }
                     if (out_dev == null) self.downloadOut(outBuf.slice()[0 .. k * rows]);
                     self.stat_ns_batchk += durNs(t0, self.io);
@@ -4161,6 +4284,14 @@ pub const CudaBackend = struct {
         if (self.d_xqm) |p| _ = cu.lib.Free(p);
         if (self.d_out) |p| _ = cu.lib.Free(p);
         if (self.d_deq) |p| _ = cu.lib.Free(p);
+        if (self.d_bf16_in) |p| _ = cu.lib.Free(p);
+        if (self.dense_handle) |h| Launch.dense_destroy(h);
+        if (self.d_dense_ws) |p| _ = cu.lib.Free(p);
+        self.d_bf16_in = null;
+        self.d_bf16_in_bytes = 0;
+        self.dense_handle = null;
+        self.d_dense_ws = null;
+        self.d_dense_ws_bytes = 0;
         self.d_act = null;
         self.d_act_bytes = 0;
         self.d_xq = null;
@@ -4327,6 +4458,19 @@ pub const CudaBackend = struct {
         std.debug.print("L2QKCHECK nk={d} kd={d} k_off={d} total={d} worst={e:.3} at {d} (>1e-6: {d})\n", .{ nk, kd, k_offset, total, worst, worst_i, bad });
     }
 
+    fn dSoftcap(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, cap: f32) void {
+        _ = g;
+        const self = self_(ctx);
+        if (!(cap > 0) or x.len == 0) return;
+        if (self.cu != null) {
+            if (dBufPtr(x)) |px| {
+                const rc = Launch.softcap(px, cap, @intCast(x.len), self.launchStream());
+                if (rc == cudart.cudaSuccess) return;
+                self.ewLaunchFail("softcap", rc);
+            } else return;
+        }
+        cpu_mod.CpuBackend.vtable.softcap(.{}, @ptrCast(&self.cpu), x, cap);
+    }
     fn dScaleVec_body(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, s: f32) void {
         _ = g;
         const self = self_(ctx);
@@ -8040,6 +8184,82 @@ pub const CudaBackend = struct {
         }
     }
 
+    /// 滑动窗口 decode 注意力：只观看最近 `window` 行。窗口在主机端按
+    /// `first = max(0, slot+1-window)` 换算出可见行数，kernel 直接吃标量
+    /// `slot`/`window`（不参与 CUDA graph 捕获，捕获时需另做 dyn 版本）。
+    fn dAttnDecodeWindow(g: backend.StepCtx, ctx: *anyopaque, q: backend.Buf, gate: backend.Buf, kcache: backend.Buf,
+                         vcache: backend.Buf, att: backend.Buf, gout: backend.Buf, slot: usize, window: usize,
+                         heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) void {
+        const self = self_(ctx);
+        _ = g;
+        const nrows = slot + 1;
+        const cache_row_elems: usize = (backend.kvRowBytes(kv_dim, self.kv_type) + 3) / 4;
+        if (self.cu != null and heads != 0 and hd != 0 and
+            q.len >= heads * hd and gout.len >= heads * hd and
+            att.len >= nrows and kcache.len >= nrows * cache_row_elems and vcache.len >= nrows * cache_row_elems)
+        {
+            if (dBufPtr(q)) |pq| {
+                if (dBufPtr(gate)) |pgate| {
+                    if (dBufPtr(kcache)) |pk| {
+                        if (dBufPtr(vcache)) |pv| {
+                            if (dBufPtr(att)) |patt| {
+                                if (dBufPtr(gout)) |pgout| {
+                                    const rc = Launch.attn_decode_window(pq, pgate, pk, pv, patt, pgout,
+                                        @intCast(slot), @intCast(window), @intCast(heads), @intCast(gqa),
+                                        @intCast(hd), @intCast(kv_dim), scale, self.kvKind(), self.launchStream());
+                                    if (rc == cudart.cudaSuccess) return;
+                                    self.ewLaunchFail("attn_decode_window", rc);
+                                } else return;
+                            } else return;
+                        } else return;
+                    } else return;
+                } else return;
+            } else return;
+        }
+        cpu_mod.CpuBackend.vtable.attnDecodeWindow(.{}, @ptrCast(&self.cpu), q, gate, kcache, vcache, att, gout, slot, window, heads, gqa, hd, kv_dim, scale);
+    }
+
+    /// 滑动窗口 chunk（prefill）注意力：行 r 只看最近 `window` 行。
+    fn dAttnChunkWindow(g: backend.StepCtx, ctx: *anyopaque, q: backend.Buf, gate: backend.Buf, kcache: backend.Buf,
+                        vcache: backend.Buf, att: backend.Buf, gout: backend.Buf, slot0: usize, rows: usize,
+                        window: usize, heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) void {
+        const self = self_(ctx);
+        const row_len = heads * hd;
+        const n_tot = slot0 + rows;
+        const cache_row_elems: usize = (backend.kvRowBytes(kv_dim, self.kv_type) + 3) / 4;
+        const shapes_ok = rows != 0 and heads != 0 and hd != 0 and gqa != 0 and
+            q.len >= rows * row_len and gate.len >= rows * row_len and
+            gout.len >= rows * row_len and
+            kcache.len >= n_tot * cache_row_elems and vcache.len >= n_tot * cache_row_elems;
+        if (self.cu != null and shapes_ok) {
+            if (dBufPtr(q)) |pq| {
+                if (dBufPtr(gate)) |pgate| {
+                    if (dBufPtr(kcache)) |pk| {
+                        if (dBufPtr(vcache)) |pv| {
+                            if (dBufPtr(gout)) |pgout| {
+                                const rc = Launch.attn_chunk_window(pq, pgate, pk, pv, pgout,
+                                    @intCast(slot0), @intCast(rows), @intCast(window), @intCast(heads),
+                                    @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, self.kvKind(), self.launchStream());
+                                if (rc == cudart.cudaSuccess) return;
+                                self.ewLaunchFail("attn_chunk_window", rc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 回退：逐行调用窗口 decode（设备或 CPU 后端）。
+        var r: usize = 0;
+        while (r < rows) : (r += 1) {
+            dAttnDecodeWindow(g, ctx,
+                q.span(r * row_len, row_len),
+                gate.span(r * row_len, row_len),
+                kcache, vcache, att,
+                gout.span(r * row_len, row_len),
+                slot0 + r, window, heads, gqa, hd, kv_dim, scale);
+        }
+    }
+
     /// `rope64(slot)`, timed (`$WUKONG_PROF`).
     fn dRope64(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, pos: u32, base: f32) void {
         const self = self_(ctx);
@@ -8218,7 +8438,9 @@ pub const vtable = backend.Exec.VTable{
     .loadVecF32 = CudaBackend.vLoadVecF32,
     .freeVec = CudaBackend.vFreeVec,
     .attnDecode = CudaBackend.dAttnDecode,
+    .attnDecodeWindow = CudaBackend.dAttnDecodeWindow,
     .attnChunk = CudaBackend.dAttnChunk,
+    .attnChunkWindow = CudaBackend.dAttnChunkWindow,
     .gdnGamma = CudaBackend.dGdnGamma,
     .gdnPrefillCore = CudaBackend.dGdnPrefillCore,
     .copyFromHost = CudaBackend.dCopyFromHost,
@@ -8238,6 +8460,7 @@ pub const vtable = backend.Exec.VTable{
     // (aliasing a CPU body would work only because those bodies ignore ctx).
     // Each still falls back to the CPU path on a device-side failure.
     .scaleVec = CudaBackend.dScaleVec,
+    .softcap = CudaBackend.dSoftcap,
     .l2normQkScale = CudaBackend.dL2normQkScale,
     .addResid = CudaBackend.dAddResid,
     .copyRange = CudaBackend.dCopyRange,
@@ -8264,6 +8487,28 @@ const vram = @import("vram.zig");
 /// 设备当前空闲字节，查询失败返回 0。
 pub fn freeDeviceBytes() usize {
     return vram.available(null);
+}
+
+/// 可见 CUDA 设备数（`cudaGetDeviceCount`）；没有 cudart 或没有设备时返回 0。
+pub fn deviceCount() usize {
+    var out: cudart.Open = undefined;
+    out.device = 0;
+    cudart.openOn(&out, 0, 0) catch return 0;
+    defer out.lib.close();
+    var n: c_int = 0;
+    if (out.lib.GetDeviceCount(&n) != cudart.cudaSuccess or n <= 0) return 0;
+    return @intCast(n);
+}
+
+pub const DeviceInfo = struct { free: usize, total: usize, cc: u32 };
+
+/// 指定设备的 (空闲字节, 总字节, 计算能力)；查询失败返回 null。
+pub fn deviceInfo(device: c_int) ?DeviceInfo {
+    var out: cudart.Open = undefined;
+    out.device = device;
+    cudart.openOn(&out, device, 0) catch return null;
+    defer out.lib.close();
+    return .{ .free = out.free_bytes, .total = out.total_bytes, .cc = out.cc };
 }
 
 const RowIndices = extern struct { values: [backend.max_indexed_rows]c_int };

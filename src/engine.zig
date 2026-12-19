@@ -7,9 +7,10 @@ const qwen3 = @import("engines/qwen3.zig");
 const qwen35 = @import("engines/qwen35.zig");
 const inkling = @import("engines/inkling2_loop.zig");
 const deepseek41 = @import("engines/deepseek41.zig");
+const muse_glimmer = @import("engines/muse_glimmer.zig");
 const common = @import("engines/common.zig");
 pub const Sampler = @import("sampler.zig").Sampler;
-pub const Architecture = enum { qwen3, qwen35, qwen4exp, inkling2_loop, deepseek41 };
+pub const Architecture = enum { qwen3, qwen35, qwen4exp, inkling2_loop, deepseek41, muse_glimmer };
 
 pub const Probe = union(enum) { known: Architecture, unknown: []const u8 };
 
@@ -21,6 +22,7 @@ fn architectureFromName(name: []const u8) ?Architecture {
     if (std.mem.eql(u8, name, "Qwen35ForConditionalGeneration") or std.mem.eql(u8, name, "Qwen3_5ForConditionalGeneration") or std.mem.eql(u8, name, "qwen3_5") or std.mem.eql(u8, name, "qwen3_5_text")) return .qwen35;
     if (std.mem.eql(u8, name, "DeepseekV41ForCausalLM") or std.mem.eql(u8, name, "deepseek41")) return .deepseek41;
     if (std.mem.eql(u8, name, "Inkling2LoopForConditionalGeneration")) return .inkling2_loop;
+    if (std.mem.eql(u8, name, "MuseGlimmerForConditionalGeneration") or std.mem.eql(u8, name, "muse-glimmer") or std.mem.eql(u8, name, "muse_glimmer")) return .muse_glimmer;
     return null;
 }
 
@@ -67,6 +69,7 @@ pub const Engine = union(Architecture) {
     qwen4exp: @import("engines/qwen4exp.zig").Engine,
     inkling2_loop: inkling.Engine,
     deepseek41: deepseek41.Engine,
+    muse_glimmer: muse_glimmer.Engine,
 
     // Qwen3.5 在加载时登记回调，因此始终在调用者提供的最终地址上初始化。
     pub fn load(self: *Engine, arch: Architecture, arena: std.mem.Allocator, io: std.Io, path: []const u8, opts: Options) !void {
@@ -98,6 +101,12 @@ pub const Engine = union(Architecture) {
                 try self.deepseek41.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.context_size);
                 errdefer self.deepseek41.deinit();
             },
+            .muse_glimmer => {
+                if (opts.mtp) return error.UnsupportedOption;
+                self.* = .{ .muse_glimmer = undefined };
+                try self.muse_glimmer.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.context_size);
+                errdefer self.muse_glimmer.deinit();
+            },
         }
         switch (self.*) {
             inline else => |*e| e.sampler = Sampler.init(opts.sampling),
@@ -124,6 +133,7 @@ pub const Engine = union(Architecture) {
             .qwen4exp => |*e| e.loaded.ggufFile(),
             .deepseek41 => |*e| e.loaded.ggufFile(),
             .inkling2_loop => |*e| e.loaded.ggufFile(),
+            .muse_glimmer => |*e| e.loaded.ggufFile(),
         };
     }
 
@@ -135,6 +145,7 @@ pub const Engine = union(Architecture) {
             .qwen4exp => |*e| &e.loaded.source,
             .deepseek41 => |*e| &e.loaded.source,
             .inkling2_loop => |*e| &e.loaded.source,
+            .muse_glimmer => |*e| &e.loaded.source,
         };
     }
 
@@ -146,6 +157,7 @@ pub const Engine = union(Architecture) {
             .qwen4exp => |*e| e.loaded,
             .deepseek41 => |*e| e.loaded,
             .inkling2_loop => |*e| e.loaded,
+            .muse_glimmer => |*e| e.loaded,
         };
     }
 
@@ -156,6 +168,7 @@ pub const Engine = union(Architecture) {
             .qwen4exp => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
             .deepseek41 => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
             .inkling2_loop => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
+            .muse_glimmer => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
         };
     }
 
@@ -166,6 +179,7 @@ pub const Engine = union(Architecture) {
             .qwen4exp => |*e| e.loaded.chat_template,
             .deepseek41 => |*e| e.loaded.chat_template,
             .inkling2_loop => |*e| e.loaded.chat_template,
+            .muse_glimmer => |*e| e.loaded.chat_template,
         };
     }
 
@@ -176,6 +190,7 @@ pub const Engine = union(Architecture) {
             .qwen4exp => |*e| e.loaded.architecture,
             .deepseek41 => |*e| e.loaded.architecture,
             .inkling2_loop => |*e| e.loaded.architecture,
+            .muse_glimmer => |*e| e.loaded.architecture,
         };
     }
 
@@ -183,7 +198,7 @@ pub const Engine = union(Architecture) {
         return switch (self.*) {
             .qwen3 => |*e| common.generate(e.driver(), a, e.io, prompt, n, on_token, ctx),
             .qwen35 => |*e| e.generateConfigured(a, prompt, n, on_token, ctx, diagnostics),
-            inline .qwen4exp, .inkling2_loop, .deepseek41 => |*e| e.generate(a, prompt, n, on_token, ctx),
+            inline .qwen4exp, .inkling2_loop, .deepseek41, .muse_glimmer => |*e| e.generate(a, prompt, n, on_token, ctx),
         };
     }
 
@@ -192,7 +207,7 @@ pub const Engine = union(Architecture) {
         return switch (self.*) {
             .qwen3 => |*e| common.generateUntil(e.driver(), a, e.io, prompt, n, on_token, ctx, halt),
             .qwen35 => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
-            inline .qwen4exp, .inkling2_loop, .deepseek41 => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
+            inline .qwen4exp, .inkling2_loop, .deepseek41, .muse_glimmer => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
         };
     }
 
@@ -201,7 +216,7 @@ pub const Engine = union(Architecture) {
         return switch (self.*) {
             .qwen3 => qwen3.Engine.max_seq,
             .qwen35 => |*e| e.limit,
-            inline .qwen4exp, .inkling2_loop, .deepseek41 => |*e| e.limit,
+            inline .qwen4exp, .inkling2_loop, .deepseek41, .muse_glimmer => |*e| e.limit,
         };
     }
 
@@ -224,7 +239,7 @@ test "从 GGUF 元数据选择架构，未知名称在解除映射后仍可读" 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "qwen3", "qwen35", "qwen4exp", "inkling2_loop", "deepseek41", "other" }) |name| {
+    for ([_][]const u8{ "qwen3", "qwen35", "qwen4exp", "inkling2_loop", "deepseek41", "muse_glimmer", "other" }) |name| {
         var data: std.Io.Writer.Allocating = .init(a);
         defer data.deinit();
         const w = &data.writer;

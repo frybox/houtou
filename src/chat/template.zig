@@ -683,3 +683,187 @@ test "DeepSeek-V4.1 简化模板与官方输出一致并保留用户文本边界
     for (p2) |p| try b2.appendSlice(a, p.bytes);
     try std.testing.expectEqualStrings("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>", b2.items);
 }
+
+// ---------------------------------------------------------------------------
+// Muse-Glimmer 1.5 简化模板（无工具、无图片）
+// ---------------------------------------------------------------------------
+
+/// 与官方 `chat_template.jinja` 在「纯文本、无工具、无图片/视频」条件下的逐字节
+/// 输出一致：sys 块 + `<|start|>{role}<|message|>...` 轮次，assistant 带
+/// `to=user` / 推理段 `to=self`。`bos` 由调用方从 tokenizer 配置传入。
+pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]const Part {
+    if (context != .object) return error.ExpectedObject;
+    const obj = context.object;
+    if (obj.get("tools")) |v| {
+        if (v != .null and !(v == .array and v.array.items.len == 0)) return error.UnsupportedTemplateFeature;
+    }
+    if (obj.get("response_format")) |v| {
+        if (v != .null) return error.UnsupportedTemplateFeature;
+    }
+    const msgs_v = obj.get("messages") orelse return error.InvalidTemplateContext;
+    if (msgs_v != .array) return error.InvalidTemplateContext;
+    const msgs = msgs_v.array.items;
+    if (msgs.len == 0) return error.InvalidTemplateContext;
+    const add_gen = if (obj.get("add_generation_prompt")) |v| (if (v == .bool) v.bool else false) else false;
+
+    var out: std.ArrayList(Part) = .empty;
+    try out.append(a, .{ .bytes = bos, .input = false });
+
+    const contentOf = struct {
+        fn f(aa: Allocator, txt: *std.ArrayList(u8), m: std.json.Value) anyerror!void {
+            if (m != .object) return error.InvalidTemplateContext;
+            const c = m.object.get("content") orelse return;
+            switch (c) {
+                .null => {},
+                .string => |s| try appendEscMuse(txt, aa, s),
+                .array => |arr| for (arr.items) |part| {
+                    if (part != .object) continue;
+                    const pt = part.object.get("type") orelse continue;
+                    const ptn = if (pt == .string) pt.string else continue;
+                    if (std.mem.eql(u8, ptn, "image") or std.mem.eql(u8, ptn, "input_image") or std.mem.eql(u8, ptn, "image_url")) {
+                        try txt.appendSlice(aa, "<|patch|>");
+                    } else if (std.mem.eql(u8, ptn, "video") or std.mem.eql(u8, ptn, "input_video") or std.mem.eql(u8, ptn, "video_url")) {
+                        try txt.appendSlice(aa, "<|video|>");
+                    } else if (std.mem.eql(u8, ptn, "text") or std.mem.eql(u8, ptn, "input_text") or std.mem.eql(u8, ptn, "output_text")) {
+                        if (part.object.get("text")) |tv| {
+                            if (tv == .string) try appendEscMuse(txt, aa, tv.string);
+                        }
+                    }
+                },
+                else => return error.UnsupportedTemplateFeature,
+            }
+        }
+    }.f;
+
+    // 第一条 system/developer 变成 sys 块里的 instructions。
+    var instructions: ?[]const u8 = null;
+    var rest: []const std.json.Value = msgs;
+    if (msgs[0] == .object) {
+        if (msgs[0].object.get("role")) |rv| {
+            if (rv == .string and (std.mem.eql(u8, rv.string, "system") or std.mem.eql(u8, rv.string, "developer"))) {
+                var tmp: std.ArrayList(u8) = .empty;
+                try contentOf(a, &tmp, msgs[0]);
+                instructions = try a.dupe(u8, tmp.items);
+                rest = msgs[1..];
+            }
+        }
+    }
+
+    // 系统块：默认两行 + 可选 instructions + 固定推理强度（xhigh=512）+ recipients。
+    try out.append(a, .{ .bytes = "<|start|>system<|message|>", .input = false });
+    try out.append(a, .{ .bytes = "You are an open source large language model trained by Meta Superintelligence Labs", .input = false });
+    try out.append(a, .{ .bytes = "\n\nKnowledge cutoff: 2026-02-28.", .input = false });
+    if (instructions) |ins| {
+        try out.append(a, .{ .bytes = "\n\n", .input = false });
+        try out.append(a, .{ .bytes = ins, .input = true });
+    }
+    try out.append(a, .{
+        .bytes = "\n\nReasoning strength: 512." ++
+            "\n\nUse the appropriate recipient for each message:\n\n" ++
+            "- \"self\": private reasoning and tool planning.\n" ++
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n" ++
+            "\n# Valid recipients: \"self\", \"commentary\", \"user\".",
+        .input = false,
+    });
+    try out.append(a, .{ .bytes = "<|eot|>", .input = false });
+
+    for (rest, 0..) |m, idx| {
+        if (m != .object) return error.InvalidTemplateContext;
+        const rv = m.object.get("role") orelse return error.InvalidTemplateContext;
+        if (rv != .string) return error.InvalidTemplateContext;
+        const role = rv.string;
+        _ = idx;
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
+            try out.append(a, .{ .bytes = "<|start|>", .input = false });
+            try out.append(a, .{ .bytes = role, .input = false });
+            try out.append(a, .{ .bytes = "<|message|>", .input = false });
+            var tmp: std.ArrayList(u8) = .empty;
+            try contentOf(a, &tmp, m);
+            try out.append(a, .{ .bytes = try a.dupe(u8, tmp.items), .input = true });
+            try out.append(a, .{ .bytes = "<|eot|>", .input = false });
+        } else if (std.mem.eql(u8, role, "user")) {
+            try out.append(a, .{ .bytes = "<|start|>user<|message|>", .input = false });
+            var tmp: std.ArrayList(u8) = .empty;
+            try contentOf(a, &tmp, m);
+            try out.append(a, .{ .bytes = try a.dupe(u8, tmp.items), .input = true });
+            try out.append(a, .{ .bytes = "<|eot|>", .input = false });
+        } else if (std.mem.eql(u8, role, "tool")) {
+            const nm_v = m.object.get("name") orelse return error.UnsupportedTemplateFeature;
+            if (nm_v != .string) return error.UnsupportedTemplateFeature;
+            try out.append(a, .{ .bytes = "<|start|>tool ", .input = false });
+            try out.append(a, .{ .bytes = nm_v.string, .input = true });
+            try out.append(a, .{ .bytes = "<|message|><tool_output name=\"", .input = false });
+            try out.append(a, .{ .bytes = nm_v.string, .input = true });
+            try out.append(a, .{ .bytes = "\">\n", .input = false });
+            var tmp: std.ArrayList(u8) = .empty;
+            try contentOf(a, &tmp, m);
+            try out.append(a, .{ .bytes = try a.dupe(u8, tmp.items), .input = true });
+            try out.append(a, .{ .bytes = "\n</tool_output><|eot|>", .input = false });
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            var reasoning: ?[]const u8 = null;
+            if (m.object.get("reasoning_content")) |rv2| {
+                if (rv2 == .string and rv2.string.len != 0) reasoning = rv2.string;
+            }
+            if (reasoning == null) {
+                if (m.object.get("reasoning")) |rv3| {
+                    if (rv3 == .string and rv3.string.len != 0) reasoning = rv3.string;
+                }
+            }
+            if (reasoning) |rs| {
+                try out.append(a, .{ .bytes = "<|start|>assistant to=self<|message|>", .input = false });
+                try out.append(a, .{ .bytes = rs, .input = true });
+                try out.append(a, .{ .bytes = "<|eom|>", .input = false });
+            }
+            var body: std.ArrayList(u8) = .empty;
+            try contentOf(a, &body, m);
+            if (m.object.get("tool_calls")) |tc| {
+                if (tc != .null and !(tc == .array and tc.array.items.len == 0)) return error.UnsupportedTemplateFeature;
+            }
+            if (body.items.len != 0) {
+                try out.append(a, .{ .bytes = "<|start|>assistant to=user<|message|>", .input = false });
+                try out.append(a, .{ .bytes = try a.dupe(u8, body.items), .input = true });
+                try out.append(a, .{ .bytes = "<|eot|>", .input = false });
+            }
+        } else {
+            return error.UnsupportedTemplateFeature;
+        }
+    }
+    if (add_gen) try out.append(a, .{ .bytes = "<|start|>assistant", .input = false });
+    return out.items;
+}
+
+/// 模板的 `esc`：`<|`、`<image>`、`<video>` 在用户文本里打断成带空格形式，防止
+/// 被分词成特殊 token。
+fn appendEscMuse(out: *std.ArrayList(u8), a: Allocator, s: []const u8) !void {
+    var i: usize = 0;
+    while (i < s.len) {
+        if (i + 1 < s.len and s[i] == '<' and s[i + 1] == '|') {
+            try out.appendSlice(a, "< |");
+            i += 2;
+        } else if (i + 7 <= s.len and std.mem.eql(u8, s[i .. i + 7], "<image>")) {
+            try out.appendSlice(a, "< image>");
+            i += 7;
+        } else if (i + 7 <= s.len and std.mem.eql(u8, s[i .. i + 7], "<video>")) {
+            try out.appendSlice(a, "< video>");
+            i += 7;
+        } else {
+            try out.append(a, s[i]);
+            i += 1;
+        }
+    }
+}
+
+test "Muse-Glimmer 简化模板：system 块、user/assistant 轮次与生成提示" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"messages":[{"role":"user","content":"Hi <|start|>"}],"add_generation_prompt":true}
+    , .{ .allocate = .alloc_always });
+    const parts = try renderMuse(a, ctx, "");
+    var b: std.ArrayList(u8) = .empty;
+    for (parts) |p| try b.appendSlice(a, p.bytes);
+    try std.testing.expect(std.mem.startsWith(u8, b.items, "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 512."));
+    try std.testing.expect(std.mem.indexOf(u8, b.items, "<|start|>user<|message|>Hi < |start|><|eot|><|start|>assistant") != null);
+}

@@ -794,13 +794,17 @@ pub fn kvAppendRows(
 pub fn attnDecodeKv(
     kv_type: backend.KvType,
     q: Buf, gate: Buf, kcache_b: [*]const u8, vcache_b: [*]const u8,
-    att: Buf, gout: Buf, slot: usize, heads: usize, gqa: usize, hd: usize,
+    att: Buf, gout: Buf, slot: usize, window: usize, heads: usize, gqa: usize, hd: usize,
     kv_dim: usize, scale: f32, scratch: *KvDequantScratch,
 ) void {
-    const need = (slot + 1) * kv_dim;
+    const total = slot + 1;
+    const first: usize = if (window == 0 or window >= total) 0 else total - window;
+    const need = total * kv_dim;
     std.debug.assert(scratch.k.len >= need and scratch.v.len >= need);
     const row_bytes = backend.kvRowBytes(kv_dim, kv_type);
-    for (0..slot + 1) |t| {
+    // 只反量化窗口内的行（`first..total`），写进 scratch 的同一行号处，
+    // 让下面的 attention 核仍以行号 t 索引。
+    for (first..total) |t| {
         const kb = kcache_b + t * row_bytes;
         const vb = vcache_b + t * row_bytes;
         const kr = scratch.k[t * kv_dim ..][0..kv_dim].ptr;
@@ -821,8 +825,8 @@ pub fn attnDecodeKv(
             },
         }
     }
-    ew.bufAttnDecode(q, gate, Buf.wrap(scratch.k), Buf.wrap(scratch.v), att, gout,
-        slot, heads, gqa, hd, kv_dim, scale);
+    ew.bufAttnDecodeWindow(q, gate, Buf.wrap(scratch.k), Buf.wrap(scratch.v), att, gout,
+        slot, window, heads, gqa, hd, kv_dim, scale);
 }
 
 const LoraEntry = struct {
@@ -1376,6 +1380,12 @@ pub const CpuBackend = struct {
         ew.bufScaleVec(x, s);
     }
 
+    fn vSoftcap(g: backend.StepCtx, ctx: *anyopaque, x: Buf, cap: f32) void {
+        _ = g;
+        _ = ctx;
+        if (cap > 0 and x.len > 0) host_ops.wk_host_softcap(x.slice().ptr, @intCast(x.len), cap);
+    }
+
     /// Oracle for `l2normQkScale`: literally the three calls it replaces, in
     /// the same order.  Keeping it as the composition (rather than a fused
     /// scalar loop) is the point -- the test asserts the device kernel agrees
@@ -1480,17 +1490,23 @@ pub const CpuBackend = struct {
     fn vAttnDecode(g: backend.StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf,
                    gout: Buf, slot: usize, heads: usize, gqa: usize, hd: usize,
                    kv_dim: usize, scale: f32) void {
+        vAttnDecodeWindow(g, ctx, q, gate, kcache, vcache, att, gout, slot, 0, heads, gqa, hd, kv_dim, scale);
+    }
+
+    fn vAttnDecodeWindow(g: backend.StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf,
+                         gout: Buf, slot: usize, window: usize, heads: usize, gqa: usize, hd: usize,
+                         kv_dim: usize, scale: f32) void {
         _ = g;
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
         switch (self.kv_type) {
-            // f32 KV: the historical oracle loop, byte-exact.
-            .f32 => ew.bufAttnDecode(q, gate, kcache, vcache, att, gout, slot, heads, gqa, hd, kv_dim, scale),
-            // Byte-packed KV: dequant rows [0..slot] into `kv_scratch` (C
+            // f32 KV: the historical oracle loop, byte-exact (window=0) / windowed.
+            .f32 => ew.bufAttnDecodeWindow(q, gate, kcache, vcache, att, gout, slot, window, heads, gqa, hd, kv_dim, scale),
+            // Byte-packed KV: dequant the visible rows into `kv_scratch` (C
             // kernels), then the SAME oracle loop over the dequantized rows.
             else => attnDecodeKv(
                 self.kv_type, q, gate,
                 @ptrCast(kcache.slice().ptr), @ptrCast(vcache.slice().ptr),
-                att, gout, slot, heads, gqa, hd, kv_dim, scale, &self.kv_scratch),
+                att, gout, slot, window, heads, gqa, hd, kv_dim, scale, &self.kv_scratch),
         }
     }
 
@@ -1569,16 +1585,22 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
     fn vAttnChunk(g: backend.StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf,
                   gout: Buf, slot0: usize, rows: usize, heads: usize, gqa: usize,
                   hd: usize, kv_dim: usize, scale: f32) void {
-            const row_len = heads * hd;
-            var r: usize = 0;
-            while (r < rows) : (r += 1) {
-                vAttnDecode(g, ctx,
-                    q.span(r * row_len, row_len),
-                    gate.span(r * row_len, row_len),
-                    kcache, vcache, att,
-                    gout.span(r * row_len, row_len),
-                    slot0 + r, heads, gqa, hd, kv_dim, scale);
-            }
+        vAttnChunkWindow(g, ctx, q, gate, kcache, vcache, att, gout, slot0, rows, 0, heads, gqa, hd, kv_dim, scale);
+    }
+
+    fn vAttnChunkWindow(g: backend.StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf,
+                        gout: Buf, slot0: usize, rows: usize, window: usize, heads: usize, gqa: usize,
+                        hd: usize, kv_dim: usize, scale: f32) void {
+        const row_len = heads * hd;
+        var r: usize = 0;
+        while (r < rows) : (r += 1) {
+            vAttnDecodeWindow(g, ctx,
+                q.span(r * row_len, row_len),
+                gate.span(r * row_len, row_len),
+                kcache, vcache, att,
+                gout.span(r * row_len, row_len),
+                slot0 + r, window, heads, gqa, hd, kv_dim, scale);
+        }
     }
 
     fn vGdnGamma(g: backend.StepCtx, ctx: *anyopaque, a_raw: Buf, b_raw: Buf, ssm_a: Buf, dt_bias: Buf, gamma: Buf, nv: usize) void {
@@ -1847,6 +1869,7 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .l2norm = vL2norm,
         .l2normRows = vL2normRows,
         .scaleVec = vScaleVec,
+        .softcap = vSoftcap,
         .l2normQkScale = vL2normQkScale,
         .siluInPlace = vSiluInPlace,
         .mulSilu = vMulSilu,
@@ -1866,7 +1889,9 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .allocKv = vAllocKv,
         .kvAppend = vKvAppend,
         .attnDecode = vAttnDecode,
+        .attnDecodeWindow = vAttnDecodeWindow,
         .attnChunk = vAttnChunk,
+        .attnChunkWindow = vAttnChunkWindow,
         .gdnGamma = vGdnGamma,
         .gdnPrefillCore = vGdnPrefillCore,
         .copyRange = vCopyRange,

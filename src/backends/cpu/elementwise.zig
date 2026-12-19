@@ -440,6 +440,44 @@ pub fn bufAttnDecode(q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf, gout
         gout.slice(), slot, heads, gqa, hd, kv_dim, scale);
 }
 
+/// 滑动窗口版 `attnDecodeKernel`：只 attend cache 行 `[first, slot]`，
+/// 其中 `first = max(0, slot+1-window)`（`window == 0` 表示不限窗口）。
+/// 与 `attnDecodeKernel` 的区别只在可见行范围；score/softmax/PV 的顺序不变
+///（按行号递增），所以 `window >= slot+1` 时结果逐位相同。
+pub fn attnDecodeWindowKernel(q: []const f32, gate: []const f32, kcache: []const f32, vcache: []const f32,
+                             att: []f32, gout: []f32, slot: usize, window: usize, heads: usize, gqa: usize,
+                             hd: usize, kv_dim: usize, scale: f32) void {
+    const total = slot + 1;
+    const first: usize = if (window == 0 or window >= total) 0 else total - window;
+    for (0..heads) |h| {
+        const kvh = h / gqa;
+        const qs = q[h * hd ..][0..hd];
+        const scores = att[0 .. total - first];
+        for (first..total) |t| {
+            const ks = kcache[t * kv_dim + kvh * hd ..][0..hd];
+            var acc: f32 = 0;
+            for (qs, ks) |a, b| acc += a * b;
+            scores[t - first] = acc * scale;
+        }
+        softmax(scores);
+        var accv: [256]f32 = @splat(0);
+        for (first..total) |t| {
+            const w = scores[t - first];
+            const vs = vcache[t * kv_dim + kvh * hd ..][0..hd];
+            for (vs, 0..) |vv, j| accv[j] += w * vv;
+        }
+        @memcpy(gout[h * hd ..][0..hd], accv[0..hd]);
+    }
+    mulSigmoidVec(gout, gate);
+}
+
+pub fn bufAttnDecodeWindow(q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf, gout: Buf,
+                           slot: usize, window: usize, heads: usize, gqa: usize, hd: usize,
+                           kv_dim: usize, scale: f32) void {
+    attnDecodeWindowKernel(q.slice(), gate.slice(), kcache.slice(), vcache.slice(), att.slice(),
+        gout.slice(), slot, window, heads, gqa, hd, kv_dim, scale);
+}
+
 pub fn bufGdnGamma(a_raw: Buf, b_raw: Buf, ssm_a: Buf, dt_bias: Buf, gamma: Buf, nv: usize) void {
     gdnGammaKernel(a_raw.slice(), b_raw.slice(), ssm_a.slice(), dt_bias.slice(), gamma.slice(), nv);
 }
@@ -518,4 +556,42 @@ test "bufDeinterleaveQG matches the per-head copyRange form it replaced" {
 
     try std.testing.expectEqualSlices(f32, want_q, q);
     try std.testing.expectEqualSlices(f32, want_gate, gate);
+}
+
+test "滑动窗口注意力：window=0 与旧核逐位一致，window=N 只统计最近 N 行" {
+    const heads = 2;
+    const gqa = 2;
+    const hd = 8;
+    const kv_dim = 16;
+    const slot = 11;
+    const total = slot + 1;
+    var q: [heads * hd]f32 = undefined;
+    var gate: [heads * hd]f32 = undefined;
+    var kc: [total * kv_dim]f32 = undefined;
+    var vc: [total * kv_dim]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    for (&q) |*v| v.* = rnd.float(f32) - 0.5;
+    for (&gate) |*v| v.* = rnd.float(f32) * 4 - 2;
+    for (&kc) |*v| v.* = rnd.float(f32) - 0.5;
+    for (&vc) |*v| v.* = rnd.float(f32) - 0.5;
+    var a0: [total]f32 = undefined;
+    var a1: [total]f32 = undefined;
+    var g0: [heads * hd]f32 = undefined;
+    var g1: [heads * hd]f32 = undefined;
+    attnDecodeKernel(&q, &gate, &kc, &vc, &a0, &g0, slot, heads, gqa, hd, kv_dim, 0.25);
+    attnDecodeWindowKernel(&q, &gate, &kc, &vc, &a1, &g1, slot, 0, heads, gqa, hd, kv_dim, 0.25);
+    for (g0, g1) |x, y| try std.testing.expectEqual(x, y);
+    // window=4：结果应与"只把最近 4 行拷进一个 4 行 cache、slot=3"的旧核一致
+    var wc_k: [4 * kv_dim]f32 = undefined;
+    var wc_v: [4 * kv_dim]f32 = undefined;
+    @memcpy(&wc_k, kc[(total - 4) * kv_dim ..][0 .. 4 * kv_dim]);
+    @memcpy(&wc_v, vc[(total - 4) * kv_dim ..][0 .. 4 * kv_dim]);
+    var a2: [total]f32 = undefined;
+    var g2: [heads * hd]f32 = undefined;
+    attnDecodeWindowKernel(&q, &gate, &kc, &vc, &a2, &g2, slot, 4, heads, gqa, hd, kv_dim, 0.25);
+    var a3: [4]f32 = undefined;
+    var g3: [heads * hd]f32 = undefined;
+    attnDecodeKernel(&q, &gate, &wc_k, &wc_v, &a3, &g3, 3, heads, gqa, hd, kv_dim, 0.25);
+    for (g2, g3) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
 }

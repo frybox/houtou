@@ -382,6 +382,8 @@ pub const OpenError = error{
 
 /// A validated, usable CUDA device plus the resolved runtime entry points.
 pub const Open = struct {
+    /// 该句柄绑定的 CUDA 设备序号（`openOn` 指定）。
+    device: c_int = 0,
     lib: Lib,
     /// Device name, NUL-trimmed.  Stored inline so it does not alias the
     /// missing-symbol accumulator buffer.
@@ -409,7 +411,13 @@ pub const Open = struct {
 /// case, `out.missing` holds the names.  `out` is written even when an error is
 /// returned so the caller can quote the partially-filled fields.
 pub fn open(out: *Open, want_bytes: usize) OpenError!void {
+    return openOn(out, 0, want_bytes);
+}
+
+/// 与 `open` 相同，但绑定到指定设备（多卡流水线每张卡一个后端句柄）。
+pub fn openOn(out: *Open, device: c_int, want_bytes: usize) OpenError!void {
     out.* = .{
+        .device = device,
         .lib = undefined,
         .cc = 0,
         .free_bytes = 0,
@@ -495,10 +503,11 @@ pub fn open(out: *Open, want_bytes: usize) OpenError!void {
     // --- device validation ---------------------------------------------------
     var count: c_int = 0;
     if (L.GetDeviceCount(&count) != cudaSuccess or count <= 0) return error.NoDevice;
-    if (L.SetDevice(0) != cudaSuccess) return error.NoDevice;
+    if (device < 0 or device >= count) return error.NoDevice;
+    if (L.SetDevice(device) != cudaSuccess) return error.NoDevice;
 
     var prop: DeviceProp = std.mem.zeroes(DeviceProp);
-    if (L.GetDeviceProperties(&prop, 0) != cudaSuccess) return error.NoDevice;
+    if (L.GetDeviceProperties(&prop, device) != cudaSuccess) return error.NoDevice;
     const nm = prop.nameSlice();
     out.name_len = @min(nm.len, out.name_buf.len);
     @memcpy(out.name_buf[0..out.name_len], nm[0..out.name_len]);

@@ -27,6 +27,7 @@ pub const engines = struct {
     pub const inkling2_loop = @import("engines/inkling2_loop.zig");
     pub const qwen3 = @import("engines/qwen3.zig");
     pub const deepseek41 = @import("engines/deepseek41.zig");
+    pub const muse_glimmer = @import("engines/muse_glimmer.zig");
 };
 pub const engine = @import("engine.zig");
 pub const quant_dequant = @import("quant_dequant.zig");
@@ -132,6 +133,7 @@ test {
     _ = @import("engines/inkling2_loop.zig");
     _ = @import("engines/qwen4exp.zig");
     _ = @import("engines/deepseek41.zig");
+    _ = @import("engines/muse_glimmer.zig");
     _ = @import("backends/relative_attention.zig");
     _ = @import("backends/cuda/row_graph.zig");
     _ = @import("backends/cpu/host_ops.zig");

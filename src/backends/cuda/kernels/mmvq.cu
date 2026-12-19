@@ -678,6 +678,62 @@ __global__ void wk_k_mul_mat_vec_w16(const unsigned char *__restrict__ w,
     out[(size_t)t * rows + r] = wk_dot_row_w16(ttype, wrow, xrow, cols);
 }
 
+// f16/bf16 weights x f32 activation, warp-per-row cooperative (decode hot path).
+// One warp owns one output row; lanes stride 4 elements at a time (8-byte weight
+// load + 16-byte float4 activation load -> coalesced), then the warp reduces with
+// shuffles.  The previous one-thread-per-row mapping (`wk_k_mul_mat_vec_w16` above)
+// made the 32 lanes of a warp read 32 *different* rows: uncoalesced, ~1 sector per
+// lane, which starves the weight streaming that decode is bound by.  The
+// reduction order is a tree (1 ulp off the left-to-right fold); prefill does not
+// use this kernel (cuBLAS GEMM path) and decode does not require bit-exactness
+// against the CPU (see AGENTS.md 4).
+template <int WARPS>
+__global__ void wk_k_mul_mat_vec_w16_coop(const unsigned char *__restrict__ w,
+                                          const float *__restrict__ x,
+                                          float *__restrict__ out,
+                                          int rows, int cols, int tokens, int ttype) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * WARPS + warp;
+    if (row >= rows) return;
+    const uint16_t *wrow = reinterpret_cast<const uint16_t *>(w) + (size_t)row * (size_t)cols;
+    const int vec_end = cols & ~3;
+    const int gt = gridDim.y > 0 ? (int)gridDim.y : 1;
+    const int tok_begin = tokens * (int)blockIdx.y / gt;
+    const int tok_end = tokens * ((int)blockIdx.y + 1) / gt;
+    for (int t = tok_begin; t < tok_end; ++t) {
+        const float *xrow = x + (size_t)t * (size_t)cols;
+        float acc = 0.0f;
+        for (int c = lane * 4; c < vec_end; c += 128) {
+            const uint2 raww = *reinterpret_cast<const uint2 *>(wrow + c);
+            const float4 xv = *reinterpret_cast<const float4 *>(xrow + c);
+            if (ttype == WK_TT_BF16) {
+                acc = fmaf(__uint_as_float((raww.x & 0xffffu) << 16), xv.x, acc);
+                acc = fmaf(__uint_as_float((raww.x >> 16) << 16), xv.y, acc);
+                acc = fmaf(__uint_as_float((raww.y & 0xffffu) << 16), xv.z, acc);
+                acc = fmaf(__uint_as_float((raww.y >> 16) << 16), xv.w, acc);
+            } else {
+                const __half2 h0 = *reinterpret_cast<const __half2 *>(&raww.x);
+                const __half2 h1 = *reinterpret_cast<const __half2 *>(&raww.y);
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                acc = fmaf(f0.x, xv.x, acc);
+                acc = fmaf(f0.y, xv.y, acc);
+                acc = fmaf(f1.x, xv.z, acc);
+                acc = fmaf(f1.y, xv.w, acc);
+            }
+        }
+        for (int c = vec_end + lane; c < cols; c += 32) {
+            const float wv = ttype == WK_TT_BF16
+                ? __uint_as_float((uint32_t)wrow[c] << 16)
+                : __half2float(__ushort_as_half(wrow[c]));
+            acc = fmaf(wv, xrow[c], acc);
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) out[(size_t)t * rows + row] = acc;
+    }
+}
+
 // f32 weights x f32 activation, same one-thread-per-element mapping.
 __global__ void wk_k_mul_mat_vec_f32(const float *__restrict__ w,
                                       const float *__restrict__ x,
@@ -1481,6 +1537,15 @@ extern "C" int wk_launch_mul_mat_vec_w16(const void *d_w, const float *d_x,
     cudaStream_t stream = (cudaStream_t)stream_v;
     if (rows <= 0 || cols <= 0 || tokens <= 0) return (int)cudaSuccess;
     if (ttype != WK_TT_F16 && ttype != WK_TT_BF16) return (int)cudaErrorInvalidValue;
+    // Decode（及小批量 <= 8）：warp-per-row 协作核，合并读取；需要 4 元素对齐
+    // （uint2 权重 / float4 激活），模型所有投影宽度都是 4 的倍数。
+    if (tokens <= 8 && cols >= 64 && (cols & 3) == 0) {
+        constexpr int kWarps = 4;
+        const int blocks = (rows + kWarps - 1) / kWarps;
+        wk_k_mul_mat_vec_w16_coop<kWarps><<<blocks, kWarps * 32, 0, stream>>>(
+            (const unsigned char *)d_w, d_x, d_out, rows, cols, tokens, ttype);
+        return (int)cudaGetLastError();
+    }
     const int threads = 256;
     const int total = rows * tokens;
     const int blocks = (total + threads - 1) / threads;
