@@ -391,6 +391,230 @@ fn matrixFromView(o: *backend.MatvecContext, tv: model_source.TensorView, cols: 
     return .{ .bytes = data, .cols = cols, .rows = rows, .planes = planes, .kind = tv.ttype, .device = dev };
 }
 
+// ---------------------------------------------------------------------------
+// 多卡流水线：按显存动态划分层区间（纯函数，带单测）
+// ---------------------------------------------------------------------------
+
+/// 单层权重字节数：所有上传到设备的矩阵字节（含专家平面）之和。
+fn matrixBytes(m: Matrix) usize {
+    return m.bytes.len;
+}
+fn layerDeviceBytes(w: *const Layer) usize {
+    var total: usize = 0;
+    for ([_]*const Matrix{ &w.pre.up, &w.pre.down.a, &w.router, &w.experts.a, &w.down, &w.sg, &w.su, &w.sd }) |m| total += matrixBytes(m.*);
+    if (w.pre.down.b) |*m| total += matrixBytes(m.*);
+    if (w.post.down.b) |*m| total += matrixBytes(m.*);
+    total += matrixBytes(w.post.up);
+    total += matrixBytes(w.post.down.a);
+    switch (w.mixer) {
+        .linear => |*l| {
+            total += matrixBytes(l.qkvz.a);
+            if (l.qkvz.b) |*m| total += matrixBytes(m.*);
+            total += matrixBytes(l.ba.a);
+            if (l.ba.b) |*m| total += matrixBytes(m.*);
+            total += matrixBytes(l.out);
+        },
+        .attn => |*at| {
+            total += matrixBytes(at.q) + matrixBytes(at.k) + matrixBytes(at.v) + matrixBytes(at.out) +
+                matrixBytes(at.iq) + matrixBytes(at.ik);
+        },
+    }
+    if (w.experts.b) |*up| total += matrixBytes(up.*);
+    // 每层的小向量（norm/conv 等）在 Graph 中按 f32 上传，也计入。
+    total += (w.pre.norm.len + w.post.norm.len + w.shared_gate.len) * @sizeOf(f32);
+    switch (w.mixer) {
+        .linear => |l| total += (l.conv.len + l.norm.len + l.dt.len + l.decay.len) * @sizeOf(f32),
+        .attn => |at| total += (at.qn.len + at.kn.len + at.iqn.len + at.ikn.len) * @sizeOf(f32),
+    }
+    return total;
+}
+
+/// 一个流水线 stage：一个设备（`dev < 0` 表示 CPU/host）及其连续层区间。
+pub const StageSpan = struct {
+    /// 设备下标（对应调用方传入的显存容量数组）；-1 表示 host。
+    dev: i32,
+    begin: usize,
+    end: usize,
+};
+
+pub const StagePlan = struct {
+    /// 长度 = 设备数；有效前缀为 `spans[0..span_count]`。
+    spans: []StageSpan,
+    span_count: usize,
+    /// 全部层是否都能放在设备上；否则 `host_begin` 起的剩余层归 host stage。
+    all_on_devices: bool,
+    host_begin: usize,
+};
+
+/// 把总预算 `budget` 按容量比例分给单卡（用 128 位乘法避免 64 位溢出）。
+fn scaledAllow(budget: usize, cap: usize, max_cap: usize) usize {
+    if (max_cap == 0) return cap;
+    const t: u128 = @as(u128, budget) * @as(u128, cap) / @as(u128, max_cap);
+    return @min(cap, @max(@as(usize, 1), @as(usize, @intCast(@min(t, @as(u128, cap))))));
+}
+
+fn stagePlanTry(layer_bytes: []const usize, caps: []const usize, allow: []const usize, out: []StageSpan) ?usize {
+    const n = layer_bytes.len;
+    const nd = caps.len;
+    for (out) |*s| s.* = .{ .dev = -1, .begin = 0, .end = 0 };
+    var layer: usize = 0;
+    var stage: usize = 0;
+    for (0..nd) |d| {
+        const start = layer;
+        var used: usize = 0;
+        while (layer < n) {
+            const b = layer_bytes[layer];
+            if (used + b > allow[d] or used + b > caps[d]) break;
+            used += b;
+            layer += 1;
+        }
+        if (layer > start) {
+            out[stage] = .{ .dev = @intCast(d), .begin = start, .end = layer };
+            stage += 1;
+        }
+    }
+    if (layer != n) return null;
+    return stage;
+}
+
+/// 按层字节和每设备可用显存规划连续层区间。
+///
+/// 先按容量比例做均衡：二分查找每个容量单元允许的字节预算 `T`，设备 `d`
+/// 的可用预算为 `T * caps[d] / max_cap`（等容量卡即每卡 `T`），贪心顺序装入。
+/// 若全部层无法装入设备，则按满容量贪心装入前缀，剩余层返回给 host stage
+///（`all_on_devices = false`，`host_begin` 指向第一个放到 host 的层）。
+/// 返回的 `spans` 覆盖所有设备 stage；host stage 由调用方以 `[host_begin, n)`
+/// 追加。
+pub fn planStages(a: A, layer_bytes: []const usize, caps: []const usize) !StagePlan {
+    const n = layer_bytes.len;
+    const nd = caps.len;
+    if (n == 0) return error.InvalidConfig;
+    const spans = try a.alloc(StageSpan, nd);
+    errdefer a.free(spans);
+    for (spans) |*sp| sp.* = .{ .dev = -1, .begin = 0, .end = 0 };
+    var max_cap: usize = 0;
+    var total_cap: usize = 0;
+    var total_bytes: usize = 0;
+    for (caps) |c| {
+        max_cap = @max(max_cap, c);
+        total_cap +|= c;
+    }
+    for (layer_bytes) |b| total_bytes +|= b;
+    const allow = try a.alloc(usize, nd);
+    defer a.free(allow);
+    if (nd != 0 and total_cap >= total_bytes) {
+        // 二分最小预算，使全部层可装入。
+        var lo: usize = 1;
+        var hi: usize = total_bytes;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            for (0..nd) |d| allow[d] = scaledAllow(mid, caps[d], max_cap);
+            if (stagePlanTry(layer_bytes, caps, allow, spans) != null) hi = mid else lo = mid + 1;
+        }
+        for (0..nd) |d| allow[d] = scaledAllow(lo, caps[d], max_cap);
+        if (stagePlanTry(layer_bytes, caps, allow, spans)) |count| {
+            return .{ .spans = spans, .span_count = count, .all_on_devices = true, .host_begin = n };
+        }
+    }
+    // 放不下全部：满容量贪心装入前缀，其余层归 host。
+    @memcpy(allow, caps);
+    var count: usize = 0;
+    {
+        const n_layers = layer_bytes.len;
+        var layer: usize = 0;
+        for (0..nd) |d| {
+            const start = layer;
+            var used: usize = 0;
+            while (layer < n_layers) {
+                const b = layer_bytes[layer];
+                if (used + b > caps[d]) break;
+                used += b;
+                layer += 1;
+            }
+            if (layer > start) {
+                spans[count] = .{ .dev = @intCast(d), .begin = start, .end = layer };
+                count += 1;
+            }
+        }
+    }
+    const host_begin: usize = if (count > 0) spans[count - 1].end else 0;
+    return .{ .spans = spans, .span_count = count, .all_on_devices = host_begin == n, .host_begin = host_begin };
+}
+
+/// 加载第 `i` 层的全部权重。`offload=true` 时矩阵只留主机视图（CPU 冷专家 /
+/// host stage）；否则通过 `l.o` 上传到该 stage 的设备。
+const LayerDims = struct {
+    d: usize,
+    hc: usize,
+    rank: usize,
+    ne: usize,
+    ff: usize,
+    sf: usize,
+    conv: usize,
+    nv: usize,
+    dim: usize,
+    taps: usize,
+    heads: usize,
+    hd: usize,
+    kv: usize,
+    ih: usize,
+    idim: usize,
+    budget: usize,
+};
+
+fn loadLayer(l: Loader, dm: LayerDims, i: usize, ratio: u64, is_recur: bool, offload: bool) !Layer {
+    var w: Layer = undefined;
+    w.dec_a = null;
+    w.dec_up = null;
+    w.dec_down = null;
+    var buf: [40]u8 = undefined;
+    var l2 = l;
+    l2.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{i});
+    w.pre = try HC.load(l2, "hc_attn", dm.d, dm.hc, dm.rank, false);
+    w.post = try HC.load(l2, "hc_ffn", dm.d, dm.hc, dm.rank, false);
+    w.router = try l2.matrix("ffn_gate_inp.weight", dm.d, dm.ne, 1);
+    w.experts = if (offload)
+        try l2.pairHost("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", dm.d, dm.ff, dm.ff, dm.ne)
+    else
+        try l2.pair("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", dm.d, dm.ff, dm.ff, dm.ne);
+    w.down = if (offload) try l2.matrixHost("ffn_down_exps.weight", dm.ff, dm.d, dm.ne) else try l2.matrix("ffn_down_exps.weight", dm.ff, dm.d, dm.ne);
+    w.shared_gate = try l2.vec("ffn_gate_inp_shexp.weight", dm.d);
+    w.sg = try l2.matrix("ffn_gate_shexp.weight", dm.d, dm.sf, 1);
+    w.su = try l2.matrix("ffn_up_shexp.weight", dm.d, dm.sf, 1);
+    w.sd = try l2.matrix("ffn_down_shexp.weight", dm.sf, dm.d, 1);
+    if (is_recur) {
+        w.mixer = .{
+            .linear = .{
+                .qkvz = try l2.pair("attn_qkv_gate", "attn_qkv", "attn_gate", dm.d, dm.conv, dm.nv * dm.dim, 1),
+                .ba = try l2.pair("ssm_beta_alpha", "ssm_beta", "ssm_alpha", dm.d, dm.nv, dm.nv, 1),
+                .out = try l2.matrix("ssm_out.weight", dm.nv * dm.dim, dm.d, 1),
+                .conv = try l2.vec("ssm_conv1d.weight", dm.conv * dm.taps),
+                .dt = try l2.vec("ssm_dt.bias", dm.nv),
+                .decay = try l2.vec("ssm_a", dm.nv),
+                .norm = try l2.vec("ssm_norm.weight", dm.dim),
+            },
+        };
+    } else {
+        if (ratio < 2 or dm.budget % ratio != 0) return error.InvalidConfig;
+        w.mixer = .{
+            .attn = .{
+                .ratio = ratio,
+                .q = try l2.matrix("attn_q.weight", dm.d, 2 * dm.heads * dm.hd, 1),
+                .k = try l2.matrix("attn_k.weight", dm.d, dm.kv * dm.hd, 1),
+                .v = try l2.matrix("attn_v.weight", dm.d, dm.kv * dm.hd, 1),
+                .out = try l2.matrix("attn_output.weight", dm.heads * dm.hd, dm.d, 1),
+                .qn = try l2.vec("attn_q_norm.weight", dm.hd),
+                .kn = try l2.vec("attn_k_norm.weight", dm.hd),
+                .iq = try l2.matrix("indexer.q_proj.weight", dm.d, dm.ih * dm.idim, 1),
+                .ik = try l2.matrix("indexer.k_proj.weight", dm.d, dm.idim, 1),
+                .iqn = try l2.vec("indexer.q_norm.weight", dm.idim),
+                .ikn = try l2.vec("indexer.k_norm.weight", dm.idim),
+            },
+        };
+    }
+    return w;
+}
+
 /// 引擎与模型存储格式之间的唯一接口：按 GGUF 逻辑张量名取值，
 /// GGUF 分片与 HF safetensors 的差异（命名映射、权重重排、拼接/拆分）
 /// 都在 model_source 的适配层里完成。
@@ -597,7 +821,7 @@ pub const HC = struct {
             .down = if (head) .{ .a = try l.matrix(prefix ++ "_down.weight", d * hc, r, 1), .split = r } else try l.pair(prefix ++ "_down_inject", prefix ++ "_down", prefix ++ "_inject", d * hc, r, hc, 1),
         };
     }
-    fn mix(h: HC, a: A, e: *Engine, res: []const f32) !struct { x: []f32, inject: []const f32 } {
+    fn mix(h: HC, a: A, e: *Engine, o: *backend.MatvecContext, res: []const f32) !struct { x: []f32, inject: []const f32 } {
         const tn = if (prof_on) nowNs() else 0;
         const xn = try a.alloc(f32, res.len);
         for (0..e.hc) |s| {
@@ -605,21 +829,21 @@ pub const HC = struct {
             rms(xn[i..][0..e.d], res[i..][0..e.d], h.norm[i..][0..e.d], e.eps);
         }
         if (prof_on) prof_hc_norm_ns += nowNs() - tn;
-        const lo = try h.down.apply(a, &e.o, xn, 0);
+        const lo = try h.down.apply(a, o, xn, 0);
         ops.wk_host_silu_div(lo.ptr, ci(h.down.split), @floatFromInt(e.hc));
         const x = try a.alloc(f32, e.d);
         const tg = if (prof_on) nowNs() else 0;
-        if (e.o == .cuda and e.hc_xn_dev != null) {
+        if (o.* == .cuda and e.hc_xn_dev != null) {
             if (comptime backend.cuda_built) {
-                try e.o.copyToDevice(@ptrCast(e.hc_xn_dev.?), std.mem.sliceAsBytes(xn));
-                try e.o.applyToDevice(h.up, lo[0..h.down.split], e.hc_gates_dev.?);
+                try o.copyToDevice(@ptrCast(e.hc_xn_dev.?), std.mem.sliceAsBytes(xn));
+                try o.applyToDevice(h.up, lo[0..h.down.split], e.hc_gates_dev.?);
                 if (wk_launch_hc_gate_v2(e.hc_xn_dev.?, e.hc_gates_dev.?, e.hc_y_dev.?, ci(e.d), ci(e.hc), null) != 0) return error.CudaMatvecFailed;
-                try e.o.copyFromDevice(std.mem.sliceAsBytes(x), @ptrCast(e.hc_y_dev.?));
+                try o.copyFromDevice(std.mem.sliceAsBytes(x), @ptrCast(e.hc_y_dev.?));
             } else return error.CudaNotBuilt;
         } else {
-            const gates = try projected(a, &e.o, h.up, lo[0..h.down.split], 0);
+            const gates = try projected(a, o, h.up, lo[0..h.down.split], 0);
             var gate_ctx = HcGate{ .y = x.ptr, .x = xn.ptr, .gate = gates.ptr, .n = e.d, .streams = e.hc };
-            const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else &e.o;
+            const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else o;
             pool.parallelMap(&gate_ctx, HcGate.run, e.d);
         }
         if (prof_on) prof_hc_gate_ns += nowNs() - tg;
@@ -749,6 +973,17 @@ pub const Engine = struct {
     attn_gate_dev: ?[*]f32 = null,
     attn_out_dev: ?[*]f32 = null,
     attn_att_dev: ?[*]f32 = null,
+    // ---- 多卡流水线：stage 设备、层区间与各自的 MatvecContext ----
+    /// 每个 stage 的 CUDA 设备号；<0 表示 CPU/host stage。为空表示单设备原路径。
+    stage_dev: []c_int = &.{},
+    stage_begin: []usize = &.{},
+    stage_end: []usize = &.{},
+    /// 每个 stage 的上下文（stage 0 即 `e.o`；host stage 指向 CPU 上下文）。
+    stage_ctx: []*backend.MatvecContext = &.{},
+    /// 本引擎拥有、需在 deinit 释放的 stage 上下文（stage 1..N-1）。
+    stage_owned: []*backend.MatvecContext = &.{},
+    /// 测试用：多卡路径预填充末块把末行 logits 拷到这个主机缓冲。
+    staged_logits_out: ?[]f32 = null,
     sampler: Sampler,
     limit: usize,
     eos: u32,
@@ -829,8 +1064,22 @@ pub const Engine = struct {
     }
 
     pub fn loadWithVram(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32) !void {
+        return e.loadVramImpl(parent, path, io, threads, kind, kt, want_mtp, max_vram, context_size, null, null);
+    }
+    /// 测试/调试用：显式指定 stage 设备列表（覆盖环境变量与自动探测）。
+    /// `host_from` 非 null 时强制该层起的余层归 host stage（测试 host stage）。
+    pub fn loadWithStageDevices(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, context_size: ?u32, devices: []const c_int, host_from: ?usize) !void {
+        return e.loadVramImpl(parent, path, io, threads, kind, kt, want_mtp, null, context_size, devices, host_from);
+    }
+    fn loadVramImpl(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32, devices_override: ?[]const c_int, host_from_override: ?usize) !void {
         if (max_vram != null and (kind != .cuda or !backend.cuda_built)) return error.UnsupportedVramLimit;
         e.nextn = null;
+        e.stage_dev = &.{};
+        e.stage_begin = &.{};
+        e.stage_end = &.{};
+        e.stage_ctx = &.{};
+        e.stage_owned = &.{};
+        e.staged_logits_out = null;
         e.host_o = null;
         e.vram_budget = null;
         e.low_vram = false;
@@ -935,6 +1184,28 @@ pub const Engine = struct {
         const wide = e.hc * e.d;
         const conv = (2 * e.nk + e.nv) * e.dim;
         const weight_bytes = M.weightBytes("per_layer_token_embd.weight");
+        const trunk = all - mtp;
+        const dims = LayerDims{ .d = e.d, .hc = e.hc, .rank = rank, .ne = ne, .ff = ff, .sf = sf, .conv = conv, .nv = e.nv, .dim = e.dim, .taps = e.taps, .heads = e.heads, .hd = e.hd, .kv = e.kv, .ih = e.ih, .idim = e.idim, .budget = e.budget };
+        // 多卡流水线：>=2 张可见 CUDA 卡且可用时，按显存动态划分层区间。
+        if (backend.cuda_built) {
+            if (try e.planStagedLoad(a, io, M, dims, ratios, recur, trunk, kt, model_limit, context_size, max_vram, devices_override, host_from_override)) |plan| {
+                try e.loadStaged(a, io, threads, M, dims, .{
+                    .ratios = ratios,
+                    .recur = recur,
+                    .mtp = mtp,
+                    .want_mtp = want_mtp,
+                    .vocab = vocab,
+                    .wide = wide,
+                    .conv = conv,
+                    .ff = ff,
+                    .sf = sf,
+                    .ne = ne,
+                    .rank = rank,
+                    .trunk = trunk,
+                }, kt, plan);
+                return;
+            }
+        }
         const offload = try e.initMatvec(a, io, threads, kind, wide, conv, ff, sf, vocab, ne, max_vram, weight_bytes);
         var l = Loader{ .a = a, .o = &e.o, .loaded = M };
         // 小显存下从主机读取命中的词嵌入行，把整表省下的显存给热专家。
@@ -944,59 +1215,11 @@ pub const Engine = struct {
         if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
         e.head = try l.matrix(if (try l.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, vocab, 1);
         e.final = try HC.load(l, "output_hc", e.d, e.hc, rank, true);
-        const trunk = all - mtp;
         const use_mtp = want_mtp and kind == .cuda and backend.cuda_built and mtp == 1 and !offload;
         const layers = try a.alloc(Layer, trunk + @intFromBool(use_mtp));
         e.layers = layers[0..trunk];
         for (layers, 0..) |*w, i| {
-            w.dec_a = null;
-            w.dec_up = null;
-            w.dec_down = null;
-            var buf: [40]u8 = undefined;
-            l.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{i});
-            w.pre = try HC.load(l, "hc_attn", e.d, e.hc, rank, false);
-            w.post = try HC.load(l, "hc_ffn", e.d, e.hc, rank, false);
-            w.router = try l.matrix("ffn_gate_inp.weight", e.d, ne, 1);
-            w.experts = if (offload)
-                try l.pairHost("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne)
-            else
-                try l.pair("ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", e.d, ff, ff, ne);
-            w.down = if (offload) try l.matrixHost("ffn_down_exps.weight", ff, e.d, ne) else try l.matrix("ffn_down_exps.weight", ff, e.d, ne);
-            w.shared_gate = try l.vec("ffn_gate_inp_shexp.weight", e.d);
-            w.sg = try l.matrix("ffn_gate_shexp.weight", e.d, sf, 1);
-            w.su = try l.matrix("ffn_up_shexp.weight", e.d, sf, 1);
-            w.sd = try l.matrix("ffn_down_shexp.weight", sf, e.d, 1);
-            if (recur[i] != 0) {
-                w.mixer = .{
-                    .linear = .{
-                        .qkvz = try l.pair("attn_qkv_gate", "attn_qkv", "attn_gate", e.d, conv, e.nv * e.dim, 1),
-                        .ba = try l.pair("ssm_beta_alpha", "ssm_beta", "ssm_alpha", e.d, e.nv, e.nv, 1),
-                        .out = try l.matrix("ssm_out.weight", e.nv * e.dim, e.d, 1),
-                        .conv = try l.vec("ssm_conv1d.weight", conv * e.taps),
-                        .dt = try l.vec("ssm_dt.bias", e.nv),
-                        .decay = try l.vec("ssm_a", e.nv),
-                        .norm = try l.vec("ssm_norm.weight", e.dim),
-                    },
-                };
-            } else {
-                const ratio = ratios[i];
-                if (ratio < 2 or e.budget % ratio != 0) return error.InvalidConfig;
-                w.mixer = .{
-                    .attn = .{
-                        .ratio = ratio,
-                        .q = try l.matrix("attn_q.weight", e.d, 2 * e.heads * e.hd, 1),
-                        .k = try l.matrix("attn_k.weight", e.d, e.kv * e.hd, 1),
-                        .v = try l.matrix("attn_v.weight", e.d, e.kv * e.hd, 1),
-                        .out = try l.matrix("attn_output.weight", e.heads * e.hd, e.d, 1),
-                        .qn = try l.vec("attn_q_norm.weight", e.hd),
-                        .kn = try l.vec("attn_k_norm.weight", e.hd),
-                        .iq = try l.matrix("indexer.q_proj.weight", e.d, e.ih * e.idim, 1),
-                        .ik = try l.matrix("indexer.k_proj.weight", e.d, e.idim, 1),
-                        .iqn = try l.vec("indexer.q_norm.weight", e.idim),
-                        .ikn = try l.vec("indexer.k_norm.weight", e.idim),
-                    },
-                };
-            }
+            w.* = try loadLayer(l, dims, i, ratios[i], recur[i] != 0, offload);
         }
         if (use_mtp) {
             var buf: [40]u8 = undefined;
@@ -1057,6 +1280,330 @@ pub const Engine = struct {
         errdefer e.deinitStage();
         try e.initCache(a);
         if (offload and e.cache == null) std.debug.print("[qwen4exp] 热专家槽：0\n", .{});
+    }
+
+
+    // -----------------------------------------------------------------------
+    // 多卡流水线：规划与加载
+    // -----------------------------------------------------------------------
+
+    /// 单层 KV/状态缓存的配置级字节估算（规划用，不依赖已加载的 Layer）。
+    fn stagedLayerCacheBytes(e: *const Engine, is_recur: bool, ratio: usize, cap: usize, kt: backend.KvType) usize {
+        if (is_recur) {
+            const state = e.nv * e.dim * e.dim;
+            const hist = (e.taps - 1) * (2 * e.nk + e.nv) * e.dim;
+            return align256(state * 4) + align256(hist * 4);
+        }
+        const kv_row = backend.kvRowBytes(e.hd * e.kv, kt);
+        const nfloats = (cap * kv_row + 3) / 4;
+        var total = align256(nfloats * 4) * 2;
+        if (cap > e.budget) {
+            total += align256(cap * e.idim * 4);
+            total += align256((cap / ratio) * e.idim * 4);
+        }
+        return total;
+    }
+
+    /// 图临时区峰值估算（配置级，用于规划显存预留）。
+    fn stagedScratchBytes(e: *const Engine, batch: usize, ff: usize, sf: usize) usize {
+        const n = @max(batch, 1);
+        const mix = n * e.d * e.hc * 4 + n * e.d * 8;
+        const splits = @min(@as(usize, 33), @max(@as(usize, 2), 768 / n));
+        const qg = n * 2 * e.heads * e.hd * 4;
+        const partial = n * e.heads * splits * (e.hd + 2) * 4;
+        const attn = 2 * qg + partial + n * e.d * 8 + n * e.idim * 8;
+        const moe = n * e.top * (e.d + ff) * 4 + n * e.d * 8 + n * sf * 16;
+        const shared = n * sf * 16;
+        const peak = @max(@max(mix, attn), @max(moe, shared));
+        return peak + align256(32 << 20);
+    }
+
+    /// 预填充批宽（多卡 staged 路径）。
+    fn stagedBatch(e: *const Engine) usize {
+        const env = @import("../process_env.zig");
+        const want: usize = if (env.get("WUKONG_QWEN4_BATCH_K")) |v| std.fmt.parseInt(usize, v, 10) catch 512 else 512;
+        return @max(@as(usize, 1), @min(@min(want, e.limit), CudaGraph.max_batch));
+    }
+
+    const StagedPlan = struct {
+        devs: []c_int,
+        begin: []usize,
+        end: []usize,
+    };
+
+    /// 判断是否启用多卡流水线并规划层区间。返回 null 表示走单设备原路径。
+    /// 仅在 CUDA、无 --max-vram、可见设备 >= 2 且至少一层能放到设备上时启用。
+    fn planStagedLoad(
+        e: *Engine,
+        a: A,
+        io: std.Io,
+        M: *const Model,
+        dims: LayerDims,
+        ratios: []const u64,
+        recur: []const u64,
+        trunk: usize,
+        kt: backend.KvType,
+        model_limit: usize,
+        context_size: ?u32,
+        max_vram: ?usize,
+        devices_override: ?[]const c_int,
+        host_from_override: ?usize,
+    ) !?StagedPlan {
+        const env = @import("../process_env.zig");
+        if (comptime !backend.cuda_built) return null;
+        if (max_vram != null) return null;
+        if (env.get("WUKONG_QWEN4_NO_STAGE")) |v| if (!std.mem.eql(u8, v, "0")) return null;
+        // deviceInfo() 会临时切换当前线程设备；返回前恢复为 0（单设备路径假设设备 0）。
+        defer _ = backend.selectCudaDevice(0);
+        const ndev = backend.cudaDeviceCount();
+        if (ndev == 0) return null;
+        var dev_list: std.ArrayList(c_int) = .empty;
+        defer dev_list.deinit(a);
+        if (devices_override) |ov| {
+            for (ov) |d| if (d < 0 or d >= @as(c_int, @intCast(ndev))) return error.InvalidConfig;
+            try dev_list.appendSlice(a, ov);
+        } else if (ndev < 2) return null else if (env.get("WUKONG_QWEN4_DEVICES")) |v| {
+            var it = std.mem.tokenizeAny(u8, v, ", \t");
+            while (it.next()) |tok| {
+                const d = std.fmt.parseInt(c_int, tok, 10) catch return error.InvalidConfig;
+                if (d < 0 or d >= @as(c_int, @intCast(ndev))) return error.InvalidConfig;
+                try dev_list.append(a, d);
+            }
+        } else {
+            for (0..ndev) |i| try dev_list.append(a, @intCast(i));
+        }
+        if (dev_list.items.len < 2) return null;
+        // 多卡路径的上下文上限：--ctx-size 或默认 8192。
+        var cap: usize = @min(model_limit, @as(usize, 8192));
+        if (context_size) |cs| {
+            if (cs == 0 or cs > model_limit) return error.ContextLengthExceeded;
+            cap = cs;
+        }
+        if (cap == 0) return error.InvalidConfig;
+        const batch = @max(@as(usize, 1), @min(cap, CudaGraph.max_batch));
+
+        // 用临时 CPU 上下文与临时 arena 量出每种层签名（递推/注意力、压缩比）
+        // 的权重字节数，随后释放临时副本。
+        var sz_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer sz_arena.deinit();
+        const sz_a = sz_arena.allocator();
+        var dummy = try backend.initCpuMatvec(sz_a, io, 1, 1);
+        defer dummy.deinit();
+        const lsz = Loader{ .a = sz_a, .o = &dummy, .loaded = M };
+        var sigs: [32]u64 = undefined;
+        var sig_bytes: [32]usize = undefined;
+        var nsig: usize = 0;
+        const layer_w_bytes = try a.alloc(usize, trunk);
+        for (0..trunk) |i| {
+            const ratio: usize = @intCast(ratios[i]);
+            const is_recur = recur[i] != 0;
+            const sig: u64 = if (is_recur) 0xFFFF_FFFF else @intCast(ratio);
+            var found: ?usize = null;
+            for (0..nsig) |j| {
+                if (sigs[j] == sig) {
+                    found = sig_bytes[j];
+                    break;
+                }
+            }
+            if (found == null) {
+                const w = try loadLayer(lsz, dims, i, ratios[i], is_recur, true);
+                found = layerDeviceBytes(&w);
+                if (nsig < sigs.len) {
+                    sigs[nsig] = sig;
+                    sig_bytes[nsig] = found.?;
+                    nsig += 1;
+                }
+            }
+            layer_w_bytes[i] = found.?;
+        }
+        const plan_bytes = try a.alloc(usize, trunk);
+        for (0..trunk) |i| {
+            const ratio: usize = @intCast(ratios[i]);
+            const cache = e.stagedLayerCacheBytes(recur[i] != 0, ratio, cap, kt);
+            plan_bytes[i] = layer_w_bytes[i] + cache;
+        }
+        const reserve = (512 << 20) + stagedScratchBytes(e, batch, dims.ff, dims.sf) + (64 << 20);
+        const caps = try a.alloc(usize, dev_list.items.len);
+        defer a.free(caps);
+        for (dev_list.items, 0..) |d, i| {
+            const info = backend.cudaDeviceInfo(d) orelse {
+                caps[i] = 0;
+                continue;
+            };
+            caps[i] = if (info.free > reserve) info.free - reserve else 0;
+        }
+        const plan = try planStages(a, plan_bytes, caps);
+        if (plan.span_count == 0) {
+            a.free(plan.spans);
+            return null;
+        }
+        var span_count = plan.span_count;
+        var host_begin = plan.host_begin;
+        var all_on_devices = plan.all_on_devices;
+        if (host_from_override) |hf| {
+            if (hf == 0 or hf >= trunk) return error.InvalidConfig;
+            // 截断到 host_from：其后的层强制归 host stage。
+            var keep: usize = 0;
+            while (keep < span_count and plan.spans[keep].begin < hf) : (keep += 1) {
+                plan.spans[keep].end = @min(plan.spans[keep].end, hf);
+            }
+            span_count = keep;
+            if (span_count == 0) return error.InvalidConfig;
+            host_begin = hf;
+            all_on_devices = false;
+        }
+        const has_host = !all_on_devices;
+        const n_stages = span_count + @intFromBool(has_host);
+        const devs = try a.alloc(c_int, n_stages);
+        const begin = try a.alloc(usize, n_stages);
+        const end = try a.alloc(usize, n_stages);
+        for (0..span_count) |k| {
+            devs[k] = dev_list.items[@intCast(plan.spans[k].dev)];
+            begin[k] = plan.spans[k].begin;
+            end[k] = plan.spans[k].end;
+        }
+        if (has_host) {
+            devs[n_stages - 1] = -1;
+            begin[n_stages - 1] = host_begin;
+            end[n_stages - 1] = trunk;
+        }
+        e.limit = cap;
+        return .{ .devs = devs, .begin = begin, .end = end };
+    }
+
+    /// 多卡流水线加载：按 stage 把层权重上传到各自的卡；放不下的余层以 host
+    /// stage 形式加载（CPU 权重，device=null）。embed 放首卡，head/final 放
+    /// 末 stage，PLE 的 key/value 放 PLE 层所在 stage（ngram 表留主机）。
+    fn loadStaged(
+        e: *Engine,
+        a: A,
+        io: std.Io,
+        threads: usize,
+        M: *const Model,
+        dims: LayerDims,
+        L: struct {
+            ratios: []const u64,
+            recur: []const u64,
+            mtp: u64,
+            want_mtp: bool,
+            vocab: usize,
+            wide: usize,
+            conv: usize,
+            ff: usize,
+            sf: usize,
+            ne: usize,
+            rank: usize,
+            trunk: usize,
+        },
+        kt: backend.KvType,
+        plan: StagedPlan,
+    ) !void {
+        _ = kt;
+        const n_stages = plan.devs.len;
+        e.stage_dev = plan.devs;
+        e.stage_begin = plan.begin;
+        e.stage_end = plan.end;
+        e.stage_ctx = try a.alloc(*backend.MatvecContext, n_stages);
+        var owned: std.ArrayList(*backend.MatvecContext) = .empty;
+        errdefer {
+            for (owned.items) |c| c.deinit();
+        }
+        // stage 0 上下文：e.o（绑定首个设备）
+        _ = backend.selectCudaDevice(e.stage_dev[0]);
+        _ = try e.initMatvec(a, io, threads, .cuda, L.wide, L.conv, L.ff, L.sf, L.vocab, L.ne, null, 0);
+        e.stage_ctx[0] = &e.o;
+        const cols_ctx = @max(L.wide, @max(L.conv, @max(L.ff, @max(L.sf, @max(e.nv * e.dim, e.heads * e.hd)))));
+        const rows_ctx = @max(L.vocab, @max(L.conv + e.nv * e.dim, @max(L.wide, @max(L.ne, 2 * L.ff))));
+        for (1..n_stages) |k| {
+            if (e.stage_dev[k] >= 0) {
+                _ = backend.selectCudaDevice(e.stage_dev[k]);
+                const ctx = try a.create(backend.MatvecContext);
+                ctx.* = try backend.MatvecContext.initWithBudget(a, io, .cuda, threads, cols_ctx, rows_ctx, null);
+                try owned.append(a, ctx);
+                e.stage_ctx[k] = ctx;
+            } else {
+                // host stage 用 CPU 上下文（独立线程池）；若 host_o 已存在则复用。
+                if (e.host_o == null) e.host_o = try backend.initCpuMatvec(a, io, threads, L.wide);
+                e.stage_ctx[k] = &e.host_o.?;
+            }
+        }
+        e.stage_owned = try owned.toOwnedSlice(a);
+        errdefer {
+            for (e.stage_owned) |c| c.deinit();
+            e.stage_owned = &.{};
+        }
+
+        // 上传各 stage 的层权重
+        const trunk = L.trunk;
+        const layers = try a.alloc(Layer, trunk);
+        e.layers = layers;
+        for (0..n_stages) |k| {
+            const dev = e.stage_dev[k];
+            if (dev >= 0) _ = backend.selectCudaDevice(dev);
+            const lk = Loader{ .a = a, .o = e.stage_ctx[k], .loaded = M };
+            for (e.stage_begin[k]..e.stage_end[k]) |i| {
+                layers[i] = try loadLayer(lk, dims, i, L.ratios[i], L.recur[i] != 0, dev < 0);
+            }
+        }
+
+        // 设备 0：embed；末 stage：head/final
+        _ = backend.selectCudaDevice(e.stage_dev[0]);
+        var l0 = Loader{ .a = a, .o = &e.o, .loaded = M };
+        e.embed = try l0.matrixWithUpload("token_embd.weight", e.d, L.vocab, 1, true);
+        if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
+        const last_k = n_stages - 1;
+        if (e.stage_dev[last_k] >= 0) _ = backend.selectCudaDevice(e.stage_dev[last_k]);
+        var ll = Loader{ .a = a, .o = e.stage_ctx[last_k], .loaded = M };
+        e.head = try ll.matrix(if (try ll.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, L.vocab, 1);
+        e.final = try HC.load(ll, "output_hc", e.d, e.hc, L.rank, true);
+
+        // PLE：表留主机，key/value 与数学向量在 PLE 层所在 stage
+        if (try M.infoUintList(a, "ple.layers")) |ids| {
+            if (ids.len != 1 or ids[0] >= trunk) return error.InvalidConfig;
+            const ple_layer: usize = ids[0];
+            const pk_stage = e.stageOfLayer(ple_layer);
+            if (e.stage_dev[pk_stage] >= 0) _ = backend.selectCudaDevice(e.stage_dev[pk_stage]);
+            var lp = Loader{ .a = a, .o = e.stage_ctx[pk_stage], .loaded = M };
+            lp.base = "";
+            const s = try lp.src("per_layer_token_embd.weight");
+            const width = try uint(M, "embedding_length_per_layer_input");
+            if (s.dims.len != 2 or s.dims[0] != width) return error.InvalidMatrixShape;
+            const rows: usize = @intCast(s.dims[1]);
+            const table: Matrix = if (s.ttype == .f8_e4m3) .{ .bytes = s.data, .cols = width, .rows = rows, .planes = 1, .kind = .f8_e4m3 } else try matrixFromView(&e.o, s, width, rows, 1, false);
+            if (table.kind != .f8_e4m3 and !table.canReadRow()) return error.UnsupportedEmbedding;
+            const scale = if (try lp.find("per_layer_token_embd.scale") != null) (try lp.vec("per_layer_token_embd.scale", 1))[0] else 1;
+            const sizes = try arr(a, M, "ple.head_vocab_sizes");
+            const offsets = try arr(a, M, "ple.head_offsets");
+            const mul = try arr(a, M, "ple.layer_multipliers");
+            const per = try uint(M, "ple.heads_per_ngram");
+            const taps = try uint(M, "ple.conv_kernel");
+            if (mul.len != try uint(M, "ple.ngram_size") or mul.len < 2 or sizes.len != (mul.len - 1) * per or offsets.len != sizes.len or sizes.len * width != e.d) return error.InvalidConfig;
+            for (sizes, offsets) |sz, off| if (sz == 0 or off > table.rows or sz > table.rows - off) return error.InvalidConfig;
+            var buf: [40]u8 = undefined;
+            lp.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{ple_layer});
+            e.ple = .{
+                .layer = ple_layer,
+                .scale = scale,
+                .mul = mul,
+                .sizes = sizes,
+                .offsets = offsets,
+                .table = table,
+                .per = per,
+                .eos = @intCast(M.infoUint("ple.eos_token_id") orelse return error.InvalidConfig),
+                .taps = taps,
+                .key = try lp.matrix("ple_key.weight", e.d, L.wide, 1),
+                .value = try lp.matrix("ple_value.weight", e.d, e.d, 1),
+                .kn = try lp.vec("ple_norm_key.weight", L.wide),
+                .qn = try lp.vec("ple_norm_query.weight", L.wide),
+                .cn = try lp.vec("ple_norm_conv.weight", L.wide),
+                .conv = try lp.vec("ple_conv1d.weight", L.wide * taps),
+            };
+        }
+        std.debug.print("[qwen4exp] 多卡流水线 {d} stage（ctx={d}）：", .{ n_stages, e.limit });
+        for (0..n_stages) |k| {
+            std.debug.print(" dev{d}:[{d},{d})", .{ e.stage_dev[k], e.stage_begin[k], e.stage_end[k] });
+        }
+        std.debug.print("\n", .{});
     }
 
     fn hostTotalPhysicalMemory() usize {
@@ -1419,6 +1966,19 @@ pub const Engine = struct {
     fn availableVram(e: *const Engine) usize {
         return backend.availableDeviceBytes(e.vram_budget);
     }
+    /// 是否启用多卡流水线（stage_dev 为空 = 单设备原路径）。
+    pub fn isStaged(e: *const Engine) bool {
+        return e.stage_dev.len != 0;
+    }
+    fn stageCtx(e: *Engine, k: usize) *backend.MatvecContext {
+        return e.stage_ctx[k];
+    }
+    fn stageOfLayer(e: *const Engine, li: usize) usize {
+        for (e.stage_begin, 0..) |b, k| {
+            if (li >= b and li < e.stage_end[k]) return k;
+        }
+        return e.stage_end.len - 1;
+    }
 
     fn expertsOffloaded(e: *const Engine) bool {
         return e.o == .cuda and e.layers[0].experts.a.device == null;
@@ -1589,6 +2149,7 @@ pub const Engine = struct {
     fn reserveContextMemory(e: *Engine) !void {
         if (comptime !backend.cuda_built) return;
         if (e.o != .cuda) return;
+        if (e.isStaged()) return; // 多卡路径按 stage 各自分配，不做整机会话预留
         const verify = e.nextn != null or e.suffix_ngram != 0;
         const margin: usize = if (e.expertsOffloaded()) (1536 << 20) else (768 << 20);
         const free0 = e.availableVram();
@@ -2319,18 +2880,20 @@ pub const Engine = struct {
         if (backend.cuda_built) e.cleanupPrefillStream();
         e.ctx_reserve = null;
         e.ctx_reserve_bytes = 0;
+        for (e.stage_owned) |ctx| ctx.deinit();
+        e.stage_owned = &.{};
         e.o.deinit();
         e.deinitStage();
         if (backend.cuda_built) e.unpinExpertMappings();
         e.loaded.deinit(e.io);
         e.arena.deinit();
     }
-    fn attention(e: *Engine, a: A, w: Attn, s: *State, x: []const f32, pos: usize) ![]f32 {
+    fn attention(e: *Engine, a: A, w: Attn, s: *State, x: []const f32, pos: usize, o: *backend.MatvecContext) ![]f32 {
         const ratio = w.ratio;
         const pools = (pos + 1) / ratio;
         const keep = @min(pools, e.budget / ratio);
         const tail = (pos + 1) % ratio;
-        const ik = try projected(a, &e.o, w.ik, x, 0);
+        const ik = try projected(a, o, w.ik, x, 0);
         ops.wk_host_axpy(s.partial.ptr, ik.ptr, ci(e.idim), 1 / @as(f32, @floatFromInt(ratio)));
         if (tail == 0) {
             const p = s.pooled[(pools - 1) * e.idim ..][0..e.idim];
@@ -2340,7 +2903,7 @@ pub const Engine = struct {
         }
         const selected = try a.alloc(c_int, keep);
         if (keep < pools) {
-            const iq = try projected(a, &e.o, w.iq, x, 0);
+            const iq = try projected(a, o, w.iq, x, 0);
             for (0..e.ih) |h| {
                 const q = iq[h * e.idim ..][0..e.idim];
                 rms(q, q, w.iqn, e.eps);
@@ -2350,9 +2913,9 @@ pub const Engine = struct {
             ops.wk_host_relu_dot_scores(scores.ptr, iq.ptr, s.pooled.ptr, ci(pools), ci(e.ih), ci(e.idim));
             ops.wk_host_topk_softmax(scores.ptr, ci(pools), selected.ptr, (try a.alloc(f32, keep)).ptr, ci(keep));
         } else for (selected, 0..) |*j, i| j.* = ci(i);
-        const qg = try projected(a, &e.o, w.q, x, 0);
-        const k = try projected(a, &e.o, w.k, x, 0);
-        const v = try projected(a, &e.o, w.v, x, 0);
+        const qg = try projected(a, o, w.q, x, 0);
+        const k = try projected(a, o, w.k, x, 0);
+        const v = try projected(a, o, w.v, x, 0);
         const width = e.kv * e.hd;
         const rb = backend.kvRowBytes(width, e.kt);
         for (0..e.kv) |h| {
@@ -2381,37 +2944,47 @@ pub const Engine = struct {
         const y = try a.alloc(f32, q.len);
         // 未满池的尾部可使 n 超过已分配的 budget；过界时走主机注意力，
         // 同时避开 CUDA decode 内核的 8192 行上限。
-        if (e.o == .cuda and e.attn_k_dev != null and n <= e.budget and n <= 8192) {
+        if (o.* == .cuda and e.attn_k_dev != null and n <= e.budget and n <= 8192) {
             if (comptime backend.cuda_built) {
-                try e.o.copyToDevice(@ptrCast(e.attn_k_dev.?), std.mem.sliceAsBytes(keys));
-                try e.o.copyToDevice(@ptrCast(e.attn_v_dev.?), std.mem.sliceAsBytes(values));
-                try e.o.copyToDevice(@ptrCast(e.attn_q_dev.?), std.mem.sliceAsBytes(q));
-                try e.o.copyToDevice(@ptrCast(e.attn_gate_dev.?), std.mem.sliceAsBytes(gate));
+                try o.copyToDevice(@ptrCast(e.attn_k_dev.?), std.mem.sliceAsBytes(keys));
+                try o.copyToDevice(@ptrCast(e.attn_v_dev.?), std.mem.sliceAsBytes(values));
+                try o.copyToDevice(@ptrCast(e.attn_q_dev.?), std.mem.sliceAsBytes(q));
+                try o.copyToDevice(@ptrCast(e.attn_gate_dev.?), std.mem.sliceAsBytes(gate));
                 const rc = wk_launch_attn_decode(e.attn_q_dev.?, e.attn_gate_dev.?, e.attn_k_dev.?, e.attn_v_dev.?, e.attn_att_dev.?, e.attn_out_dev.?, @intCast(n - 1), ci(e.heads), ci(e.heads / e.kv), ci(e.hd), ci(width), 1 / @sqrt(@as(f32, @floatFromInt(e.hd))), -1, null);
                 if (rc != 0) return error.CudaMatvecFailed;
-                try e.o.copyFromDevice(std.mem.sliceAsBytes(y), @ptrCast(e.attn_out_dev.?));
+                try o.copyFromDevice(std.mem.sliceAsBytes(y), @ptrCast(e.attn_out_dev.?));
             } else return error.CudaNotBuilt;
         } else {
             const scores = try a.alloc(f32, e.heads * n);
             var attn_ctx = AttnHead{ .out = y.ptr, .q = q.ptr, .ck = keys.ptr, .cv = values.ptr, .bk = keys.ptr, .bv = values.ptr, .scores = scores.ptr, .past = n, .block = 0, .heads = e.heads, .kv = e.kv, .dim = e.hd };
-            const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else &e.o;
+            const pool: *backend.MatvecContext = if (e.host_o) |*hp| hp else o;
             pool.parallelMap(&attn_ctx, AttnHead.run, e.heads);
             ops.wk_host_mul_sigmoid(y.ptr, gate.ptr, ci(y.len));
         }
-        return projected(a, &e.o, w.out, y, 0);
+        return projected(a, o, w.out, y, 0);
     }
     fn forward(e: *Engine, session: A, state: []State, history: []const u32, ple_hist: []f32, logits: ?[]f32) !void {
+        return e.forwardRange(session, state, history, ple_hist, logits, &e.o, null, 0, e.layers.len);
+    }
+    /// 按层区间运行主机前向：`o` 为该段权重所在上下文（host stage 用 CPU
+    /// `host_o`）。`res_buf` 非 null 时作为进入该段时的残差流（多卡 stage 间
+    /// 交接）；`logits` 仅当 `end_l == e.layers.len` 时写出。
+    fn forwardRange(e: *Engine, session: A, state: []State, history: []const u32, ple_hist: []f32, logits: ?[]f32, o: *backend.MatvecContext, res_buf: ?[]f32, begin: usize, end_l: usize) !void {
         const pos = history.len - 1;
         const tok = history[pos];
         if (prof_on) prof_tokens += 1;
         const t_forward = if (prof_on) nowNs() else 0;
-        if (tok >= e.embed.rows) return error.InvalidToken;
-        const res = try session.alloc(f32, e.d * e.hc);
-        e.embed.row(res[0..e.d], tok);
-        for (1..e.hc) |i| @memcpy(res[i * e.d ..][0..e.d], res[0..e.d]);
+        const wide = e.d * e.hc;
+        if (tok >= e.embed.rows and res_buf == null) return error.InvalidToken;
+        const res = if (res_buf) |rb| rb else blk: {
+            const rr = try session.alloc(f32, wide);
+            e.embed.row(rr[0..e.d], tok);
+            for (1..e.hc) |i| @memcpy(rr[i * e.d ..][0..e.d], rr[0..e.d]);
+            break :blk rr;
+        };
         var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer work.deinit();
-        for (e.layers, state, 0..) |w, *s, i| {
+        for (e.layers[begin..end_l], state, begin..) |w, *s, i| {
             _ = work.reset(.retain_capacity);
             const a = work.allocator();
             if (e.ple) |p| {
@@ -2420,25 +2993,25 @@ pub const Engine = struct {
                     const emb = try a.alloc(f32, e.d);
                     const indices = try a.alloc(usize, p.sizes.len);
                     readPleRow(p, emb, indices, history);
-                    const k = try projected(a, &e.o, p.key, emb, 0);
-                    const v = try projected(a, &e.o, p.value, emb, 0);
+                    const k = try projected(a, o, p.key, emb, 0);
+                    const v = try projected(a, o, p.value, emb, 0);
                     applyPle(res.ptr, k.ptr, v.ptr, p.kn.ptr, p.qn.ptr, p.cn.ptr, p.conv.ptr, ple_hist.ptr, (try a.alloc(f32, e.d)).ptr, e.d, e.hc, p.taps, p.mul.len, pos, e.eps);
                     if (prof_on) prof_ple_ns += nowNs() - t_ple;
                 }
             }
             const t_hc0 = if (prof_on) nowNs() else 0;
-            const pre = try w.pre.mix(a, e, res);
+            const pre = try w.pre.mix(a, e, o, res);
             if (prof_on) prof_hc_ns += nowNs() - t_hc0;
             const t_mix = if (prof_on) nowNs() else 0;
-            const host_pool = if (e.host_o) |*h| h else &e.o;
+            const host_pool = if (e.host_o) |*h| h else o;
             const out = switch (w.mixer) {
                 .linear => |l| out: {
                     const tg = if (prof_on) nowNs() else 0;
-                    const qz = try l.qkvz.apply(a, &e.o, pre.x, 0);
-                    const ba = try l.ba.apply(a, &e.o, pre.x, 0);
+                    const qz = try l.qkvz.apply(a, o, pre.x, 0);
+                    const ba = try l.ba.apply(a, o, pre.x, 0);
                     const y = try a.alloc(f32, e.nv * e.dim);
                     const gdn_dev: ?GdnDev = if (s.delta_dev) |sd| .{
-                        .o = &e.o,
+                        .o = o,
                         .qkv = e.gdn_qkv_dev.?,
                         .out = e.gdn_out_dev.?,
                         .km = e.gdn_km_dev.?,
@@ -2447,13 +3020,13 @@ pub const Engine = struct {
                         .state = sd,
                     } else null;
                     try applyRecurrent(y.ptr, qz.ptr, qz[l.qkvz.split..].ptr, ba.ptr, l.dt.ptr, l.decay.ptr, l.conv.ptr, l.norm.ptr, s.hist.ptr, s.delta.ptr, pos, e.taps, e.dim, e.nk, e.nv, e.eps, host_pool, gdn_dev);
-                    const r = try projected(a, &e.o, l.out, y, 0);
+                    const r = try projected(a, o, l.out, y, 0);
                     if (prof_on) prof_gdn_ns += nowNs() - tg;
                     break :out r;
                 },
                 .attn => |at| blk: {
                     const ta = if (prof_on) nowNs() else 0;
-                    const r = try e.attention(a, at, s, pre.x, pos);
+                    const r = try e.attention(a, at, s, pre.x, pos, o);
                     if (prof_on) prof_attn_ns += nowNs() - ta;
                     break :blk r;
                 },
@@ -2461,24 +3034,24 @@ pub const Engine = struct {
             if (prof_on) prof_mixer_ns += nowNs() - t_mix;
             inject(res.ptr, out.ptr, pre.inject.ptr, e.d, e.hc);
             const t_hc1 = if (prof_on) nowNs() else 0;
-            const post = try w.post.mix(a, e, res);
+            const post = try w.post.mix(a, e, o, res);
             if (prof_on) prof_hc_ns += nowNs() - t_hc1;
             const x = post.x;
-            const router = try projected(a, &e.o, w.router, x, 0);
+            const router = try projected(a, o, w.router, x, 0);
             const ids = try a.alloc(c_int, e.top);
             const weights = try a.alloc(f32, e.top);
             ops.wk_host_topk_softmax(router.ptr, ci(router.len), ids.ptr, weights.ptr, ci(e.top));
-            const sg = try projected(a, &e.o, w.sg, x, 0);
-            const su = try projected(a, &e.o, w.su, x, 0);
+            const sg = try projected(a, o, w.sg, x, 0);
+            const su = try projected(a, o, w.su, x, 0);
             ops.wk_host_swiglu(sg.ptr, su.ptr, ci(sg.len));
-            const sum = try projected(a, &e.o, w.sd, sg, 0);
+            const sum = try projected(a, o, w.sd, sg, 0);
             const g = f32_dot_f32(ci(e.d), w.shared_gate.ptr, x.ptr);
             const shared_weight = 1 / (1 + @exp(-g));
             const mixed = try zeros(a, e.d);
             ops.wk_host_axpy(mixed.ptr, sum.ptr, ci(e.d), shared_weight);
             const tex = if (prof_on) nowNs() else 0;
             var expert_bytes: usize = 0;
-            if (e.o == .cuda and w.experts.a.device == null) {
+            if (o.* == .cuda and w.experts.a.device == null) {
                 const count = ids.len;
                 const f = w.experts.split;
                 const gpu_slots = try a.alloc(usize, count);
@@ -2517,9 +3090,9 @@ pub const Engine = struct {
                     } else {
                         const gpu_pair = Pair{ .a = c.gate, .b = c.up, .split = f };
                         for (gpu_slots[0..ng], gpu_w[0..ng]) |slot, weight| {
-                            const pair = try gpu_pair.apply(a, &e.o, x, slot);
+                            const pair = try gpu_pair.apply(a, o, x, slot);
                             ops.wk_host_swiglu(pair.ptr, pair[f..].ptr, ci(f));
-                            const y = try projected(a, &e.o, c.down, pair[0..f], slot);
+                            const y = try projected(a, o, c.down, pair[0..f], slot);
                             ops.wk_host_axpy(mixed.ptr, y.ptr, ci(e.d), weight * e.expert_scale);
                         }
                     }
@@ -2557,10 +3130,10 @@ pub const Engine = struct {
                 }
             } else for (ids, weights) |id, weight| {
                 const plane: usize = @intCast(id);
-                const pair = try w.experts.apply(a, &e.o, x, plane);
+                const pair = try w.experts.apply(a, o, x, plane);
                 const f = w.experts.split;
                 ops.wk_host_swiglu(pair.ptr, pair[f..].ptr, ci(f));
-                const y = try projected(a, &e.o, w.down, pair[0..f], plane);
+                const y = try projected(a, o, w.down, pair[0..f], plane);
                 ops.wk_host_axpy(mixed.ptr, y.ptr, ci(e.d), weight * e.expert_scale);
             }
             if (prof_on) {
@@ -2570,9 +3143,11 @@ pub const Engine = struct {
             inject(res.ptr, mixed.ptr, post.inject.ptr, e.d, e.hc);
         }
         if (logits) |dst| {
-            _ = work.reset(.retain_capacity);
-            const end = try e.final.mix(work.allocator(), e, res);
-            try e.head.apply(&e.o, dst, end.x, 0);
+            if (end_l == e.layers.len) {
+                _ = work.reset(.retain_capacity);
+                const end = try e.final.mix(work.allocator(), e, o, res);
+                try e.head.apply(o, dst, end.x, 0);
+            }
         }
         if (prof_on) prof_total_ns += nowNs() - t_forward;
     }
@@ -2590,6 +3165,28 @@ pub const Engine = struct {
                         s.delta_dev = @ptrCast(@alignCast(try e.o.allocDevice(bytes)));
                         try e.o.zeroDevice(@ptrCast(s.delta_dev.?), bytes);
                     }
+                },
+                .attn => |at| {
+                    const bytes = cap * backend.kvRowBytes(e.kv * e.hd, e.kt);
+                    s.keys = try mem.alloc(u8, bytes);
+                    s.values = try mem.alloc(u8, bytes);
+                    s.pooled = try mem.alloc(f32, cap / at.ratio * e.idim);
+                    s.partial = try zeros(mem, e.idim);
+                },
+            }
+        }
+        const ph = try zeros(mem, if (e.ple) |p| (p.taps - 1) * p.mul.len * e.hc * e.d else 0);
+        return .{ .layers = st, .ple_history = ph };
+    }
+    /// 主机 stage 的状态初始化（无设备分配）：覆盖层区间 [begin, end)。
+    fn initStateRange(e: *Engine, mem: A, cap: usize, begin: usize, end: usize) !struct { layers: []State, ple_history: []f32 } {
+        const st = try mem.alloc(State, end - begin);
+        @memset(st, .{});
+        for (st, e.layers[begin..end]) |*s, w| {
+            switch (w.mixer) {
+                .linear => {
+                    s.hist = try zeros(mem, (e.taps - 1) * (2 * e.nk + e.nv) * e.dim);
+                    s.delta = try zeros(mem, e.nv * e.dim * e.dim);
                 },
                 .attn => |at| {
                     const bytes = cap * backend.kvRowBytes(e.kv * e.hd, e.kt);
@@ -2628,6 +3225,7 @@ pub const Engine = struct {
         // 预算内走全因果注意力，超过预算时按查询选择已完成的池。
         // 宿主专家模型（24 GB 卡上的 Flash-Next）默认走设备批量前向：
         // 逐 token 的主机前向无法复用量化激活，预填充会慢一个数量级。
+        if (backend.cuda_built and e.isStaged()) return CudaGraph.generateStaged(e, a, prompt, count, n, progress, ctx, halt);
         const hybrid_ok = e.nextn != null or !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_HYBRID_BATCH") orelse "1", "0");
         const had_reserve = backend.cuda_built and e.o == .cuda and e.ctx_reserve != null;
         if (had_reserve) e.releaseContextReserve();
@@ -3096,6 +3694,15 @@ const CudaGraph = struct {
         group_pf_first: bool = true,
         group_pf_last: bool = true,
         slots: [][std.enums.values(Phase).len]rg.Slot,
+        // ---- 多卡流水线 stage 视图 ----
+        pipe_begin: usize = 0,
+        pipe_idx: usize = 0,
+        pipe_count: usize = 1,
+        pipe_mode: bool = false,
+        hidden_in: V = &.{},
+        hidden_out: V = &.{},
+        /// 末 stage 的末行 logits 持久缓冲（采样前写入，测试可读回）。
+        staged_logits: V = &.{},
         /// 解码期按层录制的稠密前缀图，避免每 token 重发每层数十个小 kernel。
         dense_enabled: bool = false,
         dense_base: usize = 0,
@@ -3108,6 +3715,9 @@ const CudaGraph = struct {
         }
 
         fn init(e: *Engine, a: A, g: *G, cap: usize, batch: usize) !Session {
+            return initRange(e, a, g, cap, batch, 0, e.layers.len);
+        }
+        fn initRange(e: *Engine, a: A, g: *G, cap: usize, batch: usize, begin: usize, end: usize) !Session {
             const suffix = e.suffix_ngram != 0 and e.sampler.temperature <= 0;
             const capacity = @max(batch, if (suffix) suffix_verify_rows else 2);
             var counts = e.top;
@@ -3170,14 +3780,15 @@ const CudaGraph = struct {
             const dense_enabled = backend.cuda_built and e.o == .cuda and e.expertsOffloaded() and
                 e.nextn == null and e.suffix_ngram == 0 and
                 !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_DENSE_GRAPH") orelse "1", "0");
-            const dense_exec = try a.alloc(?*anyopaque, e.layers.len);
+            const range_len = end - begin;
+            const dense_exec = try a.alloc(?*anyopaque, range_len);
             @memset(dense_exec, null);
-            const dense_shared = try a.alloc(?*anyopaque, e.layers.len);
+            const dense_shared = try a.alloc(?*anyopaque, range_len);
             @memset(dense_shared, null);
-            const dense_plan = try a.alloc(DensePlan, e.layers.len);
-            const layers = try a.alloc(Layer, e.layers.len);
-            const caches = try a.alloc(Cache, layers.len);
-            for (e.layers, layers, caches) |src, *w, *c| {
+            const dense_plan = try a.alloc(DensePlan, range_len);
+            const layers = try a.alloc(Layer, range_len);
+            const caches = try a.alloc(Cache, range_len);
+            for (e.layers[begin..end], layers, caches) |src, *w, *c| {
                 w.* = try uploadLayer(g, src);
                 c.* = try cache(g, e, src, cap, e.nextn != null or suffix);
             }
@@ -3253,6 +3864,7 @@ const CudaGraph = struct {
                 .expert_arena = .init(std.heap.page_allocator),
                 .worker = .{ .io = e.io },
                 .adapt_copy_stream = g.copyStream(),
+                .pipe_begin = begin,
                 .cap = cap,
             };
         }
@@ -5526,6 +6138,52 @@ const CudaGraph = struct {
             const logits = try g.proj(e.head, x, e.head.rows);
             try s.finishLogits(g, logits, drafting, n);
         }
+        /// 多卡流水线 stage 的构建：首 stage 由嵌入（或 PLE 行）开始、中间 stage
+        /// 从 `hidden_in` 读入、末 stage 写出 `hidden_out` 或完成 final HC + head
+        /// 与末行采样。各 stage 的层、缓存与权重都绑定在自己的 `g` 上。
+        fn buildStaged(s: *Session, g: *G) !void {
+            const e = s.e;
+            const d = e.d;
+            const wide = d * e.hc;
+            const n = s.rows;
+            var res: V = undefined;
+            if (s.pipe_idx == 0) {
+                const emb = s.embeddings[s.prefill_row_off * d ..][0 .. n * d];
+                if (e.embed.device != null and s.phase == .decode) {
+                    const gathered = try g.gather(e.embed, g.ctl);
+                    try g.copy(emb, gathered);
+                }
+                res = g.tmp(n * wide);
+                try g.broadcastRows(res, emb, null, d, e.hc);
+            } else {
+                res = g.tmp(n * wide);
+                try g.copy(res, s.hidden_in[0 .. n * wide]);
+            }
+            const mark = g.cursor;
+            for (s.layers, s.caches, 0..) |w, c, i| {
+                const global = s.pipe_begin + i;
+                if (s.ple) |p| if (global == p.layer) {
+                    try s.embedLayer(g, p, res);
+                    g.cursor = mark;
+                };
+                try s.layer(g, w, c, i, res, false);
+                g.cursor = mark;
+            }
+            if (s.pipe_idx + 1 < s.pipe_count) {
+                try g.copy(s.hidden_out[0 .. n * wide], res);
+                return;
+            }
+            const x = (try s.mix(g, s.final, res[(n - 1) * wide ..]))[0];
+            const logits = try g.proj(e.head, x, e.head.rows);
+            const row = logits[0..e.head.rows];
+            if (s.staged_logits.len == e.head.rows) try g.copy(s.staged_logits, row);
+            if (e.sampler.temperature > 0) {
+                try g.sample(row, false, plainTemperature(e));
+                try g.copy(s.outputs[0..3], g.field("token_out").ptr[0..3]);
+            } else {
+                try g.argmaxRows(row, e.head.rows, s.outputs[0..1]);
+            }
+        }
         fn finishLogits(s: *Session, g: *G, logits: V, drafting: bool, n: usize) !void {
             const e = s.e;
             if (@import("builtin").is_test and s.fixture_logits.len != 0) {
@@ -5775,6 +6433,23 @@ const CudaGraph = struct {
                 return g.runDirect(n, s, build);
             }
             try g.run(&s.slots[n - 1][@backingInt(phase)], s, build);
+        }
+        /// 在给定控制块下运行本 stage 的 `n` 行前向（`phase` 区分 prompt/last/decode）。
+        fn runStaged(s: *Session, g: *G, phase: Phase, pos: usize, n: usize) !void {
+            s.position = pos;
+            s.phase = phase;
+            s.rows = n;
+            s.pool_end = pos + n;
+            defer s.pool_end = null;
+            if (s.pipe_idx == 0) {
+                if (s.pending_token) |pending| {
+                    try g.setToken(s.pending_token_row, pending);
+                    s.pending_token = null;
+                }
+            } else s.pending_token = null;
+            if (phase == .decode and n == 1) return g.runDirectCached(n, s, buildStaged);
+            if (n >= 128) return g.runDirect(n, s, buildStaged);
+            return g.run(&s.slots[n - 1][@backingInt(phase)], s, buildStaged);
         }
         fn inputs(s: *Session, g: *G, tokens: []const u32, pos: usize, n: usize, dst_row: usize, emb: []f32, ple: []f32, indices: []usize) !void {
             const e = s.e;
@@ -6325,6 +7000,231 @@ const CudaGraph = struct {
     }
 
     // 交替录制和重放不同批宽，逐次检查末行的完整分布，覆盖池边界和 PLE 历史。
+    /// 多卡流水线推理（>=2 张可见 CUDA 卡时自动启用）。
+    ///
+    /// 每个 stage 有自己的 CUDA Graph 与 Session（层区间、KV/GDN 缓存、权重都在
+    /// 自己的设备上）。按 `batch` 分块预填充，各 stage 顺序处理同一块并把
+    /// hidden（`rows × d × hc` f32）经 host 缓冲 `hres` 交给下一个 stage；
+    /// 末 stage 完成 final HC + head + 末行采样。若显存不足有空余层被规划到
+    /// host stage（最后一个 stage，`stage_dev < 0`），这些层在主机上按 token
+    /// 依次执行（`forwardRange`）。
+    const StagedRunner = struct {
+        e: *Engine,
+        graphs: []G,
+        sessions: []Session,
+        tokens: []u32,
+        hres: []f32,
+        emb: []f32,
+        ple_buf: []f32,
+        indices: []usize,
+        has_host: bool,
+        host_state: []State,
+        host_ple_hist: []f32,
+        host_logits: []f32,
+        host_scratch: []f32,
+        n_gpu: usize,
+        n_stages: usize,
+        batch: usize,
+        wide: usize,
+        cap: usize,
+
+        fn select(dev: c_int) !void {
+            if (!backend.selectCudaDevice(dev)) return error.DeviceUnavailable;
+        }
+
+        fn deinit(s: *StagedRunner) void {
+            var k: usize = s.n_gpu;
+            while (k > 0) {
+                k -= 1;
+                s.sessions[k].deinit(&s.graphs[k]);
+                s.graphs[k].deinit();
+            }
+        }
+
+        /// 运行一个 chunk（`n` 行、位置 `pos`）：所有 GPU stage 顺序执行；
+        /// 末 stage 若为 host 则按 token 顺序在主机执行。
+        fn chunk(s: *StagedRunner, pos: usize, n: usize, phase: Phase) !void {
+            const e = s.e;
+            const wide = s.wide;
+            for (0..s.n_gpu) |k| {
+                try select(e.stage_dev[k]);
+                const g = &s.graphs[k];
+                const ss = &s.sessions[k];
+                const ple_here = if (e.ple) |p| (p.layer >= e.stage_begin[k] and p.layer < e.stage_end[k]) else false;
+                if (k == 0 or ple_here) {
+                    try ss.inputs(g, s.tokens, pos, n, 0, s.emb, s.ple_buf, s.indices);
+                    if (k != 0) ss.pending_token = null;
+                }
+                if (k > 0) try g.putAsync(ss.hidden_in, std.mem.sliceAsBytes(s.hres[0 .. n * wide]));
+                const ctl = backend.GraphCtl{
+                    .pos = @intCast(pos),
+                    .kv_slot = @intCast(pos),
+                    .rope_base_bits = @bitCast(e.theta),
+                    .rows = @intCast(n),
+                    .vocab = @intCast(e.head.rows),
+                    .temperature_bits = @bitCast(e.sampler.temperature),
+                    .top_k = @intCast(e.sampler.top_k),
+                    .top_p_bits = @bitCast(e.sampler.top_p),
+                    .rng_lo = @bitCast(@as(u32, @truncate(e.sampler.state))),
+                    .rng_hi = @bitCast(@as(u32, @truncate(e.sampler.state >> 32))),
+                };
+                try g.putAsync(g.ctl, std.mem.asBytes(&ctl));
+                try ss.runStaged(g, phase, pos, n);
+                if (k + 1 < s.n_stages) {
+                    try g.get(std.mem.sliceAsBytes(s.hres[0 .. n * wide]), ss.hidden_out);
+                }
+            }
+            if (s.has_host) {
+                const last = s.n_stages - 1;
+                const hb = e.stage_begin[last];
+                const he = e.stage_end[last];
+                const want_logits = phase == .last or phase == .decode;
+                var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer work.deinit();
+                for (0..n) |r| {
+                    _ = work.reset(.retain_capacity);
+                    const pr = pos + r;
+                    const res_buf = s.hres[r * wide ..][0 .. wide];
+                    const lg: ?[]f32 = if (want_logits and r + 1 == n) s.host_logits else null;
+                    try e.forwardRange(work.allocator(), s.host_state, s.tokens[0 .. pr + 1], s.host_ple_hist, lg, &e.host_o.?, res_buf, hb, he);
+                }
+            }
+        }
+
+        fn sampleToken(s: *StagedRunner) !u32 {
+            const e = s.e;
+            if (s.has_host) return e.sampler.sample(s.host_logits, s.host_scratch);
+            const k = s.n_gpu - 1;
+            try select(e.stage_dev[k]);
+            const g = &s.graphs[k];
+            const ss = &s.sessions[k];
+            if (e.sampler.temperature > 0) {
+                var result: Session.Sample = undefined;
+                try g.get(std.mem.asBytes(&result), ss.outputs[0..3]);
+                return result.consume(&e.sampler);
+            }
+            var id: u32 = undefined;
+            try g.get(std.mem.asBytes(&id), ss.outputs[0..1]);
+            return id;
+        }
+    };
+
+    fn generateStaged(e: *Engine, a: A, prompt: []const u32, count: usize, requested: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !common.GenResult {
+        const io = e.io;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const mem = arena.allocator();
+        const n_stages = e.stage_dev.len;
+        const has_host = e.stage_dev[n_stages - 1] < 0;
+        const n_gpu = n_stages - @intFromBool(has_host);
+        const wide = e.d * e.hc;
+        const cap = prompt.len + count;
+        const batch = @max(@as(usize, 1), @min(e.stagedBatch(), cap));
+        const graphs = try mem.alloc(G, n_gpu);
+        const sessions = try mem.alloc(Session, n_gpu);
+        var runner = StagedRunner{
+            .e = e,
+            .graphs = graphs,
+            .sessions = sessions,
+            .tokens = try mem.alloc(u32, cap),
+            .hres = try mem.alloc(f32, batch * wide),
+            .emb = try mem.alloc(f32, batch * e.d),
+            .ple_buf = try mem.alloc(f32, batch * e.d),
+            .indices = try mem.alloc(usize, if (e.ple) |p| p.sizes.len else 0),
+            .has_host = has_host,
+            .host_state = &.{},
+            .host_ple_hist = &.{},
+            .host_logits = &.{},
+            .host_scratch = &.{},
+            .n_gpu = n_gpu,
+            .n_stages = n_stages,
+            .batch = batch,
+            .wide = wide,
+            .cap = cap,
+        };
+        var built: usize = 0;
+        errdefer {
+            var k: usize = built;
+            while (k > 0) {
+                k -= 1;
+                sessions[k].deinit(&graphs[k]);
+                graphs[k].deinit();
+            }
+        }
+        for (0..n_gpu) |k| {
+            try StagedRunner.select(e.stage_dev[k]);
+            graphs[k] = try G.initWithBudget(mem, null);
+            sessions[k] = try Session.initRange(e, mem, &graphs[k], cap, batch, e.stage_begin[k], e.stage_end[k]);
+            sessions[k].pipe_mode = true;
+            sessions[k].pipe_idx = k;
+            sessions[k].pipe_count = n_stages;
+            if (k > 0) sessions[k].hidden_in = try graphs[k].alloc(batch * wide);
+            if (k + 1 < n_stages) sessions[k].hidden_out = try graphs[k].alloc(batch * wide);
+            if (k + 1 == n_stages) sessions[k].staged_logits = try graphs[k].alloc(e.head.rows);
+            built = k + 1;
+            // 让 >=128 的预填充块走 cuBLAS 句柄路径（与单卡路径一致）。
+            try graphs[k].initDense();
+        }
+        if (has_host) {
+            const hb = e.stage_begin[n_stages - 1];
+            const he = e.stage_end[n_stages - 1];
+            const hs = try e.initStateRange(mem, cap, hb, he);
+            runner.host_state = hs.layers;
+            runner.host_ple_hist = hs.ple_history;
+            runner.host_logits = try mem.alloc(f32, e.head.rows);
+            runner.host_scratch = try mem.alloc(f32, e.head.rows);
+        }
+        defer runner.deinit();
+        @memcpy(runner.tokens[0..prompt.len], prompt);
+
+        const start = std.Io.Clock.Timestamp.now(io, .awake);
+        // ---- 预填充 ----
+        var pos: usize = 0;
+        while (pos < prompt.len) {
+            const n = @min(batch, prompt.len - pos);
+            const is_last = pos + n == prompt.len;
+            try runner.chunk(pos, n, if (is_last) .last else .prompt);
+            pos += n;
+        }
+        if (e.staged_logits_out) |outb| {
+            if (has_host) {
+                @memcpy(outb, runner.host_logits[0..outb.len]);
+            } else {
+                const k = n_gpu - 1;
+                try StagedRunner.select(e.stage_dev[k]);
+                try graphs[k].get(std.mem.sliceAsBytes(outb), sessions[k].staged_logits);
+            }
+        }
+        const mid = std.Io.Clock.Timestamp.now(io, .awake);
+        var next: u32 = if (count > 0) try runner.sampleToken() else 0;
+        // ---- 解码 ----
+        const tokens_out = try mem.alloc(u32, count);
+        var produced: usize = 0;
+        var eos = false;
+        while (produced < count and next != e.eos) {
+            tokens_out[produced] = next;
+            produced += 1;
+            if (progress) |cb| cb(ctx, next);
+            if (produced == count or (halt != null and halt.?.*)) break;
+            if (pos >= e.limit) break;
+            runner.tokens[pos] = next;
+            try runner.chunk(pos, 1, .decode);
+            pos += 1;
+            next = try runner.sampleToken();
+        }
+        if (next == e.eos and produced < count) eos = true;
+        const end = std.Io.Clock.Timestamp.now(io, .awake);
+        const ms = @as(f64, @floatFromInt(mid.durationTo(end).raw.nanoseconds)) / 1e6;
+        return .{
+            .tokens = try a.dupe(u32, tokens_out[0..produced]),
+            .prefill_ms = @as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6,
+            .decode_ms = ms,
+            .ms_per_token = if (produced > 0) ms / @as(f64, @floatFromInt(produced)) else 0,
+            .hit_eos = eos,
+            .hit_context_limit = count < requested and produced == count and pos >= e.limit,
+        };
+    }
+
     fn checkFixture(e: *Engine, a: A, tokens: []const u32, gold: []const u8, widths: []const usize, prompt_batches: usize, short_prefill: bool) !usize {
         var g = try G.initWithBudget(a, e.vram_budget);
         defer g.deinit();
@@ -6718,5 +7618,182 @@ test "量化嵌入按词元与哈希头选行，长批上传和主机展开逐�
         try std.testing.expectEqualSlices(f32, &expected, emb[r * width ..][0..width]);
         readPleRow(p, &expected, &indices, tokens[0 .. r + 2]);
         try std.testing.expectEqualSlices(f32, &expected, ple[r * width ..][0..width]);
+    }
+}
+
+test "多卡层划分按容量均衡且保持连续，放不下时余层归 host" {
+    const a = std.testing.allocator;
+    const gib: usize = 1 << 30;
+    // 4 张等容量卡，40 层各 1.7 GiB → 每卡 10 层。
+    var lb: [40]usize = @splat(1700 << 20);
+    const caps4 = [_]usize{ 20 * gib, 20 * gib, 20 * gib, 20 * gib };
+    const plan = try planStages(a, &lb, &caps4);
+    defer a.free(plan.spans);
+    try std.testing.expect(plan.all_on_devices);
+    try std.testing.expectEqual(@as(usize, 4), plan.span_count);
+    var total: usize = 0;
+    for (plan.spans[0..plan.span_count], 0..) |sp, i| {
+        try std.testing.expectEqual(@as(i32, @intCast(i)), sp.dev);
+        try std.testing.expectEqual(total, sp.begin);
+        total = sp.end;
+        try std.testing.expectEqual(@as(usize, 10), sp.end - sp.begin);
+    }
+    try std.testing.expectEqual(@as(usize, 40), total);
+
+    // 两张等容量卡各 10 GiB（约 6 层）→ 只装下前缀，余层归 host。
+    const caps2 = [_]usize{ 10 * gib, 10 * gib };
+    const plan2 = try planStages(a, &lb, &caps2);
+    defer a.free(plan2.spans);
+    try std.testing.expect(!plan2.all_on_devices);
+    try std.testing.expect(plan2.span_count == 2);
+    try std.testing.expectEqual(@as(usize, 6), plan2.spans[0].end - plan2.spans[0].begin);
+    try std.testing.expectEqual(@as(usize, 6), plan2.spans[1].end - plan2.spans[1].begin);
+    try std.testing.expectEqual(@as(usize, 12), plan2.host_begin);
+
+    // 容量悬殊（一张 20 GiB、一张 10 GiB，总 30 GiB）：12 层 20.4 GiB 全部装下，
+    // 大卡按比例多分。
+    var lb_mix: [12]usize = @splat(1700 << 20);
+    const caps_mix = [_]usize{ 20 * gib, 10 * gib };
+    const plan3 = try planStages(a, &lb_mix, &caps_mix);
+    defer a.free(plan3.spans);
+    try std.testing.expect(plan3.all_on_devices);
+    try std.testing.expectEqual(@as(usize, 2), plan3.span_count);
+    const first = plan3.spans[0].end - plan3.spans[0].begin;
+    const second = plan3.spans[1].end - plan3.spans[1].begin;
+    try std.testing.expect(first > second);
+    try std.testing.expectEqual(@as(usize, 12), first + second);
+
+    // 单层超过任一卡容量：该层不可装入，前缀截断在它之前。
+    var lb_big = [_]usize{ 1700 << 20, 30 * gib, 1700 << 20 };
+    const caps_one = [_]usize{ 20 * gib };
+    const plan4 = try planStages(a, &lb_big, &caps_one);
+    defer a.free(plan4.spans);
+    try std.testing.expect(!plan4.all_on_devices);
+    try std.testing.expectEqual(@as(usize, 1), plan4.host_begin);
+}
+
+test "主机层区间前向与整段前向一致（多卡 host stage 拆分）" {
+    const io = std.testing.io;
+    const path = "testdata/qwen4/ht-q4-tiny-00001-of-00002.gguf";
+    const a = std.testing.allocator;
+    var e: Engine = undefined;
+    try e.load(a, path, io, 1, .cpu, .f32, false);
+    defer e.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    const tokens = [_]u32{ 22, 23, 24, 25, 26 };
+    const n = e.layers.len;
+    const mid = n / 2;
+    const wide = e.d * e.hc;
+
+    const st_full = try e.initState(mem, tokens.len);
+    const logits_full = try mem.alloc(f32, e.head.rows);
+    for (0..tokens.len) |i| {
+        try e.forward(mem, st_full.layers, tokens[0 .. i + 1], st_full.ple_history, logits_full);
+    }
+    const st_split = try e.initState(mem, tokens.len);
+    const logits_split = try mem.alloc(f32, e.head.rows);
+    var row = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer row.deinit();
+    const res_buf = try row.allocator().alloc(f32, wide);
+    for (0..tokens.len) |i| {
+        const tok = tokens[i];
+        e.embed.row(res_buf[0..e.d], tok);
+        for (1..e.hc) |h| @memcpy(res_buf[h * e.d ..][0..e.d], res_buf[0..e.d]);
+        _ = row.reset(.retain_capacity);
+        try e.forwardRange(row.allocator(), st_split.layers[0..mid], tokens[0 .. i + 1], st_split.ple_history, null, &e.o, res_buf, 0, mid);
+        _ = row.reset(.retain_capacity);
+        try e.forwardRange(row.allocator(), st_split.layers[mid..], tokens[0 .. i + 1], st_split.ple_history, logits_split, &e.o, res_buf, mid, n);
+        if (i + 1 == tokens.len) {
+            for (logits_full, logits_split) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
+        }
+    }
+}
+
+test "多卡流水线划分（单卡双 stage）与单卡 CUDA 一致" {
+    if (!backend.cuda_built) return;
+    if (backend.cudaDeviceCount() == 0) return;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const path = "testdata/qwen4/ht-q4-tiny-00001-of-00002.gguf";
+    const gold = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/qwen4/logits.f32", a, .limited(10241));
+    defer a.free(gold);
+    const tokens = [_]u32{ 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
+    // 多卡：同一张卡上排两个 stage，验证 stage 划分、hidden 交接与小/大批路径
+    var e2: Engine = undefined;
+    try e2.loadWithStageDevices(a, path, io, 1, .cuda, .f16, false, null, &.{ 0, 0 }, null);
+    defer e2.deinit();
+    e2.sampler = Sampler.init(.{});
+    try std.testing.expect(e2.isStaged());
+    try std.testing.expect(e2.stage_dev.len == 2);
+    try std.testing.expectEqual(e2.layers.len, e2.stage_end[e2.stage_end.len - 1]);
+    try std.testing.expectEqual(@as(usize, 0), e2.stage_begin[0]);
+
+    const out = try a.alloc(f32, e2.head.rows);
+    defer a.free(out);
+    e2.staged_logits_out = out;
+    for ([_]usize{ 5, 10 }) |len| {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        @memset(out, 0);
+        _ = try e2.generateRows(arena.allocator(), tokens[0..len], &.{}, 0, 0, null, null, null);
+        var err: f64 = 0;
+        var power: f64 = 0;
+        for (out, 0..) |v, j| {
+            const off = ((len - 1) * 256 + j) * 4;
+            const ref: f32 = @bitCast(std.mem.readInt(u32, gold[off..][0..4], .little));
+            err += @as(f64, v - ref) * (v - ref);
+            power += @as(f64, ref) * ref;
+        }
+        try std.testing.expect(err / power < 1e-5);
+    }
+    // 大批（>128 行）走 runDirect + cuBLAS 路径
+    var arena3 = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena3.deinit();
+    const big = try arena3.allocator().alloc(u32, 130);
+    @memcpy(big[0..tokens.len], &tokens);
+    for (tokens.len..130) |i| big[i] = @intCast(i % 32);
+    @memset(out, 0);
+    _ = try e2.generateRows(arena3.allocator(), big, &.{}, 0, 0, null, null, null);
+    // 只需能跑通并产生有限值；与单卡逐元素对拍由小批两项覆盖。
+    for (out) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
+test "多卡流水线带 host 尾段（显存不足层放 CPU）与参照一致" {
+    if (!backend.cuda_built) return;
+    if (backend.cudaDeviceCount() == 0) return;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const path = "testdata/qwen4/ht-q4-tiny-00001-of-00002.gguf";
+    const gold = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/qwen4/logits.f32", a, .limited(10241));
+    defer a.free(gold);
+    const tokens = [_]u32{ 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
+    // 2 层模型：stage0 放 GPU 第 0 层，第 1 层强制 host（CPU）。
+    var e: Engine = undefined;
+    try e.loadWithStageDevices(a, path, io, 1, .cuda, .f16, false, null, &.{ 0, 0 }, 1);
+    defer e.deinit();
+    e.sampler = Sampler.init(.{});
+    try std.testing.expect(e.isStaged() and e.stage_dev.len == 2);
+    try std.testing.expect(e.stage_dev[0] == 0 and e.stage_dev[1] < 0);
+    try std.testing.expect(e.layers[0].experts.a.device != null);
+    try std.testing.expect(e.layers[1].experts.a.device == null);
+    const out = try a.alloc(f32, e.head.rows);
+    defer a.free(out);
+    e.staged_logits_out = out;
+    for ([_]usize{ 5, 10 }) |len| {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        @memset(out, 0);
+        _ = try e.generateRows(arena.allocator(), tokens[0..len], &.{}, 0, 0, null, null, null);
+        var err: f64 = 0;
+        var power: f64 = 0;
+        for (out, 0..) |v, j| {
+            const off = ((len - 1) * 256 + j) * 4;
+            const ref: f32 = @bitCast(std.mem.readInt(u32, gold[off..][0..4], .little));
+            err += @as(f64, v - ref) * (v - ref);
+            power += @as(f64, ref) * ref;
+        }
+        try std.testing.expect(err / power < 1e-5);
     }
 }

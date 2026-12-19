@@ -972,6 +972,14 @@ pub const Graph = struct {
         if (gate.kind != up.kind or gate.planes != up.planes or gate.planes != down.planes) return null;
         if (gate.bytes.len != up.bytes.len or gate.rows != up.rows or gate.cols != up.cols) return null;
         if (gate.rows != down.cols or gate.cols % 256 != 0 or down.rows % 64 != 0) return null;
+        // BF16 专家（全驻留显存，如多卡流水线每卡持全部专家）：按专家分桶后
+        // 逐专家 cuBLAS GEMM，权重只读一次并被桶内所有路由复用。仅直发路径可用
+        // （需要把路由 ids 读回主机分桶，流捕获中不能阻塞）。
+        if (gate.kind == .bf16 and up.kind == .bf16 and down.kind == .bf16 and
+            g.batch_tokens != std.math.maxInt(usize) and ids.len >= 64)
+        {
+            return try g.indexedSwiGLUBf16(gate, up, down, x, ids, repeat);
+        }
         if (ids.len <= 32) {
             // 短批路径的 gate 走 wk_selected_swiglu 的模板表，down 走逐行 indexed。
             switch (gate.kind) {
@@ -1014,6 +1022,93 @@ pub const Graph = struct {
         if (g.recording) try check(wk_grouped_swiglu(gate.device.?, up.device.?, down.device.?, gate.bytes.len / gate.planes, down.bytes.len / down.planes, x.ptr, out.ptr, ci(gate.cols), ci(gate.rows), ci(down.rows), ids.ptr, ci(ids.len), ci(repeat), ci(gate.planes), kind, @intCast(@backingInt(down.kind)), gt.ptr, u.ptr, q.ptr, scratch.ptr, g.stream));
         return out;
     }
+    /// BF16 专家的直发分组：路由 ids 读回主机分桶（专家 → 路由槽列表），按桶
+    /// 收集输入行做 cuBLAS GEMM（gate/up → SwiGLU → down），最后散射回路由顺序。
+    /// `ids` 是 `repeat` 重复的路由槽（`n_tokens * top` 个），槽 `s` 对应 token
+    /// `s / repeat`。返回 `[ids.len, down.rows]` 的设备结果（按路由槽顺序）。
+    fn indexedSwiGLUBf16(g: *Graph, gate: b.Matrix, up: b.Matrix, down: b.Matrix, x: Vec, ids: Vec, repeat: usize) !?Vec {
+        const e_handle = g.dense orelse return null;
+        const n_route = ids.len;
+        const cols = gate.cols;
+        const ff = gate.rows;
+        const d = down.rows;
+        const experts = gate.planes;
+        if (experts == 0 or repeat == 0 or n_route % repeat != 0) return null;
+        // 所有 tmp 都在 prepare 与录制的两次 build 中按同样顺序分配，保证 scratch
+        // 偏移一致。
+        const out = g.tmp(n_route * d);
+        const mark = g.cursor;
+        const gx = g.tmp(n_route * cols);
+        const gg = g.tmp(n_route * ff);
+        const gu = g.tmp(n_route * ff);
+        const yd = g.tmp(n_route * d);
+        const bf_x_buf = g.tmp(n_route * cols / 2 + 1);
+        const bf_u_buf = g.tmp(n_route * cols / 2 + 1);
+        const bf_d_buf = g.tmp(n_route * d / 2 + 1);
+        const pos_dev = g.tmp(n_route);
+        if (!g.recording) {
+            g.cursor = mark;
+            return out;
+        }
+        // 读回路由 ids 并在主机分桶。
+        const hids = try g.a.alloc(c_int, n_route);
+        defer g.a.free(hids);
+        try g.get(std.mem.sliceAsBytes(hids), ids);
+        const counts = try g.a.alloc(usize, experts);
+        defer g.a.free(counts);
+        @memset(counts, 0);
+        for (hids) |id| {
+            if (id < 0 or @as(usize, @intCast(id)) >= experts) return error.InvalidExpert;
+            counts[@intCast(id)] += 1;
+        }
+        const order = try g.a.alloc(c_int, n_route);
+        defer g.a.free(order);
+        var cursor = try g.a.alloc(usize, experts);
+        defer g.a.free(cursor);
+        var acc: usize = 0;
+        for (counts, 0..) |c, ei| {
+            cursor[ei] = acc;
+            acc += c;
+        }
+        for (hids, 0..) |id, slot| {
+            const ei: usize = @intCast(id);
+            order[cursor[ei]] = @intCast(slot);
+            cursor[ei] += 1;
+        }
+        try g.put(pos_dev, std.mem.sliceAsBytes(order));
+        const gate_stride = gate.bytes.len / gate.planes;
+        const up_stride = up.bytes.len / up.planes;
+        const down_stride = down.bytes.len / down.planes;
+        const kind: c_int = @intCast(@backingInt(@import("../../gguf.zig").TensorType.bf16));
+        var base: usize = 0;
+        for (counts, 0..) |c, ei| {
+            if (c == 0) continue;
+            const cnt = c;
+            const x_off = base * cols;
+            const ff_off = base * ff;
+            const d_off = base * d;
+            // 收集本专家的路由输入行（gather 按 route_slot / repeat 取 token 行）。
+            try g.gatherRoutedRows(gx[x_off..][0 .. cnt * cols], x, pos_dev[base..][0..cnt], cols, repeat);
+            const bf_x: F = @ptrCast(@alignCast(bf_x_buf.ptr + x_off / 2));
+            if (wk_dense_project(e_handle, @ptrCast(gate.device.? + ei * gate_stride),
+                gx[x_off..].ptr, gg[ff_off..].ptr, ci(cols), ci(ff), ci(cnt), kind, ci(ff), ci(ff),
+                bf_x, null, g.stream) != 0) return error.CublasGemmFailed;
+            const bf_u: F = @ptrCast(@alignCast(bf_u_buf.ptr + x_off / 2));
+            if (wk_dense_project(e_handle, @ptrCast(up.device.? + ei * up_stride),
+                gx[x_off..].ptr, gu[ff_off..].ptr, ci(cols), ci(ff), ci(cnt), kind, ci(ff), ci(ff),
+                bf_u, null, g.stream) != 0) return error.CublasGemmFailed;
+            try g.swiglu(gg[ff_off..][0 .. cnt * ff], gu[ff_off..][0 .. cnt * ff]);
+            const bf_d: F = @ptrCast(@alignCast(bf_d_buf.ptr + d_off / 2));
+            if (wk_dense_project(e_handle, @ptrCast(down.device.? + ei * down_stride),
+                gg[ff_off..].ptr, yd[d_off..].ptr, ci(ff), ci(d), ci(cnt), kind, ci(d), ci(d),
+                bf_d, null, g.stream) != 0) return error.CublasGemmFailed;
+            base += cnt;
+        }
+        try g.scatterRoutedRows(out, yd, pos_dev[0..n_route], d);
+        g.cursor = mark;
+        return out;
+    }
+
     pub fn indexed(g: *Graph, m: b.Matrix, x: Vec, ids: Vec, repeat: usize) !Vec {
         const out = g.tmp(ids.len * m.rows);
         const mark = g.cursor;
@@ -4265,5 +4360,107 @@ test "q8_0 紧凑重排投影支持三到八词元" {
         try std.testing.expect(@abs(ref[0]) > 1e-3);
         g.recording = false;
         try g.sync();
+    }
+}
+
+test "BF16 专家分桶 cuBLAS 投影与 FP32 标量参照一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const a = std.testing.allocator;
+    const cols = 256;
+    const ff = 64;
+    const d = 256;
+    const experts = 3;
+    const tokens = 32;
+    const top = 2;
+    const count = tokens * top;
+    const toBf = struct {
+        fn bits(v: f32) u16 {
+            const u: u32 = @bitCast(v);
+            return @intCast(((u +% 0x7fff +% ((u >> 16) & 1)) >> 16) & 0xffff);
+        }
+        fn val(v: u16) f32 {
+            return @bitCast(@as(u32, v) << 16);
+        }
+    };
+    const gate_w = try a.alloc(u16, experts * ff * cols);
+    defer a.free(gate_w);
+    const up_w = try a.alloc(u16, experts * ff * cols);
+    defer a.free(up_w);
+    const down_w = try a.alloc(u16, experts * d * ff);
+    defer a.free(down_w);
+    var seed: u64 = 7;
+    const next = struct {
+        fn f(s: *u64) f32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return @as(f32, @floatFromInt(@as(i32, @intCast((s.* >> 40) & 0xffff)) - 32768)) / 32768.0;
+        }
+    };
+    for (gate_w) |*v| v.* = toBf.bits(next.f(&seed) * 0.2);
+    for (up_w) |*v| v.* = toBf.bits(next.f(&seed) * 0.2);
+    for (down_w) |*v| v.* = toBf.bits(next.f(&seed) * 0.2);
+    const x = try a.alloc(f32, tokens * cols);
+    defer a.free(x);
+    for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 31)) - 15)) / 15;
+    const route = try a.alloc(i32, count);
+    defer a.free(route);
+    for (route, 0..) |*v, i| v.* = @intCast((i * 5 + i / top) % experts);
+
+    var g = try Graph.init(a);
+    defer g.deinit();
+    try g.initDense();
+    const gate_dev = try g.upload(std.mem.sliceAsBytes(gate_w));
+    const up_dev = try g.upload(std.mem.sliceAsBytes(up_w));
+    const down_dev = try g.upload(std.mem.sliceAsBytes(down_w));
+    const x_dev = try g.upload(std.mem.sliceAsBytes(x));
+    const ids_dev = try g.upload(std.mem.sliceAsBytes(route));
+    const out_dev = try g.alloc(count * d);
+    const gate_m = b.Matrix{ .bytes = std.mem.sliceAsBytes(gate_w), .device = @ptrCast(gate_dev.ptr), .cols = cols, .rows = ff, .planes = experts, .kind = .bf16 };
+    const up_m = b.Matrix{ .bytes = std.mem.sliceAsBytes(up_w), .device = @ptrCast(up_dev.ptr), .cols = cols, .rows = ff, .planes = experts, .kind = .bf16 };
+    const down_m = b.Matrix{ .bytes = std.mem.sliceAsBytes(down_w), .device = @ptrCast(down_dev.ptr), .cols = ff, .rows = d, .planes = experts, .kind = .bf16 };
+    const Ctx = struct {
+        gate_m: b.Matrix,
+        up_m: b.Matrix,
+        down_m: b.Matrix,
+        x_dev: Vec,
+        ids_dev: Vec,
+        out_dev: Vec,
+        fn build(c: *@This(), graph: *Graph) !void {
+            const r = (try graph.indexedSwiGLU(c.gate_m, c.up_m, c.down_m, c.x_dev, c.ids_dev, top)) orelse return error.TestUnexpectedResult;
+            try graph.copy(c.out_dev, r);
+        }
+    };
+    var ctx = Ctx{ .gate_m = gate_m, .up_m = up_m, .down_m = down_m, .x_dev = x_dev, .ids_dev = ids_dev, .out_dev = out_dev };
+    try g.runDirect(tokens, &ctx, Ctx.build);
+    const out = try a.alloc(f32, count * d);
+    defer a.free(out);
+    try g.get(std.mem.sliceAsBytes(out), out_dev);
+    // 标量参照：BF16 权重/激活（cuBLAS 以 bf16 输入 f32 累加），介于两次 GEMM 的
+    // SwiGLU 结果再舍入为 bf16 送入 down。
+    const x_bf = try a.alloc(f32, tokens * cols);
+    defer a.free(x_bf);
+    for (x, 0..) |v, i| x_bf[i] = toBf.val(toBf.bits(v));
+    for (0..count) |slot| {
+        const e: usize = @intCast(route[slot]);
+        const tok = slot / top;
+        const gg = try a.alloc(f32, ff);
+        defer a.free(gg);
+        for (0..ff) |r| {
+            var sg: f32 = 0;
+            var su: f32 = 0;
+            for (0..cols) |c| {
+                const xv = x_bf[tok * cols + c];
+                sg += toBf.val(gate_w[(e * ff + r) * cols + c]) * xv;
+                su += toBf.val(up_w[(e * ff + r) * cols + c]) * xv;
+            }
+            // SwiGLU：silu(gate) * up
+            const s = sg / (1 + @exp(-sg));
+            gg[r] = toBf.val(toBf.bits(s * su));
+        }
+        for (0..d) |r| {
+            var s: f32 = 0;
+            for (0..ff) |c| s += toBf.val(down_w[(e * d + r) * ff + c]) * gg[c];
+            const got = out[slot * d + r];
+            try std.testing.expect(@abs(got - s) <= 3e-2 * @max(@abs(s), 1.0));
+        }
     }
 }

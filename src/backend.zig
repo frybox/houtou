@@ -1440,6 +1440,12 @@ pub fn cudaDeviceInfo(device: c_int) ?CudaDeviceInfo {
     const info = cuda_ops.deviceInfo(device) orelse return null;
     return .{ .free = info.free, .total = info.total, .cc = info.cc };
 }
+
+/// 把当前线程的 CUDA 设备切到 `device`；没有 CUDA 时返回 false。
+pub fn selectCudaDevice(device: c_int) bool {
+    if (comptime !cuda_built) return false;
+    return cuda_ops.selectDevice(device);
+}
 pub const Matrix = struct {
     bytes: []const u8,
     device: ?[*]u8 = null,

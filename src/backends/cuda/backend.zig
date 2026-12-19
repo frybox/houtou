@@ -8511,6 +8511,15 @@ pub fn deviceInfo(device: c_int) ?DeviceInfo {
     return .{ .free = out.free_bytes, .total = out.total_bytes, .cc = out.cc };
 }
 
+/// 把调用线程的当前 CUDA 设备切到 `device`（多卡流水线按 stage 切换上下文用）。
+pub fn selectDevice(device: c_int) bool {
+    var out: cudart.Open = undefined;
+    out.device = device;
+    cudart.openOn(&out, device, 0) catch return false;
+    defer out.lib.close();
+    return out.lib.SetDevice(device) == cudart.cudaSuccess;
+}
+
 const RowIndices = extern struct { values: [backend.max_indexed_rows]c_int };
 const RowScales = extern struct { values: [backend.max_indexed_rows]f32 };
 pub const MatvecContext = struct {
