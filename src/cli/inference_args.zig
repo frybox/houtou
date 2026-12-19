@@ -45,6 +45,8 @@ pub fn run(
                 "  --dspark FILE  Inkling 2 Mini DSpark draft GGUF\n" ++
                 "  --draft-max N  maximum DSpark proposals per round (CUDA default 1, CPU default 2)\n" ++
                 "  --max-vram SIZE  Qwen4exp CUDA VRAM limit, e.g. 6GB or 6GiB\n" ++
+                "  --no-stage  Qwen4exp: disable multi-GPU pipeline parallelism\n" ++
+                "  --batch-k N  Qwen4exp prefill batch width (1..32768, default per engine)\n" ++
                 "  --backend cpu|cuda  default: cuda in CUDA builds (WUKONG_BACKEND)\n" ++
                 "  --no-spec  disable automatic DSpark/MTP (WUKONG_SPEC=0)\n" ++
                 "  --kv-type f32|f16|q8_0|q4_0  KV cache format for the\n" ++
@@ -96,6 +98,25 @@ pub fn run(
                 try err_out.flush();
                 return error.InvalidArgument;
             };
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--no-stage")) {
+            opts.load.no_stage = true;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--batch-k")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.load.batch_k = std.fmt.parseInt(usize, args[i], 10) catch {
+                try err_out.print("error: --batch-k expects a positive integer, got '{s}'\n", .{args[i]});
+                try err_out.flush();
+                return error.InvalidArgument;
+            };
+            if (opts.load.batch_k.? == 0 or opts.load.batch_k.? > 32768) {
+                try err_out.writeAll("error: --batch-k must be in 1..32768\n");
+                try err_out.flush();
+                return error.InvalidArgument;
+            }
             continue;
         }
         if (std.mem.eql(u8, args[i], "--no-spec")) {

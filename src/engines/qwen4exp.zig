@@ -984,6 +984,10 @@ pub const Engine = struct {
     stage_owned: []*backend.MatvecContext = &.{},
     /// 测试用：多卡路径预填充末块把末行 logits 拷到这个主机缓冲。
     staged_logits_out: ?[]f32 = null,
+    /// CLI `--no-stage`：关闭多卡流水线，走单设备/专家 offload 路径。
+    no_stage: bool = false,
+    /// CLI `--batch-k`：预填充批宽上限（token 数）；null 按默认规则。
+    batch_k: ?usize = null,
     sampler: Sampler,
     limit: usize,
     eos: u32,
@@ -1012,7 +1016,7 @@ pub const Engine = struct {
     ple: ?Ple,
     nextn: ?struct { layer: Layer, proj: Matrix, enorm: []const f32, hnorm: []const f32, final: HC } = null,
     pub fn load(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool) !void {
-        return e.loadWithVram(parent, path, io, threads, kind, kt, want_mtp, null, null);
+        return e.loadWithVram(parent, path, io, threads, kind, kt, want_mtp, null, null, false, null);
     }
 
     /// 初始化后端上下文：显存预算、MatvecContext，以及 CUDA 路径需要的
@@ -1063,15 +1067,17 @@ pub const Engine = struct {
         return offload;
     }
 
-    pub fn loadWithVram(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32) !void {
-        return e.loadVramImpl(parent, path, io, threads, kind, kt, want_mtp, max_vram, context_size, null, null);
+    pub fn loadWithVram(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32, no_stage: bool, batch_k: ?usize) !void {
+        return e.loadVramImpl(parent, path, io, threads, kind, kt, want_mtp, max_vram, context_size, no_stage, batch_k, null, null);
     }
-    /// 测试/调试用：显式指定 stage 设备列表（覆盖环境变量与自动探测）。
+    /// 测试/调试用：显式指定 stage 设备列表（覆盖自动探测）。
     /// `host_from` 非 null 时强制该层起的余层归 host stage（测试 host stage）。
     pub fn loadWithStageDevices(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, context_size: ?u32, devices: []const c_int, host_from: ?usize) !void {
-        return e.loadVramImpl(parent, path, io, threads, kind, kt, want_mtp, null, context_size, devices, host_from);
+        return e.loadVramImpl(parent, path, io, threads, kind, kt, want_mtp, null, context_size, false, null, devices, host_from);
     }
-    fn loadVramImpl(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32, devices_override: ?[]const c_int, host_from_override: ?usize) !void {
+    fn loadVramImpl(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kt: backend.KvType, want_mtp: bool, max_vram: ?usize, context_size: ?u32, no_stage: bool, batch_k: ?usize, devices_override: ?[]const c_int, host_from_override: ?usize) !void {
+        e.no_stage = no_stage;
+        e.batch_k = batch_k;
         if (max_vram != null and (kind != .cuda or !backend.cuda_built)) return error.UnsupportedVramLimit;
         e.nextn = null;
         e.stage_dev = &.{};
@@ -1318,10 +1324,9 @@ pub const Engine = struct {
         return peak + align256(32 << 20);
     }
 
-    /// 预填充批宽（多卡 staged 路径）。
+    /// 预填充批宽（多卡 staged 路径）；`--batch-k` 可覆盖默认 512。
     fn stagedBatch(e: *const Engine) usize {
-        const env = @import("../process_env.zig");
-        const want: usize = if (env.get("WUKONG_QWEN4_BATCH_K")) |v| std.fmt.parseInt(usize, v, 10) catch 512 else 512;
+        const want: usize = e.batch_k orelse 512;
         return @max(@as(usize, 1), @min(@min(want, e.limit), CudaGraph.max_batch));
     }
 
@@ -1349,10 +1354,9 @@ pub const Engine = struct {
         devices_override: ?[]const c_int,
         host_from_override: ?usize,
     ) !?StagedPlan {
-        const env = @import("../process_env.zig");
         if (comptime !backend.cuda_built) return null;
         if (max_vram != null) return null;
-        if (env.get("WUKONG_QWEN4_NO_STAGE")) |v| if (!std.mem.eql(u8, v, "0")) return null;
+        if (e.no_stage) return null;
         // deviceInfo() 会临时切换当前线程设备；返回前恢复为 0（单设备路径假设设备 0）。
         defer _ = backend.selectCudaDevice(0);
         const ndev = backend.cudaDeviceCount();
@@ -3350,8 +3354,8 @@ const CudaGraph = struct {
     }
 
     fn prefillBatch(e: *Engine, prompt_len: usize) !usize {
-        const limit = if (@import("../process_env.zig").get("WUKONG_QWEN4_BATCH_K")) |value|
-            std.fmt.parseInt(usize, value, 10) catch return error.InvalidBatchSize
+        const limit = if (e.batch_k) |value|
+            value
         else if (e.expertsOffloaded() and e.low_vram)
             // 小显存也尽量整批预填：批越大同层专家被路由越多，GPU 波次槽和
             // 热专家槽的复用率越高；527 token 长提示按 128 分 5 批时要重复

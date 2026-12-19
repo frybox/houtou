@@ -516,16 +516,6 @@ pub const Engine = struct {
         return (512 << 20) + scratchBytes(cfg, chunk, max_seq) + (64 << 20);
     }
 
-    fn parseDeviceList(a: std.mem.Allocator, s: []const u8) ![]c_int {
-        var list: std.ArrayList(c_int) = .empty;
-        var it = std.mem.tokenizeAny(u8, s, ", \t");
-        while (it.next()) |tok| {
-            const d = std.fmt.parseInt(c_int, tok, 10) catch return error.BadConfig;
-            try list.append(a, d);
-        }
-        return list.toOwnedSlice(a);
-    }
-
     /// 读取配置、划分 stage、加载权重并启动流水线线程。
     pub fn load(
         e: *Engine,
@@ -541,7 +531,7 @@ pub const Engine = struct {
     }
 
     /// 同 `load`，但可显式指定参与流水线的设备列表（测试里用 `{0,0,0}` 在单卡上
-    /// 验证多 stage 交接；命令行走 `WUKONG_MUSE_DEVICES` 环境变量）。
+    /// 验证多 stage 交接）；命令行场景设备选择统一交给 `CUDA_VISIBLE_DEVICES`。
     pub fn loadEx(
         e: *Engine,
         alloc: std.mem.Allocator,
@@ -623,10 +613,8 @@ pub const Engine = struct {
             if (devices_override) |ov| {
                 for (ov) |d| if (d < 0 or d >= @as(c_int, @intCast(total_dev))) return error.BadConfig;
                 devs = try alloc.dupe(c_int, ov);
-            } else if (process_env.get("WUKONG_MUSE_DEVICES")) |dv| {
-                devs = try parseDeviceList(alloc, dv);
-                for (devs) |d| if (d < 0 or d >= @as(c_int, @intCast(total_dev))) return error.BadConfig;
             } else {
+                // 设备选择统一交给 CUDA_VISIBLE_DEVICES：可见设备号即 0..total_dev-1。
                 devs = try alloc.alloc(c_int, total_dev);
                 for (0..total_dev) |i| devs[i] = @intCast(i);
             }

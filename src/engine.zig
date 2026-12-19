@@ -54,6 +54,10 @@ pub const Options = struct {
     threads: usize = 0,
     backend_kind: backend.Kind = .cpu,
     max_vram: ?usize = null,
+    /// 关闭多卡流水线（单卡路径）；对应 `--no-stage`。
+    no_stage: bool = false,
+    /// 预填充批宽上限（token 数，1..32768）；对应 `--batch-k`，null 按引擎默认。
+    batch_k: ?usize = null,
     kv_type: backend.KvType = .f16,
     sampling: Sampler.Config = .{ .seed = 12345 },
     mtp: bool = false,
@@ -74,6 +78,8 @@ pub const Engine = union(Architecture) {
     // Qwen3.5 在加载时登记回调，因此始终在调用者提供的最终地址上初始化。
     pub fn load(self: *Engine, arch: Architecture, arena: std.mem.Allocator, io: std.Io, path: []const u8, opts: Options) !void {
         if (opts.max_vram != null and (arch != .qwen4exp or opts.backend_kind != .cuda or !backend.cuda_built)) return error.UnsupportedVramLimit;
+        if (opts.no_stage and arch != .qwen4exp) return error.UnsupportedOption;
+        if (opts.batch_k) |bk| if (arch != .qwen4exp or bk == 0 or bk > 32768) return error.UnsupportedOption;
         if (opts.draft_max != null and opts.draft_path == null) return error.DraftPathRequired;
         if (opts.draft_path != null and arch != .inkling2_loop) return error.UnsupportedDraftArchitecture;
         switch (arch) {
@@ -84,7 +90,7 @@ pub const Engine = union(Architecture) {
             },
             .qwen4exp => {
                 self.* = .{ .qwen4exp = undefined };
-                try self.qwen4exp.loadWithVram(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp, opts.max_vram, opts.context_size);
+                try self.qwen4exp.loadWithVram(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp, opts.max_vram, opts.context_size, opts.no_stage, opts.batch_k);
                 errdefer self.qwen4exp.deinit();
             },
             .inkling2_loop => {
