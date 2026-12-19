@@ -116,12 +116,14 @@ pub const Engine = union(Architecture) {
         }
     }
 
+    /// GGUF 元数据（safetensors 源为 null）。所有引擎都经由 ModelSource 加载。
     pub fn metadata(self: *Engine) ?*const gguf.File {
         return switch (self.*) {
             .qwen35 => |*e| e.loaded.ggufFile(),
             .qwen3 => |*e| e.loaded.ggufFile(),
             .qwen4exp => |*e| e.loaded.ggufFile(),
-            inline else => |*e| &e.g,
+            .deepseek41 => |*e| e.loaded.ggufFile(),
+            .inkling2_loop => |*e| e.loaded.ggufFile(),
         };
     }
 
@@ -131,7 +133,8 @@ pub const Engine = union(Architecture) {
             .qwen35 => |*e| &e.loaded.source,
             .qwen3 => |*e| &e.loaded.source,
             .qwen4exp => |*e| &e.loaded.source,
-            inline else => |*e| &e.source,
+            .deepseek41 => |*e| &e.loaded.source,
+            .inkling2_loop => |*e| &e.loaded.source,
         };
     }
 
@@ -141,7 +144,8 @@ pub const Engine = union(Architecture) {
             .qwen35 => |*e| e.loaded,
             .qwen3 => |*e| e.loaded,
             .qwen4exp => |*e| e.loaded,
-            else => null,
+            .deepseek41 => |*e| e.loaded,
+            .inkling2_loop => |*e| e.loaded,
         };
     }
 
@@ -150,7 +154,8 @@ pub const Engine = union(Architecture) {
             .qwen35 => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
             .qwen3 => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
             .qwen4exp => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
-            inline else => |*e| if (e.g.getString("general.name")) |n| n else "",
+            .deepseek41 => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
+            .inkling2_loop => |*e| if (e.loaded.name.len > 0) e.loaded.name else "",
         };
     }
 
@@ -159,7 +164,8 @@ pub const Engine = union(Architecture) {
             .qwen35 => |*e| e.loaded.chat_template,
             .qwen3 => |*e| e.loaded.chat_template,
             .qwen4exp => |*e| e.loaded.chat_template,
-            inline else => |*e| e.g.getString("tokenizer.chat_template"),
+            .deepseek41 => |*e| e.loaded.chat_template,
+            .inkling2_loop => |*e| e.loaded.chat_template,
         };
     }
 
@@ -168,7 +174,8 @@ pub const Engine = union(Architecture) {
             .qwen35 => |*e| e.loaded.architecture,
             .qwen3 => |*e| e.loaded.architecture,
             .qwen4exp => |*e| e.loaded.architecture,
-            inline else => |*e| e.g.getString("general.architecture") orelse "",
+            .deepseek41 => |*e| e.loaded.architecture,
+            .inkling2_loop => |*e| e.loaded.architecture,
         };
     }
 

@@ -380,6 +380,18 @@ pub const ModelSource = union(ContainerFormat) {
             return std.fmt.bufPrint(buf, "{s}.{s}", .{ self.architecture, key }) catch null;
         }
 
+        /// 逻辑键是否存在（GGUF 看 KV 是否有该键；目前 HF 适配层按需提供）。
+        pub fn infoHas(self: *const Loaded, key: []const u8) bool {
+            return switch (self.source) {
+                .gguf => |*g| blk: {
+                    var buf: [128]u8 = undefined;
+                    const k = self.logicalKey(&buf, key) orelse break :blk false;
+                    break :blk g.file.findKey(k) != null;
+                },
+                .safetensors_dir => false,
+            };
+        }
+
         /// 逻辑配置（GGUF 键名，无架构前缀）读取。GGUF 直接读 KV；HF 目录走
         /// qwen4exp 适配层映射到 text_config / I64 张量。
         pub fn infoUint(self: *const Loaded, key: []const u8) ?u64 {
@@ -460,6 +472,34 @@ pub const ModelSource = union(ContainerFormat) {
                     .qwen35, .qwen3 => try adapters.qwenConfigUintList(a, &s.store, s.config, key),
                     .none => null,
                 },
+            };
+        }
+
+        /// 逻辑浮点数组配置（GGUF 的 float32/float64/整型 ARRAY 值）。
+        pub fn infoFloatList(self: *const Loaded, a: Allocator, key: []const u8) !?[]f32 {
+            return switch (self.source) {
+                .gguf => |*g| blk: {
+                    var buf: [128]u8 = undefined;
+                    const k = self.logicalKey(&buf, key) orelse break :blk null;
+                    const v = g.file.findKey(k) orelse break :blk null;
+                    if (v.* != .array) return error.InvalidConfig;
+                    const out = try a.alloc(f32, @intCast(v.array.count));
+                    var r = gguf.arrayReader(&g.file, v.array);
+                    for (out) |*x| {
+                        const raw = try gguf.arrayElemU64(&r, v.array.element_type);
+                        x.* = switch (v.array.element_type) {
+                            .float32 => @bitCast(@as(u32, @intCast(raw))),
+                            .float64 => @floatCast(@as(f64, @bitCast(raw))),
+                            .int32 => @floatFromInt(@as(i32, @bitCast(@as(u32, @intCast(raw))))),
+                            .uint32 => @floatFromInt(@as(u32, @intCast(raw))),
+                            .int64 => @floatFromInt(@as(i64, @bitCast(raw))),
+                            .uint64 => @floatFromInt(raw),
+                            else => return error.InvalidConfig,
+                        };
+                    }
+                    break :blk out;
+                },
+                .safetensors_dir => null,
             };
         }
 

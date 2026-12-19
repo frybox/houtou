@@ -1,6 +1,7 @@
 //! Inkling 2 循环文本解码器。层访问和消息库顺序对应 inkling2-loop.cpp 的 build_arch_graph。
 const std = @import("std");
 const gguf = @import("../gguf.zig");
+const model_source = @import("../model_source.zig");
 const backend = @import("../backend.zig");
 const ops = backend.host_ops;
 const dspark = @import("drafts/dspark.zig");
@@ -8,47 +9,61 @@ const shared = @import("common.zig");
 const Matrix = backend.Matrix;
 const A = std.mem.Allocator;
 const Bytes = []const u8;
-const prefix = "inkling2_loop.";
-fn integer(g: *const gguf.File, comptime name: Bytes) !usize {
-    const v = g.getUint(prefix ++ name) orelse return error.MissingConfig;
+const Model = model_source.ModelSource.Loaded;
+
+fn integer(M: *const Model, comptime name: Bytes) !usize {
+    const v = M.infoUint(name) orelse return error.MissingConfig;
     if (v == 0 or v > std.math.maxInt(i32)) return error.InvalidConfig;
     return @intCast(v);
 }
-fn real(g: *const gguf.File, comptime name: Bytes, fallback: ?f32) !f32 {
-    const v: f32 = if (g.getFloat(prefix ++ name)) |x| @floatCast(x) else fallback orelse return error.MissingConfig;
+fn real(M: *const Model, comptime name: Bytes, fallback: ?f32) !f32 {
+    const v: f32 = if (M.infoFloat(name)) |x| @floatCast(x) else fallback orelse return error.MissingConfig;
     if (!std.math.isFinite(v)) return error.InvalidConfig;
     return v;
 }
-fn at(g: *const gguf.File, comptime name: Bytes, index: usize, n: usize) !usize {
-    if (g.getUint(prefix ++ name)) |v| return @intCast(v);
-    const v = g.findKey(prefix ++ name) orelse return error.MissingConfig;
-    if (v.* != .array or v.array.count != n) return error.InvalidConfig;
-    var r = gguf.arrayReader(g, v.array);
-    for (0..index) |_| _ = try gguf.arrayElemU64(&r, v.array.element_type);
-    return @intCast(try gguf.arrayElemU64(&r, v.array.element_type));
+/// `name` 可以标量也可以按层是数组；数组时取第 index 项。
+fn at(a: A, M: *const Model, comptime name: Bytes, index: usize, n: usize) !usize {
+    if (M.infoUint(name)) |v| return @intCast(v);
+    const list = (try M.infoUintList(a, name)) orelse return error.MissingConfig;
+    if (list.len != n) return error.InvalidConfig;
+    return @intCast(list[index]);
 }
+
+/// 张量视图（GGUF 顺序维度：[cols, rows(, planes)]）→ backend.Matrix。
+fn matrixFromView(o: *backend.MatvecContext, tv: model_source.TensorView, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
+    if (tv.dims.len != (if (planes == 1) @as(usize, 2) else 3) or tv.dims[0] != cols or tv.dims[1] != rows or (planes > 1 and tv.dims[2] != planes)) return error.InvalidMatrixShape;
+    const be = gguf.blockElems(tv.ttype);
+    if (cols % be != 0) return error.InvalidMatrixShape;
+    const need = (cols / be) * gguf.blockBytes(tv.ttype) * rows * planes;
+    if (tv.data.len < need) return error.InvalidMatrixShape;
+    const data = tv.data[0..need];
+    const dev = if (upload) try o.upload(data) else null;
+    return .{ .bytes = data, .cols = cols, .rows = rows, .planes = planes, .kind = tv.ttype, .device = dev };
+}
+
 const Loader = struct {
-    g: *const gguf.File,
+    loaded: *const Model,
     o: *backend.MatvecContext,
     a: A,
     base: Bytes,
     fn name(l: Loader, buf: []u8, key: Bytes, suffix: Bytes) !Bytes {
         return std.fmt.bufPrint(buf, "{s}{s}.{s}", .{ l.base, key, suffix });
     }
-    fn matrix(l: Loader, key: Bytes, n: usize, m: usize, planes: usize) !Matrix {
+    fn tensorOf(l: Loader, key: Bytes, suffix: Bytes) !?model_source.TensorView {
         var buf: [128]u8 = undefined;
-        return Matrix.load(l.o, l.g, l.g.findTensor(try l.name(&buf, key, "weight")) orelse return error.MissingMatrix, n, m, planes, true);
+        return try l.loaded.tensor(l.a, try l.name(&buf, key, suffix));
+    }
+    fn matrix(l: Loader, key: Bytes, n: usize, m: usize, planes: usize) !Matrix {
+        const tv = (try l.tensorOf(key, "weight")) orelse return error.MissingMatrix;
+        return matrixFromView(l.o, tv, n, m, planes, true);
     }
     fn vector(l: Loader, key: Bytes, suffix: Bytes, n: usize) ![]const f32 {
-        var buf: [128]u8 = undefined;
-        const name_ = try l.name(&buf, key, suffix);
-        const t = l.g.findTensor(name_) orelse return error.MissingVector;
-        if (t.nElems() != n) return error.InvalidVectorShape;
-        return l.o.loadVector(l.a, l.g, t);
+        const tv = (try l.tensorOf(key, suffix)) orelse return error.MissingVector;
+        if (tv.nElems() != n) return error.InvalidVectorShape;
+        return l.loaded.tensorToF32(l.a, tv);
     }
     fn optional(l: Loader, key: Bytes, suffix: Bytes, n: usize) !?[]const f32 {
-        var buf: [128]u8 = undefined;
-        if (l.g.findTensor(try l.name(&buf, key, suffix)) == null) return null;
+        if (try l.tensorOf(key, suffix) == null) return null;
         return try l.vector(key, suffix, n);
     }
 };
@@ -174,8 +189,8 @@ pub const Engine = struct {
     pub const max_seq = shared.default_context_limit;
     arena: std.heap.ArenaAllocator,
     io: std.Io,
-    map: std.Io.File.MemoryMap,
-    g: gguf.File,
+    /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
+    loaded: *Model,
     o: backend.MatvecContext,
     draft: ?dspark.Model,
     draft_max: usize,
@@ -218,51 +233,52 @@ pub const Engine = struct {
         e.draft = null;
         e.draft_max = if (kind == .cuda) 1 else 2;
         e.kv_type = kv_type;
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        defer file.close(io);
-        e.map = try file.createMemoryMap(io, .{ .len = @intCast((try file.stat(io)).size), .protection = .{ .read = true } });
-        errdefer e.map.destroy(io);
-        e.g = try gguf.parse(a, e.map.memory);
-        const g = &e.g;
-        if (!std.mem.eql(u8, g.getString("general.architecture") orelse "", "inkling2_loop")) return error.UnsupportedArchitecture;
-        const d = try integer(g, "embedding_length");
+        const loaded_source = try model_source.load(a, io, path);
+        const loaded_ptr = try a.create(model_source.ModelSource.Loaded);
+        loaded_ptr.* = loaded_source;
+        e.loaded = loaded_ptr;
+        errdefer e.loaded.deinit(io);
+        const M = e.loaded;
+        if (!M.isArch("inkling2_loop")) return error.UnsupportedArchitecture;
+        const d = try integer(M, "embedding_length");
         e.d = d;
-        e.hd = try integer(g, "attention.key_length");
-        e.rd = try integer(g, "attention.relative_length");
-        e.extent = try integer(g, "attention.relative_extent");
-        e.window = try integer(g, "attention.sliding_window");
-        e.taps = try integer(g, "shortconv.l_cache");
-        e.block = try integer(g, "attn_res.block_size");
-        e.start = try integer(g, "loop.start");
-        e.end = try integer(g, "loop.end");
-        e.passes = try integer(g, "loop.count");
-        e.experts = try integer(g, "expert_count");
-        e.vocab = try integer(g, "vocab_size_unpadded");
-        e.eos = @intCast(g.getUint("tokenizer.ggml.eos_token_id") orelse return error.MissingConfig);
-        const model_limit = try integer(g, "context_length");
+        e.hd = try integer(M, "attention.key_length");
+        e.rd = try integer(M, "attention.relative_length");
+        e.extent = try integer(M, "attention.relative_extent");
+        e.window = try integer(M, "attention.sliding_window");
+        e.taps = try integer(M, "shortconv.l_cache");
+        e.block = try integer(M, "attn_res.block_size");
+        e.start = try integer(M, "loop.start");
+        e.end = try integer(M, "loop.end");
+        e.passes = try integer(M, "loop.count");
+        e.experts = try integer(M, "expert_count");
+        e.vocab = try integer(M, "vocab_size_unpadded");
+        e.eos = M.stopTokenId() orelse return error.MissingConfig;
+        const model_limit = try integer(M, "context_length");
         e.limit = context_size orelse @min(max_seq, model_limit);
         if (e.limit > model_limit) return error.ContextLengthExceeded;
-        e.eps = try real(g, "attention.layer_norm_rms_epsilon", null);
-        e.qclip = try real(g, "attention.qk_clip", null);
-        e.rclip = try real(g, "attention.relative_clip", null);
-        e.floor = try integer(g, "attention.log_scale_floor");
-        e.alpha = try real(g, "attention.log_scale_alpha", null);
-        e.scale = try real(g, "expert_weights_scale", 1);
-        e.beta = try real(g, "activation.situ_beta", null);
-        e.lb = try real(g, "activation.situ_linear_beta", null);
-        e.cap = try real(g, "final_logit_softcapping", 0);
-        const depth = try integer(g, "block_count");
-        const rank = try integer(g, "loop.gate_rank");
-        const padded = try integer(g, "vocab_size");
-        if (e.start >= e.end or e.end > depth or e.start % e.block != 0 or e.end % e.block != 0 or e.taps < 2 or e.taps > 64 or e.vocab > padded or e.eos >= e.vocab or e.hd != try integer(g, "attention.value_length") or e.eps <= 0 or e.qclip <= 0 or e.rclip <= 0 or e.beta <= 0 or e.lb <= 0) return error.InvalidConfig;
-        const tokens = g.findKey("tokenizer.ggml.tokens") orelse return error.MissingConfig;
-        if (tokens.* != .array or tokens.array.count != e.vocab) return error.InvalidVocabulary;
+        e.eps = try real(M, "attention.layer_norm_rms_epsilon", null);
+        e.qclip = try real(M, "attention.qk_clip", null);
+        e.rclip = try real(M, "attention.relative_clip", null);
+        e.floor = try integer(M, "attention.log_scale_floor");
+        e.alpha = try real(M, "attention.log_scale_alpha", null);
+        e.scale = try real(M, "expert_weights_scale", 1);
+        e.beta = try real(M, "activation.situ_beta", null);
+        e.lb = try real(M, "activation.situ_linear_beta", null);
+        e.cap = try real(M, "final_logit_softcapping", 0);
+        const depth = try integer(M, "block_count");
+        const rank = try integer(M, "loop.gate_rank");
+        const padded = try integer(M, "vocab_size");
+        if (e.start >= e.end or e.end > depth or e.start % e.block != 0 or e.end % e.block != 0 or e.taps < 2 or e.taps > 64 or e.vocab > padded or e.eos >= e.vocab or e.hd != try integer(M, "attention.value_length") or e.eps <= 0 or e.qclip <= 0 or e.rclip <= 0 or e.beta <= 0 or e.lb <= 0) return error.InvalidConfig;
+        const vocab_u64 = M.vocabSize() orelse return error.MissingConfig;
+        if (vocab_u64 != e.vocab) return error.InvalidVocabulary;
         var maxwidth = @max(d * 2, rank);
-        for (0..depth) |i| maxwidth = @max(maxwidth, (try at(g, "attention.head_count", i, depth)) * @max(e.rd, e.hd), (try at(g, "expert_feed_forward_length", i, depth)) * 2);
+        for (0..depth) |i| maxwidth = @max(maxwidth, (try at(a, M, "attention.head_count", i, depth)) * @max(e.rd, e.hd), (try at(a, M, "expert_feed_forward_length", i, depth)) * 2);
         e.o = try backend.MatvecContext.init(a, io, kind, threads, maxwidth, @max(maxwidth, padded, e.experts));
         errdefer e.o.deinit();
-        var l = Loader{ .g = g, .o = &e.o, .a = a, .base = "" };
-        e.embed = try Matrix.load(&e.o, g, g.findTensor("token_embd.weight") orelse return error.MissingMatrix, d, padded, 1, kind == .cuda);
+        var l = Loader{ .loaded = M, .o = &e.o, .a = a, .base = "" };
+        const emb_tv = (try M.tensor(a, "token_embd.weight")) orelse return error.MissingMatrix;
+        e.embed = try matrixFromView(&e.o, emb_tv, d, padded, 1, kind == .cuda);
         if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
         e.head = try l.matrix("output", d, padded, 1);
         e.enorm = try l.vector("token_embd_norm", "weight", d);
@@ -272,11 +288,11 @@ pub const Engine = struct {
         for (e.layers, 0..) |*w, i| {
             var buf: [32]u8 = undefined;
             l.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{i});
-            const h = try at(g, "attention.head_count", i, depth);
-            const kh = try at(g, "attention.head_count_kv", i, depth);
-            const ff = try at(g, "expert_feed_forward_length", i, depth);
-            const top = try at(g, "expert_used_count", i, depth);
-            const swa = (try at(g, "attention.sliding_window_pattern", i, depth)) != 0;
+            const h = try at(a, M, "attention.head_count", i, depth);
+            const kh = try at(a, M, "attention.head_count_kv", i, depth);
+            const ff = try at(a, M, "expert_feed_forward_length", i, depth);
+            const top = try at(a, M, "expert_used_count", i, depth);
+            const swa = (try at(a, M, "attention.sliding_window_pattern", i, depth)) != 0;
             if (h == 0 or kh == 0 or h % kh != 0 or ff == 0 or top == 0 or top > e.experts or !backend.kvTypeFits(kh * e.hd, kv_type)) return error.InvalidConfig;
             const qdim = h * e.hd;
             const kdim = kh * e.hd;
@@ -336,7 +352,7 @@ pub const Engine = struct {
     pub fn deinit(e: *Engine) void {
         if (e.draft) |*m| m.deinit();
         e.o.deinit();
-        e.map.destroy(e.io);
+        e.loaded.deinit(e.io);
         e.arena.deinit();
     }
     pub fn layerVisit(e: *const Engine, i: usize) Visit {

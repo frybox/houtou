@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const gguf = @import("../gguf.zig");
+const model_source = @import("../model_source.zig");
 const backend = @import("../backend.zig");
 const common = @import("common.zig");
 const ops = backend.host_ops;
@@ -36,77 +37,61 @@ fn sigmoid(x: f32) f32 {
 // 元数据读取
 // ---------------------------------------------------------------------------
 
-fn keyUint(g: *const gguf.File, key: []const u8) !usize {
-    const v = g.getUint(key) orelse return error.MissingConfig;
+const Model = model_source.ModelSource.Loaded;
+
+/// 引擎侧的键名沿用 `deepseek41.xxx` 前缀；ModelSource 的逻辑键不带前缀
+/// （GGUF 侧由架构名拼前缀，HF 侧由适配层映射）。
+fn stripArch(key: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, key, "deepseek41.")) key["deepseek41.".len..] else key;
+}
+
+fn keyUint(M: *const Model, key: []const u8) !usize {
+    const v = M.infoUint(stripArch(key)) orelse return error.MissingConfig;
     if (v == 0 or v > std.math.maxInt(i32)) return error.InvalidConfig;
     return @intCast(v);
 }
-fn keyUintOpt(g: *const gguf.File, key: []const u8) ?usize {
-    const v = g.getUint(key) orelse return null;
+fn keyUintOpt(M: *const Model, key: []const u8) ?usize {
+    const v = M.infoUint(stripArch(key)) orelse return null;
     if (v > std.math.maxInt(i32)) return null;
     return @intCast(v);
 }
-fn keyFloat(g: *const gguf.File, key: []const u8) !f32 {
-    const v = g.getFloat(key) orelse return error.MissingConfig;
+fn keyFloat(M: *const Model, key: []const u8) !f32 {
+    const v = M.infoFloat(stripArch(key)) orelse return error.MissingConfig;
     if (!std.math.isFinite(v)) return error.InvalidConfig;
     return @floatCast(v);
 }
-fn keyFloatOpt(g: *const gguf.File, key: []const u8) ?f32 {
-    const v = g.getFloat(key) orelse return null;
+fn keyFloatOpt(M: *const Model, key: []const u8) ?f32 {
+    const v = M.infoFloat(stripArch(key)) orelse return null;
     return @floatCast(v);
 }
-fn keyBool(g: *const gguf.File, key: []const u8) ?bool {
-    const v = g.findKey(key) orelse return null;
-    return switch (v.*) {
-        .boolean => |b| b,
-        else => null,
-    };
+fn keyBool(M: *const Model, key: []const u8) ?bool {
+    return M.infoBool(stripArch(key));
 }
-fn keyString(g: *const gguf.File, key: []const u8) ?[]const u8 {
-    return g.getString(key);
+fn keyString(M: *const Model, key: []const u8) ?[]const u8 {
+    return M.infoString(stripArch(key));
+}
+fn hasKey(M: *const Model, key: []const u8) bool {
+    return M.infoHas(stripArch(key));
 }
 
-fn arrayU64(a: A, g: *const gguf.File, key: []const u8) ![]u64 {
-    const v = g.findKey(key) orelse return error.MissingConfig;
-    if (v.* != .array) return error.InvalidConfig;
-    const out = try a.alloc(u64, @intCast(v.array.count));
-    var r = gguf.arrayReader(g, v.array);
-    for (out) |*x| x.* = try gguf.arrayElemU64(&r, v.array.element_type);
-    return out;
+fn arrayU64(a: A, M: *const Model, key: []const u8) ![]u64 {
+    return (try M.infoUintList(a, stripArch(key))) orelse return error.MissingConfig;
 }
-fn arrayU64Opt(a: A, g: *const gguf.File, key: []const u8) !?[]u64 {
-    if (g.findKey(key) == null) return null;
-    return try arrayU64(a, g, key);
+fn arrayU64Opt(a: A, M: *const Model, key: []const u8) !?[]u64 {
+    return try M.infoUintList(a, stripArch(key));
 }
-fn arrayF32(a: A, g: *const gguf.File, key: []const u8) ![]f32 {
-    const v = g.findKey(key) orelse return error.MissingConfig;
-    if (v.* != .array) return error.InvalidConfig;
-    const out = try a.alloc(f32, @intCast(v.array.count));
-    var r = gguf.arrayReader(g, v.array);
-    for (out) |*x| {
-        const raw = try gguf.arrayElemU64(&r, v.array.element_type);
-        x.* = switch (v.array.element_type) {
-            .float32 => @bitCast(@as(u32, @intCast(raw))),
-            .float64 => @floatCast(@as(f64, @bitCast(raw))),
-            .int32 => @floatFromInt(@as(i32, @bitCast(@as(u32, @intCast(raw))))),
-            .uint32 => @floatFromInt(@as(u32, @intCast(raw))),
-            .int64 => @floatFromInt(@as(i64, @bitCast(raw))),
-            .uint64 => @floatFromInt(raw),
-            else => return error.InvalidConfig,
-        };
-    }
-    return out;
+fn arrayF32(a: A, M: *const Model, key: []const u8) ![]f32 {
+    return (try M.infoFloatList(a, stripArch(key))) orelse return error.MissingConfig;
 }
-fn arrayF32Opt(a: A, g: *const gguf.File, key: []const u8) !?[]f32 {
-    if (g.findKey(key) == null) return null;
-    return try arrayF32(a, g, key);
+fn arrayF32Opt(a: A, M: *const Model, key: []const u8) !?[]f32 {
+    return try M.infoFloatList(a, stripArch(key));
 }
 
 // 读取 I32/I64 张量数组（新转换器把哈希参数存成张量）。
-fn intTensorU64(a: A, g: *const gguf.File, t: *const gguf.Tensor) ![]u64 {
-    const data = try g.tensorData(t);
-    const out = try a.alloc(u64, @intCast(t.nElems()));
-    switch (t.ttype) {
+fn intTensorU64(a: A, tv: model_source.TensorView) ![]u64 {
+    const data = tv.data;
+    const out = try a.alloc(u64, tv.nElems());
+    switch (tv.ttype) {
         .i32 => {
             var p: usize = 0;
             for (out) |*x| {
@@ -131,14 +116,9 @@ fn intTensorU64(a: A, g: *const gguf.File, t: *const gguf.Tensor) ![]u64 {
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
-const Source = struct { g: *const gguf.File, t: *const gguf.Tensor };
-fn findTensorAny(files: []const gguf.File, name: []const u8) ?Source {
-    for (files) |*f| if (f.findTensor(name)) |t| return .{ .g = f, .t = t };
-    return null;
-}
-fn intTensorAny(a: A, files: []const gguf.File, name: []const u8) !?[]u64 {
-    const s = findTensorAny(files, name) orelse return null;
-    return try intTensorU64(a, s.g, s.t);
+fn intTensorAny(a: A, M: *const Model, name: []const u8) !?[]u64 {
+    const tv = (try M.tensor(a, name)) orelse return null;
+    return try intTensorU64(a, tv);
 }
 
 const EngramCfg = struct {
@@ -202,92 +182,91 @@ const Config = struct {
     model_ctx: usize,
 };
 
-fn parseConfig(a: A, g: *const gguf.File, files: []const gguf.File) !Config {
-    const arch = g.getString("general.architecture") orelse return error.MissingArchitecture;
-    if (!std.mem.eql(u8, arch, "deepseek41")) return error.UnsupportedArchitecture;
+fn parseConfig(a: A, M: *const Model) !Config {
+    if (!M.isArch("deepseek41")) return error.UnsupportedArchitecture;
 
-    const n_layers = keyUintOpt(g, "deepseek41.block_count") orelse
-        try keyUint(g, "deepseek41.num_hidden_layers");
-    const dim = keyUintOpt(g, "deepseek41.embedding_length") orelse
-        try keyUint(g, "deepseek41.hidden_size");
-    const heads = keyUintOpt(g, "deepseek41.attention.head_count") orelse
-        try keyUint(g, "deepseek41.num_attention_heads");
-    const head_kv = keyUintOpt(g, "deepseek41.attention.head_count_kv") orelse
-        try keyUint(g, "deepseek41.num_key_value_heads");
-    const head_dim = keyUintOpt(g, "deepseek41.attention.key_length") orelse
-        try keyUint(g, "deepseek41.head_dim");
-    const value_dim = keyUintOpt(g, "deepseek41.attention.value_length") orelse head_dim;
-    const rd = keyUintOpt(g, "deepseek41.rope.dimension_count") orelse
-        try keyUint(g, "deepseek41.qk_rope_head_dim");
-    const qrank = keyUintOpt(g, "deepseek41.attention.q_lora_rank") orelse
-        try keyUint(g, "deepseek41.q_lora_rank");
-    const orank = keyUintOpt(g, "deepseek41.attention.output_lora_rank") orelse
-        try keyUint(g, "deepseek41.o_lora_rank");
-    const groups = keyUintOpt(g, "deepseek41.attention.output_group_count") orelse
-        try keyUint(g, "deepseek41.o_groups");
-    const ne = keyUintOpt(g, "deepseek41.expert_count") orelse
-        try keyUint(g, "deepseek41.n_routed_experts");
-    const top = keyUintOpt(g, "deepseek41.expert_used_count") orelse
-        try keyUint(g, "deepseek41.num_experts_per_tok");
-    const shexp = keyUintOpt(g, "deepseek41.expert_shared_count") orelse
-        (keyUintOpt(g, "deepseek41.n_shared_experts") orelse 1);
-    const ff = keyUintOpt(g, "deepseek41.expert_feed_forward_length") orelse
-        try keyUint(g, "deepseek41.moe_intermediate_size");
-    const swa = keyUintOpt(g, "deepseek41.attention.sliding_window") orelse
-        try keyUint(g, "deepseek41.sliding_window");
-    const ih = keyUintOpt(g, "deepseek41.attention.indexer.head_count") orelse
-        try keyUint(g, "deepseek41.index_n_heads");
-    const idim = keyUintOpt(g, "deepseek41.attention.indexer.key_length") orelse
-        try keyUint(g, "deepseek41.index_head_dim");
-    const top_k = keyUintOpt(g, "deepseek41.attention.indexer.top_k") orelse
-        try keyUint(g, "deepseek41.index_topk");
-    const cand_src_raw = keyUintOpt(g, "deepseek41.attention.indexer.candidate_source_layer") orelse
-        keyUintOpt(g, "deepseek41.attention.candidate_source_layer_id") orelse
-        keyUintOpt(g, "deepseek41.candidate_source_layer_id");
-    const cand_blocks = keyUintOpt(g, "deepseek41.attention.indexer.candidate_top_k_blocks") orelse
-        keyUintOpt(g, "deepseek41.attention.candidate_topk_blocks") orelse
-        keyUintOpt(g, "deepseek41.candidate_topk_blocks") orelse 0;
-    const cand_block_size = keyUintOpt(g, "deepseek41.attention.indexer.candidate_block_size") orelse
-        keyUintOpt(g, "deepseek41.attention.candidate_block_size") orelse
-        keyUintOpt(g, "deepseek41.candidate_block_size") orelse 0;
-    const hc = keyUintOpt(g, "deepseek41.hyper_connection.count") orelse
-        try keyUint(g, "deepseek41.hc_mult");
-    const hc_iters = keyUintOpt(g, "deepseek41.hyper_connection.sinkhorn_iterations") orelse
-        try keyUint(g, "deepseek41.hc_sinkhorn_iters");
-    const hc_eps = keyFloatOpt(g, "deepseek41.hyper_connection.epsilon") orelse
-        try keyFloat(g, "deepseek41.hc_eps");
-    const rms_eps = keyFloatOpt(g, "deepseek41.attention.layer_norm_rms_epsilon") orelse
-        try keyFloat(g, "deepseek41.rms_norm_eps");
-    const theta = keyFloatOpt(g, "deepseek41.rope.freq_base") orelse
-        try keyFloat(g, "deepseek41.rope_theta");
-    const comp_theta = keyFloatOpt(g, "deepseek41.attention.compress_rope_freq_base") orelse
-        try keyFloat(g, "deepseek41.compress_rope_theta");
-    const rope_factor = keyFloatOpt(g, "deepseek41.rope.scaling.factor") orelse
-        try keyFloat(g, "deepseek41.rope_scaling.factor");
-    const rope_orig = keyUintOpt(g, "deepseek41.rope.scaling.original_context_length") orelse
-        (keyUintOpt(g, "deepseek41.rope_scaling.original_max_position_embeddings") orelse 0);
-    const beta_fast = keyFloatOpt(g, "deepseek41.rope.scaling.yarn_beta_fast") orelse
-        try keyFloat(g, "deepseek41.rope_scaling.beta_fast");
-    const beta_slow = keyFloatOpt(g, "deepseek41.rope.scaling.yarn_beta_slow") orelse
-        try keyFloat(g, "deepseek41.rope_scaling.beta_slow");
-    const expert_scale = keyFloatOpt(g, "deepseek41.expert_weights_scale") orelse
-        (keyFloatOpt(g, "deepseek41.routed_scaling_factor") orelse 1.0);
-    const norm_topk = keyBool(g, "deepseek41.norm_topk_prob") orelse
-        keyBool(g, "deepseek41.expert_weights_norm") orelse true;
-    const model_ctx = keyUintOpt(g, "deepseek41.context_length") orelse
-        try keyUint(g, "deepseek41.max_position_embeddings");
-    const eos: u32 = @intCast(g.getUint("tokenizer.ggml.eos_token_id") orelse return error.MissingConfig);
+    const n_layers = keyUintOpt(M, "deepseek41.block_count") orelse
+        try keyUint(M, "deepseek41.num_hidden_layers");
+    const dim = keyUintOpt(M, "deepseek41.embedding_length") orelse
+        try keyUint(M, "deepseek41.hidden_size");
+    const heads = keyUintOpt(M, "deepseek41.attention.head_count") orelse
+        try keyUint(M, "deepseek41.num_attention_heads");
+    const head_kv = keyUintOpt(M, "deepseek41.attention.head_count_kv") orelse
+        try keyUint(M, "deepseek41.num_key_value_heads");
+    const head_dim = keyUintOpt(M, "deepseek41.attention.key_length") orelse
+        try keyUint(M, "deepseek41.head_dim");
+    const value_dim = keyUintOpt(M, "deepseek41.attention.value_length") orelse head_dim;
+    const rd = keyUintOpt(M, "deepseek41.rope.dimension_count") orelse
+        try keyUint(M, "deepseek41.qk_rope_head_dim");
+    const qrank = keyUintOpt(M, "deepseek41.attention.q_lora_rank") orelse
+        try keyUint(M, "deepseek41.q_lora_rank");
+    const orank = keyUintOpt(M, "deepseek41.attention.output_lora_rank") orelse
+        try keyUint(M, "deepseek41.o_lora_rank");
+    const groups = keyUintOpt(M, "deepseek41.attention.output_group_count") orelse
+        try keyUint(M, "deepseek41.o_groups");
+    const ne = keyUintOpt(M, "deepseek41.expert_count") orelse
+        try keyUint(M, "deepseek41.n_routed_experts");
+    const top = keyUintOpt(M, "deepseek41.expert_used_count") orelse
+        try keyUint(M, "deepseek41.num_experts_per_tok");
+    const shexp = keyUintOpt(M, "deepseek41.expert_shared_count") orelse
+        (keyUintOpt(M, "deepseek41.n_shared_experts") orelse 1);
+    const ff = keyUintOpt(M, "deepseek41.expert_feed_forward_length") orelse
+        try keyUint(M, "deepseek41.moe_intermediate_size");
+    const swa = keyUintOpt(M, "deepseek41.attention.sliding_window") orelse
+        try keyUint(M, "deepseek41.sliding_window");
+    const ih = keyUintOpt(M, "deepseek41.attention.indexer.head_count") orelse
+        try keyUint(M, "deepseek41.index_n_heads");
+    const idim = keyUintOpt(M, "deepseek41.attention.indexer.key_length") orelse
+        try keyUint(M, "deepseek41.index_head_dim");
+    const top_k = keyUintOpt(M, "deepseek41.attention.indexer.top_k") orelse
+        try keyUint(M, "deepseek41.index_topk");
+    const cand_src_raw = keyUintOpt(M, "deepseek41.attention.indexer.candidate_source_layer") orelse
+        keyUintOpt(M, "deepseek41.attention.candidate_source_layer_id") orelse
+        keyUintOpt(M, "deepseek41.candidate_source_layer_id");
+    const cand_blocks = keyUintOpt(M, "deepseek41.attention.indexer.candidate_top_k_blocks") orelse
+        keyUintOpt(M, "deepseek41.attention.candidate_topk_blocks") orelse
+        keyUintOpt(M, "deepseek41.candidate_topk_blocks") orelse 0;
+    const cand_block_size = keyUintOpt(M, "deepseek41.attention.indexer.candidate_block_size") orelse
+        keyUintOpt(M, "deepseek41.attention.candidate_block_size") orelse
+        keyUintOpt(M, "deepseek41.candidate_block_size") orelse 0;
+    const hc = keyUintOpt(M, "deepseek41.hyper_connection.count") orelse
+        try keyUint(M, "deepseek41.hc_mult");
+    const hc_iters = keyUintOpt(M, "deepseek41.hyper_connection.sinkhorn_iterations") orelse
+        try keyUint(M, "deepseek41.hc_sinkhorn_iters");
+    const hc_eps = keyFloatOpt(M, "deepseek41.hyper_connection.epsilon") orelse
+        try keyFloat(M, "deepseek41.hc_eps");
+    const rms_eps = keyFloatOpt(M, "deepseek41.attention.layer_norm_rms_epsilon") orelse
+        try keyFloat(M, "deepseek41.rms_norm_eps");
+    const theta = keyFloatOpt(M, "deepseek41.rope.freq_base") orelse
+        try keyFloat(M, "deepseek41.rope_theta");
+    const comp_theta = keyFloatOpt(M, "deepseek41.attention.compress_rope_freq_base") orelse
+        try keyFloat(M, "deepseek41.compress_rope_theta");
+    const rope_factor = keyFloatOpt(M, "deepseek41.rope.scaling.factor") orelse
+        try keyFloat(M, "deepseek41.rope_scaling.factor");
+    const rope_orig = keyUintOpt(M, "deepseek41.rope.scaling.original_context_length") orelse
+        (keyUintOpt(M, "deepseek41.rope_scaling.original_max_position_embeddings") orelse 0);
+    const beta_fast = keyFloatOpt(M, "deepseek41.rope.scaling.yarn_beta_fast") orelse
+        try keyFloat(M, "deepseek41.rope_scaling.beta_fast");
+    const beta_slow = keyFloatOpt(M, "deepseek41.rope.scaling.yarn_beta_slow") orelse
+        try keyFloat(M, "deepseek41.rope_scaling.beta_slow");
+    const expert_scale = keyFloatOpt(M, "deepseek41.expert_weights_scale") orelse
+        (keyFloatOpt(M, "deepseek41.routed_scaling_factor") orelse 1.0);
+    const norm_topk = keyBool(M, "deepseek41.norm_topk_prob") orelse
+        keyBool(M, "deepseek41.expert_weights_norm") orelse true;
+    const model_ctx = keyUintOpt(M, "deepseek41.context_length") orelse
+        try keyUint(M, "deepseek41.max_position_embeddings");
+    const eos: u32 = M.stopTokenId() orelse return error.MissingConfig;
 
     // 校验门控与激活约定（与 ds4 config_validate_deepseek41_model 对齐）。
-    if (keyString(g, "deepseek41.scoring_func")) |s| {
+    if (keyString(M, "deepseek41.scoring_func")) |s| {
         if (!std.mem.eql(u8, s, "sqrtsoftplus")) return error.UnsupportedConfig;
-    } else if (keyUintOpt(g, "deepseek41.expert_gating_func")) |v| {
+    } else if (keyUintOpt(M, "deepseek41.expert_gating_func")) |v| {
         if (v != 4) return error.UnsupportedConfig;
     }
-    if (keyString(g, "deepseek41.hidden_act")) |s| {
+    if (keyString(M, "deepseek41.hidden_act")) |s| {
         if (!std.mem.eql(u8, s, "silu")) return error.UnsupportedConfig;
     }
-    if (keyString(g, "deepseek41.topk_method")) |s| {
+    if (keyString(M, "deepseek41.topk_method")) |s| {
         if (!std.mem.eql(u8, s, "noaux_tc")) return error.UnsupportedConfig;
     }
     if (head_kv != 1) return error.InvalidConfig;
@@ -305,21 +284,21 @@ fn parseConfig(a: A, g: *const gguf.File, files: []const gguf.File) !Config {
         if (cand_src_raw != null) return error.InvalidConfig;
     }
 
-    const tokens = g.findKey("tokenizer.ggml.tokens") orelse return error.MissingConfig;
-    if (tokens.* != .array or tokens.array.count <= eos) return error.InvalidConfig;
-    const vocab: usize = @intCast(tokens.array.count);
+    const vocab_u64 = M.vocabSize() orelse return error.MissingConfig;
+    if (vocab_u64 <= eos) return error.InvalidConfig;
+    const vocab: usize = @intCast(vocab_u64);
 
-    const ratios_u = try arrayU64(a, g, "deepseek41.attention.compress_ratios");
+    const ratios_u = try arrayU64(a, M, "deepseek41.attention.compress_ratios");
     if (ratios_u.len < n_layers) return error.InvalidConfig;
     const ratios = try a.alloc(u8, n_layers);
     for (0..n_layers) |i| {
         if (ratios_u[i] > 8) return error.InvalidConfig;
         ratios[i] = @intCast(ratios_u[i]);
     }
-    const kv_u = (try arrayU64Opt(a, g, "deepseek41.attention.kv_source_layers")) orelse
-        (try arrayU64Opt(a, g, "deepseek41.kv_source_layer_ids")) orelse return error.MissingConfig;
-    const ix_u = (try arrayU64Opt(a, g, "deepseek41.attention.indexer.source_layers")) orelse
-        (try arrayU64Opt(a, g, "deepseek41.index_source_layer_ids")) orelse return error.MissingConfig;
+    const kv_u = (try arrayU64Opt(a, M, "deepseek41.attention.kv_source_layers")) orelse
+        (try arrayU64Opt(a, M, "deepseek41.kv_source_layer_ids")) orelse return error.MissingConfig;
+    const ix_u = (try arrayU64Opt(a, M, "deepseek41.attention.indexer.source_layers")) orelse
+        (try arrayU64Opt(a, M, "deepseek41.index_source_layer_ids")) orelse return error.MissingConfig;
     const is_kv_src = try a.alloc(bool, n_layers);
     const is_index_src = try a.alloc(bool, n_layers);
     @memset(is_kv_src, false);
@@ -351,10 +330,10 @@ fn parseConfig(a: A, g: *const gguf.File, files: []const gguf.File) !Config {
         cand_src = v;
     }
 
-    var swiglu_exp: ?[]f32 = try arrayF32Opt(a, g, "deepseek41.swiglu_clamp_exp");
-    var swiglu_shexp: ?[]f32 = try arrayF32Opt(a, g, "deepseek41.swiglu_clamp_shexp");
+    var swiglu_exp: ?[]f32 = try arrayF32Opt(a, M, "deepseek41.swiglu_clamp_exp");
+    var swiglu_shexp: ?[]f32 = try arrayF32Opt(a, M, "deepseek41.swiglu_clamp_shexp");
     if (swiglu_exp == null) {
-        if (keyFloatOpt(g, "deepseek41.swiglu_limit")) |v| {
+        if (keyFloatOpt(M, "deepseek41.swiglu_limit")) |v| {
             const arr = try a.alloc(f32, n_layers);
             @memset(arr, v);
             swiglu_exp = arr;
@@ -375,9 +354,9 @@ fn parseConfig(a: A, g: *const gguf.File, files: []const gguf.File) !Config {
     var engram: ?EngramCfg = null;
     var is_engram = try a.alloc(bool, n_layers);
     @memset(is_engram, false);
-    const layers_key: ?[]const u8 = if (g.findKey("deepseek41.ple.layers") != null) "deepseek41.ple.layers" else if (g.findKey("deepseek41.engram.layer_ids") != null) "deepseek41.engram.layer_ids" else if (g.findKey("deepseek41.engram.layers") != null) "deepseek41.engram.layers" else null;
+    const layers_key: ?[]const u8 = if (hasKey(M, "deepseek41.ple.layers")) "deepseek41.ple.layers" else if (hasKey(M, "deepseek41.engram.layer_ids")) "deepseek41.engram.layer_ids" else if (hasKey(M, "deepseek41.engram.layers")) "deepseek41.engram.layers" else null;
     if (layers_key) |lk| {
-        const layers_u = try arrayU64(a, g, lk);
+        const layers_u = try arrayU64(a, M, lk);
         if (layers_u.len == 0) return error.InvalidConfig;
         const layers = try a.alloc(usize, layers_u.len);
         for (layers_u, 0..) |v, i| {
@@ -387,36 +366,36 @@ fn parseConfig(a: A, g: *const gguf.File, files: []const gguf.File) !Config {
         }
         const using_ple = std.mem.eql(u8, lk, "deepseek41.ple.layers");
         const ngram = if (using_ple)
-            try keyUint(g, "deepseek41.ple.ngram_size")
+            try keyUint(M, "deepseek41.ple.ngram_size")
         else
-            try keyUint(g, "deepseek41.engram.max_ngram_size");
+            try keyUint(M, "deepseek41.engram.max_ngram_size");
         const heads_per = if (using_ple)
-            try keyUint(g, "deepseek41.ple.heads_per_ngram")
+            try keyUint(M, "deepseek41.ple.heads_per_ngram")
         else
-            try keyUint(g, "deepseek41.engram.head_count");
+            try keyUint(M, "deepseek41.engram.head_count");
         const ehd = if (using_ple)
-            (keyUintOpt(g, "deepseek41.embedding_length_per_layer_input") orelse
-                try keyUint(g, "deepseek41.ple.head_dim"))
+            (keyUintOpt(M, "deepseek41.embedding_length_per_layer_input") orelse
+                try keyUint(M, "deepseek41.ple.head_dim"))
         else
-            (keyUintOpt(g, "deepseek41.engram.head_dim") orelse
-                try keyUint(g, "deepseek41.embedding_length_per_layer_input"));
+            (keyUintOpt(M, "deepseek41.engram.head_dim") orelse
+                try keyUint(M, "deepseek41.embedding_length_per_layer_input"));
         if (ngram < 2 or ngram > 16 or heads_per == 0 or ehd == 0 or ehd % 32 != 0) return error.InvalidConfig;
         const cols = (ngram - 1) * heads_per;
         const nl = layers.len;
 
         // 哈希参数：优先元数据数组，缺失时读取张量。
-        const mult_temp = (try arrayU64Opt(a, g, "deepseek41.ple.layer_multipliers")) orelse
-            (try arrayU64Opt(a, g, "deepseek41.engram.multipliers")) orelse
-            (try intTensorAny(a, files, "engram_multipliers.weight")) orelse return error.MissingConfig;
+        const mult_temp = (try arrayU64Opt(a, M, "deepseek41.ple.layer_multipliers")) orelse
+            (try arrayU64Opt(a, M, "deepseek41.engram.multipliers")) orelse
+            (try intTensorAny(a, M, "engram_multipliers.weight")) orelse return error.MissingConfig;
         if (mult_temp.len != nl * ngram) return error.InvalidConfig;
         const multipliers = mult_temp;
 
         var primes: []u64 = undefined;
         var offsets: []u64 = undefined;
         var rows: []u64 = undefined;
-        if (g.findKey("deepseek41.ple.head_offsets") != null or g.findKey("deepseek41.ple.head_vocab_sizes") != null) {
-            const offs = try arrayU64(a, g, "deepseek41.ple.head_offsets");
-            const sizes = try arrayU64(a, g, "deepseek41.ple.head_vocab_sizes");
+        if (hasKey(M, "deepseek41.ple.head_offsets") or hasKey(M, "deepseek41.ple.head_vocab_sizes")) {
+            const offs = try arrayU64(a, M, "deepseek41.ple.head_offsets");
+            const sizes = try arrayU64(a, M, "deepseek41.ple.head_vocab_sizes");
             if (offs.len != nl * cols or sizes.len != offs.len) return error.InvalidConfig;
             primes = try a.alloc(u64, sizes.len);
             offsets = try a.alloc(u64, sizes.len);
@@ -434,11 +413,11 @@ fn parseConfig(a: A, g: *const gguf.File, files: []const gguf.File) !Config {
                 rows[i] = offs[i * cols + cols - 1] + sizes[i * cols + cols - 1] - base;
             }
         } else {
-            primes = (try arrayU64Opt(a, g, "deepseek41.engram.primes")) orelse
-                (try intTensorAny(a, files, "engram_primes.weight")) orelse return error.MissingConfig;
-            offsets = (try arrayU64Opt(a, g, "deepseek41.engram.offsets")) orelse
-                (try intTensorAny(a, files, "engram_offsets.weight")) orelse return error.MissingConfig;
-            rows = (try arrayU64Opt(a, g, "deepseek41.engram.num_embeddings")) orelse return error.MissingConfig;
+            primes = (try arrayU64Opt(a, M, "deepseek41.engram.primes")) orelse
+                (try intTensorAny(a, M, "engram_primes.weight")) orelse return error.MissingConfig;
+            offsets = (try arrayU64Opt(a, M, "deepseek41.engram.offsets")) orelse
+                (try intTensorAny(a, M, "engram_offsets.weight")) orelse return error.MissingConfig;
+            rows = (try arrayU64Opt(a, M, "deepseek41.engram.num_embeddings")) orelse return error.MissingConfig;
             if (primes.len != nl * cols or offsets.len != primes.len or rows.len != nl) return error.InvalidConfig;
             for (0..nl) |i| {
                 var sum: u64 = 0;
@@ -450,8 +429,8 @@ fn parseConfig(a: A, g: *const gguf.File, files: []const gguf.File) !Config {
             }
         }
 
-        const tm_u = (try arrayU64Opt(a, g, "deepseek41.engram.token_map")) orelse
-            (try intTensorAny(a, files, "engram_token_map.weight")) orelse return error.MissingConfig;
+        const tm_u = (try arrayU64Opt(a, M, "deepseek41.engram.token_map")) orelse
+            (try intTensorAny(a, M, "engram_token_map.weight")) orelse return error.MissingConfig;
         if (tm_u.len < vocab) return error.InvalidConfig;
         const token_map = try a.alloc(u32, vocab);
         var max_tm: u64 = 0;
@@ -460,14 +439,14 @@ fn parseConfig(a: A, g: *const gguf.File, files: []const gguf.File) !Config {
             token_map[i] = @intCast(tm_u[i]);
             if (tm_u[i] > max_tm) max_tm = tm_u[i];
         }
-        if (g.getUint("deepseek41.engram.compressed_vocab_size")) |cv| {
+        if (M.infoUint(stripArch("deepseek41.engram.compressed_vocab_size"))) |cv| {
             if (max_tm >= cv) return error.InvalidConfig;
         }
         var pad: u32 = undefined;
-        if (g.getUint("deepseek41.engram.pad_id")) |p| {
+        if (M.infoUint(stripArch("deepseek41.engram.pad_id"))) |p| {
             pad = @intCast(p);
         } else {
-            const pad_tok = keyUintOpt(g, "deepseek41.engram.pad_token_id") orelse 2;
+            const pad_tok = keyUintOpt(M, "deepseek41.engram.pad_token_id") orelse 2;
             if (pad_tok >= vocab) return error.InvalidConfig;
             pad = token_map[pad_tok];
         }
@@ -662,40 +641,49 @@ const Scratch = struct {
     hash_rows: []u64,
 };
 
+/// 张量视图（GGUF 顺序维度：[cols, rows(, planes)]）→ backend.Matrix。
+fn matrixFromView(o: *backend.MatvecContext, tv: model_source.TensorView, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
+    if (tv.dims.len != (if (planes == 1) @as(usize, 2) else 3) or tv.dims[0] != cols or tv.dims[1] != rows or (planes > 1 and tv.dims[2] != planes)) return error.InvalidMatrixShape;
+    switch (tv.ttype) {
+        .f32, .bf16, .f16, .q8_0, .nvfp4, .q4_0, .q5_0, .iq4_nl, .q4_k, .q5_k, .q6_k, .iq2_s, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_xs, .q2_k, .q3_k, .q2_0 => {},
+        else => return error.UnsupportedMatrixType,
+    }
+    const be = gguf.blockElems(tv.ttype);
+    if (cols % be != 0) return error.InvalidMatrixShape;
+    const need = (cols / be) * gguf.blockBytes(tv.ttype) * rows * planes;
+    if (tv.data.len < need) return error.InvalidMatrixShape;
+    const data = tv.data[0..need];
+    const dev = if (upload) try o.upload(data) else null;
+    return .{ .bytes = data, .cols = cols, .rows = rows, .planes = planes, .kind = tv.ttype, .device = dev };
+}
+
 const Loader = struct {
     a: A,
-    files: []const gguf.File,
+    loaded: *const Model,
     base: Bytes = "",
-    fn find(l: Loader, name: Bytes) !?Source {
+    fn find(l: Loader, name: Bytes) !?model_source.TensorView {
         var buf: [160]u8 = undefined;
         const key = try std.fmt.bufPrint(&buf, "{s}{s}", .{ l.base, name });
-        for (l.files) |*g| if (g.findTensor(key)) |t| return .{ .g = g, .t = t };
-        return null;
+        return try l.loaded.tensor(l.a, key);
     }
-    fn src(l: Loader, name: Bytes) !Source {
+    fn src(l: Loader, name: Bytes) !model_source.TensorView {
         return try l.find(name) orelse error.MissingTensor;
     }
     fn matrixAt(l: Loader, o: *backend.MatvecContext, name: Bytes, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
-        const s = try l.src(name);
-        return Matrix.load(o, s.g, s.t, cols, rows, planes, upload);
+        const tv = try l.src(name);
+        return matrixFromView(o, tv, cols, rows, planes, upload);
     }
     fn vec(l: Loader, name: Bytes, n: usize) ![]const f32 {
-        const s = try l.src(name);
-        if (s.t.nElems() != n) return error.InvalidVectorShape;
-        return try cpu_ops.loadTensorF32(l.a, s.g, s.t.name);
+        const tv = try l.src(name);
+        if (tv.nElems() != n) return error.InvalidVectorShape;
+        return try l.loaded.tensorToF32(l.a, tv);
     }
     fn vecAny(l: Loader, name: Bytes, n: usize) !?[]const f32 {
-        const s = (try l.find(name)) orelse return null;
-        if (s.t.nElems() != n) return error.InvalidVectorShape;
-        return try cpu_ops.loadTensorF32(l.a, s.g, s.t.name);
+        const tv = (try l.find(name)) orelse return null;
+        if (tv.nElems() != n) return error.InvalidVectorShape;
+        return try l.loaded.tensorToF32(l.a, tv);
     }
 };
-
-fn mapFile(io: Io, path: Bytes) !std.Io.File.MemoryMap {
-    const f = try Io.Dir.cwd().openFile(io, path, .{});
-    defer f.close(io);
-    return f.createMemoryMap(io, .{ .len = @intCast((try f.stat(io)).size), .populate = false, .protection = .{ .read = true } });
-}
 
 fn buildInvFreq(a: A, rd: usize, orig_ctx: usize, base: f32, factor: f32, beta_fast: f32, beta_slow: f32) ![]f32 {
     const half = rd / 2;
@@ -731,8 +719,8 @@ pub const Engine = struct {
 
     arena: std.heap.ArenaAllocator,
     io: Io,
-    maps: []Io.File.MemoryMap,
-    g: gguf.File,
+    /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
+    loaded: *Model,
     o: backend.MatvecContext,
     host_o: ?backend.MatvecContext,
     sampler: Sampler = undefined,
@@ -760,37 +748,15 @@ pub const Engine = struct {
         const a = e.arena.allocator();
         e.io = io;
 
-        var first = try mapFile(io, path);
-        errdefer first.destroy(io);
-        e.g = try gguf.parse(a, first.memory);
-        const g = &e.g;
-        const arch = g.getString("general.architecture") orelse return error.MissingArchitecture;
-        if (!std.mem.eql(u8, arch, "deepseek41")) return error.UnsupportedArchitecture;
+        const loaded_source = try model_source.load(a, io, path);
+        const loaded_ptr = try a.create(model_source.ModelSource.Loaded);
+        loaded_ptr.* = loaded_source;
+        e.loaded = loaded_ptr;
+        errdefer e.loaded.deinit(io);
+        const M = e.loaded;
+        if (!M.isArch("deepseek41")) return error.UnsupportedArchitecture;
 
-        const count = g.getUint("split.count") orelse 1;
-        if (count == 0 or count > 99999 or (g.getUint("split.no") orelse 0) != 0) return error.ExpectedFirstShard;
-        e.maps = try a.alloc(Io.File.MemoryMap, count);
-        const files = try a.alloc(gguf.File, count);
-        files[0] = g.*;
-        e.maps[0] = first;
-        var opened: usize = 1;
-        errdefer for (e.maps[1..opened]) |*m| m.destroy(io);
-        if (count > 1) {
-            const suffix = try std.fmt.allocPrint(a, "-00001-of-{d:0>5}.gguf", .{count});
-            if (!std.mem.endsWith(u8, path, suffix)) return error.InvalidShardName;
-            var total = g.tensors.len;
-            for (1..count) |i| {
-                const other = try std.fmt.allocPrint(a, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ path[0 .. path.len - suffix.len], i + 1, count });
-                e.maps[i] = try mapFile(io, other);
-                opened += 1;
-                files[i] = try gguf.parse(a, e.maps[i].memory);
-                if (files[i].getUint("split.no") != i or files[i].getUint("split.count") != count) return error.InvalidShard;
-                total += files[i].tensors.len;
-            }
-            if (g.getUint("split.tensors.count") != total) return error.InvalidShard;
-        }
-
-        e.cfg = try parseConfig(a, g, files);
+        e.cfg = try parseConfig(a, M);
         const cfg = &e.cfg;
         if (context_size) |s| {
             if (s == 0 or s > cfg.model_ctx) return error.ContextLengthExceeded;
@@ -814,7 +780,7 @@ pub const Engine = struct {
         errdefer if (e.host_o) |*h| h.deinit();
 
         const host_ctx: *backend.MatvecContext = if (e.host_o) |*h| h else &e.o;
-        var l = Loader{ .a = a, .files = files };
+        var l = Loader{ .a = a, .loaded = M };
 
         e.inv_window = try buildInvFreq(a, cfg.rd, 0, cfg.theta, cfg.rope_factor, cfg.beta_fast, cfg.beta_slow);
         e.inv_comp = try buildInvFreq(a, cfg.rd, cfg.rope_orig, cfg.comp_theta, cfg.rope_factor, cfg.beta_fast, cfg.beta_slow);
@@ -823,7 +789,7 @@ pub const Engine = struct {
         {
             l.base = "";
             const et = try l.src("token_embd.weight");
-            e.embed = try Matrix.load(&e.o, et.g, et.t, cfg.dim, cfg.vocab, 1, false);
+            e.embed = try matrixFromView(&e.o, et, cfg.dim, cfg.vocab, 1, false);
             if (!e.embed.canReadRow()) return error.UnsupportedEmbedding;
             if (try l.find("output.weight") != null) {
                 e.head = try l.matrixAt(&e.o, "output.weight", cfg.dim, cfg.vocab, 1, true);
@@ -933,7 +899,7 @@ pub const Engine = struct {
                 const hd = ec.head_dim;
                 const cols = ec.cols;
                 const kv_src = try l.src(if (try l.find("engram_kv.weight") != null) "engram_kv.weight" else "engram_wkv.weight");
-                const kv = try Matrix.load(&e.o, kv_src.g, kv_src.t, cols * hd, (cfg.hc + 1) * cfg.dim, 1, true);
+                const kv = try matrixFromView(&e.o, kv_src, cols * hd, (cfg.hc + 1) * cfg.dim, 1, true);
                 var w: []const f32 = undefined;
                 if (try l.vecAny("engram_gate.weight", cfg.hc * cfg.dim)) |v| {
                     w = v;
@@ -956,17 +922,17 @@ pub const Engine = struct {
                 var tkind: gguf.TensorType = .f32;
                 if (try l.find("engram_embd.weight") != null) {
                     const ts = try l.src("engram_embd.weight");
-                    const data = try ts.g.tensorData(ts.t);
-                    tkind = ts.t.ttype;
-                    if (tkind == .f8_e4m3 and ts.t.nElems() == rows * hd and ts.t.nbytes == rows * (hd / 32 * 33)) {
+                    const data = ts.data;
+                    tkind = ts.ttype;
+                    if (tkind == .f8_e4m3 and ts.nElems() == rows * hd and ts.data.len == rows * (hd / 32 * 33)) {
                         layout = 0;
                         row_bytes = hd / 32 * 33;
-                    } else if (tkind == .i8 and ts.t.nElems() == rows * (hd + hd / 32)) {
+                    } else if (tkind == .i8 and ts.nElems() == rows * (hd + hd / 32)) {
                         layout = 1;
                         row_bytes = hd + hd / 32;
-                    } else if (ts.t.nElems() == rows * hd and ts.t.nbytes % rows == 0) {
+                    } else if (ts.nElems() == rows * hd and ts.data.len % rows == 0) {
                         layout = 2;
-                        row_bytes = @intCast(ts.t.nbytes / rows);
+                        row_bytes = @intCast(ts.data.len / rows);
                         if (row_bytes == 0) return error.InvalidMatrixShape;
                     } else return error.InvalidMatrixShape;
                     if (data.len < rows * row_bytes) return error.InvalidMatrixShape;
@@ -975,19 +941,19 @@ pub const Engine = struct {
                     var gl = l;
                     gl.base = "";
                     const ts = try gl.src("per_layer_token_embd.weight");
-                    const data = try ts.g.tensorData(ts.t);
-                    tkind = ts.t.ttype;
+                    const data = ts.data;
+                    tkind = ts.ttype;
                     var total_rows: usize = 0;
                     for (ec.rows) |r| total_rows += @intCast(r);
-                    if (tkind == .f8_e4m3 and ts.t.nElems() == total_rows * hd and ts.t.nbytes == total_rows * (hd / 32 * 33)) {
+                    if (tkind == .f8_e4m3 and ts.nElems() == total_rows * hd and ts.data.len == total_rows * (hd / 32 * 33)) {
                         layout = 0;
                         row_bytes = hd / 32 * 33;
-                    } else if (tkind == .i8 and ts.t.nElems() == total_rows * (hd + hd / 32)) {
+                    } else if (tkind == .i8 and ts.nElems() == total_rows * (hd + hd / 32)) {
                         layout = 1;
                         row_bytes = hd + hd / 32;
-                    } else if (ts.t.nElems() == total_rows * hd and ts.t.nbytes % total_rows == 0) {
+                    } else if (ts.nElems() == total_rows * hd and ts.data.len % total_rows == 0) {
                         layout = 2;
-                        row_bytes = @intCast(ts.t.nbytes / total_rows);
+                        row_bytes = @intCast(ts.data.len / total_rows);
                         if (row_bytes == 0) return error.InvalidMatrixShape;
                     } else return error.InvalidMatrixShape;
                     if (data.len < total_rows * row_bytes) return error.InvalidMatrixShape;
@@ -1105,7 +1071,7 @@ pub const Engine = struct {
     pub fn deinit(e: *Engine) void {
         if (e.host_o) |*h| h.deinit();
         e.o.deinit();
-        for (e.maps) |*m| m.destroy(e.io);
+        e.loaded.deinit(e.io);
         e.arena.deinit();
     }
 
