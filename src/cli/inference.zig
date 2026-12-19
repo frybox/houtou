@@ -113,8 +113,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         return err;
     };
     defer engine.deinit();
-    const meta = engine.metadata();
-    var tok = if (engine.loadedSource()) |src| try houtou.tokenizer.Tokenizer.initFromSource(arena, io, src) else try houtou.tokenizer.Tokenizer.initFromGguf(arena, meta);
+    var tok = if (engine.loadedSource()) |src| try houtou.tokenizer.Tokenizer.initFromSource(arena, io, src) else try houtou.tokenizer.Tokenizer.initFromGguf(arena, engine.metadata() orelse return error.MissingTokenizerData);
     defer tok.deinit();
     if (opts.mode != .run) switch (engine) {
         .qwen3 => unreachable,

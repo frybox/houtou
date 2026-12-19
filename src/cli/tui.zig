@@ -394,7 +394,7 @@ fn loadModel(job: *LoadJob) !void {
     try app.engine_ptr.load(arch, a, io, opts.path, load);
     app.engine_valid = true;
 
-    app.tok = if (app.engine_ptr.loadedSource()) |src| try houtou.tokenizer.Tokenizer.initFromSource(a, io, src) else try houtou.tokenizer.Tokenizer.initFromGguf(a, app.engine_ptr.metadata());
+    app.tok = if (app.engine_ptr.loadedSource()) |src| try houtou.tokenizer.Tokenizer.initFromSource(a, io, src) else try houtou.tokenizer.Tokenizer.initFromGguf(a, app.engine_ptr.metadata() orelse return error.MissingTokenizerData);
     app.tok_valid = true;
 
     app.model_path = opts.path;

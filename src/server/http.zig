@@ -227,7 +227,12 @@ const Service = struct {
 pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !void {
     var diag: houtou.chat_template.Diagnostic = .{};
     const is_ds41 = @TypeOf(e.*) == houtou.engines.deepseek41.Engine;
-    const template_source: ?[]const u8 = if (@TypeOf(e.*) == houtou.engines.qwen35.Engine) (if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template")) else e.g.getString("tokenizer.chat_template");
+    const template_source: ?[]const u8 = if (@TypeOf(e.*) == houtou.engines.qwen35.Engine)
+        (if (e.loaded.chat_template) |t| t else e.g.getString("tokenizer.chat_template"))
+    else if (@TypeOf(e.*) == houtou.engines.qwen4exp.Engine)
+        e.loaded.chat_template
+    else
+        e.g.getString("tokenizer.chat_template");
     const template: ?houtou.chat_template.Template = if (is_ds41) null else try houtou.chat_template.Template.compile(a, template_source orelse return error.MissingChatTemplate, &diag);
     var service: Service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .template = template, .deepseek41 = is_ds41 };
     defer service.store.deinit();

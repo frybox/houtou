@@ -14,6 +14,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const gguf = @import("gguf.zig");
 const safetensors = @import("safetensors.zig");
+const adapters = @import("model_adapters.zig");
+pub const TensorView = adapters.TensorView;
 
 pub const ContainerFormat = enum { gguf, safetensors_dir };
 pub const ConfigFormat = enum { gguf_kv, hf_config_json, mistral_params_json };
@@ -31,10 +33,14 @@ pub const Error = error{
 };
 
 pub const GGUF = struct {
-    /// 第一片；GPU/引擎有权按需要打开后续分片。
+    /// 第一片（`files[0]` 的拷贝，保留给只需首片元数据的调用方）。
     file: gguf.File,
-    /// 第一片的只读 mmap，`file` 的字符串与数据都借用它；由 `deinit` 负责释放。
+    /// 第一片的只读 mmap（`maps[0]` 的拷贝）。
     map: Io.File.MemoryMap,
+    /// 全部已解析分片（`split.count` 片；单文件长度 1）。
+    files: []gguf.File,
+    /// 与 `files` 一一对应的只读 mmap；由 `deinit` 负责释放。
+    maps: []Io.File.MemoryMap,
     /// 第一片文件路径。
     path: []const u8,
     /// 整个 GGUF split 的分片数（`split.count`，单文件为 1）。
@@ -305,6 +311,168 @@ pub const ModelSource = union(ContainerFormat) {
             };
         }
 
+        /// 释放底层文件映射（GGUF 各分片 / safetensors 各 shard）。
+        pub fn deinit(self: *Loaded, io: Io) void {
+            self.source.deinit(io);
+        }
+
+        /// 全部张量字节数之和，可排除名字包含 `exclude` 的张量。
+        pub fn weightBytes(self: *const Loaded, exclude: ?[]const u8) usize {
+            return self.source.weightBytes(exclude);
+        }
+
+        /// 全部文件映射（锁页等按地址归属判断用）。
+        pub fn fileMappings(self: *const Loaded) []const Io.File.MemoryMap {
+            return self.source.fileMappings();
+        }
+
+        /// 判断模型是否属于给定架构族（GGUF 的 architecture 名，如 "qwen4exp"）。
+        pub fn isArch(self: *const Loaded, gguf_arch: []const u8) bool {
+            return switch (self.source) {
+                .gguf => std.mem.eql(u8, self.architecture, gguf_arch),
+                .safetensors_dir => std.mem.eql(u8, gguf_arch, "qwen4exp") and adapters.isQwen4(self.architecture, self.model_type),
+            };
+        }
+
+        /// 生成停止用的 eos：GGUF 取 tokenizer.ggml.eos_token_id；
+        /// HF 取 tokenizer_config 的 eos（<|im_end|>），缺失时退回 config 的 eos_token_id。
+        pub fn stopTokenId(self: *const Loaded) ?u32 {
+            return switch (self.source) {
+                .gguf => |*g| if (g.file.getUint("tokenizer.ggml.eos_token_id")) |v| @intCast(v) else null,
+                .safetensors_dir => self.tokenizer_eos_token_id orelse self.eosTokenId(),
+            };
+        }
+
+        fn logicalKey(self: *const Loaded, buf: []u8, key: []const u8) ?[]const u8 {
+            return std.fmt.bufPrint(buf, "{s}.{s}", .{ self.architecture, key }) catch null;
+        }
+
+        /// 逻辑配置（GGUF 键名，无架构前缀）读取。GGUF 直接读 KV；HF 目录走
+        /// qwen4exp 适配层映射到 text_config / I64 张量。
+        pub fn infoUint(self: *const Loaded, key: []const u8) ?u64 {
+            return switch (self.source) {
+                .gguf => |*g| blk: {
+                    var buf: [128]u8 = undefined;
+                    const k = self.logicalKey(&buf, key) orelse break :blk null;
+                    break :blk g.file.getUint(k);
+                },
+                .safetensors_dir => |*s| if (adapters.isQwen4(self.architecture, self.model_type))
+                    adapters.qwen4ConfigUint(&s.store, s.config, key)
+                else
+                    null,
+            };
+        }
+
+        pub fn infoFloat(self: *const Loaded, key: []const u8) ?f64 {
+            return switch (self.source) {
+                .gguf => |*g| blk: {
+                    var buf: [128]u8 = undefined;
+                    const k = self.logicalKey(&buf, key) orelse break :blk null;
+                    break :blk g.file.getFloat(k);
+                },
+                .safetensors_dir => |*s| if (adapters.isQwen4(self.architecture, self.model_type))
+                    adapters.qwen4ConfigFloat(&s.store, s.config, key)
+                else
+                    null,
+            };
+        }
+
+        pub fn infoBool(self: *const Loaded, key: []const u8) ?bool {
+            return switch (self.source) {
+                .gguf => |*g| blk: {
+                    var buf: [128]u8 = undefined;
+                    const k = self.logicalKey(&buf, key) orelse break :blk null;
+                    const v = g.file.findKey(k) orelse break :blk null;
+                    break :blk if (v.* == .boolean) v.boolean else null;
+                },
+                .safetensors_dir => |*s| if (adapters.isQwen4(self.architecture, self.model_type))
+                    adapters.qwen4ConfigBool(&s.store, s.config, key)
+                else
+                    null,
+            };
+        }
+
+        pub fn infoString(self: *const Loaded, key: []const u8) ?[]const u8 {
+            return switch (self.source) {
+                .gguf => |*g| blk: {
+                    var buf: [128]u8 = undefined;
+                    const k = self.logicalKey(&buf, key) orelse break :blk null;
+                    break :blk g.file.getString(k);
+                },
+                .safetensors_dir => |*s| if (adapters.isQwen4(self.architecture, self.model_type))
+                    adapters.qwen4ConfigString(&s.store, s.config, key)
+                else
+                    null,
+            };
+        }
+
+        /// 逻辑数组配置（GGUF 的 ARRAY 值 / HF 适配层推导的列表）。
+        pub fn infoUintList(self: *const Loaded, a: Allocator, key: []const u8) !?[]u64 {
+            switch (self.source) {
+                .gguf => |*g| {
+                    var buf: [128]u8 = undefined;
+                    const k = self.logicalKey(&buf, key) orelse return null;
+                    const v = g.file.findKey(k) orelse return null;
+                    if (v.* != .array) return error.InvalidConfig;
+                    const out = try a.alloc(u64, v.array.count);
+                    var r = gguf.arrayReader(&g.file, v.array);
+                    for (out) |*z| z.* = try gguf.arrayElemU64(&r, v.array.element_type);
+                    return out;
+                },
+                .safetensors_dir => |*s| {
+                    if (!adapters.isQwen4(self.architecture, self.model_type)) return null;
+                    return try adapters.qwen4ConfigUintList(a, &s.store, s.config, key);
+                },
+            }
+        }
+
+        /// 逻辑张量（GGUF 张量名）访问。GGUF 在所有分片中查找；HF 目录由适配层
+        /// 完成命名映射与格式转换。返回的 `dims` 为 GGUF 顺序（ne0 在前）。
+        pub fn tensor(self: *const Loaded, a: Allocator, name: []const u8) !?TensorView {
+            return switch (self.source) {
+                .gguf => |*g| blk: {
+                    for (g.files) |*f| {
+                        if (f.findTensor(name)) |t| {
+                            const data = f.tensorData(t) catch return error.UnexpectedEof;
+                            break :blk TensorView{ .data = data, .ttype = t.ttype, .dims = t.dims };
+                        }
+                    }
+                    break :blk null;
+                },
+                .safetensors_dir => |*s| blk: {
+                    if (!adapters.isQwen4(self.architecture, self.model_type)) break :blk null;
+                    break :blk try adapters.qwen4Tensor(a, &s.store, s.config, name);
+                },
+            };
+        }
+
+        /// 把张量展宽/反量化为 f32（1D 向量加载用）。
+        pub fn tensorToF32(self: *const Loaded, a: Allocator, tv: TensorView) ![]f32 {
+            _ = self;
+            const n = tv.nElems();
+            const out = try a.alloc(f32, n);
+            switch (tv.ttype) {
+                .f32 => @memcpy(out, @as([*]const f32, @ptrCast(@alignCast(tv.data.ptr)))[0..n]),
+                .f16 => {
+                    const src: [*]const u16 = @ptrCast(@alignCast(tv.data.ptr));
+                    for (0..n) |i| out[i] = @floatCast(@as(f16, @bitCast(src[i])));
+                },
+                .bf16 => {
+                    const src: [*]const u16 = @ptrCast(@alignCast(tv.data.ptr));
+                    for (0..n) |i| out[i] = @as(f32, @bitCast(@as(u32, @intCast(src[i])) << 16));
+                },
+                else => {
+                    const deq = dequantFnFor(tv.ttype) orelse return error.UnsupportedTensorType;
+                    const be = gguf.blockElems(tv.ttype);
+                    const bb = gguf.blockBytes(tv.ttype);
+                    if (n % be != 0) return error.NotMultipleOfBlock;
+                    var b: usize = 0;
+                    while (b < n / be) : (b += 1) deq(tv.data[b * bb ..][0..bb], out[b * be ..][0..be]);
+                },
+            }
+            return out;
+        }
+
         pub fn eosTokenId(self: *const Loaded) ?u32 {
             return switch (self.source) {
                 .gguf => |*g| if (g.file.getUint("tokenizer.ggml.eos_token_id")) |v| @intCast(v) else null,
@@ -322,9 +490,10 @@ pub const ModelSource = union(ContainerFormat) {
     pub fn deinit(self: *ModelSource, io: Io) void {
         switch (self.*) {
             .gguf => |*g| {
-                var f = g.file;
-                f.deinit();
-                g.map.destroy(io);
+                for (g.files, 0..) |*f, i| {
+                    f.deinit();
+                    g.maps[i].destroy(io);
+                }
             },
             .safetensors_dir => |*s| {
                 s.store.deinit(io);
@@ -334,9 +503,37 @@ pub const ModelSource = union(ContainerFormat) {
 
     pub fn tensorCount(self: *const ModelSource) usize {
         return switch (self.*) {
-            .gguf => |*g| g.file.tensors.len,
+            .gguf => |*g| blk: {
+                var n: usize = 0;
+                for (g.files) |f| n += f.tensors.len;
+                break :blk n;
+            },
             .safetensors_dir => |*s| s.store.tensors.len,
         };
+    }
+
+    /// 全部文件映射（GGUF 各分片 / safetensors 各 shard），用于锁页等按地址归属判断。
+    pub fn fileMappings(self: *const ModelSource) []const Io.File.MemoryMap {
+        return switch (self.*) {
+            .gguf => |*g| g.maps,
+            .safetensors_dir => |*s| s.store.maps,
+        };
+    }
+
+    /// 全部张量字节数之和，可排除名字包含 `exclude` 的张量（例如 PLE 词表）。
+    pub fn weightBytes(self: *const ModelSource, exclude: ?[]const u8) usize {
+        var total: usize = 0;
+        switch (self.*) {
+            .gguf => |*g| for (g.files) |f| for (f.tensors) |t| {
+                if (exclude) |ex| if (std.mem.indexOf(u8, t.name, ex) != null) continue;
+                total += t.nbytes;
+            },
+            .safetensors_dir => |*s| for (s.store.tensors) |t| {
+                if (exclude) |ex| if (std.mem.indexOf(u8, t.name, ex) != null) continue;
+                total += @intCast(t.nbytes);
+            },
+        }
+        return total;
     }
     pub fn isGguf(self: *const ModelSource) bool {
         return self.* == .gguf;
@@ -382,6 +579,32 @@ pub fn tensorData(self: *const ModelSource.Loaded, name: []const u8) ![]const u8
             const t = g.file.findTensor(name) orelse return error.MissingTensor;
             return g.file.tensorData(t) catch return error.UnexpectedEof;
         },
+    };
+}
+
+fn dequantFnFor(t: gguf.TensorType) ?*const fn ([]const u8, []f32) void {
+    const q = @import("quant_dequant.zig");
+    return switch (t) {
+        .q8_0 => &q.dequantQ8_0,
+        .q4_0 => &q.dequantQ4_0,
+        .q4_1 => &q.dequantQ4_1,
+        .q4_k => &q.dequantQ4K,
+        .q5_k => &q.dequantQ5K,
+        .q6_k => &q.dequantQ6K,
+        .q3_k => &q.dequantQ3K,
+        .iq4_xs => &q.dequantIQ4XS,
+        .iq4_nl => &q.dequantIQ4NL,
+        .iq3_s => &q.dequantIQ3S,
+        .iq3_xxs => &q.dequantIQ3XXS,
+        .iq2_xxs => &q.dequantIQ2XXS,
+        .iq2_xs => &q.dequantIQ2XS,
+        .iq2_s => &q.dequantIQ2S,
+        .q2_k => &q.dequantQ2K,
+        .iq1_s => &q.dequantIQ1S,
+        .iq1_m => &q.dequantIQ1M,
+        .f16 => &q.dequantF16,
+        .bf16 => &q.dequantBF16,
+        else => null,
     };
 }
 
@@ -662,30 +885,94 @@ pub fn load(arena: Allocator, io: Io, path: []const u8) !ModelSource.Loaded {
     return error.UnsupportedModel;
 }
 
+fn mapGgufFile(io: Io, path: []const u8) !Io.File.MemoryMap {
+    const f = try Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    const st = try f.stat(io);
+    return f.createMemoryMap(io, .{ .len = @intCast(st.size), .populate = false, .protection = .{ .read = true } });
+}
+
 fn loadGguf(arena: Allocator, io: Io, path: []const u8) !ModelSource.Loaded {
-    const file_handle = try Io.Dir.cwd().openFile(io, path, .{});
-    defer file_handle.close(io);
-    const st = try file_handle.stat(io);
-    var mm = try file_handle.createMemoryMap(io, .{ .len = @intCast(st.size), .populate = false, .protection = .{ .read = true } });
-    errdefer mm.destroy(io);
-    var g = try gguf.parse(arena, mm.memory);
-    errdefer g.deinit();
-    const arch = try ggufArchitecture(&g);
-    const shard = ggufShardInfo(&g);
-    if (shard.no != 0) return error.UnsupportedModel;
-    const template = if (g.getString("tokenizer.chat_template")) |s| try arena.dupe(u8, s) else null;
-    const name = if (g.getString("general.name")) |s| try arena.dupe(u8, s) else try arena.dupe(u8, path);
-    // mmap 由 ModelSource.GGUF 持有，直到 source.deinit 才销毁；g 借用它的字节。
+    // 先映射并解析第一片，取得分片数与分片文件名模板。
+    var mm0 = try mapGgufFile(io, path);
+    var first = gguf.parse(arena, mm0.memory) catch |e| {
+        mm0.destroy(io);
+        return e;
+    };
+    const info = ggufShardInfo(&first);
+    if (info.no != 0) {
+        first.deinit();
+        mm0.destroy(io);
+        return error.UnsupportedModel;
+    }
+    const count_u64 = info.count;
+    if (count_u64 == 0 or count_u64 > 99999) {
+        first.deinit();
+        mm0.destroy(io);
+        return error.UnsupportedModel;
+    }
+    const count: usize = @intCast(count_u64);
+    if (count > 1) {
+        const suffix = try std.fmt.allocPrint(arena, "-00001-of-{d:0>5}.gguf", .{count});
+        if (!std.mem.endsWith(u8, path, suffix)) {
+            first.deinit();
+            mm0.destroy(io);
+            return error.InvalidShardName;
+        }
+    }
+    const maps = try arena.alloc(Io.File.MemoryMap, count);
+    const files = try arena.alloc(gguf.File, count);
+    for (files) |*f| f.* = undefined;
+    var opened: usize = 0; // 已映射的片数（用于 errdefer 清理）
+    var parsed: usize = 0; // 已解析并成功登记进 files 的片数
+    errdefer {
+        // 释放已解析的片，以及尚未解析的 mapped 片。
+        var i: usize = 0;
+        while (i < parsed) : (i += 1) files[i].deinit();
+        i = 0;
+        while (i < opened) : (i += 1) maps[i].destroy(io);
+    }
+    maps[0] = mm0;
+    files[0] = first;
+    opened = 1;
+    parsed = 1;
+    var total_tensors: usize = first.tensors.len;
+    const suffix = if (count > 1) try std.fmt.allocPrint(arena, "-00001-of-{d:0>5}.gguf", .{count}) else null;
+    for (1..count) |i| {
+        const shard_path = try std.fmt.allocPrint(arena, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ path[0 .. path.len - suffix.?.len], i + 1, count });
+        maps[i] = try mapGgufFile(io, shard_path);
+        opened += 1;
+        files[i] = try gguf.parse(arena, maps[i].memory);
+        parsed += 1;
+        if (files[i].getUint("split.no") != i or files[i].getUint("split.count") != count) return error.InvalidShard;
+        total_tensors += files[i].tensors.len;
+    }
+    if (first.getUint("split.tensors.count")) |declared| {
+        if (declared != total_tensors) return error.InvalidShard;
+    }
+    const g = &files[0];
+    const arch = try ggufArchitecture(g);
+    const template = if (g.getString("tokenizer.chat_template")) |t| try arena.dupe(u8, t) else null;
+    const name = if (g.getString("general.name")) |n| try arena.dupe(u8, n) else try arena.dupe(u8, path);
+    // mmap 由 ModelSource.GGUF 持有，直到 source.deinit 才销毁；files 借用它们的字节。
     return .{
-        .source = .{ .gguf = .{ .file = g, .map = mm, .path = try arena.dupe(u8, path), .shard_count = shard.count, .first_shard = true } },
+        .source = .{ .gguf = .{
+            .file = files[0],
+            .map = maps[0],
+            .files = files,
+            .maps = maps,
+            .path = try arena.dupe(u8, path),
+            .shard_count = info.count,
+            .first_shard = true,
+        } },
         .config_format = .gguf_kv,
-        .tokenizer = ggufTokenizer(&g),
+        .tokenizer = ggufTokenizer(g),
         .architecture = arch,
         .model_type = arch,
         .name = name,
         .path = try arena.dupe(u8, path),
         .chat_template = template,
-        .tensor_count = g.tensors.len,
+        .tensor_count = total_tensors,
     };
 }
 
