@@ -2594,18 +2594,47 @@ __device__ __forceinline__ void attn_ldsm2(const half *p, unsigned int &r0, unsi
 }
 // 一个 warp 完成一个 KV 头及其八个查询头的整片 QK、在线 softmax 和 PV。
 // 大批次的查询行本身即可提供并行度，峰值、质量与输出片段均可留在寄存器中。
-static __device__ __forceinline__ void stage_indexed_rows(half *tile, const half2 *src,
-                                                          int physical, int kv_head, int lane) {
+// KVKIND = 0 直接搬 fp16；KVKIND = 1 把 q8_0 块解成 fp16 后填入同一 swizzle
+// 共享瓦片，让 q8 KV 复用 tensor-core 路径而不是走逐元素标量内核。
+template <int KVKIND>
+static __device__ __forceinline__ void stage_kv_row(half *tile, const void *src, int row, int kv,
+                                                    int kv_head, int p, int lane) {
+    uint4 val;
+    if constexpr (KVKIND == 0) {
+        const auto *in = reinterpret_cast<const uint4 *>(
+            reinterpret_cast<const half2 *>(src) + ((size_t)row * kv + kv_head) * 128);
+        val = in[lane];
+    } else {
+        const unsigned char *base = reinterpret_cast<const unsigned char *>(src) +
+                                    ((size_t)row * kv + kv_head) * 8 * 34;
+        const unsigned char *blk = base + (lane >> 2) * 34;
+        const float d = wk_kv_f16_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+        const unsigned char *qs = blk + 2 + (lane & 3) * 8;
+        unsigned w[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const half2 h = __floats2half2_rn(d * (float)(signed char)qs[2 * j],
+                                              d * (float)(signed char)qs[2 * j + 1]);
+            w[j] = *reinterpret_cast<const unsigned *>(&h);
+        }
+        val = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+    reinterpret_cast<uint4 *>(tile + p * 256)[lane ^ (p % 8)] = val;
+}
+
+template <int KVKIND>
+static __device__ __forceinline__ void stage_indexed_rows(half *tile, const void *src,
+                                                          int physical, int kv, int kv_head, int lane) {
 #pragma unroll
     for (int p = 0; p < 16; ++p) {
         const int row = __shfl_sync(~0u, physical, p);
-        const auto *in = reinterpret_cast<const uint4 *>(src + ((size_t)row * 2 + kv_head) * 128);
-        reinterpret_cast<uint4 *>(tile + p * 256)[lane ^ (p % 8)] = in[lane];
+        stage_kv_row<KVKIND>(tile, src, row, kv, kv_head, p, lane);
     }
     __syncwarp();
 }
 
-static __global__ void indexed_mma_warp(const float *q, const half2 *k, const half2 *v, float *out,
+template <int KVKIND>
+static __global__ void indexed_mma_warp(const float *q, const void *k, const void *v, float *out,
                                         const int *ids, const int *pos, int h, int kv, int budget) {
     const int t = blockIdx.z, n = *pos + t + 1;
     const int pools = n / 4, keep = min(budget / 4, pools), visible = ids ? 4 * keep + n % 4 : n;
@@ -2631,7 +2660,7 @@ static __global__ void indexed_mma_warp(const float *q, const half2 *k, const ha
     for (int j = first; j < end; j += 16) {
         const int count = min(16, end - j);
         const int physical = lane < count ? (ids ? pool_row(j + lane, ids, pools, keep, 4) : j + lane) : 0;
-        stage_indexed_rows(tile, k, physical, kh, lane);
+        stage_indexed_rows<KVKIND>(tile, k, physical, kv, kh, lane);
         float score[4] = {};
         const int p = lane % 16;
 #pragma unroll
@@ -2642,7 +2671,7 @@ static __global__ void indexed_mma_warp(const float *q, const half2 *k, const ha
             attn_mma16816(score, a, query[z][0], query[z][1]);
         }
         __syncwarp();
-        stage_indexed_rows(tile, v, physical, kh, lane);
+        stage_indexed_rows<KVKIND>(tile, v, physical, kv, kh, lane);
         float alpha[2];
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -2695,7 +2724,8 @@ static __global__ void indexed_mma_warp(const float *q, const half2 *k, const ha
 // 瓦片，K/V 全局读取减半，块占用从单 warp 共享限制的 11 warp/SM 提升到约 22。
 // 两个 warp 必须一起经过每个 __syncthreads()，因此即使某个尾块有效头数为 0
 // 也照常参与搬运，只在写回时屏蔽。
-static __global__ void indexed_mma_pair(const float *q, const half2 *k, const half2 *v, float *out,
+template <int KVKIND>
+static __global__ void indexed_mma_pair(const float *q, const void *k, const void *v, float *out,
                                         const int *ids, const int *pos, int h, int kv, int budget) {
     const int t = blockIdx.z, n = *pos + t + 1;
     const int pools = n / 4, keep = min(budget / 4, pools), visible = ids ? 4 * keep + n % 4 : n;
@@ -2728,13 +2758,12 @@ static __global__ void indexed_mma_pair(const float *q, const half2 *k, const ha
             phys_lane = ids ? pool_row(j + lane, ids, pools, keep, 4) : j + lane;
         // 两个 warp 各搬 8 行，lane 负责该行 32 个 uint4 中的一个；K/V 分开放进
         // 两块共享瓦片后可以一次搬完、整轮只保留两次块屏障。
-        auto stage = [&](const half2 *src, half *tile) {
+        auto stage = [&](const void *src, half *tile) {
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int p = warp * 8 + r;
                 const int row = __shfl_sync(~0u, phys_lane, p);
-                const auto *in = reinterpret_cast<const uint4 *>(src + ((size_t)row * kv + kh) * 128);
-                reinterpret_cast<uint4 *>(tile + p * 256)[lane ^ (p % 8)] = in[lane];
+                stage_kv_row<KVKIND>(tile, src, row, kv, kh, p, lane);
             }
         };
         stage(k, tile_k);
@@ -2962,19 +2991,28 @@ extern "C" int ht_indexed_causal(const float *q, const float *gate, const float 
                                  cudaStream_t st) {
     if (splits > 1) {
         const int slice = (budget + ratio - 1 + splits - 1) / splits;
+        // f16 的 indexed_half256 只接受 fp16 指针；q8 改走 tensor-core 路径（stage 时解码）。
         const bool half256 = kind == 0 && dim == 256 && ratio == 4 && ids;
+        const bool mma256 = (kind == 0 || kind == 1) && dim == 256 && ratio == 4 && ids;
         const bool grouped = rows > 1 && h % kv == 0 && (h / kv) % 4 == 0;
 #ifndef WK_CUDA_TURING
         // 16 个查询头 × 2 个 KV 头：走 tensor-core 内核（分片数由 Zig 侧按行数选定，与这里无关）。
         // 完整因果前缀按物理行读取，可复用同一组 Tensor Core 分片和归并。
         const bool dense256 = kind == 0 && dim == 256 && ratio == 1 && !ids;
-        if ((dense256 || (half256 && rows >= 128)) && kv > 0 && h % kv == 0) {
+        if ((dense256 || (mma256 && rows >= 128)) && kv > 0 && h % kv == 0) {
             const int tiles_per_kv = (h / kv + 7) / 8;
-            if ((tiles_per_kv & 1) == 0 && tiles_per_kv >= 2)
-                indexed_mma_pair<<<dim3(kv * (tiles_per_kv / 2), splits, rows), 64, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
-            else {
-                const int tiles = kv * tiles_per_kv;
-                indexed_mma_warp<<<dim3(tiles, splits, rows), 32, 0, st>>>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget);
+            if ((tiles_per_kv & 1) == 0 && tiles_per_kv >= 2) {
+                const dim3 grid(kv * (tiles_per_kv / 2), splits, rows);
+                if (kind == 0)
+                    indexed_mma_pair<0><<<grid, 64, 0, st>>>(q, k, v, partial, ids, pos, h, kv, budget);
+                else
+                    indexed_mma_pair<1><<<grid, 64, 0, st>>>(q, k, v, partial, ids, pos, h, kv, budget);
+            } else {
+                const dim3 grid(kv * tiles_per_kv, splits, rows);
+                if (kind == 0)
+                    indexed_mma_warp<0><<<grid, 32, 0, st>>>(q, k, v, partial, ids, pos, h, kv, budget);
+                else
+                    indexed_mma_warp<1><<<grid, 32, 0, st>>>(q, k, v, partial, ids, pos, h, kv, budget);
             }
         } else if (false) {
             int rc = launch_indexed_mma<16>(q, (const half2 *)k, (const half2 *)v, partial, ids, pos, h, kv, budget, splits, rows, st);

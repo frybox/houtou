@@ -131,7 +131,7 @@ fn check(rc: c_int) !void {
         return error.CudaGraphFailed;
     }
 }
-extern fn ht_pool_keys(F, F, C, c_int, c_int, c_int, f32, f32, F, c_int, P) c_int;
+extern fn ht_pool_keys(F, F, C, c_int, c_int, c_int, c_int, f32, f32, F, c_int, P) c_int;
 extern fn wk_launch_dequantize_row(c_int, F, F, c_int, P) c_int;
 extern fn wk_launch_init_tables(P) c_int;
 extern fn wk_launch_deinit_tables() void;
@@ -1582,7 +1582,8 @@ pub const Graph = struct {
         if (g.recording) try check(ht_rope_prefix(x.ptr, ci(width), ci(rd), ci(heads), ci(x.len / width / heads), g.ctl.ptr, base, g.stream));
     }
     pub fn poolKeys(g: *Graph, raw: Vec, pool: Vec, w: []const f32, ratio: usize, rd: usize, eps: f32, theta: f32, rows: usize) !void {
-        if (g.recording) try check(ht_pool_keys(raw.ptr, pool.ptr, w.ptr, ci(w.len), ci(ratio), ci(rd), eps, theta, g.ctl.ptr, ci(rows), g.stream));
+        const raw_cap = raw.len / w.len;
+        if (g.recording) try check(ht_pool_keys(raw.ptr, pool.ptr, w.ptr, ci(w.len), ci(ratio), ci(raw_cap), ci(rd), eps, theta, g.ctl.ptr, ci(rows), g.stream));
     }
     pub fn selectPools(g: *Graph, q: Vec, pool: Vec, width: usize, heads: usize, ratio: usize, keep: usize, pools: usize, pos_override: ?F) !Vec {
         const n = q.len / width / heads;
@@ -1606,7 +1607,9 @@ pub const Graph = struct {
         const slice: usize = if (rows >= 128 and kind == 0 and hd == 256 and ratio == 4 and h % kv == 0 and (h / kv) % 4 == 0) 512 else 64;
         // tensor-core 内核（16 头 × 2 KV）一个块只处理 1 行，分片数按行数取：总块数落在 150~700 之间最快
         // （每 SM 驻留 2 块，约 1~3 波；再多的分片只会多写 partial 与多跑归并）。
-        const mma = kind == 0 and hd == 256 and kv > 0 and h % kv == 0 and kernelComputeCapability() >= 800;
+        // q8_0 KV 在 attn.cu 中解码进同一 fp16 瓦片，因此大批量查询也走这条路径；
+        // 单行 decode 保持原 generic 分片，避免改变既有的 q8 decode 行为。
+        const mma = (kind == 0 or (kind == 1 and rows >= 128)) and hd == 256 and kv > 0 and h % kv == 0 and kernelComputeCapability() >= 800;
         const regular_splits: usize = if (ids.len == 0)
             if (mma and ratio == 1) @min(@as(usize, 24), @max(@as(usize, 2), 768 / rows)) else 1
         else if (mma and ratio == 4)
@@ -3884,6 +3887,10 @@ test "分片稀疏注意力与双精度归约一致，覆盖乱序池、未满�
     try checkIndexedHalf(16, 2, 1, 132, 33, 2e-4);
     // 空索引表示完整因果前缀，包含末尾不足 16 行的分片。
     try checkIndexedHalf(16, 2, 2, 0, 24, 2e-4);
+    // q8_0 KV 在 batch≥128 时解码进同一 fp16 瓦片走 tensor-core 路径；
+    // 小行数仍走 generic 分片，二者都要与 f64 参照一致。
+    try checkIndexedQ8(16, 2, 129, 32, 2, 5e-4);
+    try checkIndexedQ8(16, 2, 2, 132, 3, 1e-4);
 }
 
 fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: usize, comptime budget: usize, comptime splits: usize, comptime tol: f64) !void {
@@ -3930,6 +3937,75 @@ fn checkIndexedHalf(comptime heads: usize, comptime kv: usize, comptime rows: us
             const weight = @exp(dot / @sqrt(@as(f64, hd)));
             mass += weight;
             for (&sum, 0..) |*x, i| x.* += weight * @as(f64, values[kv_off + i]);
+        }
+        for (sum, 0..) |x, i| try std.testing.expectApproxEqAbs(x / mass / (1 + @exp(-@as(f64, queries[off + i]))), @as(f64, got[off + i]), tol);
+    };
+}
+
+fn checkIndexedQ8(comptime heads: usize, comptime kv: usize, comptime rows: usize, comptime budget: usize, comptime splits: usize, comptime tol: f64) !void {
+    const hd = 256;
+    const ratio = 4;
+    const start: i32 = budget + 13;
+    const nrows = start + rows;
+    const row_bytes = (kv * hd / 32) * 34;
+    const kbytes = try std.testing.allocator.alloc(u8, nrows * row_bytes);
+    defer std.testing.allocator.free(kbytes);
+    const vbytes = try std.testing.allocator.alloc(u8, nrows * row_bytes);
+    defer std.testing.allocator.free(vbytes);
+    for (0..nrows) |r| for (0..kv * hd / 32) |blk| {
+        const off = r * row_bytes + blk * 34;
+        const scale: f16 = @floatCast(0.015625 + 0.00390625 * @as(f32, @floatFromInt((r * 7 + blk * 3) % 5)));
+        std.mem.writeInt(u16, kbytes[off..][0..2], @bitCast(scale), .little);
+        std.mem.writeInt(u16, vbytes[off..][0..2], @bitCast(scale), .little);
+        for (0..32) |j| {
+            const kq: i8 = @intCast(@as(i32, @intCast((r * 13 + blk * 5 + j * 7) % 31)) - 15);
+            const vq: i8 = @intCast(@as(i32, @intCast((r * 11 + blk * 3 + j * 9) % 31)) - 15);
+            kbytes[off + 2 + j] = @bitCast(kq);
+            vbytes[off + 2 + j] = @bitCast(vq);
+        }
+    };
+    const queries = try std.testing.allocator.alloc(f32, rows * heads * hd);
+    defer std.testing.allocator.free(queries);
+    for (queries, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.019);
+    var selected: [rows * (budget / ratio)]i32 = undefined;
+    for (&selected, 0..) |*id, i| id.* = @intCast((i * 5) % (start / ratio));
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const k = try g.upload(kbytes);
+    const v = try g.upload(vbytes);
+    const q = try g.upload(std.mem.sliceAsBytes(queries));
+    const ids = (try g.upload(std.mem.asBytes(&selected))).ptr;
+    const position = try g.upload(std.mem.asBytes(&start));
+    const out = try g.alloc(queries.len);
+    const part = try g.alloc(rows * heads * splits * (hd + 2));
+    try check(ht_indexed_causal(q.ptr, q.ptr, k.ptr, v.ptr, out.ptr, ids, position.ptr, heads, kv, hd, ratio, budget, 1, rows, part.ptr, splits, g.stream));
+    const got = try std.testing.allocator.alloc(f32, queries.len);
+    defer std.testing.allocator.free(got);
+    try g.get(std.mem.sliceAsBytes(got), out);
+    for (0..rows) |r| for (0..heads) |h| {
+        var sum: [hd]f64 = @splat(0);
+        var mass: f64 = 0;
+        const n = start + r + 1;
+        const off = (r * heads + h) * hd;
+        const kh = h / (heads / kv);
+        for (0..budget + n % ratio) |j| {
+            const row = if (j < budget) @as(usize, @intCast(selected[r * (budget / ratio) + j / ratio])) * ratio + j % ratio else n / ratio * ratio + j - budget;
+            const base = (row * kv + kh) * (hd / 32) * 34;
+            var dot: f64 = 0;
+            for (0..hd) |i| {
+                const boff = base + (i / 32) * 34;
+                const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, kbytes[boff..][0..2], .little))));
+                const qv: i8 = @bitCast(kbytes[boff + 2 + i % 32]);
+                dot += @as(f64, queries[off + i]) * @as(f64, scale) * @as(f64, @floatFromInt(qv));
+            }
+            const weight = @exp(dot / @sqrt(@as(f64, hd)));
+            mass += weight;
+            for (0..hd) |i| {
+                const boff = base + (i / 32) * 34;
+                const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, vbytes[boff..][0..2], .little))));
+                const qv: i8 = @bitCast(vbytes[boff + 2 + i % 32]);
+                sum[i] += weight * @as(f64, scale) * @as(f64, @floatFromInt(qv));
+            }
         }
         for (sum, 0..) |x, i| try std.testing.expectApproxEqAbs(x / mass / (1 + @exp(-@as(f64, queries[off + i]))), @as(f64, got[off + i]), tol);
     };
