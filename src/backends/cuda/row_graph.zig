@@ -82,6 +82,7 @@ extern fn wk_graph_matvec([*]const u8, F, F, c_int, c_int, c_int, F, P) c_int;
 extern fn wk_graph_matvec_rows([*]const u8, F, F, c_int, c_int, c_int, F, c_int, P) c_int;
 extern fn cudaMemcpy2DAsync(P, usize, ?*const anyopaque, usize, usize, usize, c_int, P) c_int;
 extern fn wk_expert_tile_ints(c_int, c_int, c_int) c_int;
+extern fn wk_grouped_bf16([*]const u8, usize, F, F, c_int, c_int, F, c_int, c_int, c_int, F, P) c_int;
 extern fn wk_launch_quantize_q8_K(F, F, c_int, P) c_int;
 extern fn wk_launch_quantize_q8_0(F, F, c_int, P) c_int;
 extern fn wk_launch_mul_mat_vec_tile(*const anyopaque, *const anyopaque, [*]f32, c_int, c_int, c_int, c_int, P) c_int;
@@ -118,6 +119,7 @@ extern fn wk_launch_sample_init(*P, *P) c_int;
 extern fn wk_launch_sample(F, c_int, F, P, P) c_int;
 extern fn wk_launch_sample_plain(F, c_int, F, P, P) c_int;
 extern fn wk_launch_swiglu(F, F, c_int, P) c_int;
+extern fn wk_launch_swiglu_split(F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_graph_rope(F, C, c_int, c_int, c_int, F, c_int, f32, f32, P) c_int;
 extern fn wk_graph_block_attn(F, F, F, F, F, F, F, F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn wk_graph_gated_state(F, F, C, c_int, P) c_int;
@@ -1108,6 +1110,27 @@ pub const Graph = struct {
         g.cursor = mark;
         return out;
     }
+    /// BF16 专家矩阵的分组 GEMM（单矩阵版，设备端 `group_expert_slots<16>` 分桶）：
+    /// 同一专家的 16 个路由槽共享一次权重读取，适合融合的 `ffn_gate_up_exps`
+    /// 与 `down` 的大批路由。短批（ids.len < 64）回退逐路由点积。
+    fn indexedBf16(g: *Graph, m: b.Matrix, x: Vec, ids: Vec, repeat: usize) !?Vec {
+        const n_route = ids.len;
+        const experts = m.planes;
+        if (experts == 0 or repeat == 0 or n_route % repeat != 0) return null;
+        if (m.device == null or m.kind != .bf16 or m.cols % 64 != 0 or m.rows % 64 != 0) return null;
+        const out = g.tmp(n_route * m.rows);
+        const mark = g.cursor;
+        // 与 wk_grouped_bf16 的 tiles_max 上界相同：1 + min(count, count/16 + experts) 个 int。
+        const tile_ints = 1 + @min(n_route, n_route / 16 + experts) * 17;
+        const scratch = g.tmp(tile_ints);
+        if (!g.recording) {
+            g.cursor = mark;
+            return out;
+        }
+        if (wk_grouped_bf16(m.device.?, m.bytes.len / m.planes, x.ptr, out.ptr, ci(m.cols), ci(m.rows), ids.ptr, ci(n_route), ci(repeat), ci(experts), scratch.ptr, g.stream) != 0) return error.CudaMatvecFailed;
+        g.cursor = mark;
+        return out;
+    }
 
     pub fn indexed(g: *Graph, m: b.Matrix, x: Vec, ids: Vec, repeat: usize) !Vec {
         const out = g.tmp(ids.len * m.rows);
@@ -1115,6 +1138,9 @@ pub const Graph = struct {
         if (g.recording) {
             if (@import("../../process_env.zig").get("WUKONG_MVLIST")) |_|
                 std.debug.print("[mvl] {s} rows={d} cols={d} planes={d} ids={d} repeat={d}\n", .{ @tagName(m.kind), m.rows, m.cols, m.planes, ids.len / m.planes, repeat });
+        }
+        if (m.kind == .bf16 and ids.len >= 64) {
+            if (try g.indexedBf16(m, x, ids, repeat)) |grouped| return grouped;
         }
         const grouped_iq = switch (m.kind) {
             .iq3_xxs, .iq2_s, .iq2_xxs, .iq2_xs => m.cols % 256 == 0,
@@ -1703,6 +1729,14 @@ pub const Graph = struct {
     }
     pub fn swiglu(g: *Graph, x: Vec, up: Vec) !void {
         if (g.recording) try check(wk_launch_swiglu(x.ptr, up.ptr, ci(x.len), g.stream));
+    }
+    /// 融合 gate/up（每行 [gate, up] 相邻）的 SwiGLU：返回 rows × split 的门控结果。
+    pub fn swigluSplit(g: *Graph, x: Vec, width: usize, split: usize) !Vec {
+        std.debug.assert(width == 2 * split and split > 0 and x.len % width == 0);
+        const rows = x.len / width;
+        const out = g.tmp(rows * split);
+        if (g.recording) try check(wk_launch_swiglu_split(x.ptr, out.ptr, ci(rows), ci(width), ci(split), g.stream));
+        return out;
     }
     pub fn rope(g: *Graph, x: Vec, w: []const f32, hd: usize, tokens: usize, offset: usize, base: f32, eps: f32) !void {
         const dw = weight(w);

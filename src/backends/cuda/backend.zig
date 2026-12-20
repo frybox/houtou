@@ -8512,12 +8512,18 @@ pub fn deviceInfo(device: c_int) ?DeviceInfo {
 }
 
 /// 把调用线程的当前 CUDA 设备切到 `device`（多卡流水线按 stage 切换上下文用）。
+/// 记住上次成功切换到的设备：同设备重复调用直接返回，避免每 token 每 stage
+/// 都走 `openOn`（dlopen 绑定 + GetDeviceProperties + cudaMemGetInfo，实测 ~40 µs）。
+var selected_device_cache: c_int = -1;
 pub fn selectDevice(device: c_int) bool {
+    if (selected_device_cache == device) return true;
     var out: cudart.Open = undefined;
     out.device = device;
     cudart.openOn(&out, device, 0) catch return false;
     defer out.lib.close();
-    return out.lib.SetDevice(device) == cudart.cudaSuccess;
+    if (out.lib.SetDevice(device) != cudart.cudaSuccess) return false;
+    selected_device_cache = device;
+    return true;
 }
 
 const RowIndices = extern struct { values: [backend.max_indexed_rows]c_int };

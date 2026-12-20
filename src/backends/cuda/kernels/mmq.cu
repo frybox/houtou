@@ -87,6 +87,8 @@
 //
 // 常规 tile 沿用预填充批宽上限；Q4_K 的大批宽投影按独立的 64 行 tile 发射。
 #include <cuda_pipeline.h>
+#include <cuda_bf16.h>
+#include <mma.h>
 #include <type_traits>
 #include "k_group.cuh"
 #include "mma.cuh"
@@ -3826,4 +3828,103 @@ extern "C" int wk_launch_mul_mat_vec_tile(const void *d_w_v, const void *d_xq_v,
     // same 8-byte magnitude shape as IQ2_XXS, and its two per-16 scales go
     // through the existing scale16 path (see WKIq2Xs).
     return -1;
+}
+
+// ---------------------------------------------------------------------------
+// 分组 BF16 专家 GEMM（全驻留显存的 BF16 专家，如多卡流水线的 Qwen4）
+// ---------------------------------------------------------------------------
+// 路由槽按专家分桶（group_expert_slots<16> 设备端构建），每个 tile 是同一专家的
+// 16 个路由槽；一个 block 算 64 行 × 16 槽（4 warp，每 warp 一个 16×16 WMMA tile）。
+// 同一 tile 的 16 个路由共享一次权重读取，权重按（专家, 行 tile）只读一遍；
+// 输入 x 为 FP32，装载到共享内存时转 BF16，与 dense 投影的舍入一致。
+// 槽位 -1 表示空槽，读零输入、不写输出。
+#ifndef WK_CUDA_TURING
+static __global__ void grouped_bf16(const __nv_bfloat16 *w, size_t stride_elems, const float *x,
+                                    float *out, int cols, int rows, int repeat,
+                                    const ExpertSlots<16> *tiles, const int *tile_count) {
+    namespace wm = nvcuda::wmma;
+    const int tile_id = blockIdx.y;
+    if (tile_id >= *tile_count) return;
+    const ExpertSlots<16> tile = tiles[tile_id];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int row0 = blockIdx.x * 64 + warp * 16;
+    constexpr int KCHUNK = 64;
+    constexpr int KSTRIDE = 72; // 144 B 行跨距：16 字节对齐，供 WMMA 装载
+    __shared__ __align__(32) __nv_bfloat16 sB[16][KSTRIDE];
+    __shared__ __align__(32) __nv_bfloat16 sA[4][16][KSTRIDE];
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+    wm::fill_fragment(acc, 0.f);
+    const __nv_bfloat16 *we = w + (size_t)tile.expert * stride_elems;
+    for (int k0 = 0; k0 < cols; k0 += KCHUNK) {
+        // 输入列（B）：16 槽 × KCHUNK，FP32 → BF16；每线程两个 float4（4 个 f32
+        // 转 2 个 bf162）。块内 128 线程恰好覆盖 16 × 64。
+        {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int idx = threadIdx.x + i * 128;
+                const int s = idx / (KCHUNK / 4), kq = (idx % (KCHUNK / 4)) * 4;
+                const int slot = tile.slots[s];
+                const float4 v = slot >= 0 && k0 + kq < cols
+                    ? *reinterpret_cast<const float4 *>(x + (size_t)(slot / repeat) * cols + k0 + kq)
+                    : make_float4(0.f, 0.f, 0.f, 0.f);
+                const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+                const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+                *reinterpret_cast<uint2 *>(&sB[s][kq]) = make_uint2(
+                    *reinterpret_cast<const unsigned *>(&lo), *reinterpret_cast<const unsigned *>(&hi));
+            }
+        }
+        // 权重（A）：本 warp 的 16 行 × KCHUNK；每行 8 个 16 字节块，32 个 lane 各搬四块。
+        {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int j = lane + i * 32; // 0..127
+                const int r = j / (KCHUNK / 8), chunk = j % (KCHUNK / 8);
+                const int row = row0 + r;
+                uint4 v = make_uint4(0, 0, 0, 0);
+                if (row < rows && k0 + chunk * 8 < cols)
+                    v = *reinterpret_cast<const uint4 *>(we + (size_t)row * cols + k0 + chunk * 8);
+                *reinterpret_cast<uint4 *>(&sA[warp][r][chunk * 8]) = v;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int sub = 0; sub < KCHUNK; sub += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, __nv_bfloat16, wm::row_major> a;
+            wm::fragment<wm::matrix_b, 16, 16, 16, __nv_bfloat16, wm::col_major> b;
+            wm::load_matrix_sync(a, &sA[warp][0][sub], KSTRIDE);
+            wm::load_matrix_sync(b, &sB[0][sub], KSTRIDE);
+            wm::mma_sync(acc, a, b, acc);
+        }
+        __syncthreads();
+    }
+    __shared__ __align__(32) float sC[4][16][16];
+    wm::store_matrix_sync(&sC[warp][0][0], acc, 16, wm::mem_row_major);
+    __syncwarp();
+    for (int j = lane; j < 16 * 16; j += 32) {
+        const int r = j / 16, s = j % 16;
+        const int slot = tile.slots[s];
+        const int row = row0 + r;
+        if (slot >= 0 and row < rows) out[(size_t)slot * rows + row] = sC[warp][r][s];
+    }
+}
+#endif
+
+extern "C" int wk_grouped_bf16(const unsigned char *w, size_t stride, const float *x, float *out,
+                               int cols, int rows, const int *ids, int count, int repeat, int experts,
+                               int *scratch, cudaStream_t stream) {
+#ifdef WK_CUDA_TURING
+    return cudaErrorNotSupported;
+#else
+    if (count <= 0 || cols % 64 != 0 || rows % 64 != 0) return cudaErrorInvalidValue;
+    cudaError_t err = cudaMemsetAsync(scratch, 0, sizeof(int), stream);
+    if (err != cudaSuccess) return err;
+    group_expert_slots<16><<<experts, 256, 0, stream>>>(
+        ids, count, scratch, reinterpret_cast<ExpertSlots<16> *>(scratch + 1));
+    if ((err = cudaGetLastError()) != cudaSuccess) return err;
+    const int tiles_max = min(count, count / 16 + experts);
+    grouped_bf16<<<dim3(rows / 64, tiles_max), 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16 *>(w), stride / 2, x, out, cols, rows, repeat,
+        reinterpret_cast<const ExpertSlots<16> *>(scratch + 1), scratch);
+    return cudaGetLastError();
+#endif
 }

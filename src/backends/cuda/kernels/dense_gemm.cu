@@ -9,6 +9,23 @@ extern "C" int wk_dense_create(cublasHandle_t *handle, cudaStream_t stream, void
     cublasStatus_t rc = cublasCreate(handle);
     if (rc == CUBLAS_STATUS_SUCCESS) rc = cublasSetStream(*handle, stream);
     if (rc == CUBLAS_STATUS_SUCCESS) rc = cublasSetWorkspace(*handle, work, bytes);
+    if (rc != CUBLAS_STATUS_SUCCESS) return rc;
+    // 预热：首次 cublasGemmEx 会惰性加载库内核（实测 ~230 ms，且发生在
+    // 预填充计时窗口内）。在创建句柄时跑一次极小 BF16 GEMM 把加载成本
+    // 移到模型装载阶段。失败不影响后续（只跳过预热）。
+    void *a = nullptr, *b = nullptr, *d = nullptr;
+    const size_t small = 32 * 32 * 2;
+    if (cudaMalloc(&a, small) == cudaSuccess && cudaMalloc(&b, small) == cudaSuccess &&
+        cudaMalloc(&d, 32 * 32 * 4) == cudaSuccess) {
+        const float alpha = 1.f, beta = 0.f;
+        cublasGemmEx(*handle, CUBLAS_OP_T, CUBLAS_OP_N, 32, 32, 32, &alpha,
+                     a, CUDA_R_16BF, 32, b, CUDA_R_16BF, 32, &beta,
+                     d, CUDA_R_32F, 32, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (stream) cudaStreamSynchronize(stream);
+    }
+    if (a) cudaFree(a);
+    if (b) cudaFree(b);
+    if (d) cudaFree(d);
     return rc;
 }
 extern "C" void wk_dense_destroy(cublasHandle_t handle) { cublasDestroy(handle); }

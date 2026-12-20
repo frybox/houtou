@@ -30,6 +30,7 @@ extern fn cudaFreeHost(ptr: ?*anyopaque) c_int;
 extern fn cudaHostRegister(ptr: *const anyopaque, size: usize, flags: c_uint) c_int;
 extern fn cudaHostUnregister(ptr: *const anyopaque) c_int;
 extern fn cudaGetLastError() c_int;
+extern fn cudaGetErrorString(rc: c_int) [*:0]const u8;
 extern "c" fn madvise(address: *anyopaque, length: usize, advice: c_int) c_int;
 extern fn cudaEventCreateWithFlags(event: *?*anyopaque, flags: c_uint) c_int;
 extern fn cudaEventRecord(event: ?*anyopaque, stream: ?*anyopaque) c_int;
@@ -5931,8 +5932,12 @@ const CudaGraph = struct {
                 }
                 if (w.experts.b) |up| if (try g.indexedSwiGLU(w.experts.a, up, w.down, p.x, p.ids, e.top)) |out| break :blk out;
                 const both = try g.indexed(w.experts.a, p.x, p.ids, e.top);
-                const gate, const up = if (w.experts.b) |u| .{ both, try g.indexed(u, p.x, p.ids, e.top) } else .{ try segment(g, both, 2 * w.experts.split, 0, w.experts.split), try segment(g, both, 2 * w.experts.split, w.experts.split, w.experts.split) };
-                try g.swiglu(gate, up);
+                // 融合 gate/up 矩阵：直接按行切半做 SwiGLU，省去两次 2D 拷贝。
+                const gate = if (w.experts.b) |u| gate_blk: {
+                    const up = try g.indexed(u, p.x, p.ids, e.top);
+                    try g.swiglu(both, up);
+                    break :gate_blk both;
+                } else try g.swigluSplit(both, 2 * w.experts.split, w.experts.split);
                 break :blk try g.indexed(w.down, gate, p.ids, 1);
             };
             try g.weightedGatedAdd(res, value, p.weights, p.shared, p.shared_gate, p.gates, e.d);
@@ -5977,8 +5982,11 @@ const CudaGraph = struct {
             const value = blk: {
                 if (w.experts.b) |up| if (try g.indexedSwiGLU(w.experts.a, up, w.down, x, ids, e.top)) |out| break :blk out;
                 const both = try g.indexed(w.experts.a, x, ids, e.top);
-                const gate, const up = if (w.experts.b) |u| .{ both, try g.indexed(u, x, ids, e.top) } else .{ try segment(g, both, 2 * w.experts.split, 0, w.experts.split), try segment(g, both, 2 * w.experts.split, w.experts.split, w.experts.split) };
-                try g.swiglu(gate, up);
+                const gate = if (w.experts.b) |u| gate_blk: {
+                    const up = try g.indexed(u, x, ids, e.top);
+                    try g.swiglu(both, up);
+                    break :gate_blk both;
+                } else try g.swigluSplit(both, 2 * w.experts.split, w.experts.split);
                 break :blk try g.indexed(w.down, gate, ids, 1);
             };
             try g.parallelJoin();
@@ -6472,7 +6480,10 @@ const CudaGraph = struct {
                     s.pending_token = null;
                 }
             } else s.pending_token = null;
-            if (phase == .decode and n == 1) return g.runDirectCached(n, s, buildStaged);
+            if (phase == .decode and n == 1) {
+                // 解码每 token 复用同一张图：首次录制后重放，消除每层几百个小内核的发射间隙。
+                return g.run(&s.slots[n - 1][@backingInt(phase)], s, buildStaged);
+            }
             if (n >= 128) return g.runDirect(n, s, buildStaged);
             return g.run(&s.slots[n - 1][@backingInt(phase)], s, buildStaged);
         }
@@ -7052,17 +7063,132 @@ const CudaGraph = struct {
         batch: usize,
         wide: usize,
         cap: usize,
+        /// 预填充流水线环深：0 = 旧同步路径；>0 = 各 stage 流按块异步交替执行。
+        ring: usize = 0,
+        /// 每个（stage 链接, ring 槽）一份钉住的 host 中转缓冲：`batch * wide` 个 f32。
+        pin: []?*anyopaque = &.{},
+        /// 每个（stage 链接, ring 槽）事件：`ev_d2h` 由 stage k 写完后记录，
+        /// `ev_h2d` 由 stage k+1 读完 pin 后记录（供 ring 槽复用前等待）。
+        ev_d2h: []?*anyopaque = &.{},
+        ev_h2d: []?*anyopaque = &.{},
 
         fn select(dev: c_int) !void {
             if (!backend.selectCudaDevice(dev)) return error.DeviceUnavailable;
         }
 
+        /// 分配跨 stage 流水线所需的钉住缓冲与事件；失败时不启用（保持同步路径）。
+        fn initPipe(s: *StagedRunner) !bool {
+            if (s.has_host or s.n_gpu < 2 or s.ring == 0) return false;
+            const links = s.n_gpu - 1;
+            const n = links * s.ring;
+            const pin_bytes = s.batch * s.wide * 4;
+            s.pin = try s.e.arena.allocator().alloc(?*anyopaque, n);
+            @memset(s.pin, null);
+            s.ev_d2h = try s.e.arena.allocator().alloc(?*anyopaque, n);
+            @memset(s.ev_d2h, null);
+            s.ev_h2d = try s.e.arena.allocator().alloc(?*anyopaque, n);
+            @memset(s.ev_h2d, null);
+            for (0..n) |i| {
+                var p: ?*anyopaque = null;
+                if (cudaHostAlloc(&p, pin_bytes, 0) != 0 or p == null) return false;
+                s.pin[i] = p;
+            }
+            // CUDA 事件绑定创建时的设备上下文：ev_d2h[link] 在源 stage 的设备上创建
+            // （由源 stage 的流记录），ev_h2d[link] 在目标 stage 的设备上创建。
+            for (0..links) |k| {
+                try select(s.e.stage_dev[k]);
+                for (0..s.ring) |r| {
+                    var ev: ?*anyopaque = null;
+                    if (cudaEventCreateWithFlags(&ev, 2) != 0 or ev == null) return false;
+                    s.ev_d2h[k * s.ring + r] = ev;
+                }
+                try select(s.e.stage_dev[k + 1]);
+                for (0..s.ring) |r| {
+                    var ev: ?*anyopaque = null;
+                    if (cudaEventCreateWithFlags(&ev, 2) != 0 or ev == null) return false;
+                    s.ev_h2d[k * s.ring + r] = ev;
+                }
+            }
+            return true;
+        }
+
+        fn deinitPipe(s: *StagedRunner) void {
+            for (s.pin) |p| {
+                if (p != null) _ = cudaFreeHost(p);
+            }
+            for (s.ev_d2h) |ev| {
+                if (ev != null) _ = cudaEventDestroy(ev);
+            }
+            for (s.ev_h2d) |ev| {
+                if (ev != null) _ = cudaEventDestroy(ev);
+            }
+            s.pin = &.{};
+            s.ev_d2h = &.{};
+            s.ev_h2d = &.{};
+        }
+
         fn deinit(s: *StagedRunner) void {
+            s.deinitPipe();
             var k: usize = s.n_gpu;
             while (k > 0) {
                 k -= 1;
                 s.sessions[k].deinit(&s.graphs[k]);
                 s.graphs[k].deinit();
+            }
+        }
+
+        /// 预填充流水线块：与同步 `chunk` 相同的语义（每块 `n` 行、位置 `pos`），
+        /// 但所有 stage 的内核与显存拷贝都以事件串起来异步排队：stage k 处理块 c
+        /// 时 stage k+1 可同时处理块 c-1（经钉住 host 缓冲 `pin` 传递 hidden）。
+        /// `chunk_index` 是从 0 递增的块序号（决定 ring 槽与保压等待）。
+        fn chunkPipelined(s: *StagedRunner, pos: usize, n: usize, phase: Phase, chunk_index: usize) !void {
+            const e = s.e;
+            const wide = s.wide;
+            const ring = s.ring;
+            const r = chunk_index % ring;
+            const bytes = n * wide * 4;
+            for (0..s.n_gpu) |k| {
+                try select(e.stage_dev[k]);
+                const g = &s.graphs[k];
+                const ss = &s.sessions[k];
+                if (k == 0) {
+                    const ple_here = if (e.ple) |p| (p.layer >= e.stage_begin[0] and p.layer < e.stage_end[0]) else false;
+                    if (ple_here) try ss.inputs(g, s.tokens, pos, n, 0, s.emb, s.ple_buf, s.indices);
+                } else {
+                    const link = (k - 1) * ring + r;
+                    const rcw = cudaStreamWaitEvent(g.rawStream(), s.ev_d2h[link].?, 0);
+                    if (rcw != 0) { std.debug.print("[pipe] wait k={d} rc={d} {s}\n", .{ k, rcw, cudaGetErrorString(rcw) }); return error.CudaEventWaitFailed; }
+                    const pin_src: [*]const u8 = @ptrCast(s.pin[link].?);
+                    try g.putAsync(ss.hidden_in[0 .. n * wide], pin_src[0..bytes]);
+                    const rce = cudaEventRecord(s.ev_h2d[link].?, g.rawStream());
+                    if (rce != 0) { std.debug.print("[pipe] rec h2d k={d} rc={d} {s}\n", .{ k, rce, cudaGetErrorString(rce) }); return error.CudaEventRecordFailed; }
+                }
+                const ctl = backend.GraphCtl{
+                    .pos = @intCast(pos),
+                    .kv_slot = @intCast(pos),
+                    .rope_base_bits = @bitCast(e.theta),
+                    .rows = @intCast(n),
+                    .vocab = @intCast(e.head.rows),
+                    .temperature_bits = @bitCast(e.sampler.temperature),
+                    .top_k = @intCast(e.sampler.top_k),
+                    .top_p_bits = @bitCast(e.sampler.top_p),
+                    .rng_lo = @bitCast(@as(u32, @truncate(e.sampler.state))),
+                    .rng_hi = @bitCast(@as(u32, @truncate(e.sampler.state >> 32))),
+                };
+                try g.putAsync(g.ctl, std.mem.asBytes(&ctl));
+                try ss.runStaged(g, phase, pos, n);
+                if (k + 1 < s.n_gpu) {
+                    const link = k * ring + r;
+                    // 复用 ring 槽前先等下一 stage 把旧数据从 pin 搬走。
+                    if (chunk_index >= ring) {
+                        if (cudaStreamWaitEvent(g.rawStream(), s.ev_h2d[link].?, 0) != 0) return error.CudaEventWaitFailed;
+                    }
+                    const pin_dst: [*]u8 = @ptrCast(s.pin[link].?);
+                    const rcc = cudaMemcpyAsync(pin_dst, @ptrCast(ss.hidden_out.ptr), bytes, 2, g.rawStream());
+                    if (rcc != 0) { std.debug.print("[pipe] d2h k={d} rc={d} {s}\n", .{ k, rcc, cudaGetErrorString(rcc) }); return error.CudaMemcpyFailed; }
+                    const rcd = cudaEventRecord(s.ev_d2h[link].?, g.rawStream());
+                    if (rcd != 0) { std.debug.print("[pipe] rec d2h k={d} rc={d} {s}\n", .{ k, rcd, cudaGetErrorString(rcd) }); return error.CudaEventRecordFailed; }
+                }
             }
         }
 
@@ -7200,16 +7326,25 @@ const CudaGraph = struct {
             runner.host_scratch = try mem.alloc(f32, e.head.rows);
         }
         defer runner.deinit();
+        // 全设备 stage 时启用跨 stage 预填充流水线（ring 深度 2）。
+        runner.ring = 2;
+        const piped = try runner.initPipe();
         @memcpy(runner.tokens[0..prompt.len], prompt);
 
         const start = std.Io.Clock.Timestamp.now(io, .awake);
         // ---- 预填充 ----
         var pos: usize = 0;
+        var chunk_index: usize = 0;
         while (pos < prompt.len) {
             const n = @min(batch, prompt.len - pos);
             const is_last = pos + n == prompt.len;
-            try runner.chunk(pos, n, if (is_last) .last else .prompt);
+            if (piped) {
+                try runner.chunkPipelined(pos, n, if (is_last) .last else .prompt, chunk_index);
+            } else {
+                try runner.chunk(pos, n, if (is_last) .last else .prompt);
+            }
             pos += n;
+            chunk_index += 1;
         }
         if (e.staged_logits_out) |outb| {
             if (has_host) {
@@ -7233,7 +7368,13 @@ const CudaGraph = struct {
             if (produced == count or (halt != null and halt.?.*)) break;
             if (pos >= e.limit) break;
             runner.tokens[pos] = next;
-            try runner.chunk(pos, 1, .decode);
+            if (piped) {
+                // 解码同样用事件+钉住缓冲衔接各 stage，省去每 stage 一次主机同步。
+                try runner.chunkPipelined(pos, 1, .decode, chunk_index);
+                chunk_index += 1;
+            } else {
+                try runner.chunk(pos, 1, .decode);
+            }
             pos += 1;
             next = try runner.sampleToken();
         }
