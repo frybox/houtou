@@ -474,6 +474,11 @@ pub fn qwen4Tensor(a: Allocator, st: *const safetensors.FileSet, root: std.json.
         }
         if (pl.mtp) {
             if (std.mem.eql(u8, pl.rest, "eh_proj.weight")) return try concatEh(a, st);
+            if (std.mem.eql(u8, pl.rest, "hc_attn_down_inject.weight")) return try mtpConcatHC(a, st, "attn_hyper_connection");
+            if (std.mem.eql(u8, pl.rest, "hc_ffn_down_inject.weight")) return try mtpConcatHC(a, st, "mlp_hyper_connection");
+            if (std.mem.eql(u8, pl.rest, "indexer.q_proj.weight")) return try mtpIndexerPart(a, st, true, ih, idim);
+            if (std.mem.eql(u8, pl.rest, "indexer.k_proj.weight")) return try mtpIndexerPart(a, st, false, ih, idim);
+            if (std.mem.eql(u8, pl.rest, "ffn_gate_up_exps.weight")) return try mtpRaw(st, "mlp.experts.gate_up_proj", true);
         } else {
             if (std.mem.eql(u8, pl.rest, "hc_attn_down_inject.weight")) return try concatHC(a, st, pl.layer, "attn_hyper_connection");
             if (std.mem.eql(u8, pl.rest, "hc_ffn_down_inject.weight")) return try concatHC(a, st, pl.layer, "mlp_hyper_connection");
@@ -543,6 +548,62 @@ fn concatHC(a: Allocator, st: *const safetensors.FileSet, layer: usize, prefix: 
     dims[0] = cols;
     dims[1] = ra + rb;
     return .{ .data = out, .ttype = down.ttype, .dims = dims };
+}
+
+fn mtpLayerTensor(st: *const safetensors.FileSet, suffix: []const u8) !*const safetensors.Tensor {
+    const name = try std.fmt.allocPrint(st.allocator, "mtp.layers.0.{s}", .{suffix});
+    return st.findTensor(name) orelse error.MissingTensor;
+}
+
+fn mtpRaw(st: *const safetensors.FileSet, suffix: []const u8, dims_rev: bool) !TensorView {
+    const t = try mtpLayerTensor(st, suffix);
+    const tt = try sfType(t.dtype);
+    const data = try st.tensorData(t);
+    const dims = if (dims_rev and t.shape.len > 1) blk: {
+        const d = try st.allocator.alloc(u64, t.shape.len);
+        for (0..t.shape.len) |i| d[i] = t.shape[t.shape.len - 1 - i];
+        break :blk d;
+    } else t.shape;
+    return .{ .data = data, .ttype = tt, .dims = dims };
+}
+
+/// MTP 层的 hyper-connection 合并权重（`mtp.layers.0.{prefix}.*`）。
+fn mtpConcatHC(a: Allocator, st: *const safetensors.FileSet, prefix: []const u8) !TensorView {
+    const down = try mtpRaw(st, try std.fmt.allocPrint(a, "{s}.input_mix_weight_down.weight", .{prefix}), true);
+    const inj = try mtpRaw(st, try std.fmt.allocPrint(a, "{s}.block_inject_weight.weight", .{prefix}), true);
+    if (down.ttype != inj.ttype) return error.InvalidMatrixShape;
+    const cols: usize = @intCast(down.dims[0]);
+    const ra: usize = @intCast(down.dims[1]);
+    const rb: usize = @intCast(inj.dims[1]);
+    const eb = elemBytes(down.ttype);
+    const row_bytes = cols * eb;
+    if (down.data.len != ra * row_bytes or inj.data.len != rb * row_bytes) return error.InvalidMatrixShape;
+    const out = try a.alloc(u8, (ra + rb) * row_bytes);
+    @memcpy(out[0 .. ra * row_bytes], down.data);
+    @memcpy(out[ra * row_bytes ..], inj.data);
+    const dims = try a.alloc(u64, 2);
+    dims[0] = cols;
+    dims[1] = ra + rb;
+    return .{ .data = out, .ttype = down.ttype, .dims = dims };
+}
+
+/// MTP 层的 indexer 投影拆分（`mtp.layers.0.self_attn.indexer.index_qk_proj.weight`）。
+fn mtpIndexerPart(a: Allocator, st: *const safetensors.FileSet, is_q: bool, ih: usize, idim: usize) !TensorView {
+    const t = try mtpLayerTensor(st, "self_attn.indexer.index_qk_proj.weight");
+    const tt = try sfType(t.dtype);
+    const eb = elemBytes(tt);
+    const data = try st.tensorData(t);
+    if (t.shape.len != 2) return error.InvalidMatrixShape;
+    const cols: usize = @intCast(t.shape[1]);
+    const q_rows = ih * idim;
+    if (@as(usize, @intCast(t.shape[0])) != q_rows + idim) return error.InvalidMatrixShape;
+    const row_bytes = cols * eb;
+    const rows = if (is_q) q_rows else idim;
+    const slice = if (is_q) data[0 .. q_rows * row_bytes] else data[q_rows * row_bytes ..][0 .. idim * row_bytes];
+    const dims = try a.alloc(u64, 2);
+    dims[0] = cols;
+    dims[1] = rows;
+    return .{ .data = slice, .ttype = tt, .dims = dims };
 }
 
 fn concatEh(a: Allocator, st: *const safetensors.FileSet) !TensorView {

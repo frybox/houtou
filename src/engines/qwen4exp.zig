@@ -570,7 +570,7 @@ fn loadLayer(l: Loader, dm: LayerDims, i: usize, ratio: u64, is_recur: bool, off
     w.dec_down = null;
     var buf: [40]u8 = undefined;
     var l2 = l;
-    l2.base = try std.fmt.bufPrint(&buf, "blk.{d}.", .{i});
+    l2.base = if (l.nextn) try std.fmt.bufPrint(&buf, "blk.{d}.nextn.", .{i}) else try std.fmt.bufPrint(&buf, "blk.{d}.", .{i});
     w.pre = try HC.load(l2, "hc_attn", dm.d, dm.hc, dm.rank, false);
     w.post = try HC.load(l2, "hc_ffn", dm.d, dm.hc, dm.rank, false);
     w.router = try l2.matrix("ffn_gate_inp.weight", dm.d, dm.ne, 1);
@@ -624,6 +624,8 @@ const Loader = struct {
     o: *backend.MatvecContext,
     loaded: *const model_source.ModelSource.Loaded,
     base: Bytes = "",
+    /// 加载 `blk.N.nextn.*`（MTP 草稿层）时置位：层前缀变为 `blk.N.nextn.`。
+    nextn: bool = false,
 
     fn find(l: Loader, name: Bytes) !?model_source.TensorView {
         var buf: [160]u8 = undefined;
@@ -1195,7 +1197,7 @@ pub const Engine = struct {
         const dims = LayerDims{ .d = e.d, .hc = e.hc, .rank = rank, .ne = ne, .ff = ff, .sf = sf, .conv = conv, .nv = e.nv, .dim = e.dim, .taps = e.taps, .heads = e.heads, .hd = e.hd, .kv = e.kv, .ih = e.ih, .idim = e.idim, .budget = e.budget };
         // 多卡流水线：>=2 张可见 CUDA 卡且可用时，按显存动态划分层区间。
         if (backend.cuda_built) {
-            if (try e.planStagedLoad(a, io, M, dims, ratios, recur, trunk, kt, model_limit, context_size, max_vram, devices_override, host_from_override)) |plan| {
+            if (try e.planStagedLoad(a, io, M, dims, ratios, recur, trunk, mtp, want_mtp, kt, model_limit, context_size, max_vram, devices_override, host_from_override)) |plan| {
                 try e.loadStaged(a, io, threads, M, dims, .{
                     .ratios = ratios,
                     .recur = recur,
@@ -1335,6 +1337,8 @@ pub const Engine = struct {
         devs: []c_int,
         begin: []usize,
         end: []usize,
+        /// 末设备是否还放得下 MTP 草稿层（权重 + 草稿缓存 + verify 快照）。
+        mtp: bool = false,
     };
 
     /// 判断是否启用多卡流水线并规划层区间。返回 null 表示走单设备原路径。
@@ -1348,6 +1352,8 @@ pub const Engine = struct {
         ratios: []const u64,
         recur: []const u64,
         trunk: usize,
+        mtp_count: u64,
+        want_mtp: bool,
         kt: backend.KvType,
         model_limit: usize,
         context_size: ?u32,
@@ -1468,7 +1474,29 @@ pub const Engine = struct {
             end[n_stages - 1] = trunk;
         }
         e.limit = cap;
-        return .{ .devs = devs, .begin = begin, .end = end };
+        var mtp_ok = false;
+        if (want_mtp and mtp_count == 1 and !has_host and span_count != 0) {
+            // 草稿层只放末设备：检查该卡在已规划层之外能否再放下草稿层权重、
+            // 草稿缓存、verify 快照（所有递推层的 state/hist 备份）与历史缓冲。
+            const last_span = plan.spans[span_count - 1];
+            const dev_idx: usize = @intCast(last_span.dev);
+            var used: usize = 0;
+            for (last_span.begin..last_span.end) |i| used += plan_bytes[i];
+            var lsz_nextn = lsz;
+            lsz_nextn.nextn = true;
+            const wnext = try loadLayer(lsz_nextn, dims, trunk, ratios[trunk], recur[trunk] != 0, true);
+            var extra: usize = layerDeviceBytes(&wnext) + 2 * dims.d * dims.d * 2 + 3 * dims.d * dims.hc * 4;
+            extra += e.stagedLayerCacheBytes(recur[trunk] != 0, ratios[trunk], cap, kt);
+            for (0..trunk) |i| {
+                if (recur[i] != 0) {
+                    const st = e.nv * dims.dim * dims.dim;
+                    const hist = (dims.taps - 1) * (2 * e.nk + dims.nv) * dims.dim;
+                    extra += (st + hist) * 4;
+                }
+            }
+            if (used + extra <= caps[dev_idx]) mtp_ok = true;
+        }
+        return .{ .devs = devs, .begin = begin, .end = end, .mtp = mtp_ok };
     }
 
     /// 多卡流水线加载：按 stage 把层权重上传到各自的卡；放不下的余层以 host
@@ -1556,6 +1584,23 @@ pub const Engine = struct {
         var ll = Loader{ .a = a, .o = e.stage_ctx[last_k], .loaded = M };
         e.head = try ll.matrix(if (try ll.find("output.weight") != null) "output.weight" else "token_embd.weight", e.d, L.vocab, 1);
         e.final = try HC.load(ll, "output_hc", e.d, e.hc, L.rank, true);
+
+        // MTP 草稿层（nextn）放末设备 stage：权重、eh_proj、enorm/hnorm 与 hc_head。
+        if (plan.mtp and L.want_mtp and L.mtp == 1 and e.stage_dev[last_k] >= 0) {
+            var lm = Loader{ .a = a, .o = e.stage_ctx[last_k], .loaded = M, .nextn = true };
+            const ml = try loadLayer(lm, dims, trunk, L.ratios[trunk], L.recur[trunk] != 0, false);
+            if (ml.mixer != .attn) return error.InvalidConfig;
+            var mbase: [40]u8 = undefined;
+            lm.base = try std.fmt.bufPrint(&mbase, "blk.{d}.nextn.", .{trunk});
+            e.nextn = .{
+                .layer = ml,
+                .proj = try lm.matrix("eh_proj.weight", 2 * e.d, e.d, 1),
+                .enorm = try lm.vec("enorm.weight", e.d),
+                .hnorm = try lm.vec("hnorm.weight", L.wide),
+                .final = try HC.load(lm, "hc_head", e.d, e.hc, L.rank, true),
+            };
+            std.debug.print("[qwen4exp] MTP 草稿层在末 stage dev{d}（{d} 层 + eh_proj）\n", .{ e.stage_dev[last_k], trunk });
+        }
 
         // PLE：表留主机，key/value 与数学向量在 PLE 层所在 stage
         if (try M.infoUintList(a, "ple.layers")) |ids| {
@@ -3709,6 +3754,8 @@ const CudaGraph = struct {
         pipe_idx: usize = 0,
         pipe_count: usize = 1,
         pipe_mode: bool = false,
+        /// 该 stage 是否启用 MTP 草稿（仅末 stage 且整条流水线就绪）。
+        mtp_on: bool = false,
         hidden_in: V = &.{},
         hidden_out: V = &.{},
         /// 末 stage 的末行 logits 持久缓冲（采样前写入，测试可读回）。
@@ -3802,7 +3849,8 @@ const CudaGraph = struct {
                 w.* = try uploadLayer(g, src);
                 c.* = try cache(g, e, src, cap, e.nextn != null or suffix, batch);
             }
-            var nextn = e.nextn;
+            // MTP 草稿层只挂在覆盖末层的 stage 上（单设备路径 end == e.layers.len）。
+            var nextn = if (end == e.layers.len) e.nextn else null;
             var dc = Cache{};
             if (nextn) |*m| {
                 m.layer = try uploadLayer(g, m.layer);
@@ -3820,7 +3868,7 @@ const CudaGraph = struct {
                 p.cn = try vec(g, p.cn);
                 p.conv = try vec(g, p.conv);
                 ph = try zero(g, (p.taps - 1) * p.mul.len * e.d * e.hc);
-                if (nextn != null or suffix) backup = try g.alloc(ph.len);
+                if (e.nextn != null or suffix) backup = try g.alloc(ph.len);
             }
             // 前驱行紧接本批主干输出。草稿的右移输入可直接取同一缓冲区的前 n 行。
             const wide = e.d * e.hc;
@@ -6174,11 +6222,53 @@ const CudaGraph = struct {
         /// 多卡流水线 stage 的构建：首 stage 由嵌入（或 PLE 行）开始、中间 stage
         /// 从 `hidden_in` 读入、末 stage 写出 `hidden_out` 或完成 final HC + head
         /// 与末行采样。各 stage 的层、缓存与权重都绑定在自己的 `g` 上。
+        /// MTP 草稿层单步（stage 路径）。`mode`: 0 = 草稿推断（输出 logits），
+        /// 1 = 接受后的草稿追赶（emb 行 1 + hidden 行 0，只写草稿 KV），
+        /// 2 = 预填充块的草稿追赶（全部 emb 行 + shifted_hidden，只写草稿 KV）。
+        /// 与单设备 `build()` 的 drafting 分支逐行对应。
+        fn stagedDraft(s: *Session, g: *G, mode: u2) !void {
+            const e = s.e;
+            const d = e.d;
+            const wide = d * e.hc;
+            const n = s.rows;
+            const m = s.nextn orelse return error.InvalidPhase;
+            const accepted_draft = mode == 1;
+            const cache_only = mode != 0;
+            const emb = if (accepted_draft) s.embeddings[d..][0 .. d] else s.embeddings[s.prefill_row_off * d ..][0 .. n * d];
+            // mode 0 的嵌入由主机在末 stage 上传（e.embed 只上传在 stage 0，跨设备不可读）。
+            const hn = try s.norm(g, if (accepted_draft) s.hidden[0..wide] else s.shifted_hidden[0 .. n * wide], m.hnorm, wide);
+            const en = g.tmp(emb.len);
+            try g.norm(en, emb, m.enorm, d, e.eps);
+            const cat = g.tmp(2 * n * wide);
+            try g.broadcastRows(cat, en, hn, d, e.hc);
+            var res = try g.proj(m.proj, cat, d);
+            try s.layer(g, m.layer, s.draft_cache, 0, res, cache_only);
+            if (cache_only) return;
+            const x = (try s.mix(g, m.final, res[(n - 1) * wide ..]))[0];
+            const logits = try g.proj(e.head, x, e.head.rows);
+            try s.finishLogits(g, logits, true, n);
+        }
         fn buildStaged(s: *Session, g: *G) !void {
             const e = s.e;
             const d = e.d;
             const wide = d * e.hc;
             const n = s.rows;
+            // 拒绝草稿后把递推状态/卷积历史回滚到 verify 第 0 行之后（与 build() 一致）。
+            if (s.phase == .restore) {
+                for (s.caches) |c| {
+                    if (c.state.len != 0) {
+                        try g.copy(c.state, c.before_state);
+                        try g.copy(c.hist, c.before_hist);
+                    }
+                }
+                if (s.ple != null and s.ple_before.len != 0) try g.copy(s.ple_hist, s.ple_before);
+                return;
+            }
+            if (s.phase == .draft or s.phase == .accepted_draft or s.phase == .catch_up) {
+                try s.stagedDraft(g, if (s.phase == .draft) 0 else if (s.phase == .accepted_draft) 1 else 2);
+                return;
+            }
+            const has_nextn = s.mtp_on and s.nextn != null;
             var res: V = undefined;
             if (s.pipe_idx == 0) {
                 const emb = s.embeddings[s.prefill_row_off * d ..][0 .. n * d];
@@ -6186,8 +6276,13 @@ const CudaGraph = struct {
                     const gathered = try g.gather(e.embed, g.ctl);
                     try g.copy(emb, gathered);
                 }
-                res = g.tmp(n * wide);
+                res = if (has_nextn) s.hidden[0 .. n * wide] else g.tmp(n * wide);
                 try g.broadcastRows(res, emb, null, d, e.hc);
+            } else if (has_nextn and s.pipe_idx + 1 == s.pipe_count) {
+                // 末 stage 有 MTP 时主干残差直接写进 `hidden`（与 `shifted_hidden` 共享
+                // 历史缓冲的右移视图），供草稿追赶/下一轮草稿读取。
+                res = s.hidden[0 .. n * wide];
+                try g.copy(res, s.hidden_in[0 .. n * wide]);
             } else {
                 res = g.tmp(n * wide);
                 try g.copy(res, s.hidden_in[0 .. n * wide]);
@@ -6206,6 +6301,13 @@ const CudaGraph = struct {
                 try g.copy(s.hidden_out[0 .. n * wide], res);
                 return;
             }
+            if (s.phase == .verify) {
+                // 两行都产出 logits（行 0 = 锚点行预测，行 1 = 草稿行预测）。
+                const x = (try s.mix(g, s.final, res))[0];
+                const logits = try g.proj(e.head, x, e.head.rows);
+                try s.finishLogits(g, logits, false, n);
+                return;
+            }
             const x = (try s.mix(g, s.final, res[(n - 1) * wide ..]))[0];
             const logits = try g.proj(e.head, x, e.head.rows);
             const row = logits[0..e.head.rows];
@@ -6215,6 +6317,11 @@ const CudaGraph = struct {
                 try g.copy(s.outputs[0..3], g.field("token_out").ptr[0..3]);
             } else {
                 try g.argmaxRows(row, e.head.rows, s.outputs[0..1]);
+            }
+            if (has_nextn and (s.phase == .prompt or s.phase == .last)) {
+                // 预填充块的草稿 KV 追赶：用主机上传的嵌入行与右移残差行跑 MTP 层。
+                try s.stagedDraft(g, 2);
+                try g.persist(s.shifted_hidden[0..wide], res[(n - 1) * wide ..][0..wide]);
             }
         }
         fn finishLogits(s: *Session, g: *G, logits: V, drafting: bool, n: usize) !void {
@@ -6472,8 +6579,6 @@ const CudaGraph = struct {
             s.position = pos;
             s.phase = phase;
             s.rows = n;
-            s.pool_end = pos + n;
-            defer s.pool_end = null;
             if (s.pipe_idx == 0) {
                 if (s.pending_token) |pending| {
                     try g.setToken(s.pending_token_row, pending);
@@ -6482,9 +6587,15 @@ const CudaGraph = struct {
             } else s.pending_token = null;
             if (phase == .decode and n == 1) {
                 // 解码每 token 复用同一张图：首次录制后重放，消除每层几百个小内核的发射间隙。
+                // 捕获图里的池数固定为全容量（`pool_end` 留空），可见池由控制块位置决定，
+                // 避免首次录制的 pos 把池数烘进图里。
                 return g.run(&s.slots[n - 1][@backingInt(phase)], s, buildStaged);
             }
-            if (n >= 128) return g.runDirect(n, s, buildStaged);
+            if (n >= 128) {
+                s.pool_end = pos + n;
+                defer s.pool_end = null;
+                return g.runDirect(n, s, buildStaged);
+            }
             return g.run(&s.slots[n - 1][@backingInt(phase)], s, buildStaged);
         }
         fn inputs(s: *Session, g: *G, tokens: []const u32, pos: usize, n: usize, dst_row: usize, emb: []f32, ple: []f32, indices: []usize) !void {
@@ -7071,6 +7182,8 @@ const CudaGraph = struct {
         /// `ev_h2d` 由 stage k+1 读完 pin 后记录（供 ring 槽复用前等待）。
         ev_d2h: []?*anyopaque = &.{},
         ev_h2d: []?*anyopaque = &.{},
+        pending_sample: Session.Sample = undefined,
+        has_pending_sample: bool = false,
 
         fn select(dev: c_int) !void {
             if (!backend.selectCudaDevice(dev)) return error.DeviceUnavailable;
@@ -7155,6 +7268,10 @@ const CudaGraph = struct {
                     const ple_here = if (e.ple) |p| (p.layer >= e.stage_begin[0] and p.layer < e.stage_end[0]) else false;
                     if (ple_here) try ss.inputs(g, s.tokens, pos, n, 0, s.emb, s.ple_buf, s.indices);
                 } else {
+                    // 末 stage 启用 MTP 时，预填充块与 verify 需要把嵌入行上传到该
+                    // stage（草稿追赶与接受后的补算读 `embeddings`）。
+                    if (k == s.n_gpu - 1 and ss.mtp_on and (phase == .prompt or phase == .last or phase == .verify))
+                        try ss.inputs(g, s.tokens, pos, n, 0, s.emb, s.ple_buf, s.indices);
                     const link = (k - 1) * ring + r;
                     const rcw = cudaStreamWaitEvent(g.rawStream(), s.ev_d2h[link].?, 0);
                     if (rcw != 0) { std.debug.print("[pipe] wait k={d} rc={d} {s}\n", .{ k, rcw, cudaGetErrorString(rcw) }); return error.CudaEventWaitFailed; }
@@ -7190,6 +7307,124 @@ const CudaGraph = struct {
                     if (rcd != 0) { std.debug.print("[pipe] rec d2h k={d} rc={d} {s}\n", .{ k, rcd, cudaGetErrorString(rcd) }); return error.CudaEventRecordFailed; }
                 }
             }
+        }
+
+        fn makeCtl(s: *StagedRunner, pos: usize, n: usize) backend.GraphCtl {
+            const e = s.e;
+            const state = e.sampler.state;
+            return .{
+                .pos = @intCast(pos),
+                .kv_slot = @intCast(pos),
+                .rope_base_bits = @bitCast(e.theta),
+                .rows = @intCast(n),
+                .vocab = @intCast(e.head.rows),
+                .temperature_bits = @bitCast(e.sampler.temperature),
+                .top_k = @intCast(e.sampler.top_k),
+                .top_p_bits = @bitCast(e.sampler.top_p),
+                .rng_lo = @bitCast(@as(u32, @truncate(state))),
+                .rng_hi = @bitCast(@as(u32, @truncate(state >> 32))),
+            };
+        }
+
+        /// 草稿步（仅末 stage）：上传草稿 token 的嵌入行，运行 MTP 层 + head，返回草稿 token。
+        fn draftStep(s: *StagedRunner, pos: usize, token: u32) !u32 {
+            const e = s.e;
+            const k = s.n_gpu - 1;
+            try select(e.stage_dev[k]);
+            const g = &s.graphs[k];
+            const ss = &s.sessions[k];
+            // 草稿层的输入嵌入在第 0 行：embed 权重只在 stage 0 的显存里，由主机
+            // 读行后上传到末 stage。
+            e.embed.row(s.emb[0..e.d], token);
+            try g.putAsync(ss.embeddings[0..e.d], std.mem.sliceAsBytes(s.emb[0..e.d]));
+            const ctl = s.makeCtl(pos, 1);
+            try g.putAsync(g.ctl, std.mem.asBytes(&ctl));
+            try g.setToken(0, token);
+            try ss.runStaged(g, .draft, pos, 1);
+            return s.draftToken();
+        }
+
+        /// 读末 stage 的草稿 token：`.draft` 的 finishLogits 恒为 argmax，行存放 u32。
+        fn draftToken(s: *StagedRunner) !u32 {
+            const e = s.e;
+            const k = s.n_gpu - 1;
+            try select(e.stage_dev[k]);
+            const g = &s.graphs[k];
+            const ss = &s.sessions[k];
+            var id: u32 = undefined;
+            try g.get(std.mem.asBytes(&id), ss.outputs[0..1]);
+            return id;
+        }
+
+        const VerifyResult = struct { first: u32, second: u32, has_second: bool };
+
+        /// 读 verify 的两行结果：贪心读两个 argmax；温度采样时按采样器规则依次消费。
+        /// 普通温度（不过滤）第 2 行的 Sample 留到接受后再消费（拒绝时不推进状态）。
+        fn verifyTokens(s: *StagedRunner) !VerifyResult {
+            const e = s.e;
+            const k = s.n_gpu - 1;
+            try select(e.stage_dev[k]);
+            const g = &s.graphs[k];
+            const ss = &s.sessions[k];
+            if (e.sampler.temperature > 0) {
+                if (Session.plainTemperature(e)) {
+                    var samples: [2]Session.Sample = undefined;
+                    try g.get(std.mem.asBytes(&samples), ss.outputs[0..6]);
+                    const first = samples[0].consume(&e.sampler);
+                    s.pending_sample = samples[1];
+                    s.has_pending_sample = true;
+                    return .{ .first = first, .second = 0, .has_second = false };
+                }
+                try g.get(std.mem.sliceAsBytes(ss.host_logits[0..e.head.rows]), ss.outputs[0..e.head.rows]);
+                const first = e.sampler.sample(ss.host_logits, ss.sample_work);
+                try g.get(std.mem.sliceAsBytes(ss.host_logits[0..e.head.rows]), ss.outputs[e.head.rows .. 2 * e.head.rows]);
+                const second = e.sampler.sample(ss.host_logits, ss.sample_work);
+                return .{ .first = first, .second = second, .has_second = true };
+            }
+            var ids: [2]u32 = undefined;
+            try g.get(std.mem.asBytes(&ids), ss.outputs[0..2]);
+            return .{ .first = ids[0], .second = ids[1], .has_second = true };
+        }
+
+        /// 接受后取第 2 行奖励词元（仅普通温度采样需要延后消费）。
+        fn bonusToken(s: *StagedRunner, vr: VerifyResult) !u32 {
+            if (vr.has_second) return vr.second;
+            if (!s.has_pending_sample) return error.InvalidState;
+            s.has_pending_sample = false;
+            var result = s.pending_sample;
+            return result.consume(&s.e.sampler);
+        }
+
+        /// 拒绝分支：末 stage 把 verify 行 0 的残差保存到 shifted_hidden，然后各 stage
+        /// 回滚递推状态到 verify 第 0 行之后。
+        fn restoreAfterReject(s: *StagedRunner, pos: usize) !void {
+            const e = s.e;
+            const wide = s.wide;
+            const last = s.n_gpu - 1;
+            try select(e.stage_dev[last]);
+            try s.graphs[last].persist(s.sessions[last].shifted_hidden[0..wide], s.sessions[last].hidden[0..wide]);
+            for (0..s.n_gpu) |k| {
+                try select(e.stage_dev[k]);
+                const g = &s.graphs[k];
+                const ctl = s.makeCtl(pos, 1);
+                try g.putAsync(g.ctl, std.mem.asBytes(&ctl));
+                try s.sessions[k].runStaged(g, .restore, pos, 1);
+            }
+        }
+
+        /// 接受分支：用 verify 行 0 残差与草稿 token 的嵌入更新草稿缓存，并把行 1 残差
+        /// 保存为下一轮草稿的 shifted_hidden。
+        fn acceptedDraft(s: *StagedRunner, pos: usize) !void {
+            const e = s.e;
+            const wide = s.wide;
+            const last = s.n_gpu - 1;
+            try select(e.stage_dev[last]);
+            const g = &s.graphs[last];
+            const ss = &s.sessions[last];
+            const ctl = s.makeCtl(pos, 1);
+            try g.putAsync(g.ctl, std.mem.asBytes(&ctl));
+            try ss.runStaged(g, .accepted_draft, pos, 1);
+            try g.persist(ss.shifted_hidden[0..wide], ss.hidden[wide..][0..wide]);
         }
 
         /// 运行一个 chunk（`n` 行、位置 `pos`）：所有 GPU stage 顺序执行；
@@ -7329,6 +7564,9 @@ const CudaGraph = struct {
         // 全设备 stage 时启用跨 stage 预填充流水线（ring 深度 2）。
         runner.ring = 2;
         const piped = try runner.initPipe();
+        // MTP 推测解码：末 stage 挂草稿层（e.nextn 仅在全设备流水线加载）时启用。
+        const mtp_active = piped and e.nextn != null and !has_host and n_gpu >= 2;
+        if (mtp_active) sessions[n_gpu - 1].mtp_on = true;
         @memcpy(runner.tokens[0..prompt.len], prompt);
 
         const start = std.Io.Clock.Timestamp.now(io, .awake);
@@ -7361,12 +7599,56 @@ const CudaGraph = struct {
         const tokens_out = try mem.alloc(u32, count);
         var produced: usize = 0;
         var eos = false;
+        var rounds: usize = 0;
+        var proposed: usize = 0;
+        var accepted: usize = 0;
         while (produced < count and next != e.eos) {
             tokens_out[produced] = next;
             produced += 1;
             if (progress) |cb| cb(ctx, next);
             if (produced == count or (halt != null and halt.?.*)) break;
             if (pos >= e.limit) break;
+            if (pos + 2 > e.limit) {
+                // 上下文只剩一个位置时无法 verify 两行，退回普通单步解码。
+                runner.tokens[pos] = next;
+                if (piped) {
+                    try runner.chunkPipelined(pos, 1, .decode, chunk_index);
+                    chunk_index += 1;
+                } else {
+                    try runner.chunk(pos, 1, .decode);
+                }
+                pos += 1;
+                next = try runner.sampleToken();
+                continue;
+            }
+            if (mtp_active) {
+                // ---- MTP 推测解码：1 个草稿 + 2 行 verify（与单设备 generate 周期相同）----
+                runner.tokens[pos] = next;
+                const proposal = try runner.draftStep(pos, next);
+                runner.tokens[pos + 1] = proposal;
+                try runner.chunkPipelined(pos, 2, .verify, chunk_index);
+                chunk_index += 1;
+                const vr = try runner.verifyTokens();
+                rounds += 1;
+                proposed += 1;
+                pos += 1;
+                // verify 行 0 的预测（锚点 token 之后的下一个词元）决定草稿是否被接受。
+                next = vr.first;
+                if (next != proposal) {
+                    try runner.restoreAfterReject(pos);
+                    continue;
+                }
+                accepted += 1;
+                if (next == e.eos) break;
+                tokens_out[produced] = next;
+                produced += 1;
+                if (progress) |cb| cb(ctx, next);
+                if (produced == count or (halt != null and halt.?.*)) break;
+                next = try runner.bonusToken(vr);
+                try runner.acceptedDraft(pos);
+                pos += 1;
+                continue;
+            }
             runner.tokens[pos] = next;
             if (piped) {
                 // 解码同样用事件+钉住缓冲衔接各 stage，省去每 stage 一次主机同步。
@@ -7388,6 +7670,9 @@ const CudaGraph = struct {
             .ms_per_token = if (produced > 0) ms / @as(f64, @floatFromInt(produced)) else 0,
             .hit_eos = eos,
             .hit_context_limit = count < requested and produced == count and pos >= e.limit,
+            .spec_rounds = rounds,
+            .spec_proposed = proposed,
+            .spec_accepted = accepted,
         };
     }
 

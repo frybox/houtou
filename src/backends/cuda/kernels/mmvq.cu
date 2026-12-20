@@ -39,6 +39,7 @@
 #include "common.cuh"
 #include "vecdotq.cuh"
 #include "api.h"
+#include <cuda_bf16.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -1659,14 +1660,64 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
             }
         }
     } else {
-        for (int c = (WARPS == 1 ? lane : threadIdx.x); c < cols; c += 32 * WARPS) {
-            size_t i = (size_t)row * cols + c;
-            uint16_t v = ((const uint16_t *)weight)[i];
-            const float w = TYPE == WK_TT_BF16 ? __uint_as_float((unsigned)v << 16)
-                                               : __half2float(__ushort_as_half(v));
+        const uintptr_t wbase = (uintptr_t)(weight + (size_t)row * cols * 2);
+        // 16 字节向量装载：每 lane 一次读 8 个 bf16/f16，匹配 2 个 float4 激活。
+        // 对齐或列宽不满足时回退标量路径（保持与标量参照一致）。
+        if (cols % 8 == 0 && (wbase & 15) == 0 && ((uintptr_t)x & 15) == 0) {
+            float accv[TOK][8] = {};
+            const int vectors = cols / 8;
+            const uint4 *wv = reinterpret_cast<const uint4 *>(weight + (size_t)row * cols * 2);
+            for (int c8 = (WARPS == 1 ? lane : threadIdx.x); c8 < vectors; c8 += 32 * WARPS) {
+                const uint4 w = wv[c8];
+                float wf[8];
+                if constexpr (TYPE == WK_TT_BF16) {
+                    const unsigned words[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162 *>(&words[q]);
+                        const float2 f = __bfloat1622float2(b);
+                        wf[2 * q] = f.x;
+                        wf[2 * q + 1] = f.y;
+                    }
+                } else {
+                    const __half2 h[4] = {
+                        *reinterpret_cast<const __half2 *>(&w.x), *reinterpret_cast<const __half2 *>(&w.y),
+                        *reinterpret_cast<const __half2 *>(&w.z), *reinterpret_cast<const __half2 *>(&w.w)};
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float2 f = __half22float2(h[q]);
+                        wf[2 * q] = f.x;
+                        wf[2 * q + 1] = f.y;
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < TOK; ++t) {
+                    const float4 *xv = reinterpret_cast<const float4 *>(x + t * cols);
+                    const float4 x0 = xv[2 * c8], x1 = xv[2 * c8 + 1];
+                    accv[t][0] = fmaf(wf[0], x0.x, accv[t][0]);
+                    accv[t][1] = fmaf(wf[1], x0.y, accv[t][1]);
+                    accv[t][2] = fmaf(wf[2], x0.z, accv[t][2]);
+                    accv[t][3] = fmaf(wf[3], x0.w, accv[t][3]);
+                    accv[t][4] = fmaf(wf[4], x1.x, accv[t][4]);
+                    accv[t][5] = fmaf(wf[5], x1.y, accv[t][5]);
+                    accv[t][6] = fmaf(wf[6], x1.z, accv[t][6]);
+                    accv[t][7] = fmaf(wf[7], x1.w, accv[t][7]);
+                }
+            }
 #pragma unroll
             for (int t = 0; t < TOK; ++t)
-                acc[t] += w * x[t * cols + c];
+                acc[t] = ((accv[t][0] + accv[t][1]) + (accv[t][2] + accv[t][3])) +
+                         ((accv[t][4] + accv[t][5]) + (accv[t][6] + accv[t][7]));
+        } else {
+            for (int c = (WARPS == 1 ? lane : threadIdx.x); c < cols; c += 32 * WARPS) {
+                size_t i = (size_t)row * cols + c;
+                uint16_t v = ((const uint16_t *)weight)[i];
+                const float w = TYPE == WK_TT_BF16 ? __uint_as_float((unsigned)v << 16)
+                                                   : __half2float(__ushort_as_half(v));
+#pragma unroll
+                for (int t = 0; t < TOK; ++t)
+                    acc[t] += w * x[t * cols + c];
+            }
         }
     }
     __shared__ float partial[TOK][WARPS];

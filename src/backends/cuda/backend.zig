@@ -8512,11 +8512,27 @@ pub fn deviceInfo(device: c_int) ?DeviceInfo {
 }
 
 /// 把调用线程的当前 CUDA 设备切到 `device`（多卡流水线按 stage 切换上下文用）。
-/// 记住上次成功切换到的设备：同设备重复调用直接返回，避免每 token 每 stage
-/// 都走 `openOn`（dlopen 绑定 + GetDeviceProperties + cudaMemGetInfo，实测 ~40 µs）。
+/// 按设备缓存 `cudart.Open`（库句柄 + 绑定函数表 + 设备属性），切换只调 SetDevice：
+/// 之前每次切换都走 `openOn`（dlopen 绑定 + GetDeviceProperties + cudaMemGetInfo，
+/// 实测 ~50 µs），流水线解码每 token 四次切换就会吃掉 ~0.2 ms。
+var device_open_cache: [16]?cudart.Open = @splat(null);
 var selected_device_cache: c_int = -1;
 pub fn selectDevice(device: c_int) bool {
     if (selected_device_cache == device) return true;
+    if (device >= 0 and device < device_open_cache.len) {
+        const idx: usize = @intCast(device);
+        if (device_open_cache[idx] == null) {
+            var out: cudart.Open = undefined;
+            out.device = device;
+            cudart.openOn(&out, device, 0) catch return false;
+            // 句柄常驻不 dlclose：同一设备后续切换只调 SetDevice。
+            device_open_cache[idx] = out;
+        }
+        const lib = &device_open_cache[idx].?.lib;
+        if (lib.SetDevice(device) != cudart.cudaSuccess) return false;
+        selected_device_cache = device;
+        return true;
+    }
     var out: cudart.Open = undefined;
     out.device = device;
     cudart.openOn(&out, device, 0) catch return false;
