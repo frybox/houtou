@@ -338,7 +338,7 @@ fn kvAttnTest(alloc: std.mem.Allocator, t: backend.KvType, rel_bound: f32) !void
 
     // Dequant-on-read attention over the byte cache.
     backend_cpu.attnDecodeKv(t, Buf.wrap(q), Buf.wrap(gate), kbytes.ptr, vbytes.ptr,
-        Buf.wrap(att), Buf.wrap(gout_q), slot, heads, gqa, hd, kv_dim, scale, &scratch);
+        Buf.wrap(att), Buf.wrap(gout_q), slot, 0, heads, gqa, hd, kv_dim, scale, &scratch);
 
     // Exact twin: C-dequant rows 0..slot, then the f32 oracle over them.  Same
     // code path and same dequant as attnDecodeKv, so bit-identical.

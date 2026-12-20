@@ -7,6 +7,8 @@ const std = @import("std");
 pub const vision = @import("vision/qwen.zig");
 pub const process_env = @import("process_env.zig");
 pub const gguf = @import("gguf.zig");
+pub const safetensors = @import("safetensors.zig");
+pub const model_source = @import("model_source.zig");
 pub const backend = @import("backend.zig");
 pub const backend_cpu = @import("backends/cpu/backend.zig");
 pub const backend_cuda = @import("backends/cuda/backend.zig");
@@ -25,6 +27,7 @@ pub const engines = struct {
     pub const inkling2_loop = @import("engines/inkling2_loop.zig");
     pub const qwen3 = @import("engines/qwen3.zig");
     pub const deepseek41 = @import("engines/deepseek41.zig");
+    pub const muse_glimmer = @import("engines/muse_glimmer.zig");
 };
 pub const engine = @import("engine.zig");
 pub const quant_dequant = @import("quant_dequant.zig");
@@ -54,6 +57,11 @@ test {
 
 test {
     _ = @import("tui/root.zig");
+}
+
+test {
+    _ = @import("safetensors.zig");
+    _ = @import("model_source.zig");
 }
 
 test {
@@ -125,6 +133,7 @@ test {
     _ = @import("engines/inkling2_loop.zig");
     _ = @import("engines/qwen4exp.zig");
     _ = @import("engines/deepseek41.zig");
+    _ = @import("engines/muse_glimmer.zig");
     _ = @import("backends/relative_attention.zig");
     _ = @import("backends/cuda/row_graph.zig");
     _ = @import("backends/cpu/host_ops.zig");

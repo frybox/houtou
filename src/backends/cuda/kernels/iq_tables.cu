@@ -191,11 +191,23 @@ static void wk_plan_tables(TablePlan (&plan)[kTableCount], size_t *total_out) {
 // Process-wide state.  File scope because there is one device image: every
 // CudaBackend in the process (tests construct more than one) shares it.
 // ---------------------------------------------------------------------------
+// Per-device state.  The `__device__` pointer symbols (`wk_d_*`) exist once per
+// device, so each device needs its own ~40 KB codebook buffer and its own
+// upload bookkeeping.  Multi-GPU pipeline parallelism initialises each stage's
+// device separately (the caller has set the current device before calling).
 namespace {
-unsigned char *g_tables = nullptr;   // the single ~40 KB device buffer
-bool g_init_attempted = false;       // idempotence flag
-int g_init_error = 0;                // 0 == cudaSuccess; otherwise the first failure
-size_t g_init_bytes = 0;             // device bytes actually uploaded
+constexpr int kMaxDevices = 16;
+unsigned char *g_tables[kMaxDevices] = {};   // ~40 KB device buffer, per device
+bool g_init_attempted[kMaxDevices] = {};     // idempotence flag, per device
+int g_init_error[kMaxDevices] = {};          // 0 == cudaSuccess; otherwise the first failure
+size_t g_init_bytes[kMaxDevices] = {};       // device bytes actually uploaded
+
+int wk_current_dev(void) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    if (dev < 0 || dev >= kMaxDevices) return 0;
+    return dev;
+}
 } // namespace
 
 /*
@@ -217,8 +229,9 @@ size_t g_init_bytes = 0;             // device bytes actually uploaded
  * ordering; with null it is the default stream, i.e. the same as cudaMemcpy.
  */
 extern "C" int wk_launch_init_tables(void *stream) {
-    if (g_init_attempted) return g_init_error;
-    g_init_attempted = true;
+    const int dev = wk_current_dev();
+    if (g_init_attempted[dev]) return g_init_error[dev];
+    g_init_attempted[dev] = true;
 
     cudaStream_t s = static_cast<cudaStream_t>(stream);
 
@@ -228,16 +241,18 @@ extern "C" int wk_launch_init_tables(void *stream) {
     if (total == 0) {
         // wk_host_tables() reported an unexpected table count (see wk_plan_tables).
         // cudaErrorInvalidValue, not a silent success: the backend must refuse IQ.
-        g_init_error = static_cast<int>(cudaErrorInvalidValue);
-        return g_init_error;
+        g_init_error[dev] = static_cast<int>(cudaErrorInvalidValue);
+        return g_init_error[dev];
     }
 
-    cudaError_t err = cudaMalloc(reinterpret_cast<void **>(&g_tables), total);
+    unsigned char *tables = nullptr;
+    cudaError_t err = cudaMalloc(reinterpret_cast<void **>(&tables), total);
     if (err != cudaSuccess) {
-        g_tables = nullptr;
-        g_init_error = static_cast<int>(err);
-        return g_init_error;
+        g_tables[dev] = nullptr;
+        g_init_error[dev] = static_cast<int>(err);
+        return g_init_error[dev];
     }
+    g_tables[dev] = tables;
 
     // The table bytes.  Each source array is 64-byte aligned (src/iq_tables.zig
     // declares `align(64)`), and cudaMalloc returns a 256-byte-aligned block, so
@@ -247,14 +262,14 @@ extern "C" int wk_launch_init_tables(void *stream) {
     // that matters (the wide u64 grids land on 64-byte boundaries, one L1 line
     // each, no straddling).
     for (int i = 0; i < kTableCount; ++i) {
-        err = cudaMemcpyAsync(g_tables + plan[i].offset, plan[i].host, plan[i].bytes,
+        err = cudaMemcpyAsync(tables + plan[i].offset, plan[i].host, plan[i].bytes,
                               cudaMemcpyHostToDevice, s);
         if (err != cudaSuccess) {
-            // Keep the allocation: the process-wide pointer is freed by
-            // wk_launch_deinit_tables(), and freeing here would leave the
-            // backend unable to retry or to report a consistent state.
-            g_init_error = static_cast<int>(err);
-            return g_init_error;
+            // Keep the allocation: it is freed by wk_launch_deinit_tables(), and
+            // freeing here would leave the backend unable to retry or to report
+            // a consistent state.
+            g_init_error[dev] = static_cast<int>(err);
+            return g_init_error[dev];
         }
     }
 
@@ -265,12 +280,12 @@ extern "C" int wk_launch_init_tables(void *stream) {
     // holds.  The value copied is the device address we just allocated:
     // sizeof(pointer) bytes, cudaMemcpyHostToDevice.
     for (int i = 0; i < kTableCount; ++i) {
-        const void *dev_addr = static_cast<const void *>(g_tables + plan[i].offset);
+        const void *dev_addr = static_cast<const void *>(tables + plan[i].offset);
         err = cudaMemcpyToSymbolAsync(plan[i].symbol, &dev_addr, sizeof(dev_addr),
                                       /*offset=*/0, cudaMemcpyHostToDevice, s);
         if (err != cudaSuccess) {
-            g_init_error = static_cast<int>(err);
-            return g_init_error;
+            g_init_error[dev] = static_cast<int>(err);
+            return g_init_error[dev];
         }
     }
 
@@ -280,20 +295,20 @@ extern "C" int wk_launch_init_tables(void *stream) {
     // first IQ matvec cannot race the upload".
     err = cudaStreamSynchronize(s);
     if (err != cudaSuccess) {
-        g_init_error = static_cast<int>(err);
-        return g_init_error;
+        g_init_error[dev] = static_cast<int>(err);
+        return g_init_error[dev];
     }
 
-    g_init_bytes = total;
-    g_init_error = static_cast<int>(cudaSuccess);
-    return g_init_error;
+    g_init_bytes[dev] = total;
+    g_init_error[dev] = static_cast<int>(cudaSuccess);
+    return g_init_error[dev];
 }
 
 /* Bytes the codebooks occupy on the device; 0 when the upload did not happen.
  * Pure host read of file-scope state (no CUDA call), for the backend's
  * WUKONG_PROF line. */
 extern "C" unsigned long long wk_iq_tables_bytes(void) {
-    return static_cast<unsigned long long>(g_init_bytes);
+    return static_cast<unsigned long long>(g_init_bytes[wk_current_dev()]);
 }
 
 /* 1 once the upload succeeded.  Not used to gate kernels -- those index a null
@@ -301,18 +316,19 @@ extern "C" unsigned long long wk_iq_tables_bytes(void) {
  * error -- but it makes "did init actually run?" answerable from a debugger or a
  * test without a device query. */
 extern "C" int wk_iq_tables_ready(void) {
-    return (g_init_bytes != 0) ? 1 : 0;
+    return (g_init_bytes[wk_current_dev()] != 0) ? 1 : 0;
 }
 
 /* Release the device buffer.  Called from CudaBackend.deinit so a second backend
  * in the same process (tests) does not leak it.  Safe when the upload never
  * happened.  Resets the idempotence flag so a later backend re-uploads. */
 extern "C" void wk_launch_deinit_tables(void) {
-    if (g_tables != nullptr) {
-        (void)cudaFree(g_tables);
-        g_tables = nullptr;
+    const int dev = wk_current_dev();
+    if (g_tables[dev] != nullptr) {
+        (void)cudaFree(g_tables[dev]);
+        g_tables[dev] = nullptr;
     }
-    g_init_bytes = 0;
-    g_init_attempted = false;
-    g_init_error = static_cast<int>(cudaSuccess);
+    g_init_bytes[dev] = 0;
+    g_init_attempted[dev] = false;
+    g_init_error[dev] = static_cast<int>(cudaSuccess);
 }

@@ -126,6 +126,17 @@ extern "C" __global__ void k_swiglu(float *__restrict__ gate, const float *__res
     if (i < n) gate[i] = __fmul_rn(silu_dev(gate[i]), up[i]);
 }
 
+// 融合 gate/up 的 SwiGLU：输入每行是 [gate(width/2), up(width/2)] 拼接，
+// 输出每行是 silu(gate) * up（宽 width/2），省去逐层两次 2D 拷贝切分。
+__global__ void k_swiglu_split(const float *__restrict__ x, float *__restrict__ out,
+                               int total, int width, int split) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int r = i / split, j = i - r * split;
+    const int base = r * width;
+    out[i] = __fmul_rn(silu_dev(x[base + j]), x[base + split + j]);
+}
+
 // Same tree as norm.cu's block_reduce but for both max and sum; kept local so
 // this file does not grow a shared header for one extra helper.
 template <bool IsMax>
@@ -298,6 +309,13 @@ extern "C" int wk_launch_mul_sigmoid(float *d_out, const float *d_gate, int n, v
 extern "C" int wk_launch_swiglu(float *d_gate, const float *d_up, int n, void *stream_v) {
     if (n <= 0) return (int)cudaSuccess;
     k_swiglu<<<gridFor(n), kThreads, 0, (cudaStream_t)stream_v>>>(d_gate, d_up, n);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int wk_launch_swiglu_split(const float *d_x, float *d_out, int rows, int width, int split, void *stream_v) {
+    const int total = rows * split;
+    if (total <= 0) return (int)cudaSuccess;
+    k_swiglu_split<<<gridFor(total), kThreads, 0, (cudaStream_t)stream_v>>>(d_x, d_out, total, width, split);
     return (int)cudaGetLastError();
 }
 

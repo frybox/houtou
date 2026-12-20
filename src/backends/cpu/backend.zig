@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const gguf = @import("../../gguf.zig");
+const model_source = @import("../../model_source.zig");
 const backend = @import("../../backend.zig");
 const quant = @import("../../quant_dequant.zig");
 const pool_mod = @import("pool.zig");
@@ -640,6 +641,52 @@ fn loadLinear(g: *const gguf.File, name: []const u8) backend.LoadError!LinearW {
     }
 }
 
+/// FP8 E4M3 单字节转 f32（与 host_ops.c 的 host_e4m3_value 一致）。
+fn f8e4m3ToF32(v: u8) f32 {
+    const sign: u32 = @as(u32, v >> 7) << 31;
+    const exp: u32 = (v >> 3) & 0xf;
+    const mant: u32 = v & 0x7;
+    if (exp == 0) {
+        if (mant == 0) return @bitCast(sign);
+        return @bitCast(sign | (@as(u32, 127 - 6) << 23) | (mant << 20));
+    }
+    return @bitCast(sign | ((exp + 127 - 7) << 23) | (mant << 20));
+}
+
+/// 从统一模型源读取一个张量并拓宽成 f32（等价于历史 GGUF 路径的
+/// `loadTensorF32`，但经由 ModelSource 的张量视图，不区分存储格式）。
+pub fn loadTensorF32View(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, name: []const u8) ![]f32 {
+    const tv = (try loaded.tensor(alloc, name)) orelse return error.MissingTensor;
+    return loaded.tensorToF32(alloc, tv);
+}
+
+/// 从统一模型源读取二维权重为 `LinearW`。BF16/F16 保持原生 2 字节（按 GGUF 的
+/// 256 元素 row-block 布局喂给现有 w16 kernel），F32 直接作为 f32 视图，
+/// 量化类型按 `QuantRow` 视图。
+pub fn loadLinearView(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, name: []const u8) backend.LoadError!LinearW {
+    const tv = (loaded.tensor(alloc, name) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.MissingTensor => error.MissingTensor,
+        else => error.UnsupportedTensorType,
+    }) orelse return error.MissingTensor;
+    if (tv.dims.len < 2) return error.UnsupportedTensorType;
+    const cols: usize = @intCast(tv.dims[0]);
+    if (cols == 0) return error.UnsupportedTensorType;
+    const n_elems: usize = tv.nElems();
+    switch (tv.ttype) {
+        .q8_0, .q4_0, .q4_1, .q4_k, .q5_k, .q6_k, .q3_k, .iq4_xs, .iq4_nl, .iq3_s, .iq3_xxs, .iq2_s, .iq2_xxs, .q2_k, .iq2_xs, .iq1_s, .iq1_m, .f16, .bf16 => {
+            return .{ .quant = QuantRow{
+                .data = tv.data,
+                .ttype = tv.ttype,
+                .rows = n_elems / cols,
+                .blocks_per_row = cols / gguf.rowBlockElems(tv.ttype),
+            } };
+        },
+        .f32 => return .{ .f32 = @as([*]const f32, @ptrCast(@alignCast(tv.data.ptr)))[0..n_elems] },
+        else => return error.UnsupportedTensorType,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Backend state + Exec implementation
 // ---------------------------------------------------------------------------
@@ -747,13 +794,17 @@ pub fn kvAppendRows(
 pub fn attnDecodeKv(
     kv_type: backend.KvType,
     q: Buf, gate: Buf, kcache_b: [*]const u8, vcache_b: [*]const u8,
-    att: Buf, gout: Buf, slot: usize, heads: usize, gqa: usize, hd: usize,
+    att: Buf, gout: Buf, slot: usize, window: usize, heads: usize, gqa: usize, hd: usize,
     kv_dim: usize, scale: f32, scratch: *KvDequantScratch,
 ) void {
-    const need = (slot + 1) * kv_dim;
+    const total = slot + 1;
+    const first: usize = if (window == 0 or window >= total) 0 else total - window;
+    const need = total * kv_dim;
     std.debug.assert(scratch.k.len >= need and scratch.v.len >= need);
     const row_bytes = backend.kvRowBytes(kv_dim, kv_type);
-    for (0..slot + 1) |t| {
+    // 只反量化窗口内的行（`first..total`），写进 scratch 的同一行号处，
+    // 让下面的 attention 核仍以行号 t 索引。
+    for (first..total) |t| {
         const kb = kcache_b + t * row_bytes;
         const vb = vcache_b + t * row_bytes;
         const kr = scratch.k[t * kv_dim ..][0..kv_dim].ptr;
@@ -774,8 +825,8 @@ pub fn attnDecodeKv(
             },
         }
     }
-    ew.bufAttnDecode(q, gate, Buf.wrap(scratch.k), Buf.wrap(scratch.v), att, gout,
-        slot, heads, gqa, hd, kv_dim, scale);
+    ew.bufAttnDecodeWindow(q, gate, Buf.wrap(scratch.k), Buf.wrap(scratch.v), att, gout,
+        slot, window, heads, gqa, hd, kv_dim, scale);
 }
 
 const LoraEntry = struct {
@@ -790,6 +841,8 @@ const LoraEntry = struct {
 pub const CpuBackend = struct {
     alloc: std.mem.Allocator,
     g: *const gguf.File,
+    /// 非 GGUF 来源（目前是 safetensors 目录）的模型源；GGUF 走 `g`。
+    source: ?*const model_source.ModelSource.Loaded = null,
     /// `sample` 的返回值。CPU 侧采样是普通调用，没有 D2H 要搬家，所以
     /// `vSample` 存下结果、`vSampledToken` 原样交回（`backend.zig` 的
     /// `VTable.sampledToken` 说明了这个拆分存在的理由）。
@@ -832,6 +885,19 @@ pub const CpuBackend = struct {
         // baseline scalar implementations.
         simd.init();
         return .{ .alloc = alloc, .g = g };
+    }
+
+    /// 从统一模型源创建 CPU 后端（引擎只经 ModelSource 加载张量，不需要 gguf.File）。
+    pub fn initWithLoaded(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded) CpuBackend {
+        simd.init();
+        return .{ .alloc = alloc, .g = undefined, .source = loaded };
+    }
+
+    /// 兼容旧调用：保留 gguf.File 与可选 ModelSource。
+    pub fn initFromSource(alloc: std.mem.Allocator, g: *const gguf.File, source: *const model_source.ModelSource.Loaded) CpuBackend {
+        var self = init(alloc, g);
+        self.source = source;
+        return self;
     }
 
     pub fn exec(self: *CpuBackend) backend.Exec {
@@ -877,6 +943,7 @@ pub const CpuBackend = struct {
 
     fn vLoadLinear(ctx: *anyopaque, name: []const u8) backend.LoadError!LinearW {
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        if (self.source) |src| return loadLinearView(self.alloc, src, name);
         return loadLinear(self.g, name);
     }
 
@@ -1085,8 +1152,8 @@ pub const CpuBackend = struct {
         // Allocate the f32-aligned size (last <= 3 bytes are padding) so the
         // `[]f32` view below is exactly the allocation.
         const total = 4 * flen;
-        const kb = try self.alloc.alloc(u8, total);
-        const vb = self.alloc.alloc(u8, total) catch {
+        const kb = self.alloc.alignedAlloc(u8, .of(f32), total) catch return error.OutOfMemory;
+        const vb = self.alloc.alignedAlloc(u8, .of(f32), total) catch {
             self.alloc.free(kb);
             return error.OutOfMemory;
         };
@@ -1313,6 +1380,12 @@ pub const CpuBackend = struct {
         ew.bufScaleVec(x, s);
     }
 
+    fn vSoftcap(g: backend.StepCtx, ctx: *anyopaque, x: Buf, cap: f32) void {
+        _ = g;
+        _ = ctx;
+        if (cap > 0 and x.len > 0) host_ops.wk_host_softcap(x.slice().ptr, @intCast(x.len), cap);
+    }
+
     /// Oracle for `l2normQkScale`: literally the three calls it replaces, in
     /// the same order.  Keeping it as the composition (rather than a fused
     /// scalar loop) is the point -- the test asserts the device kernel agrees
@@ -1417,17 +1490,23 @@ pub const CpuBackend = struct {
     fn vAttnDecode(g: backend.StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf,
                    gout: Buf, slot: usize, heads: usize, gqa: usize, hd: usize,
                    kv_dim: usize, scale: f32) void {
+        vAttnDecodeWindow(g, ctx, q, gate, kcache, vcache, att, gout, slot, 0, heads, gqa, hd, kv_dim, scale);
+    }
+
+    fn vAttnDecodeWindow(g: backend.StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf,
+                         gout: Buf, slot: usize, window: usize, heads: usize, gqa: usize, hd: usize,
+                         kv_dim: usize, scale: f32) void {
         _ = g;
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
         switch (self.kv_type) {
-            // f32 KV: the historical oracle loop, byte-exact.
-            .f32 => ew.bufAttnDecode(q, gate, kcache, vcache, att, gout, slot, heads, gqa, hd, kv_dim, scale),
-            // Byte-packed KV: dequant rows [0..slot] into `kv_scratch` (C
+            // f32 KV: the historical oracle loop, byte-exact (window=0) / windowed.
+            .f32 => ew.bufAttnDecodeWindow(q, gate, kcache, vcache, att, gout, slot, window, heads, gqa, hd, kv_dim, scale),
+            // Byte-packed KV: dequant the visible rows into `kv_scratch` (C
             // kernels), then the SAME oracle loop over the dequantized rows.
             else => attnDecodeKv(
                 self.kv_type, q, gate,
                 @ptrCast(kcache.slice().ptr), @ptrCast(vcache.slice().ptr),
-                att, gout, slot, heads, gqa, hd, kv_dim, scale, &self.kv_scratch),
+                att, gout, slot, window, heads, gqa, hd, kv_dim, scale, &self.kv_scratch),
         }
     }
 
@@ -1506,16 +1585,22 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
     fn vAttnChunk(g: backend.StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf,
                   gout: Buf, slot0: usize, rows: usize, heads: usize, gqa: usize,
                   hd: usize, kv_dim: usize, scale: f32) void {
-            const row_len = heads * hd;
-            var r: usize = 0;
-            while (r < rows) : (r += 1) {
-                vAttnDecode(g, ctx,
-                    q.span(r * row_len, row_len),
-                    gate.span(r * row_len, row_len),
-                    kcache, vcache, att,
-                    gout.span(r * row_len, row_len),
-                    slot0 + r, heads, gqa, hd, kv_dim, scale);
-            }
+        vAttnChunkWindow(g, ctx, q, gate, kcache, vcache, att, gout, slot0, rows, 0, heads, gqa, hd, kv_dim, scale);
+    }
+
+    fn vAttnChunkWindow(g: backend.StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf,
+                        gout: Buf, slot0: usize, rows: usize, window: usize, heads: usize, gqa: usize,
+                        hd: usize, kv_dim: usize, scale: f32) void {
+        const row_len = heads * hd;
+        var r: usize = 0;
+        while (r < rows) : (r += 1) {
+            vAttnDecodeWindow(g, ctx,
+                q.span(r * row_len, row_len),
+                gate.span(r * row_len, row_len),
+                kcache, vcache, att,
+                gout.span(r * row_len, row_len),
+                slot0 + r, window, heads, gqa, hd, kv_dim, scale);
+        }
     }
 
     fn vGdnGamma(g: backend.StepCtx, ctx: *anyopaque, a_raw: Buf, b_raw: Buf, ssm_a: Buf, dt_bias: Buf, gamma: Buf, nv: usize) void {
@@ -1739,7 +1824,7 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         // other failure (bad magic, unexpected EOF, a row that is not a whole
         // block, ...) means "this tensor is unusable as a 1-D vector", which
         // is reported as unsupported rather than silently truncated.
-        const s = loadTensorF32(self.alloc, self.g, name) catch |err| {
+        const s = (if (self.source) |src| loadTensorF32View(self.alloc, src, name) else loadTensorF32(self.alloc, self.g, name)) catch |err| {
             return switch (err) {
                 error.MissingTensor => error.MissingTensor,
                 error.OutOfMemory => error.OutOfMemory,
@@ -1784,6 +1869,7 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .l2norm = vL2norm,
         .l2normRows = vL2normRows,
         .scaleVec = vScaleVec,
+        .softcap = vSoftcap,
         .l2normQkScale = vL2normQkScale,
         .siluInPlace = vSiluInPlace,
         .mulSilu = vMulSilu,
@@ -1803,7 +1889,9 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .allocKv = vAllocKv,
         .kvAppend = vKvAppend,
         .attnDecode = vAttnDecode,
+        .attnDecodeWindow = vAttnDecodeWindow,
         .attnChunk = vAttnChunk,
+        .attnChunkWindow = vAttnChunkWindow,
         .gdnGamma = vGdnGamma,
         .gdnPrefillCore = vGdnPrefillCore,
         .copyRange = vCopyRange,

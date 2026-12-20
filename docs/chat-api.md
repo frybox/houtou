@@ -166,7 +166,9 @@ zig-out/bin/houtou run "$model" '用一句话介绍杭州。' -n 64
 zig-out/bin/houtou serve "$model" --model qwen4 --port 8080
 ```
 
-CUDA 预填充每块默认最多 1024 个 token，短提示和最后一块按实际长度运行。`WUKONG_QWEN4_BATCH_K` 可将每块上限设为 1 至 4096，例如显存紧张时可用 `WUKONG_QWEN4_BATCH_K=256`。该设置只控制提示词批宽。
+CUDA 预填充每块默认最多 1024 个 token，短提示和最后一块按实际长度运行。`--batch-k N` 可将每块上限设为 1 至 32768，例如显存紧张时可用 `--batch-k 256`。该设置只控制提示词批宽。
+
+在可见 CUDA 设备不少于 2 张时，qwen4exp 默认启用多卡流水线并行：按各卡空闲显存动态把连续层段分到每张卡，显存放不下的尾部层留在 CPU 上执行。设备选择通过 CUDA 标准的 `CUDA_VISIBLE_DEVICES` 指定；`--no-stage` 可关闭多卡流水线回到单卡路径。
 
 CUDA 在设备上执行循环状态更新、稀疏注意力、专家路由、投影和贪心取样。温度大于零时，主机从目标行的 logits 采样。PLE 表通过主机 mmap 按需读取，每个 token 只上传命中的行。带 NextN 头的权重默认每轮提出一个草稿，主干批量验证两行。`--no-spec` 可切换到普通解码。CPU 路径支持普通文本生成。思考强度通过模型模板的 `reasoning_effort` 字段选择 `off`、`low`、`high` 或 `xhigh`。
 

@@ -172,6 +172,22 @@ extern "C" int wk_launch_scale_vec(float *d_x, float s, int n, void *stream_v) {
     return (int)cudaGetLastError();
 }
 
+// final_logit_softcapping: x[i] = cap * tanh(x[i] / cap)（与 CPU 的 wk_host_softcap 同式）。
+extern "C" __global__ void k_softcap(float *__restrict__ x, float cap, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = x[i];
+        x[i] = cap * tanhf(v / cap);
+    }
+}
+
+extern "C" int wk_launch_softcap(float *d_x, float cap, int n, void *stream_v) {
+    if (n <= 0 || !(cap > 0.0f)) return (int)cudaSuccess;
+    cudaStream_t stream = (cudaStream_t)stream_v;
+    k_softcap<<<gridFor(n), kThreads, 0, stream>>>(d_x, cap, n);
+    return (int)cudaGetLastError();
+}
+
 // `tokens * n` elements scaled in ONE launch: token t's run starts `stride`
 // floats past token t-1's.  Same per-element multiply as `wk_launch_scale_vec`,
 // so a prefill chunk gets one launch where it used to get one per token.

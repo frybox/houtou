@@ -39,6 +39,7 @@
 #include "common.cuh"
 #include "vecdotq.cuh"
 #include "api.h"
+#include <cuda_bf16.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -676,6 +677,62 @@ __global__ void wk_k_mul_mat_vec_w16(const unsigned char *__restrict__ w,
     const unsigned char *wrow = w + (size_t)r * (size_t)cols * (size_t)WK_BYTES_F16;
     const float *xrow = x + (size_t)t * (size_t)cols;
     out[(size_t)t * rows + r] = wk_dot_row_w16(ttype, wrow, xrow, cols);
+}
+
+// f16/bf16 weights x f32 activation, warp-per-row cooperative (decode hot path).
+// One warp owns one output row; lanes stride 4 elements at a time (8-byte weight
+// load + 16-byte float4 activation load -> coalesced), then the warp reduces with
+// shuffles.  The previous one-thread-per-row mapping (`wk_k_mul_mat_vec_w16` above)
+// made the 32 lanes of a warp read 32 *different* rows: uncoalesced, ~1 sector per
+// lane, which starves the weight streaming that decode is bound by.  The
+// reduction order is a tree (1 ulp off the left-to-right fold); prefill does not
+// use this kernel (cuBLAS GEMM path) and decode does not require bit-exactness
+// against the CPU (see AGENTS.md 4).
+template <int WARPS>
+__global__ void wk_k_mul_mat_vec_w16_coop(const unsigned char *__restrict__ w,
+                                          const float *__restrict__ x,
+                                          float *__restrict__ out,
+                                          int rows, int cols, int tokens, int ttype) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * WARPS + warp;
+    if (row >= rows) return;
+    const uint16_t *wrow = reinterpret_cast<const uint16_t *>(w) + (size_t)row * (size_t)cols;
+    const int vec_end = cols & ~3;
+    const int gt = gridDim.y > 0 ? (int)gridDim.y : 1;
+    const int tok_begin = tokens * (int)blockIdx.y / gt;
+    const int tok_end = tokens * ((int)blockIdx.y + 1) / gt;
+    for (int t = tok_begin; t < tok_end; ++t) {
+        const float *xrow = x + (size_t)t * (size_t)cols;
+        float acc = 0.0f;
+        for (int c = lane * 4; c < vec_end; c += 128) {
+            const uint2 raww = *reinterpret_cast<const uint2 *>(wrow + c);
+            const float4 xv = *reinterpret_cast<const float4 *>(xrow + c);
+            if (ttype == WK_TT_BF16) {
+                acc = fmaf(__uint_as_float((raww.x & 0xffffu) << 16), xv.x, acc);
+                acc = fmaf(__uint_as_float((raww.x >> 16) << 16), xv.y, acc);
+                acc = fmaf(__uint_as_float((raww.y & 0xffffu) << 16), xv.z, acc);
+                acc = fmaf(__uint_as_float((raww.y >> 16) << 16), xv.w, acc);
+            } else {
+                const __half2 h0 = *reinterpret_cast<const __half2 *>(&raww.x);
+                const __half2 h1 = *reinterpret_cast<const __half2 *>(&raww.y);
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                acc = fmaf(f0.x, xv.x, acc);
+                acc = fmaf(f0.y, xv.y, acc);
+                acc = fmaf(f1.x, xv.z, acc);
+                acc = fmaf(f1.y, xv.w, acc);
+            }
+        }
+        for (int c = vec_end + lane; c < cols; c += 32) {
+            const float wv = ttype == WK_TT_BF16
+                ? __uint_as_float((uint32_t)wrow[c] << 16)
+                : __half2float(__ushort_as_half(wrow[c]));
+            acc = fmaf(wv, xrow[c], acc);
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) out[(size_t)t * rows + row] = acc;
+    }
 }
 
 // f32 weights x f32 activation, same one-thread-per-element mapping.
@@ -1481,6 +1538,15 @@ extern "C" int wk_launch_mul_mat_vec_w16(const void *d_w, const float *d_x,
     cudaStream_t stream = (cudaStream_t)stream_v;
     if (rows <= 0 || cols <= 0 || tokens <= 0) return (int)cudaSuccess;
     if (ttype != WK_TT_F16 && ttype != WK_TT_BF16) return (int)cudaErrorInvalidValue;
+    // Decode（及小批量 <= 8）：warp-per-row 协作核，合并读取；需要 4 元素对齐
+    // （uint2 权重 / float4 激活），模型所有投影宽度都是 4 的倍数。
+    if (tokens <= 8 && cols >= 64 && (cols & 3) == 0) {
+        constexpr int kWarps = 4;
+        const int blocks = (rows + kWarps - 1) / kWarps;
+        wk_k_mul_mat_vec_w16_coop<kWarps><<<blocks, kWarps * 32, 0, stream>>>(
+            (const unsigned char *)d_w, d_x, d_out, rows, cols, tokens, ttype);
+        return (int)cudaGetLastError();
+    }
     const int threads = 256;
     const int total = rows * tokens;
     const int blocks = (total + threads - 1) / threads;
@@ -1594,14 +1660,64 @@ __global__ static void packed_rows(const uint8_t *weight, const float *x, float 
             }
         }
     } else {
-        for (int c = (WARPS == 1 ? lane : threadIdx.x); c < cols; c += 32 * WARPS) {
-            size_t i = (size_t)row * cols + c;
-            uint16_t v = ((const uint16_t *)weight)[i];
-            const float w = TYPE == WK_TT_BF16 ? __uint_as_float((unsigned)v << 16)
-                                               : __half2float(__ushort_as_half(v));
+        const uintptr_t wbase = (uintptr_t)(weight + (size_t)row * cols * 2);
+        // 16 字节向量装载：每 lane 一次读 8 个 bf16/f16，匹配 2 个 float4 激活。
+        // 对齐或列宽不满足时回退标量路径（保持与标量参照一致）。
+        if (cols % 8 == 0 && (wbase & 15) == 0 && ((uintptr_t)x & 15) == 0) {
+            float accv[TOK][8] = {};
+            const int vectors = cols / 8;
+            const uint4 *wv = reinterpret_cast<const uint4 *>(weight + (size_t)row * cols * 2);
+            for (int c8 = (WARPS == 1 ? lane : threadIdx.x); c8 < vectors; c8 += 32 * WARPS) {
+                const uint4 w = wv[c8];
+                float wf[8];
+                if constexpr (TYPE == WK_TT_BF16) {
+                    const unsigned words[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162 *>(&words[q]);
+                        const float2 f = __bfloat1622float2(b);
+                        wf[2 * q] = f.x;
+                        wf[2 * q + 1] = f.y;
+                    }
+                } else {
+                    const __half2 h[4] = {
+                        *reinterpret_cast<const __half2 *>(&w.x), *reinterpret_cast<const __half2 *>(&w.y),
+                        *reinterpret_cast<const __half2 *>(&w.z), *reinterpret_cast<const __half2 *>(&w.w)};
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float2 f = __half22float2(h[q]);
+                        wf[2 * q] = f.x;
+                        wf[2 * q + 1] = f.y;
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < TOK; ++t) {
+                    const float4 *xv = reinterpret_cast<const float4 *>(x + t * cols);
+                    const float4 x0 = xv[2 * c8], x1 = xv[2 * c8 + 1];
+                    accv[t][0] = fmaf(wf[0], x0.x, accv[t][0]);
+                    accv[t][1] = fmaf(wf[1], x0.y, accv[t][1]);
+                    accv[t][2] = fmaf(wf[2], x0.z, accv[t][2]);
+                    accv[t][3] = fmaf(wf[3], x0.w, accv[t][3]);
+                    accv[t][4] = fmaf(wf[4], x1.x, accv[t][4]);
+                    accv[t][5] = fmaf(wf[5], x1.y, accv[t][5]);
+                    accv[t][6] = fmaf(wf[6], x1.z, accv[t][6]);
+                    accv[t][7] = fmaf(wf[7], x1.w, accv[t][7]);
+                }
+            }
 #pragma unroll
             for (int t = 0; t < TOK; ++t)
-                acc[t] += w * x[t * cols + c];
+                acc[t] = ((accv[t][0] + accv[t][1]) + (accv[t][2] + accv[t][3])) +
+                         ((accv[t][4] + accv[t][5]) + (accv[t][6] + accv[t][7]));
+        } else {
+            for (int c = (WARPS == 1 ? lane : threadIdx.x); c < cols; c += 32 * WARPS) {
+                size_t i = (size_t)row * cols + c;
+                uint16_t v = ((const uint16_t *)weight)[i];
+                const float w = TYPE == WK_TT_BF16 ? __uint_as_float((unsigned)v << 16)
+                                                   : __half2float(__ushort_as_half(v));
+#pragma unroll
+                for (int t = 0; t < TOK; ++t)
+                    acc[t] += w * x[t * cols + c];
+            }
         }
     }
     __shared__ float partial[TOK][WARPS];

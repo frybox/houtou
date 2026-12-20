@@ -352,6 +352,29 @@ fn loadThread(job: *LoadJob) void {
     app.shared.unlock();
 }
 
+fn engineStatsLayers(e: *houtou.engine.Engine, arch_name: []const u8) ?u64 {
+    _ = arch_name;
+    return switch (e.*) {
+        .qwen35 => |*x| x.cfg.n_layers,
+        .qwen3 => |*x| x.cfg.n_layers,
+        .qwen4exp => |*x| @intCast(x.layers.len),
+        .inkling2_loop => |*x| @intCast(x.layers.len),
+        .deepseek41 => |*x| @intCast(x.cfg.n_layers),
+        .muse_glimmer => |*x| @intCast(x.cfg.n_layers),
+    };
+}
+fn engineStatsHidden(e: *houtou.engine.Engine, arch_name: []const u8) ?u64 {
+    _ = arch_name;
+    return switch (e.*) {
+        .qwen35 => |*x| x.cfg.hidden,
+        .qwen3 => |*x| x.cfg.hidden,
+        .qwen4exp => |*x| @intCast(x.d),
+        .inkling2_loop => |*x| @intCast(x.d),
+        .deepseek41 => |*x| @intCast(x.cfg.dim),
+        .muse_glimmer => |*x| @intCast(x.cfg.hidden),
+    };
+}
+
 fn loadModel(job: *LoadJob) !void {
     const app = job.app;
     const opts = job.opts;
@@ -373,22 +396,20 @@ fn loadModel(job: *LoadJob) !void {
     try app.engine_ptr.load(arch, a, io, opts.path, load);
     app.engine_valid = true;
 
-    app.tok = try houtou.tokenizer.Tokenizer.initFromGguf(a, app.engine_ptr.metadata());
+    app.tok = if (app.engine_ptr.loadedSource()) |src| try houtou.tokenizer.Tokenizer.initFromSource(a, io, src) else try houtou.tokenizer.Tokenizer.initFromGguf(a, app.engine_ptr.metadata() orelse return error.MissingTokenizerData);
     app.tok_valid = true;
 
-    const meta = app.engine_ptr.metadata();
     app.model_path = opts.path;
     app.model_name = std.fs.path.basename(opts.path);
-    if (meta.getString("general.name")) |name| {
-        if (name.len > 0) app.model_name = name;
-    }
-    const arch_name = meta.getString("general.architecture") orelse @tagName(arch);
+    if (app.engine_ptr.modelName().len > 0) app.model_name = app.engine_ptr.modelName();
+    const arch_name = app.engine_ptr.archName();
     app.arch_label = switch (arch) {
         .qwen35 => if (std.mem.eql(u8, arch_name, "qwen35")) "Qwen3.5" else arch_name,
         .qwen3 => "Qwen3",
         .qwen4exp => "Qwen4exp",
         .inkling2_loop => "Inkling 2 Mini",
         .deepseek41 => "DeepSeek V4.1",
+        .muse_glimmer => "Muse-Glimmer 1.5",
     };
     app.backend_label = if (opts.load.backend_kind == .cuda) "CUDA" else "CPU";
     if (opts.load.backend_kind == .cuda) {
@@ -397,12 +418,10 @@ fn loadModel(job: *LoadJob) !void {
         const threads = if (opts.load.threads == 0) 8 else opts.load.threads;
         app.device_label = try std.fmt.allocPrint(a, "{d} threads", .{threads});
     }
-    const key_layers = try std.fmt.allocPrint(a, "{s}.block_count", .{arch_name});
-    app.layers = meta.getUint(key_layers);
-    const key_hidden = try std.fmt.allocPrint(a, "{s}.embedding_length", .{arch_name});
-    app.hidden = meta.getUint(key_hidden);
-    if (arch != .qwen3 and arch != .deepseek41) {
-        const source = meta.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate;
+    app.layers = engineStatsLayers(app.engine_ptr, arch_name);
+    app.hidden = engineStatsHidden(app.engine_ptr, arch_name);
+    if (arch != .qwen3 and arch != .deepseek41 and arch != .muse_glimmer) {
+        const source = app.engine_ptr.chatTemplate() orelse return error.MissingChatTemplate;
         var diag: houtou.chat_template.Diagnostic = .{};
         app.template = houtou.chat_template.Template.compile(a, source, &diag) catch |e| return e;
     }
@@ -809,6 +828,28 @@ const App = struct {
             try root.object.put(arena, "add_generation_prompt", .{ .bool = true });
             try root.object.put(arena, "enable_thinking", .{ .bool = false });
             const parts = try houtou.chat_template.renderDeepseek41(arena, root);
+            const ids = try self.tok_ptr.encodeParts(arena, parts);
+            return .{ .ids = ids, .thinking_open = false };
+        }
+        if (self.arch == .muse_glimmer) {
+            var array = std.json.Array.init(arena);
+            if (self.system_prompt) |sys| {
+                var m: std.json.Value = .{ .object = .empty };
+                try m.object.put(arena, "role", .{ .string = "system" });
+                try m.object.put(arena, "content", .{ .string = sys });
+                try array.append(m);
+            }
+            for (self.messages.items) |msg| {
+                var m: std.json.Value = .{ .object = .empty };
+                try m.object.put(arena, "role", .{ .string = msg.role });
+                try m.object.put(arena, "content", .{ .string = msg.content });
+                try array.append(m);
+            }
+            var root: std.json.Value = .{ .object = .empty };
+            try root.object.put(arena, "messages", .{ .array = array });
+            try root.object.put(arena, "add_generation_prompt", .{ .bool = true });
+            const bos: []const u8 = if (self.engine_ptr.loadedSource()) |src| (src.tokenizer_bos_token orelse "") else "";
+            const parts = try houtou.chat_template.renderMuse(arena, root, bos);
             const ids = try self.tok_ptr.encodeParts(arena, parts);
             return .{ .ids = ids, .thinking_open = false };
         }

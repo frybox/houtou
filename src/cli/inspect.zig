@@ -37,6 +37,47 @@ pub fn run(
         return error.InvalidArgument;
     }
 
+    // 目录（HF safetensors / Mistral）走统一模型源：打印配置摘要，支持模板与分词。
+    if (Io.Dir.cwd().statFile(io, path, .{})) |st| {
+        if (st.kind == .directory) {
+            var loaded = try houtou.model_source.load(arena, io, path);
+            defer loaded.source.deinit(io);
+            if (chat_template or render_path != null) {
+                const source = loaded.chat_template orelse {
+                    try err_out.print("error: {s} has no chat template\n", .{path});
+                    return error.MissingChatTemplate;
+                };
+                if (render_path) |json_path| {
+                    const data = try Io.Dir.cwd().readFileAlloc(io, json_path, arena, .unlimited);
+                    const context = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |e| {
+                        try err_out.print("invalid JSON in {s}: {s}\n", .{ json_path, @errorName(e) });
+                        return e;
+                    };
+                    const parts = try chat.render(arena, source, context, err_out);
+                    if (chat_ids) {
+                        var tokenizer = try houtou.tokenizer.Tokenizer.initFromSource(arena, io, &loaded);
+                        defer tokenizer.deinit();
+                        const ids = try tokenizer.encodeParts(arena, parts);
+                        try std.json.Stringify.value(ids, .{}, out);
+                        try out.writeAll("\n");
+                    } else for (parts) |part| try out.writeAll(part.bytes);
+                } else try out.writeAll(source);
+                try out.flush();
+                return;
+            }
+            try out.print("dir {s}\n", .{path});
+            try out.print("format: {s}  config: {s}  architecture: {s}\n", .{ @tagName(loaded.config_format), @tagName(loaded.config_format), loaded.architecture });
+            try out.print("tensors: {d}\n", .{loaded.tensor_count});
+            if (full) {
+                if (loaded.safetensorsStore()) |store| {
+                    for (store.tensors) |t| try out.print("  {s} {s} {any}\n", .{ t.name, t.dtype.name(), t.shape });
+                }
+            }
+            try out.flush();
+            return;
+        }
+    } else |_| {}
+
     // 从当前目录打开也支持绝对路径，两种路径都使用只读映射。
     const file = Io.Dir.cwd().openFile(io, path, .{}) catch |e| {
         try err_out.print("error: cannot open '{s}': {s}\n", .{ path, @errorName(e) });

@@ -107,6 +107,8 @@ const Service = struct {
     tok: *Tokenizer,
     template: ?houtou.chat_template.Template,
     deepseek41: bool = false,
+    muse: bool = false,
+    muse_bos: Bytes = "",
     model: Bytes,
     io: Io,
     store: responses.Store = .{},
@@ -151,7 +153,10 @@ const Service = struct {
         }
         var diag: houtou.chat_template.Diagnostic = .{};
         const parts = if (s.template) |tpl| tpl.render(a, input.context, &diag) catch return problem(req, a, .bad_request, diag.message, anthropic) else blk: {
-            const fallback = houtou.chat_template.renderDeepseek41(a, input.context) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
+            const fallback = if (s.muse)
+                houtou.chat_template.renderMuse(a, input.context, s.muse_bos) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic)
+            else
+                houtou.chat_template.renderDeepseek41(a, input.context) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
             break :blk fallback;
         };
         const ids = try s.tok.encodeParts(a, parts);
@@ -227,8 +232,14 @@ const Service = struct {
 pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !void {
     var diag: houtou.chat_template.Diagnostic = .{};
     const is_ds41 = @TypeOf(e.*) == houtou.engines.deepseek41.Engine;
-    const template: ?houtou.chat_template.Template = if (is_ds41) null else try houtou.chat_template.Template.compile(a, e.g.getString("tokenizer.chat_template") orelse return error.MissingChatTemplate, &diag);
-    var service: Service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .template = template, .deepseek41 = is_ds41 };
+    const is_muse = @TypeOf(e.*) == houtou.engines.muse_glimmer.Engine;
+    const template_source: ?[]const u8 = if (@hasField(@TypeOf(e.*), "loaded"))
+        e.loaded.chat_template
+    else
+        e.g.getString("tokenizer.chat_template");
+    const template: ?houtou.chat_template.Template = if (is_ds41 or is_muse) null else try houtou.chat_template.Template.compile(a, template_source orelse return error.MissingChatTemplate, &diag);
+    const muse_bos: Bytes = if (is_muse) (e.loaded.tokenizer_bos_token orelse "") else "";
+    var service: Service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .template = template, .deepseek41 = is_ds41, .muse = is_muse, .muse_bos = muse_bos };
     defer service.store.deinit();
     const addr = try Io.net.IpAddress.parse(host, port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
