@@ -626,8 +626,8 @@ extern "C" int ht_stream_norm(float *out, const float *x, const float *w, int wi
 }
 
 // 每个已完成的池写一次均值、加权 RMS 和池起始位置的旋转编码。
-static __global__ void pool_keys(const float *raw, float *pool, const float *w, int width, int ratio, int rd,
-                                 float eps, float base, const int *pos) {
+static __global__ void pool_keys(const float *raw, float *pool, const float *w, int width, int ratio, int raw_cap,
+                                 int rd, float eps, float base, const int *pos) {
     int end = *pos + blockIdx.x + 1;
     if (end % ratio)
         return;
@@ -637,7 +637,7 @@ static __global__ void pool_keys(const float *raw, float *pool, const float *w, 
     for (int j = threadIdx.x; j < width; j += 32) {
         float v = 0;
         for (int r = start; r < end; ++r)
-            v += raw[(size_t)r * width + j] / ratio;
+            v += raw[(size_t)(r % raw_cap) * width + j] / ratio;
         out[j] = v;
         sum += v * v;
     }
@@ -653,9 +653,9 @@ static __global__ void pool_keys(const float *raw, float *pool, const float *w, 
         out[j + rd / 2] = a * sinf(angle) + b * cosf(angle);
     }
 }
-extern "C" int ht_pool_keys(const float *raw, float *pool, const float *w, int width, int ratio, int rd,
+extern "C" int ht_pool_keys(const float *raw, float *pool, const float *w, int width, int ratio, int raw_cap, int rd,
                             float eps, float base, const int *pos, int n, cudaStream_t st) {
-    pool_keys<<<n, 32, 0, st>>>(raw, pool, w, width, ratio, rd, eps, base, pos);
+    pool_keys<<<n, 32, 0, st>>>(raw, pool, w, width, ratio, raw_cap, rd, eps, base, pos);
     return cudaGetLastError();
 }
 static __global__ void pool_scores(const float *q, const float *k, float *scores, int width, int heads,

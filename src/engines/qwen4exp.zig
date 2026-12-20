@@ -1428,7 +1428,9 @@ pub const Engine = struct {
     /// 不同，槽跨距按全部层的最大平面取，层内视图再按自己的类型解释。
     fn initStage(e: *Engine, reserve: usize) !void {
         if (e.layers.len == 0) return;
-        const default_slots: usize = if (e.low_vram) 64 else 128;
+        // low_vram 批次现在按 2048 路由，128 个波次槽可把更多冷专家交给 GPU，
+        // 避免 CPU 并行路径成为长提示预填充瓶颈。
+        const default_slots: usize = 128;
         const requested = if (@import("../process_env.zig").get("WUKONG_QWEN4_STAGE_SLOTS")) |v|
             std.fmt.parseInt(usize, v, 10) catch default_slots
         else
@@ -1525,13 +1527,16 @@ pub const Engine = struct {
         }
         return @max(@as(usize, 1024), @min(cap, 4096));
     }
-    fn attentionCacheBytes(e: *const Engine, w: Layer, cap: usize) usize {
+    fn attentionCacheBytes(e: *const Engine, w: Layer, cap: usize, batch: usize) usize {
         const kv_row = backend.kvRowBytes(e.hd * e.kv, e.kt);
         const nfloats = (cap * kv_row + 3) / 4;
         var total = align256(nfloats * 4) * 2;
         if (cap > e.budget) {
             const at = w.mixer.attn;
-            total += align256(cap * e.idim * 4);
+            // 索引器原始键只在当前批宽内完成池化，按 max(batch, ratio) 行环形缓存即可，
+            // 不必为整个上下文保留 cap 行。
+            const raw_rows = @min(cap, @max(batch, at.ratio));
+            total += align256(raw_rows * e.idim * 4);
             total += align256((cap / at.ratio) * e.idim * 4);
         }
         return total;
@@ -1565,11 +1570,11 @@ pub const Engine = struct {
         var total: usize = 0;
         for (e.layers) |w| {
             total += switch (w.mixer) {
-                .attn => attentionCacheBytes(e, w, cap),
+                .attn => attentionCacheBytes(e, w, cap, batch),
                 .linear => linearCacheBytes(e, verify),
             };
         }
-        if (e.nextn) |m| total += attentionCacheBytes(e, m.layer, cap);
+        if (e.nextn) |m| total += attentionCacheBytes(e, m.layer, cap, batch);
         const capacity = @max(batch, if (verify) @as(usize, 8) else 2);
         const wide = e.d * e.hc;
         if (e.nextn != null) total += align256((capacity + 1) * wide * 4);
@@ -1589,7 +1594,10 @@ pub const Engine = struct {
         if (comptime !backend.cuda_built) return;
         if (e.o != .cuda) return;
         const verify = e.nextn != null or e.suffix_ngram != 0;
-        const margin: usize = if (e.expertsOffloaded()) (1536 << 20) else (768 << 20);
+        // 卸载路径给热专家缓存与图临时区留 1200 MiB：在 6 GB 卡上配合 128 个波次槽
+        // 仍能留出 64K 上下文（64K q8 KV + batch2048 临时区实测可容纳），
+        // 旧值 1536 MiB 会把上限压到 31804 tokens，连 32K prompt 都放不下。
+        const margin: usize = if (e.expertsOffloaded()) (1200 << 20) else (768 << 20);
         const free0 = e.availableVram();
         if (free0 <= margin) return error.CudaOutOfMemory;
         const usable = free0 - margin;
@@ -2759,11 +2767,12 @@ const CudaGraph = struct {
         const limit = if (@import("../process_env.zig").get("WUKONG_QWEN4_BATCH_K")) |value|
             std.fmt.parseInt(usize, value, 10) catch return error.InvalidBatchSize
         else if (e.expertsOffloaded() and e.low_vram)
-            // 小显存也尽量整批预填：批越大同层专家被路由越多，GPU 波次槽和
-            // 热专家槽的复用率越高；527 token 长提示按 128 分 5 批时要重复
-            // 上传上千个专家。上限 528 让 527 token 单批完成，同时把预填充
-            // scratch 峰值压在 256 MiB 热槽保留区内（再大要挤占热专家槽）。
-            528
+            // 小显存也要加宽到 2048：528 token 批次下每个专家平均只有约 16 条
+            // 路由，64 槽面板 tile 只填满四分之一，而且 32K/64K 要重复上传
+            // 数十次整层专家。2048 时均摊约 64 条路由正好填满面板 tile，同时
+            // 把 chunk 数与专家上传量降到约 1/4～1/6；临时缓冲峰值已在
+            // hybridExpertsBatch 中通过复用 cpu_dev 折叠。
+            2048
         else if (e.expertsOffloaded())
             // 大批预填充：分组内核按专家复用权重，批宽越大每个专家被路由的行数
             // 越多、每块的专家权重上传次数越少。但与 Strata 对照默认保持
@@ -2823,14 +2832,15 @@ const CudaGraph = struct {
         try g.clear(v);
         return v;
     }
-    fn cache(g: *G, e: *Engine, w: Layer, cap: usize, verify: bool) !Cache {
+    fn cache(g: *G, e: *Engine, w: Layer, cap: usize, verify: bool, batch: usize) !Cache {
         return switch (w.mixer) {
             .attn => |at| blk: {
                 const n = (cap * backend.kvRowBytes(e.hd * e.kv, e.kt) + 3) / 4;
+                const raw_rows = @min(cap, @max(batch, at.ratio));
                 break :blk .{
                     .k = try g.alloc(n),
                     .v = try g.alloc(n),
-                    .raw = if (cap > e.budget) try g.alloc(cap * e.idim) else &.{},
+                    .raw = if (cap > e.budget) try g.alloc(raw_rows * e.idim) else &.{},
                     .pool = if (cap > e.budget) try g.alloc(cap / at.ratio * e.idim) else &.{},
                 };
             },
@@ -3178,13 +3188,13 @@ const CudaGraph = struct {
             const caches = try a.alloc(Cache, layers.len);
             for (e.layers, layers, caches) |src, *w, *c| {
                 w.* = try uploadLayer(g, src);
-                c.* = try cache(g, e, src, cap, e.nextn != null or suffix);
+                c.* = try cache(g, e, src, cap, e.nextn != null or suffix, batch);
             }
             var nextn = e.nextn;
             var dc = Cache{};
             if (nextn) |*m| {
                 m.layer = try uploadLayer(g, m.layer);
-                dc = try cache(g, e, m.layer, cap, false);
+                dc = try cache(g, e, m.layer, cap, false, batch);
                 m.final = try uploadNorm(g, m.final);
                 m.hnorm = try vec(g, m.hnorm);
                 m.enorm = try vec(g, m.enorm);
@@ -3563,7 +3573,9 @@ const CudaGraph = struct {
             try g.store(v, c.v, rb, kind, s.cap, s.rows);
             if (c.raw.len != 0) {
                 const ik = ik_opt.?;
-                try g.store(ik, c.raw, e.idim * 4, -1, s.cap, s.rows);
+                // raw 只按批宽环形缓存最近若干行；池化在同一批内消费完即可。
+                const raw_cap = c.raw.len / e.idim;
+                try g.store(ik, c.raw, e.idim * 4, -1, raw_cap, s.rows);
                 try g.poolKeys(c.raw, c.pool, w.ikn, w.ratio, e.rd, e.eps, e.theta, s.rows);
             }
             if (lt != 0) { try g.sync(); cgp_attn_kv_ns += nowNs() - lt; lt = nowNs(); }
@@ -4341,7 +4353,7 @@ const CudaGraph = struct {
 
         /// 一波专家路由在设备上算完并散射回 `out` 的对应位置。
         /// 缓冲全部由调用方按整层最大路由数分配，`prepare` 阶段也会计入峰值。
-        fn gpuRouteWave(g: *G, gate_w: Matrix, up_w: Matrix, down_w: Matrix, gate_stride: usize, up_stride: usize, down_stride: usize, x: V, packed_in: V, ids_dev: V, pos_dev: V, host_ids: []const c_int, host_pos: []const u32, out: V, top: usize, scratch: []f32, q_gu: []f32, q_down: []f32, gate_buf: []f32, swiglu: []f32, value: []f32) !void {
+        fn gpuRouteWave(g: *G, gate_w: Matrix, up_w: Matrix, down_w: Matrix, gate_stride: usize, up_stride: usize, down_stride: usize, x: V, packed_in: V, ids_dev: V, pos_dev: V, tok_dev: V, host_ids: []const c_int, host_pos: []const u32, host_tok: []const c_int, out: V, top: usize, scratch: []f32, q_gu: []f32, q_down: []f32, swiglu: []f32, value: []f32) !void {
             // gate/up 同形状同类型，wk_selected_swiglu 只收一个跨距。
             std.debug.assert(gate_stride == up_stride);
             const tw = if (prof_on) nowNs() else 0;
@@ -4350,22 +4362,25 @@ const CudaGraph = struct {
             };
             const d = gate_w.cols;
             const wc = host_ids.len;
-            std.debug.assert(wc > 0 and host_pos.len == wc);
-            std.debug.assert(swiglu.len >= wc * gate_w.rows and gate_buf.len >= wc * gate_w.rows and value.len >= wc * down_w.rows);
+            std.debug.assert(wc > 0 and host_pos.len == wc and host_tok.len == wc);
+            std.debug.assert(swiglu.len >= wc * gate_w.rows and value.len >= wc * down_w.rows);
             try g.putAsync(ids_dev[0..wc], std.mem.sliceAsBytes(host_ids));
             try g.putAsync(pos_dev[0..wc], std.mem.sliceAsBytes(host_pos));
-            try g.gatherRoutedRows(packed_in[0 .. wc * d], x, pos_dev[0..wc], d, top);
+            try g.putAsync(tok_dev[0..wc], std.mem.sliceAsBytes(host_tok));
             if (g.recording) {
                 const kind: c_int = @intCast(@intFromEnum(gate_w.kind));
                 const dk: c_int = @intCast(@intFromEnum(down_w.kind));
                 const grouped_gu = wc >= 64 and down_w.cols % 256 == 0 and downGroupedSupported(gate_w.kind) and downGroupedSupported(down_w.kind) and
                     gate_w.kind == up_w.kind and gate_w.planes == up_w.planes and gate_w.planes == down_w.planes;
                 if (grouped_gu) {
-                    // 大批量按专家槽分组走 MMA tile：权重只解一次、多个词元
-                    // 复用，不再按每条路由重读同一槽。
-                    const rc = wk_grouped_swiglu(gate_w.device.?, up_w.device.?, down_w.device.?, gate_stride, down_stride, packed_in.ptr, value.ptr, ci(gate_w.cols), ci(gate_w.rows), ci(down_w.rows), @ptrCast(ids_dev.ptr), ci(wc), 1, ci(gate_w.planes), kind, dk, gate_buf.ptr, swiglu.ptr, @as([*]u8, @ptrCast(q_gu.ptr)), @ptrCast(scratch.ptr), g.rawStream());
+                    // 激活按 token 行只量化一次（hybridExpertsBatch 已写入 q_gu），
+                    // 路由行通过 tok_dev 间接取同一行，避免 gather 与按路由重定量化。
+                    const rc = wk_grouped_gate_up_swiglu(gate_w.device.?, up_w.device.?, gate_stride, @ptrCast(x.ptr), @as([*]u8, @ptrCast(q_gu.ptr)), swiglu.ptr, ci(gate_w.cols), ci(gate_w.rows), @ptrCast(ids_dev.ptr), @ptrCast(tok_dev.ptr), ci(wc), ci(gate_w.planes), ci(1), kind, @ptrCast(scratch.ptr), ci(1), g.rawStream());
                     if (rc != 0) return error.CudaMatvecFailed;
+                    const rc2 = wk_grouped_down_prefill(down_w.device.?, down_stride, swiglu.ptr, value.ptr, ci(down_w.cols), ci(down_w.rows), @ptrCast(ids_dev.ptr), null, ci(wc), ci(down_w.planes), dk, @ptrCast(q_down.ptr), @ptrCast(scratch.ptr), g.rawStream());
+                    if (rc2 != 0) return error.CudaMatvecFailed;
                 } else {
+                    try g.gatherRoutedRows(packed_in[0 .. wc * d], x, pos_dev[0..wc], d, top);
                     const rc = wk_selected_swiglu(gate_w.device.?, up_w.device.?, gate_stride, packed_in.ptr, @ptrCast(q_gu.ptr), swiglu.ptr, ci(gate_w.cols), ci(gate_w.rows), kind, @ptrCast(ids_dev.ptr), ci(wc), 1, g.rawStream());
                     if (rc != 0) return error.CudaMatvecFailed;
                     const rc2 = if (wc >= 64 and downGroupedSupported(down_w.kind))
@@ -4500,19 +4515,24 @@ const CudaGraph = struct {
                 return s.hybridExpertsBatchGrouped(g, w, layer_id, x, ids);
             }
             const out = g.tmp(count * d);
+            // cpu_dev 在 CPU 结果上传前是空闲的：GPU 路径把它同时当作
+            // 少量路由回退的 packed_rows 与 down 输出 value（同流串行，互不重叠），
+            // 省掉两份 count*d 临时区（batch=2048 时约 256 MiB）。
             const cpu_dev = g.tmp(count * d);
             const route_ids = g.tmp(count);
             const route_pos = g.tmp(count);
-            const packed_rows = g.tmp(count * d);
+            const route_tok = g.tmp(count);
             // 量化缓冲按 q8_K 上界（292 B / 256 元素）分配；32 元素块的
             // q8_0 激活（IQ4_NL down）也装得下。
             const q_gu = g.tmp(quantScratchFloats(count, w.experts.a.cols));
             const q_down = g.tmp(quantScratchFloats(count, w.down.cols));
-            const scratch_len: usize = @intCast(@max(1, wk_expert_tile_ints(ci(count), ci(w.down.planes), @intCast(@intFromEnum(w.down.kind)))));
+            // gate/up 面板内核按 64 路由槽铺 tile，scratch 同时要覆盖它和 down 的
+            // grouped_iq 布局（后者按类型宽度 32/16）。
+            const panel_tiles = @min(count, count / 64 + @max(w.experts.a.planes, w.down.planes));
+            const panel_ints: c_int = @intCast(1 + panel_tiles * 65);
+            const scratch_len: usize = @intCast(@max(1, @max(wk_expert_tile_ints(ci(count), ci(w.down.planes), @intCast(@intFromEnum(w.down.kind))), panel_ints)));
             const scratch = g.tmp(scratch_len);
-            const gate_buf = g.tmp(count * w.experts.a.rows);
             const swiglu_buf = g.tmp(count * w.experts.a.rows);
-            const value = g.tmp(count * w.down.rows);
             if (!g.recording) return out;
             const a = s.expert_arena.allocator();
             _ = s.expert_arena.reset(.retain_capacity);
@@ -4531,6 +4551,8 @@ const CudaGraph = struct {
             defer if (short_buffers == null) a.free(host_ids);
             const host_pos = if (short_buffers) |buf| buf.positions[0..count] else try a.alloc(u32, count);
             defer if (short_buffers == null) a.free(host_pos);
+            const host_tok = try a.alloc(c_int, count);
+            defer a.free(host_tok);
             const cpu_pos = if (short_buffers) |buf| buf.cpu_positions[0..count] else try a.alloc(u32, count);
             defer if (short_buffers == null) a.free(cpu_pos);
             const counts = try a.alloc(usize, w.experts.a.planes);
@@ -4692,6 +4714,7 @@ const CudaGraph = struct {
                     if (slot >= 0) {
                         host_ids[hot] = slot;
                         host_pos[hot] = @intCast(pos);
+                        host_tok[hot] = @intCast(pos / k);
                         placement[pos] = .resident;
                         hot += 1;
                     }
@@ -4818,11 +4841,13 @@ const CudaGraph = struct {
                 if (ti != 0) cgw_get_ns += nowNs() - ti;
                 if (cpu_rows < count) worker_started = s.worker.submit(&job, CpuExpertBatchJob.runTask);
             }
+            // 设备专家波次共用同一份按 token 量化的激活；路由行只存 token 下标。
+            if (g.recording) try s.groupedQuantizeActivation(g, x, q_gu, n, w.experts.a.cols);
 
             if (hot != 0) {
                 const lc = c.?;
                 const lu = lc.up orelse return error.InvalidConfig;
-                try gpuRouteWave(g, lc.gate, lu, lc.down, planeBytes(lc.gate), planeBytes(lu), planeBytes(lc.down), x, packed_rows, route_ids, route_pos, host_ids[0..hot], host_pos[0..hot], out, k, scratch, q_gu, q_down, gate_buf, swiglu_buf, value);
+                try gpuRouteWave(g, lc.gate, lu, lc.down, planeBytes(lc.gate), planeBytes(lu), planeBytes(lc.down), x, cpu_dev, route_ids, route_pos, route_tok, host_ids[0..hot], host_pos[0..hot], host_tok[0..hot], out, k, scratch, q_gu, q_down, swiglu_buf, cpu_dev);
             }
             // 冷专家分批上传，复用各层共用的波次槽。
             if (e.stage_gate_dev) |gbase| {
@@ -4908,10 +4933,11 @@ const CudaGraph = struct {
                         if (slot < 0) continue;
                         host_ids[submitted + wc] = slot;
                         host_pos[submitted + wc] = @intCast(pos);
+                        host_tok[submitted + wc] = @intCast(pos / k);
                         wc += 1;
                     }
                     // 每波保留独立主机切片，锁页元数据在 CUDA 消费前不被覆盖。
-                    if (wc != 0) try gpuRouteWave(g, sg, su, sd, e.stage_slot_bytes, e.stage_slot_bytes, e.stage_slot_bytes, x, packed_rows, route_ids, route_pos, host_ids[submitted..][0..wc], host_pos[submitted..][0..wc], out, k, scratch, q_gu, q_down, gate_buf, swiglu_buf, value);
+                    if (wc != 0) try gpuRouteWave(g, sg, su, sd, e.stage_slot_bytes, e.stage_slot_bytes, e.stage_slot_bytes, x, cpu_dev, route_ids, route_pos, route_tok, host_ids[submitted..][0..wc], host_pos[submitted..][0..wc], host_tok[submitted..][0..wc], out, k, scratch, q_gu, q_down, swiglu_buf, cpu_dev);
                     submitted += wc;
                 }
             }

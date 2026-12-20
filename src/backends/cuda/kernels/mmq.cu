@@ -2121,6 +2121,11 @@ static int launch_grouped_gate_up_panel(const unsigned char *gate_w, const unsig
         size_t gu_stride, const unsigned char *q_act, float *swiglu, int cols, int hidden,
         const int *tok_map, int count, int experts, int gu_type, int *scratch, cudaStream_t stream);
 
+template<class T>
+static int launch_grouped_down_panel_one(dim3 grid, const unsigned char *w, size_t stride, const unsigned char *q,
+        float *out, int cols, int rows, const int *tok_map, const int *dst_pos, const ExpertSlots<64> *tiles,
+        const int *tile_count, int ttype, cudaStream_t stream);
+
 // 大批预填充的 gate/up 分组执行：64 路由槽一组按专家复用权重，激活按 token 行经
 // tok_map 间接读取；第一遍写 gate，第二遍在 epilogue 里做 SwiGLU 并写回同一缓冲。
 extern "C" int wk_grouped_gate_up_swiglu(const unsigned char *gate_w, const unsigned char *up_w,
@@ -2537,7 +2542,27 @@ extern "C" int wk_grouped_down_prefill(const unsigned char *w, size_t stride, co
             stride, 1, scratch, reinterpret_cast<const ExpertSlots<kPrefillTileWidth> *>(scratch + 1), pos);
         return cudaGetLastError();
     }
-    return cudaErrorInvalidValue;
+    if (cols % 256) return cudaErrorInvalidValue;
+    rc = wk_launch_quantize_q8_K(x, q, count * (cols / 256), stream);
+    if (rc) return rc;
+    const auto *tiles = reinterpret_cast<const ExpertSlots<kPrefillTileWidth> *>(scratch + 1);
+    const int tiles_y = (int)min(count, count / kPrefillTileWidth + experts);
+    if (type != WK_TT_Q4_K) {
+        // IQ 家族走 64 路由槽面板 kernel；pos 为空时保持路由行顺序。
+        const dim3 panel_grid((rows + 127) / 128, tiles_y);
+        switch (type) {
+        case WK_TT_IQ3_XXS: return launch_grouped_down_panel_one<WKIq3Xxs>(panel_grid, w, stride, q, out, cols, rows, nullptr, pos, tiles, scratch, type, stream);
+        case WK_TT_IQ3_S: return launch_grouped_down_panel_one<WKIq3S>(panel_grid, w, stride, q, out, cols, rows, nullptr, pos, tiles, scratch, type, stream);
+        case WK_TT_IQ4_XS: return launch_grouped_down_panel_one<WKIq4Xs>(panel_grid, w, stride, q, out, cols, rows, nullptr, pos, tiles, scratch, type, stream);
+        case WK_TT_IQ2_S: return launch_grouped_down_panel_one<WKIq2S>(panel_grid, w, stride, q, out, cols, rows, nullptr, pos, tiles, scratch, type, stream);
+        case WK_TT_IQ2_XXS: return launch_grouped_down_panel_one<WKIq2Xxs>(panel_grid, w, stride, q, out, cols, rows, nullptr, pos, tiles, scratch, type, stream);
+        case WK_TT_IQ2_XS: return launch_grouped_down_panel_one<WKIq2Xs>(panel_grid, w, stride, q, out, cols, rows, nullptr, pos, tiles, scratch, type, stream);
+        default: return cudaErrorInvalidValue;
+        }
+    }
+    // Q4_K 暂无面板特化，复用 64 槽 grouped_iq 预填充分支。
+    return launch_prefill_g8<WKGroupedQ4K>(dim3(rows / 16, tiles_y), w, stride, q, out, cols, rows, count, experts,
+                                           scratch, nullptr, pos, false, stream);
 }
 
 // NWARPS is a template argument, not a constant, so the launch shape can be
@@ -2574,12 +2599,12 @@ static int wk_iq_grid_bytes(int ttype) {
     return 0;
 }
 
-template <class T, int NWARPS, bool full_panel, bool Grouped = false, int MT = WK_MMQ_MAX_TILES>
+template <class T, int NWARPS, bool full_panel, bool Grouped = false, int MT = WK_MMQ_MAX_TILES, bool Scatter = false>
 __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsigned char *xq, float *out,
                                              int rows, int cols, int tokens, int tpt,
                                              size_t stride = 0, const int *tok_map = nullptr,
                                              const ExpertSlots<64> *tiles = nullptr, const int *tile_count = nullptr,
-                                             int swiglu_mode = 0) {
+                                             int swiglu_mode = 0, const int *dst_pos = nullptr) {
     constexpr int block_bytes = T::block_bytes;
     constexpr int OUT_SCALE_Q = T::out_scale_q;
     constexpr int OUT_SCALE_DEN = T::out_scale_den;
@@ -2957,7 +2982,9 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
                 if constexpr (Grouped) {
                     const int slot = route < tokens ? gtile->slots[route] : -1;
                     if (slot >= 0 && r0 + mp < rows) {
-                        float *cell = &out[(size_t)slot * (size_t)rows + (size_t)(r0 + mp)];
+                        int dest = slot;
+                        if constexpr (Scatter) dest = dst_pos ? dst_pos[slot] : slot;
+                        float *cell = &out[(size_t)dest * (size_t)rows + (size_t)(r0 + mp)];
                         if (swiglu_mode) {
                             const float gate = *cell;
                             *cell = __fmul_rn(__fdiv_rn(gate, __fadd_rn(1.f, expf(-gate))), acc[ti][n * 4 + l]);
@@ -3009,6 +3036,33 @@ static int launch_grouped_panel_one(dim3 grid, const unsigned char *w, size_t st
     }
     wk_k_mmq_mma_iq_grouped<T, 8><<<grid, 256, shmem, stream>>>(w, stride, q, out, rows, cols, 64,
         swiglu_mode, tok_map, tiles, tile_count);
+    return (int)cudaGetLastError();
+}
+
+// down 预填充按 dst_pos 把路由行散射回原输出位置；pos 为空时保持路由行顺序。
+template <class T, int NWARPS>
+__global__ void __launch_bounds__(NWARPS * 32, 2) wk_k_mmq_mma_iq_grouped_down(
+        const unsigned char *__restrict__ w, size_t stride, const unsigned char *__restrict__ xq,
+        float *__restrict__ out, int rows, int cols, int tokens,
+        const int *tok_map, const ExpertSlots<64> *tiles, const int *tile_count, const int *dst_pos) {
+    wk_iq_panel<T, NWARPS, false, true, 4, true>(w, xq, out, rows, cols, tokens, 4, stride, tok_map, tiles,
+                                                 tile_count, 0, dst_pos);
+}
+
+template<class T>
+static int launch_grouped_down_panel_one(dim3 grid, const unsigned char *w, size_t stride, const unsigned char *q,
+        float *out, int cols, int rows, const int *tok_map, const int *dst_pos, const ExpertSlots<64> *tiles,
+        const int *tile_count, int ttype, cudaStream_t stream) {
+    const int shmem = (8 * 16 * 272) + (WK_MMQ_STAGE_TILES * WK_MMQ_TILE_TOKENS * 272) + (8 * 16 * 18 * 2) + wk_iq_grid_bytes(ttype);
+    static bool attr = false;
+    if (!attr) {
+        attr = true;
+        cudaError_t rc = cudaFuncSetAttribute(wk_k_mmq_mma_iq_grouped_down<T, 8>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, shmem);
+        if (rc != cudaSuccess) return (int)rc;
+    }
+    wk_k_mmq_mma_iq_grouped_down<T, 8><<<grid, 256, shmem, stream>>>(w, stride, q, out, rows, cols, 64,
+        tok_map, tiles, tile_count, dst_pos);
     return (int)cudaGetLastError();
 }
 
