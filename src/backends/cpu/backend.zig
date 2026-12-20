@@ -2679,7 +2679,7 @@ pub fn matvecExperts2Batch(o: *MatvecContext, m0: backend.Matrix, m1: backend.Ma
         .act_len = act_len,
         .groups = if (groups) |g| g.ptr else null,
         .group_count = if (groups) |g| g.len - 1 else 0,
-        .iq2s_multi = groups != null and m0.kind == .iq2_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ2S_MULTI") orelse "0", "1")),
+        .iq2s_multi = groups != null and m0.kind == .iq2_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ2S_MULTI") orelse "1", "1")),
         .iq3_xxs_multi = groups != null and m0.kind == .iq3_xxs and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_MULTI") orelse "1", "1")),
         .iq3_s_multi = groups != null and m0.kind == .iq3_s and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma() and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_CPU_IQ3_MULTI") orelse "1", "1")),
         .iq4_xs_multi = groups != null and m0.kind == .iq4_xs and c_kernels.cpuHasAvx2() and c_kernels.cpuHasFma(),

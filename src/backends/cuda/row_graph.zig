@@ -51,7 +51,7 @@ extern fn wk_norm_mul_sigmoid_q8(F, F, C, c_int, c_int, [*]u8, f32, P) c_int;
 extern fn ht_split_rows(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_split_interleaved(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_stream_norm_q8_inject(F, C, C, C, F, [*]u8, c_int, c_int, f32, f32, f32, c_int, P) c_int;
-extern fn ht_dilated_conv_verify(F, F, F, ?F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
+extern fn ht_dilated_conv_verify(F, F, F, ?F, C, c_int, c_int, c_int, c_int, F, c_int, c_int, P) c_int;
 extern fn wk_projected_sigmoid_mean(F, F, F, F, c_int, c_int, c_int, F, C, ?F, P) c_int;
 extern fn wk_dense_split_project(P, [*]const u8, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_dense_project_f32(P, [*]const u8, F, F, c_int, c_int, c_int) c_int;
@@ -150,7 +150,7 @@ extern fn wk_launch_gather_routed_rows(F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn wk_launch_scatter_routed_rows(F, F, F, c_int, c_int, P) c_int;
 extern fn ht_signed_dot_gate(F, F, F, F, c_int, c_int, c_int, P) c_int;
 extern fn ht_dilated_conv(F, F, F, C, c_int, c_int, c_int, c_int, F, c_int, P) c_int;
-extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, ?F, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
+extern fn ht_delta_rows(F, F, F, F, F, F, F, ?F, ?F, c_int, c_int, c_int, c_int, c_int, c_int, c_int, P) c_int;
 extern fn ht_rope_prefix(F, c_int, c_int, c_int, c_int, F, f32, P) c_int;
 extern fn wk_launch_scale_vec(F, f32, c_int, P) c_int;
 extern fn wk_launch_scaled_silu_split(F, F, ?F, c_int, c_int, f32, c_int, P) c_int;
@@ -211,6 +211,16 @@ pub const Graph = struct {
     direct_plan_peak: usize = 0,
     /// 分组预填充的末块可能比计划形状窄，允许复用更宽形状的临时区计划。
     direct_plan_allow_smaller: bool = false,
+    /// 两行验证批与单行解码交替执行，第二种形状单独保存临时区计划。
+    direct_plan2_valid: bool = false,
+    direct_plan2_tokens: usize = 0,
+    direct_plan2_peak: usize = 0,
+    direct_plan2_allow_smaller: bool = false,
+    /// 多行验证（3..8 token）与接受后补算（accepted_draft）的直发计划缓存。
+    direct_v_valid: [9]bool = @splat(false),
+    direct_v_peak: [9]usize = @splat(0),
+    direct_adraft_valid: [9]bool = @splat(false),
+    direct_adraft_peak: [9]usize = @splat(0),
     pub fn init(a: std.mem.Allocator) !Graph {
         return initWithBudget(a, null);
     }
@@ -567,9 +577,14 @@ pub const Graph = struct {
         defer g.batch_tokens = std.math.maxInt(usize);
         g.dense_cache.requested = 0;
         const can_cache = !g.dense_cache.enabled and g.dense_cache.storage == null;
-        const shape_ok = g.direct_plan_tokens == tokens or (g.direct_plan_allow_smaller and tokens <= g.direct_plan_tokens);
-        if (can_cache and g.direct_plan_valid and shape_ok and
-            g.scratch != null and g.scratch.?.len >= g.direct_plan_peak)
+        const second = tokens == 2;
+        const valid = if (second) g.direct_plan2_valid else g.direct_plan_valid;
+        const plan_tokens = if (second) g.direct_plan2_tokens else g.direct_plan_tokens;
+        const plan_peak = if (second) g.direct_plan2_peak else g.direct_plan_peak;
+        const allow_smaller = if (second) g.direct_plan2_allow_smaller else g.direct_plan_allow_smaller;
+        const shape_ok = plan_tokens == tokens or (allow_smaller and tokens <= plan_tokens);
+        if (can_cache and valid and shape_ok and
+            g.scratch != null and g.scratch.?.len >= plan_peak)
         {
             g.base = g.scratch.?.ptr;
             g.cursor = 0;
@@ -585,13 +600,56 @@ pub const Graph = struct {
         try g.prepare(ctx, build);
         try g.reserveDenseCache();
         if (can_cache) {
-            g.direct_plan_valid = true;
-            g.direct_plan_tokens = tokens;
-            g.direct_plan_peak = g.peak;
+            if (second) {
+                g.direct_plan2_valid = true;
+                g.direct_plan2_tokens = tokens;
+                g.direct_plan2_peak = g.peak;
+            } else {
+                g.direct_plan_valid = true;
+                g.direct_plan_tokens = tokens;
+                g.direct_plan_peak = g.peak;
+            }
         }
         g.recording = true;
         defer g.recording = false;
         try build(ctx, g);
+    }
+    fn runDirectPlanCached(g: *Graph, valid: *bool, peak: *usize, tokens: usize, ctx: anytype, comptime build: anytype) !void {
+        g.batch_tokens = tokens;
+        defer g.batch_tokens = std.math.maxInt(usize);
+        g.dense_cache.requested = 0;
+        const can_cache = !g.dense_cache.enabled and g.dense_cache.storage == null;
+        if (can_cache and valid.* and g.scratch != null and g.scratch.?.len >= peak.*) {
+            g.base = g.scratch.?.ptr;
+            g.cursor = 0;
+            g.peak = 0;
+            g.recording = true;
+            defer {
+                std.debug.assert(g.peak <= g.scratch.?.len);
+                g.recording = false;
+            }
+            try build(ctx, g);
+            return;
+        }
+        try g.prepare(ctx, build);
+        try g.reserveDenseCache();
+        if (can_cache) {
+            valid.* = true;
+            peak.* = g.peak;
+        }
+        g.recording = true;
+        defer g.recording = false;
+        try build(ctx, g);
+    }
+    pub fn runDirectCachedVerify(g: *Graph, tokens: usize, ctx: anytype, comptime build: anytype) !void {
+        if (tokens == 2) return g.runDirectCached(tokens, ctx, build);
+        if (tokens < 3 or tokens > 8) return g.runDirect(tokens, ctx, build);
+        return g.runDirectPlanCached(&g.direct_v_valid[tokens], &g.direct_v_peak[tokens], tokens, ctx, build);
+    }
+    pub fn runDirectCachedAdraft(g: *Graph, tokens: usize, ctx: anytype, comptime build: anytype) !void {
+        if (tokens == 1) return g.runDirectCached(tokens, ctx, build);
+        if (tokens < 1 or tokens > 8) return g.runDirect(tokens, ctx, build);
+        return g.runDirectPlanCached(&g.direct_adraft_valid[tokens], &g.direct_adraft_peak[tokens], tokens, ctx, build);
     }
     /// 预测量批形状的临时区峰值并复用直发计划；层优先分组预填充在计时前
     /// 用代表性层构建测一次，之后每个单层构建都复用这块 scratch。
@@ -684,6 +742,10 @@ pub const Graph = struct {
         g.peak = 0;
         g.direct_plan_valid = false;
         g.direct_plan_allow_smaller = false;
+        g.direct_plan2_valid = false;
+        g.direct_plan2_allow_smaller = false;
+        g.direct_v_valid = @splat(false);
+        g.direct_adraft_valid = @splat(false);
     }
     pub fn tmp(g: *Graph, n: usize) Vec {
         const at = g.cursor;
@@ -718,6 +780,13 @@ pub const Graph = struct {
     }
     pub fn projSegments(g: *Graph, m: b.Matrix, x: Vec, rows: usize, split: usize) ![2]Vec {
         return g.projSegmentsWithInput(m, x, rows, split, null);
+    }
+    fn splitProjectionSegments(g: *Graph, out: Vec, rows: usize, split: usize, tokens: usize, segments: [2]Vec) ![2]Vec {
+        if (split == rows or tokens == 1) return segments;
+        const left = g.tmp(tokens * split);
+        const right = g.tmp(tokens * (rows - split));
+        if (g.recording) try check(ht_split_rows(out.ptr, left.ptr, right.ptr, ci(rows), ci(split), ci(tokens), g.stream));
+        return .{ left, right };
     }
     fn projSegmentsWithInput(g: *Graph, m: b.Matrix, x: Vec, rows: usize, split: usize, ready_input: ?Vec) ![2]Vec {
         std.debug.assert(split > 0 and split <= rows);
@@ -788,6 +857,7 @@ pub const Graph = struct {
                 }
                 done_tok += tok;
             }
+            if (!g.keep_temps) g.cursor = mark;
             return segments;
         }
         const dense_shape = switch (m.kind) {
@@ -865,11 +935,7 @@ pub const Graph = struct {
             }
             if (!g.keep_temps) g.cursor = mark;
         }
-        if (split == rows or tokens == 1) return segments;
-        const left = g.tmp(tokens * split);
-        const right = g.tmp(tokens * (rows - split));
-        if (g.recording) try check(ht_split_rows(out.ptr, left.ptr, right.ptr, ci(rows), ci(split), ci(tokens), g.stream));
-        return .{ left, right };
+        return try g.splitProjectionSegments(out, rows, split, tokens, segments);
     }
     pub fn projections(g: *Graph, comptime n: usize, matrices: [n]b.Matrix, inputs: [n]Vec) ![n]Vec {
         comptime std.debug.assert(n > 0 and n <= 6);
@@ -1040,10 +1106,15 @@ pub const Graph = struct {
         return out;
     }
     pub fn gather(g: *Graph, m: b.Matrix, ctl: Vec) !Vec {
+        return g.gatherRow(m, ctl, 0);
+    }
+    /// 按控制块 `tok[tok_row]` 取一行嵌入；多步草稿链每步写入不同的行号槽。
+    pub fn gatherRow(g: *Graph, m: b.Matrix, ctl: Vec, tok_row: usize) !Vec {
         const out = g.tmp(m.cols);
         const mark = g.cursor;
         const scratch = g.tmp(m.cols);
-        if (g.recording) try check(wk_graph_gather(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), ctl.ptr, scratch.ptr, g.stream));
+        const base = ctl[tok_row..];
+        if (g.recording) try check(wk_graph_gather(@intCast(@backingInt(m.kind)), m.device.?, out.ptr, ci(m.cols), ci(m.bytes.len / m.rows), base.ptr, scratch.ptr, g.stream));
         if (!g.keep_temps) g.cursor = mark;
         return out;
     }
@@ -1235,7 +1306,7 @@ pub const Graph = struct {
     fn canFuseGate(g: *Graph, m: b.Matrix, rows: usize, width: usize, streams: usize) bool {
         return g.batch_tokens != std.math.maxInt(usize) and rows >= 512 and rows % 64 == 0 and streams == 4 and width % 32 == 0 and m.rows == 4 * width and
             (m.cols == 256 or m.cols == 320 or m.cols == 512) and
-            (m.kind == .q8_0 or m.kind == .q4_k or m.kind == .q6_k) and kernelComputeCapability() == 809;
+            (m.kind == .q8_0 or m.kind == .q4_k or m.kind == .q6_k) and kernelComputeCapability() >= 800;
     }
     pub fn canProjectNorm(g: *Graph, down: b.Matrix, up: b.Matrix, rows: usize, width: usize, streams: usize) bool {
         return g.canFuseGate(up, rows, width, streams) and (width == 2048 or width == 2560) and down.cols == 4 * width and
@@ -1419,11 +1490,12 @@ pub const Graph = struct {
         if (g.recording) try check(wk_swiglu_q8(gate.ptr, up.ptr, @ptrCast(q.ptr), ci(width), ci(tokens), ci(qstride), g.cur()));
         return q;
     }
-    /// verify 宽 2 的膨胀卷积：一次 kernel 算完两行并写入逻辑上第 0 行之后的历史快照。
-    pub fn dilatedConvVerify(g: *Graph, x: Vec, hist: Vec, before: Vec, before1: ?Vec, w: []const f32, width: usize, taps: usize, dil: usize, rows: usize) !void {
+    /// verify 多行膨胀卷积：snap_all 时逐行（末行除外）写历史快照，否则只写第 0 行之后。
+    pub fn dilatedConvVerify(g: *Graph, x: Vec, hist: Vec, before: Vec, before1: ?Vec, w: []const f32, width: usize, taps: usize, dil: usize, rows: usize, snap_all: bool) !void {
         std.debug.assert(rows >= 2 and x.len == rows * width and before.len >= hist.len);
         if (before1) |bptr| std.debug.assert(bptr.len >= hist.len);
-        if (g.recording) try check(ht_dilated_conv_verify(x.ptr, hist.ptr, before.ptr, if (before1) |bptr| bptr.ptr else null, w.ptr, ci(width), ci(taps), ci(dil), ci(rows), g.ctl.ptr, ci(0), g.cur()));
+        if (snap_all) std.debug.assert(before.len >= hist.len * (rows - 1));
+        if (g.recording) try check(ht_dilated_conv_verify(x.ptr, hist.ptr, before.ptr, if (before1) |bptr| bptr.ptr else null, w.ptr, ci(width), ci(taps), ci(dil), ci(rows), g.ctl.ptr, ci(0), ci(@intFromBool(snap_all)), g.cur()));
     }
     pub const RouterGate = struct { logits: Vec, gate: Vec };
     /// 路由投影与 shared 专家标量门共用一次 f32 发射；形状或对齐不满足时返回 null 走旧路径。
@@ -1475,12 +1547,21 @@ pub const Graph = struct {
         return g.deltaRowsStrided2(state, q, k, v, gamma, beta, snap, null, dim, nk, nv, qk_stride, v_stride);
     }
     pub fn deltaRowsStrided2(g: *Graph, state: Vec, q: Vec, k: Vec, v: Vec, gamma: Vec, beta: Vec, snap: ?Vec, snap1: ?Vec, dim: usize, nk: usize, nv: usize, qk_stride: usize, v_stride: usize) !Vec {
+        return g.deltaRowsStridedImpl(state, q, k, v, gamma, beta, snap, snap1, dim, nk, nv, qk_stride, v_stride, false);
+    }
+    /// 投机验证：每行（末行除外）后都把状态矩阵快照写入 snap 的第 r 段。
+    pub fn deltaRowsStridedSnaps(g: *Graph, state: Vec, q: Vec, k: Vec, v: Vec, gamma: Vec, beta: Vec, snap: Vec, dim: usize, nk: usize, nv: usize, qk_stride: usize, v_stride: usize) !Vec {
+        const rows = gamma.len / nv;
+        std.debug.assert(rows >= 2 and snap.len >= state.len * (rows - 1));
+        return g.deltaRowsStridedImpl(state, q, k, v, gamma, beta, snap, null, dim, nk, nv, qk_stride, v_stride, true);
+    }
+    fn deltaRowsStridedImpl(g: *Graph, state: Vec, q: Vec, k: Vec, v: Vec, gamma: Vec, beta: Vec, snap: ?Vec, snap1: ?Vec, dim: usize, nk: usize, nv: usize, qk_stride: usize, v_stride: usize, snap_all: bool) !Vec {
         const rows = gamma.len / nv;
         std.debug.assert(rows > 0 and (rows - 1) * qk_stride + nk * dim <= @min(q.len, k.len) and (rows - 1) * v_stride + nv * dim <= v.len);
         const out = g.tmp(rows * nv * dim);
-        if (snap) |s| std.debug.assert(s.len == state.len);
+        if (snap) |s| std.debug.assert(s.len == state.len or (snap_all and s.len >= state.len * (rows - 1)));
         if (snap1) |s| std.debug.assert(s.len == state.len);
-        if (g.recording) try check(ht_delta_rows(state.ptr, q.ptr, k.ptr, v.ptr, gamma.ptr, beta.ptr, out.ptr, if (snap) |s| s.ptr else null, if (snap1) |s| s.ptr else null, ci(dim), ci(nk), ci(nv), ci(rows), ci(qk_stride), ci(v_stride), g.cur()));
+        if (g.recording) try check(ht_delta_rows(state.ptr, q.ptr, k.ptr, v.ptr, gamma.ptr, beta.ptr, out.ptr, if (snap) |s| s.ptr else null, if (snap1) |s| s.ptr else null, ci(@intFromBool(snap_all)), ci(dim), ci(nk), ci(nv), ci(rows), ci(qk_stride), ci(v_stride), g.cur()));
         return out;
     }
     pub fn ropePrefix(g: *Graph, x: Vec, width: usize, rd: usize, heads: usize, base: f32) !void {
@@ -3621,6 +3702,55 @@ test "批量膨胀卷积逐行对拍，覆盖历史回绕、未满历史和单�
     }
 }
 
+test "多行验证卷积逐行写快照并与单行结果一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const width = 131;
+    const taps = 4;
+    const dil = 1;
+    const span = (taps - 1) * dil;
+    const rows = 3;
+    var g = try Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const pos_value: u32 = 37;
+    const ctl = @import("../../backend.zig").GraphCtl{ .pos = pos_value };
+    try g.put(g.ctl, std.mem.asBytes(&ctl));
+    var raw: [rows * width]f32 = undefined;
+    var weights: [width * taps]f32 = undefined;
+    var history: [span * width]f32 = undefined;
+    for (&raw, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i % 431)) * 0.07);
+    for (&history, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i % 389)) * 0.05);
+    for (&weights, 0..) |*w, i| w.* = @as(f32, @floatFromInt(i % 23)) / 11 - 0.8;
+    const x = try g.upload(std.mem.asBytes(&raw));
+    const w = try g.upload(std.mem.asBytes(&weights));
+    const hist = try g.upload(std.mem.asBytes(&history));
+    const before = try g.alloc(span * width * (rows - 1));
+    g.recording = true;
+    try g.dilatedConvVerify(x, hist, before, null, w.ptr, width, taps, dil, rows, true);
+    g.recording = false;
+    var values: [rows * width]f32 = undefined;
+    var snaps: [(rows - 1) * span * width]f32 = undefined;
+    var final_hist: [span * width]f32 = undefined;
+    try g.get(std.mem.asBytes(&values), x);
+    try g.get(std.mem.asBytes(&snaps), before);
+    try g.get(std.mem.asBytes(&final_hist), hist);
+    var ref_hist = history;
+    for (0..rows) |r| {
+        for (0..width) |j| {
+            const t = pos_value + r;
+            const cur = raw[r * width + j];
+            var z: f64 = @as(f64, cur) * weights[j * taps + taps - 1];
+            for (0..taps - 1) |k| z += @as(f64, weights[j * taps + k]) * ref_hist[(t + k * dil) % span * width + j];
+            ref_hist[t % span * width + j] = cur;
+            try std.testing.expectApproxEqAbs(z / (1 + @exp(-z)), @as(f64, values[r * width + j]), 2e-6);
+        }
+        if (r < rows - 1) {
+            for (0..span * width) |i|
+                try std.testing.expectApproxEqAbs(ref_hist[i], snaps[r * span * width + i], 1e-6);
+        }
+    }
+    for (ref_hist, final_hist) |z, got| try std.testing.expectApproxEqAbs(z, got, 1e-6);
+}
+
 test "分块递推的输出、首行快照和末行状态与双精度逐行参照一致" {
     if (!@import("build_options").cuda_linked) return;
     const dim = 128;
@@ -3689,6 +3819,25 @@ test "分块递推的输出、首行快照和末行状态与双精度逐行参�
     try g.get(std.mem.asBytes(&verify_snap), snap);
     for (verify, actual[0..verify.len]) |y, ref| try std.testing.expectApproxEqAbs(ref, y, 2e-6);
     for (verify_snap, first) |z, ref| try std.testing.expectApproxEqAbs(ref, z, 2e-6);
+    // 多行验证快照：每一行之后各存一段，按前缀回滚时直接取第 a 段。
+    const snaps = try g.alloc(initial.len * 2);
+    try g.put(state, std.mem.asBytes(&initial));
+    g.cursor = 0;
+    const snaps_out = try g.deltaRowsStridedSnaps(state, qkv, qkv[nk * dim ..], qkv[2 * nk * dim ..], decay[0 .. 3 * nv], gain[0 .. 3 * nv], snaps, dim, nk, nv, stride, stride);
+    var snap_got: [2 * initial.len]f32 = undefined;
+    var snaps_verify: [3 * nv * dim]f32 = undefined;
+    try g.get(std.mem.asBytes(&snap_got), snaps);
+    try g.get(std.mem.asBytes(&snaps_verify), snaps_out);
+    for (snap_got[0..initial.len], first) |z, ref| try std.testing.expectApproxEqAbs(ref, z, 2e-6);
+    for (snaps_verify, actual[0..snaps_verify.len]) |y, ref| try std.testing.expectApproxEqAbs(ref, y, 2e-6);
+    const state2 = try g.upload(std.mem.asBytes(&initial));
+    g.cursor = 0;
+    _ = try g.deltaRowsStrided(state2, qkv, qkv[nk * dim ..], qkv[2 * nk * dim ..], decay[0..nv], gain[0..nv], null, dim, nk, nv, stride, stride);
+    g.cursor = 0;
+    _ = try g.deltaRowsStrided(state2, qkv[stride..], qkv[stride + nk * dim ..], qkv[stride + 2 * nk * dim ..], decay[nv .. 2 * nv], gain[nv .. 2 * nv], null, dim, nk, nv, stride, stride);
+    var after_row1: [initial.len]f32 = undefined;
+    try g.get(std.mem.asBytes(&after_row1), state2);
+    for (after_row1, snap_got[initial.len..]) |z, ref| try std.testing.expectApproxEqAbs(ref, z, 2e-6);
     for (0..nv * dim) |j| {
         var col: [dim]f64 = undefined;
         for (&col, 0..) |*z, i| z.* = initial[j * dim + i];
@@ -4104,7 +4253,7 @@ test "四流投影加权平均的缓存和直接展开均与逐通道标量一�
     defer a.free(result);
     for (0..4) |pass| {
         if (pass == 3) {
-            if (kernelComputeCapability() != 809) break;
+            if (kernelComputeCapability() < 800) break;
             c.norm = try g.upload(std.mem.sliceAsBytes(residual[0 .. 4 * width]));
             c.inv = try g.upload(std.mem.sliceAsBytes(input[0 .. 4 * rows]));
         }
@@ -4127,7 +4276,7 @@ test "四流投影加权平均的缓存和直接展开均与逐通道标量一�
 }
 
 test "四流归一化投影保留行比例且八份 K 切片与标量相符" {
-    if (!@import("build_options").cuda_linked or kernelComputeCapability() != 809) return;
+    if (!@import("build_options").cuda_linked or kernelComputeCapability() < 800) return;
     const tokens = 896;
     const width = 2048;
     const cols = width * 4;
@@ -4295,6 +4444,44 @@ test "Q6_K SoA 双词元投影与单 token 逐位一致" {
     for (0..rows) |j| {
         try std.testing.expectEqual(@as(u32, @bitCast(single0[j])), @as(u32, @bitCast(both[j])));
         try std.testing.expectEqual(@as(u32, @bitCast(single1[j])), @as(u32, @bitCast(both[rows + j])));
+    }
+}
+
+test "Q6_K SoA 三到五词元投影与逐词元结果一致" {
+    if (!@import("build_options").cuda_linked) return;
+    const a = std.testing.allocator;
+    const cols = 2048;
+    const rows = 16;
+    const tokens = 5;
+    var raw: [rows * (cols / 256) * 210]u8 = undefined;
+    for (&raw, 0..) |*byte, i| byte.* = @truncate((i * 37 + 11) & 0xff);
+    for (0..rows * (cols / 256)) |blk| {
+        const off = blk * 210 + 208;
+        raw[off] = 0x00;
+        raw[off + 1] = 0x3c;
+    }
+    var inputs: [tokens * cols]f32 = undefined;
+    for (&inputs, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 13) % 29)) / 8 - 1.6;
+    var g = try Graph.init(a);
+    defer g.deinit();
+    const wdev = try g.upload(&raw);
+    const x = try g.upload(std.mem.sliceAsBytes(&inputs));
+    const q = try g.alloc(2048);
+    try check(wk_q6k_soa_pack_inplace(@ptrCast(wdev.ptr), cols, rows, g.stream));
+    var ref: [tokens][rows]f32 = undefined;
+    for (0..tokens) |t| {
+        const out = try g.alloc(rows);
+        try check(wk_launch_q6k_soa_f32_tokens(@ptrCast(wdev.ptr), x.ptr + t * cols, out.ptr, rows, cols, @ptrCast(q.ptr), 1, g.stream));
+        try g.get(std.mem.asBytes(&ref[t]), out);
+    }
+    for ([_]usize{ 3, 5 }) |n| {
+        const out = try g.alloc(n * rows);
+        try check(wk_launch_q6k_soa_f32_tokens(@ptrCast(wdev.ptr), x.ptr, out.ptr, rows, cols, @ptrCast(q.ptr), n, g.stream));
+        var got: [tokens * rows]f32 = undefined;
+        try g.get(std.mem.asBytes(got[0 .. n * rows]), out);
+        for (0..n) |t| for (0..rows) |j| {
+            try std.testing.expectEqual(@as(u32, @bitCast(ref[t][j])), @as(u32, @bitCast(got[t * rows + j])));
+        };
     }
 }
 

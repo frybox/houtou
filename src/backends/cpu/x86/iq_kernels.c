@@ -1925,71 +1925,82 @@ static float iq3_s_q8_k_scalar_impl(int n, const block_iq3_s* x, const block_q8_
  * 最多 4 个激活在 token 循环内只做 q8 载入/符号/乘加。累加顺序与
  * iq3_xxs_q8_k_avx2_impl 相同，逐块 fmadd 进各自的 accumf。 */
 #if defined(__AVX2__)
+#define IQ3_XXS_MULTI_NT(NT) \
+    do { \
+        const void* const* in = inputs + base; \
+        float* o = out + base; \
+        __m256 accumf[(NT)]; \
+        for (int t = 0; t < (NT); ++t) accumf[t] = _mm256_setzero_ps(); \
+        for (int i = 0; i < n / QK_K; ++i) { \
+            const uint8_t* q3 = x[i].qs; \
+            const uint8_t* gas = x[i].qs + QK_K / 4; \
+            __m256i sumi[(NT)]; \
+            for (int t = 0; t < (NT); ++t) sumi[t] = _mm256_setzero_si256(); \
+            for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) { \
+                uint64_t qa, qb, g8; \
+                memcpy(&qa, q3, 8); memcpy(&qb, q3 + 8, 8); q3 += 16; \
+                memcpy(&g8, gas, 8); gas += 8; \
+                const unsigned i0 = (unsigned)qa & 255u, i1 = (unsigned)(qa >> 8) & 255u, \
+                    i2 = (unsigned)(qa >> 16) & 255u, i3 = (unsigned)(qa >> 24) & 255u, \
+                    i4 = (unsigned)(qa >> 32) & 255u, i5 = (unsigned)(qa >> 40) & 255u, \
+                    i6 = (unsigned)(qa >> 48) & 255u, i7 = (unsigned)(qa >> 56) & 255u; \
+                const unsigned j0 = (unsigned)qb & 255u, j1 = (unsigned)(qb >> 8) & 255u, \
+                    j2 = (unsigned)(qb >> 16) & 255u, j3 = (unsigned)(qb >> 24) & 255u, \
+                    j4 = (unsigned)(qb >> 32) & 255u, j5 = (unsigned)(qb >> 40) & 255u, \
+                    j6 = (unsigned)(qb >> 48) & 255u, j7 = (unsigned)(qb >> 56) & 255u; \
+                const __m256i q2_1 = _mm256_set_epi32( \
+                    iq3xxs_grid[i7], iq3xxs_grid[i6], iq3xxs_grid[i5], iq3xxs_grid[i4], \
+                    iq3xxs_grid[i3], iq3xxs_grid[i2], iq3xxs_grid[i1], iq3xxs_grid[i0]); \
+                const __m256i q2_2 = _mm256_set_epi32( \
+                    iq3xxs_grid[j7], iq3xxs_grid[j6], iq3xxs_grid[j5], iq3xxs_grid[j4], \
+                    iq3xxs_grid[j3], iq3xxs_grid[j2], iq3xxs_grid[j1], iq3xxs_grid[j0]); \
+                aux32[0] = (uint32_t)g8; aux32[1] = (uint32_t)(g8 >> 32); \
+                const __m256i s2_1 = _mm256_set_epi64x( \
+                    signs64[(aux32[0] >> 21) & 127], signs64[(aux32[0] >> 14) & 127], \
+                    signs64[(aux32[0] >>  7) & 127], signs64[(aux32[0] >>  0) & 127]); \
+                const __m256i s2_2 = _mm256_set_epi64x( \
+                    signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127], \
+                    signs64[(aux32[1] >>  7) & 127], signs64[(aux32[1] >>  0) & 127]); \
+                const __m256i sc1 = _mm256_set1_epi16((short)(2 * (uint16_t)(aux32[0] >> 28) + 1)); \
+                const __m256i sc2 = _mm256_set1_epi16((short)(2 * (uint16_t)(aux32[1] >> 28) + 1)); \
+                _Pragma("clang loop unroll(full)") \
+                for (int t = 0; t < (NT); ++t) { \
+                    const int8_t* q8 = ((const block_q8_K*)in[t])[i].qs + ib32 * 32; \
+                    const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8); \
+                    const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)(q8 + 32)); \
+                    const __m256i q8s_1 = _mm256_sign_epi8(q8_1, s2_1); \
+                    const __m256i q8s_2 = _mm256_sign_epi8(q8_2, s2_2); \
+                    const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_1, q8s_1), sc1); \
+                    const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_2, q8s_2), sc2); \
+                    sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(p1, p2)); \
+                } \
+            } \
+            const float wd = fp16_to_fp32(x[i].d); \
+            _Pragma("clang loop unroll(full)") \
+            for (int t = 0; t < (NT); ++t) { \
+                const float d = wd * ((const block_q8_K*)in[t])[i].d; \
+                accumf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), \
+                    _mm256_cvtepi32_ps(sumi[t]), accumf[t]); \
+            } \
+        } \
+        for (int t = 0; t < (NT); ++t) o[t] = 0.25f * hsum_float_8_avx(accumf[t]); \
+    } while (0)
 __attribute__((target("avx2,fma")))
 static void iq3_xxs_q8_k_multi_avx2(int n, const block_iq3_xxs* x, const void* const* inputs, float* out, int count) {
     const uint64_t* signs64 = (const uint64_t*)keven_signs_q2xs;
     uint32_t aux32[2];
-    for (int base = 0; base < count; base += 4) {
-        const int nt = count - base < 4 ? count - base : 4;
-        __m256 accumf[4];
-        for (int t = 0; t < nt; ++t) accumf[t] = _mm256_setzero_ps();
-        for (int i = 0; i < n / QK_K; ++i) {
-            const uint8_t* q3 = x[i].qs;
-            const uint8_t* gas = x[i].qs + QK_K / 4;
-            // 每个 token 只保留一个累加器：4 token 同时活跃时把 YMM 压在
-            // 16 个以内，避免 sumi1/sumi2 两套数组溢到栈上。
-            __m256i sumi[4];
-            for (int t = 0; t < nt; ++t) {
-                sumi[t] = _mm256_setzero_si256();
-            }
-            for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
-                uint64_t qa, qb, g8;
-                memcpy(&qa, q3, 8); memcpy(&qb, q3 + 8, 8); q3 += 16;
-                memcpy(&g8, gas, 8); gas += 8;
-                const unsigned i0 = (unsigned)qa & 255u, i1 = (unsigned)(qa >> 8) & 255u,
-                    i2 = (unsigned)(qa >> 16) & 255u, i3 = (unsigned)(qa >> 24) & 255u,
-                    i4 = (unsigned)(qa >> 32) & 255u, i5 = (unsigned)(qa >> 40) & 255u,
-                    i6 = (unsigned)(qa >> 48) & 255u, i7 = (unsigned)(qa >> 56) & 255u;
-                const unsigned j0 = (unsigned)qb & 255u, j1 = (unsigned)(qb >> 8) & 255u,
-                    j2 = (unsigned)(qb >> 16) & 255u, j3 = (unsigned)(qb >> 24) & 255u,
-                    j4 = (unsigned)(qb >> 32) & 255u, j5 = (unsigned)(qb >> 40) & 255u,
-                    j6 = (unsigned)(qb >> 48) & 255u, j7 = (unsigned)(qb >> 56) & 255u;
-                const __m256i q2_1 = _mm256_set_epi32(
-                    iq3xxs_grid[i7], iq3xxs_grid[i6], iq3xxs_grid[i5], iq3xxs_grid[i4],
-                    iq3xxs_grid[i3], iq3xxs_grid[i2], iq3xxs_grid[i1], iq3xxs_grid[i0]);
-                const __m256i q2_2 = _mm256_set_epi32(
-                    iq3xxs_grid[j7], iq3xxs_grid[j6], iq3xxs_grid[j5], iq3xxs_grid[j4],
-                    iq3xxs_grid[j3], iq3xxs_grid[j2], iq3xxs_grid[j1], iq3xxs_grid[j0]);
-                aux32[0] = (uint32_t)g8; aux32[1] = (uint32_t)(g8 >> 32);
-                const __m256i s2_1 = _mm256_set_epi64x(
-                    signs64[(aux32[0] >> 21) & 127], signs64[(aux32[0] >> 14) & 127],
-                    signs64[(aux32[0] >>  7) & 127], signs64[(aux32[0] >>  0) & 127]);
-                const __m256i s2_2 = _mm256_set_epi64x(
-                    signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
-                    signs64[(aux32[1] >>  7) & 127], signs64[(aux32[1] >>  0) & 127]);
-                const __m256i sc1 = _mm256_set1_epi16((short)(2 * (uint16_t)(aux32[0] >> 28) + 1));
-                const __m256i sc2 = _mm256_set1_epi16((short)(2 * (uint16_t)(aux32[1] >> 28) + 1));
-                for (int t = 0; t < nt; ++t) {
-                    const int8_t* q8 = ((const block_q8_K*)inputs[base + t])[i].qs + ib32 * 32;
-                    const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8);
-                    const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)(q8 + 32));
-                    const __m256i q8s_1 = _mm256_sign_epi8(q8_1, s2_1);
-                    const __m256i q8s_2 = _mm256_sign_epi8(q8_2, s2_2);
-                    const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_1, q8s_1), sc1);
-                    const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_2, q8s_2), sc2);
-                    sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(p1, p2));
-                }
-            }
-            const float wd = fp16_to_fp32(x[i].d);
-            for (int t = 0; t < nt; ++t) {
-                const float d = wd * ((const block_q8_K*)inputs[base + t])[i].d;
-                accumf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d),
-                    _mm256_cvtepi32_ps(sumi[t]), accumf[t]);
-            }
+    for (int base = 0; base < count; base += 5) {
+        const int nt = count - base < 5 ? count - base : 5;
+        switch (nt) {
+            case 1: IQ3_XXS_MULTI_NT(1); break;
+            case 2: IQ3_XXS_MULTI_NT(2); break;
+            case 3: IQ3_XXS_MULTI_NT(3); break;
+            case 4: IQ3_XXS_MULTI_NT(4); break;
+            default: IQ3_XXS_MULTI_NT(5); break;
         }
-        for (int t = 0; t < nt; ++t) out[base + t] = 0.25f * hsum_float_8_avx(accumf[t]);
     }
 }
+#undef IQ3_XXS_MULTI_NT
 #endif
 void iq3_xxs_q8_k_multi(int n, const void* weights, const void* const* inputs, float* out, int count) {
 #if defined(__AVX2__)
@@ -2002,6 +2013,71 @@ void iq3_xxs_q8_k_multi(int n, const void* weights, const void* const* inputs, f
 }
 
 #if defined(__AVX2__)
+// 按固定 token 数展开：运行时 nt 会让 sumi/accumf 留在栈上，
+// 固定 NT 后编译器可把两组累加器全部留在 YMM 寄存器里。
+#define IQ3_S_MULTI_NT(NT) \
+    do { \
+        const void* const* in = inputs + base; \
+        float* o = out + base; \
+        __m256 accumf[(NT)]; \
+        for (int t = 0; t < (NT); ++t) accumf[t] = _mm256_setzero_ps(); \
+        for (int i = 0; i < n / QK_K; ++i) { \
+            const uint8_t* qs = x[i].qs; \
+            const uint8_t* qh = x[i].qh; \
+            const uint16_t* signs = (const uint16_t*)x[i].signs; \
+            __m256i sumi[(NT)]; \
+            for (int t = 0; t < (NT); ++t) sumi[t] = _mm256_setzero_si256(); \
+            for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) { \
+                const __m256i idx_l = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)qs)); qs += 16; \
+                __m256i idx_vec[2]; \
+                idx_vec[0] = _mm256_set1_epi32(qh[ib32 + 0]); \
+                idx_vec[1] = _mm256_set1_epi32(qh[ib32 + 1]); \
+                idx_vec[0] = _mm256_and_si256(_mm256_sllv_epi32(idx_vec[0], idx_shift), idx_mask); \
+                idx_vec[1] = _mm256_and_si256(_mm256_sllv_epi32(idx_vec[1], idx_shift), idx_mask); \
+                idx_vec[0] = _mm256_or_si256(idx_vec[0], _mm256_cvtepi16_epi32(_mm256_castsi256_si128(idx_l))); \
+                idx_vec[1] = _mm256_or_si256(idx_vec[1], _mm256_cvtepi16_epi32(_mm256_extractf128_si256(idx_l, 1))); \
+                uint32_t indices[16]; \
+                _mm256_storeu_si256((__m256i*)indices, idx_vec[0]); \
+                _mm256_storeu_si256((__m256i*)(indices + 8), idx_vec[1]); \
+                const __m256i q2_1 = _mm256_set_epi32( \
+                    iq3s_grid[indices[7]], iq3s_grid[indices[6]], iq3s_grid[indices[5]], iq3s_grid[indices[4]], \
+                    iq3s_grid[indices[3]], iq3s_grid[indices[2]], iq3s_grid[indices[1]], iq3s_grid[indices[0]]); \
+                const __m256i q2_2 = _mm256_set_epi32( \
+                    iq3s_grid[indices[15]], iq3s_grid[indices[14]], iq3s_grid[indices[13]], iq3s_grid[indices[12]], \
+                    iq3s_grid[indices[11]], iq3s_grid[indices[10]], iq3s_grid[indices[9]], iq3s_grid[indices[8]]); \
+                __m256i aux256 = _mm256_set1_epi32((int)((uint32_t)signs[0] | ((uint32_t)signs[1] << 16))); \
+                aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256, mask1), mask2); \
+                const __m256i s2_1 = _mm256_cmpeq_epi8(aux256, mask2); \
+                aux256 = _mm256_set1_epi32((int)((uint32_t)signs[2] | ((uint32_t)signs[3] << 16))); \
+                aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256, mask1), mask2); \
+                const __m256i s2_2 = _mm256_cmpeq_epi8(aux256, mask2); \
+                signs += 4; \
+                const uint16_t ls1 = x[i].scales[ib32 / 2] & 0xf; \
+                const uint16_t ls2 = x[i].scales[ib32 / 2] >> 4; \
+                const __m256i sc1 = _mm256_set1_epi16((short)(2 * ls1 + 1)); \
+                const __m256i sc2 = _mm256_set1_epi16((short)(2 * ls2 + 1)); \
+                _Pragma("clang loop unroll(full)") \
+                for (int t = 0; t < (NT); ++t) { \
+                    const int8_t* q8 = ((const block_q8_K*)in[t])[i].qs + ib32 * 32; \
+                    const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8); \
+                    const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)(q8 + 32)); \
+                    const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(s2_1, q8_1), s2_1); \
+                    const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(s2_2, q8_2), s2_2); \
+                    const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_1, q8s_1), sc1); \
+                    const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_2, q8s_2), sc2); \
+                    sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(p1, p2)); \
+                } \
+            } \
+            const float wd = fp16_to_fp32(x[i].d); \
+            _Pragma("clang loop unroll(full)") \
+            for (int t = 0; t < (NT); ++t) { \
+                const float d = wd * ((const block_q8_K*)in[t])[i].d; \
+                accumf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), \
+                    _mm256_cvtepi32_ps(sumi[t]), accumf[t]); \
+            } \
+        } \
+        for (int t = 0; t < (NT); ++t) o[t] = hsum_float_8_avx(accumf[t]); \
+    } while (0)
 __attribute__((target("avx2,fma")))
 static void iq3_s_q8_k_multi_avx2(int n, const block_iq3_s* x, const void* const* inputs, float* out, int count) {
     static const uint8_t k_mask1[32] = {
@@ -2016,69 +2092,18 @@ static void iq3_s_q8_k_multi_avx2(int n, const block_iq3_s* x, const void* const
     const __m256i mask2 = _mm256_loadu_si256((const __m256i*)k_mask2);
     const __m256i idx_shift = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
     const __m256i idx_mask = _mm256_set1_epi32(256);
-    for (int base = 0; base < count; base += 4) {
-        const int nt = count - base < 4 ? count - base : 4;
-        __m256 accumf[4];
-        for (int t = 0; t < nt; ++t) accumf[t] = _mm256_setzero_ps();
-        for (int i = 0; i < n / QK_K; ++i) {
-            const uint8_t* qs = x[i].qs;
-            const uint8_t* qh = x[i].qh;
-            const uint16_t* signs = (const uint16_t*)x[i].signs;
-            // 单累加器版本减少 4 个活跃 YMM，权重解码不变，CPU 上约快 25%。
-            __m256i sumi[4];
-            for (int t = 0; t < nt; ++t) {
-                sumi[t] = _mm256_setzero_si256();
-            }
-            for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
-                const __m256i idx_l = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)qs)); qs += 16;
-                __m256i idx_vec[2];
-                idx_vec[0] = _mm256_set1_epi32(qh[ib32 + 0]);
-                idx_vec[1] = _mm256_set1_epi32(qh[ib32 + 1]);
-                idx_vec[0] = _mm256_and_si256(_mm256_sllv_epi32(idx_vec[0], idx_shift), idx_mask);
-                idx_vec[1] = _mm256_and_si256(_mm256_sllv_epi32(idx_vec[1], idx_shift), idx_mask);
-                idx_vec[0] = _mm256_or_si256(idx_vec[0], _mm256_cvtepi16_epi32(_mm256_castsi256_si128(idx_l)));
-                idx_vec[1] = _mm256_or_si256(idx_vec[1], _mm256_cvtepi16_epi32(_mm256_extractf128_si256(idx_l, 1)));
-                uint32_t indices[16];
-                _mm256_storeu_si256((__m256i*)indices, idx_vec[0]);
-                _mm256_storeu_si256((__m256i*)(indices + 8), idx_vec[1]);
-                const __m256i q2_1 = _mm256_set_epi32(
-                    iq3s_grid[indices[7]], iq3s_grid[indices[6]], iq3s_grid[indices[5]], iq3s_grid[indices[4]],
-                    iq3s_grid[indices[3]], iq3s_grid[indices[2]], iq3s_grid[indices[1]], iq3s_grid[indices[0]]);
-                const __m256i q2_2 = _mm256_set_epi32(
-                    iq3s_grid[indices[15]], iq3s_grid[indices[14]], iq3s_grid[indices[13]], iq3s_grid[indices[12]],
-                    iq3s_grid[indices[11]], iq3s_grid[indices[10]], iq3s_grid[indices[9]], iq3s_grid[indices[8]]);
-                __m256i aux256 = _mm256_set1_epi32((int)((uint32_t)signs[0] | ((uint32_t)signs[1] << 16)));
-                aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256, mask1), mask2);
-                const __m256i s2_1 = _mm256_cmpeq_epi8(aux256, mask2);
-                aux256 = _mm256_set1_epi32((int)((uint32_t)signs[2] | ((uint32_t)signs[3] << 16)));
-                aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256, mask1), mask2);
-                const __m256i s2_2 = _mm256_cmpeq_epi8(aux256, mask2);
-                signs += 4;
-                const uint16_t ls1 = x[i].scales[ib32 / 2] & 0xf;
-                const uint16_t ls2 = x[i].scales[ib32 / 2] >> 4;
-                const __m256i sc1 = _mm256_set1_epi16((short)(2 * ls1 + 1));
-                const __m256i sc2 = _mm256_set1_epi16((short)(2 * ls2 + 1));
-                for (int t = 0; t < nt; ++t) {
-                    const int8_t* q8 = ((const block_q8_K*)inputs[base + t])[i].qs + ib32 * 32;
-                    const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8);
-                    const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)(q8 + 32));
-                    const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(s2_1, q8_1), s2_1);
-                    const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(s2_2, q8_2), s2_2);
-                    const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_1, q8s_1), sc1);
-                    const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_2, q8s_2), sc2);
-                    sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(p1, p2));
-                }
-            }
-            const float wd = fp16_to_fp32(x[i].d);
-            for (int t = 0; t < nt; ++t) {
-                const float d = wd * ((const block_q8_K*)inputs[base + t])[i].d;
-                accumf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d),
-                    _mm256_cvtepi32_ps(sumi[t]), accumf[t]);
-            }
+    for (int base = 0; base < count; base += 5) {
+        const int nt = count - base < 5 ? count - base : 5;
+        switch (nt) {
+            case 1: IQ3_S_MULTI_NT(1); break;
+            case 2: IQ3_S_MULTI_NT(2); break;
+            case 3: IQ3_S_MULTI_NT(3); break;
+            case 4: IQ3_S_MULTI_NT(4); break;
+            default: IQ3_S_MULTI_NT(5); break;
         }
-        for (int t = 0; t < nt; ++t) out[base + t] = hsum_float_8_avx(accumf[t]);
     }
 }
+#undef IQ3_S_MULTI_NT
 #endif
 void iq3_s_q8_k_multi(int n, const void* weights, const void* const* inputs, float* out, int count) {
 #if defined(__AVX2__)

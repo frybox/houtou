@@ -119,6 +119,43 @@ test "simd kerniq2: real testdata rows vs engine rowDot" {
     try std.testing.expect(worst < 5e-3);
 }
 
+test "simd kerniq2: 多 token 内核与逐 token 结果一致（1..5）" {
+    const alloc = std.testing.allocator;
+    const MultiCase = struct {
+        name: []const u8,
+        rb: usize,
+        scales: []const usize,
+        single: DotFn,
+        multi: *const fn (usize, [*]const u8, [*]const [*]const u8, [*]f32, usize) void,
+    };
+    const multi_cases = [_]MultiCase{
+        .{ .name = "iq2_s", .rb = 82, .scales = &[_]usize{0}, .single = &simd_c.dotiq2.iq2_s_q8_k, .multi = &simd_c.iq2_s_q8_k_multi },
+        .{ .name = "iq3_s", .rb = 110, .scales = &[_]usize{0}, .single = &simd_c.dotiq2.iq3_s_q8_k, .multi = &simd_c.iq3_s_q8_k_multi },
+        .{ .name = "iq3_xxs", .rb = 98, .scales = &[_]usize{0}, .single = &simd_c.dotiq.iq3_xxs_q8_k, .multi = &simd_c.iq3_xxs_q8_k_multi },
+    };
+    const count_max = 5;
+    var q8k: [count_max][q8k_bytes]u8 = undefined;
+    var x: [256]f32 = undefined;
+    for (0..count_max) |t| {
+        makeX(&x, 0x5100 + t);
+        simd_c.act.quantizeQ8_K(256, &x, &q8k[t]);
+    }
+    var ptrs: [count_max][*]const u8 = undefined;
+    for (0..count_max) |t| ptrs[t] = &q8k[t];
+    var out: [count_max]f32 = undefined;
+    inline for (multi_cases) |mc| {
+        const w = try fillWeight(alloc, mc.rb, 0x3000 + mc.rb, mc.scales);
+        defer alloc.free(w);
+        for (1..count_max + 1) |count| {
+            mc.multi(256, w.ptr, &ptrs, &out, count);
+            for (0..count) |t| {
+                const ref = mc.single(256, w.ptr, &q8k[t]);
+                try std.testing.expect(relErr(out[t], ref) < 1e-4);
+            }
+        }
+    }
+}
+
 fn readFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, std.Io.Limit.unlimited);
 }

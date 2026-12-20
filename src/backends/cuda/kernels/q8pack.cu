@@ -744,11 +744,11 @@ __global__ void q6k_soa_dot_kernel(const unsigned char *__restrict__ w,
 
 // 两个 token 共用一次权重读取：权重行只搬进共享内存一次，两个激活各自算点积。
 // 与单 token 内核逐 token 的累加顺序与归约树完全相同。
-template <int WARPS>
-__global__ void q6k_soa_dot_kernel_tok2(const unsigned char *__restrict__ w,
+template <int WARPS, int TOK>
+__global__ void q6k_soa_dot_kernel_toks(const unsigned char *__restrict__ w,
                                         const unsigned char *__restrict__ xq,
                                         float *__restrict__ out, int rows) {
-    constexpr int ACTW = 2080, ROWB = 1680, TOK = 2;
+    constexpr int ACTW = 2080, ROWB = 1680;
     extern __shared__ unsigned char smem[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int nthreads = WARPS * 32;
@@ -761,20 +761,13 @@ __global__ void q6k_soa_dot_kernel_tok2(const unsigned char *__restrict__ w,
     }
     unsigned char *rows_sm = smem + TOK * ACTW;
     unsigned int *raw = reinterpret_cast<unsigned int *>(rows_sm);
-#pragma unroll
-    for (int pass = 0; pass < 5; ++pass) {
-        const int i = tid + pass * nthreads;
-        if (i < TOK * 584) raw[i] = reinterpret_cast<const unsigned int *>(xq)[i];
-    }
+    for (int i = tid; i < TOK * 584; i += nthreads)
+        raw[i] = reinterpret_cast<const unsigned int *>(xq)[i];
     __syncthreads();
-#pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
-        const int idx = tid + pass * nthreads;
-        if (idx < TOK * 512) {
-            const int t = idx >> 9, local = idx & 511;
-            const int b = local & 7, part = (local >> 3) & 3, ki = local >> 5;
-            actt[t][local] = raw[t * 584 + b * 73 + 1 + part * 16 + ki];
-        }
+    for (int idx = tid; idx < TOK * 512; idx += nthreads) {
+        const int t = idx >> 9, local = idx & 511;
+        const int b = local & 7, part = (local >> 3) & 3, ki = local >> 5;
+        actt[t][local] = raw[t * 584 + b * 73 + 1 + part * 16 + ki];
     }
     if (tid < TOK * 8) {
         const int t = tid >> 3, b = tid & 7;
@@ -862,9 +855,14 @@ extern "C" int wk_launch_q6k_soa_f32_tokens(const unsigned char *w, const float 
         q6k_soa_dot_kernel<8><<<q6k_grid(rows), 256, shmem, stream>>>(w, q, out, rows);
         return cudaGetLastError();
     }
-    if (tokens == 2) {
-        const size_t shmem = 2 * 2080 + 8 * 1680;
-        q6k_soa_dot_kernel_tok2<8><<<q6k_grid(rows), 256, shmem, stream>>>(w, q, out, rows);
+    if (tokens >= 2 && tokens <= 5) {
+        const size_t shmem = (size_t)tokens * 2080 + 8 * 1680;
+        switch (tokens) {
+        case 2: q6k_soa_dot_kernel_toks<8, 2><<<q6k_grid(rows), 256, shmem, stream>>>(w, q, out, rows); break;
+        case 3: q6k_soa_dot_kernel_toks<8, 3><<<q6k_grid(rows), 256, shmem, stream>>>(w, q, out, rows); break;
+        case 4: q6k_soa_dot_kernel_toks<8, 4><<<q6k_grid(rows), 256, shmem, stream>>>(w, q, out, rows); break;
+        default: q6k_soa_dot_kernel_toks<8, 5><<<q6k_grid(rows), 256, shmem, stream>>>(w, q, out, rows); break;
+        }
         return cudaGetLastError();
     }
     const size_t shmem = 2080 + 8 * 1680;

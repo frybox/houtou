@@ -303,29 +303,18 @@ extern "C" int ht_split_rows(const float *src, float *a, float *b, int rows, int
     split_rows<<<dim3((rows + 255) / 256, tokens), 256, 0, st>>>(src, a, b, rows, split);
     return cudaGetLastError();
 }
-// verify 两行一次算完：同一个线程持有列 j 的历史槽，行间读写天然有序；
-// 同时在 kernel 内把“第 0 行之后”的完整历史写入 before，替代原本夹在两次
-// dilated_conv 之间的 D2D memcpy 节点。
+// verify 多行一次算完：同一个线程持有列 j 的历史槽，行间读写天然有序。
+// snap_all 时在每一行（最后一行除外）之后把完整历史写入 before 的第 r 段，
+// 供投机验证按接受前缀回滚；否则保持旧行为只保存第 0 行之后的历史。
 static __global__ void dilated_conv_verify_kernel(float *x, float *hist, float *before, float *before1,
                                                   const float *w, int width, int taps, int dil, int rows,
-                                                  const int *pos, int offset) {
+                                                  const int *pos, int offset, int snap_all) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= width) return;
     const int span = (taps - 1) * dil;
     w += j * taps;
     const int t0 = *pos + offset;
-    if (span > 0) {
-        const int slot0 = t0 % span;
-        const int slot1 = (t0 + 1) % span;
-        for (int s = 0; s < span; ++s) {
-            const float old = hist[(size_t)s * width + j];
-            before[(size_t)s * width + j] = (s == slot0) ? x[j] : old;
-            if (before1) {
-                if (rows > 1 && s == slot1) before1[(size_t)s * width + j] = x[(size_t)width + j];
-                else before1[(size_t)s * width + j] = (s == slot0) ? x[j] : old;
-            }
-        }
-    }
+    const size_t hist_len = (size_t)span * width;
     for (int r = 0; r < rows; ++r) {
         const int t = t0 + r;
         const float cur = x[(size_t)r * width + j];
@@ -334,14 +323,24 @@ static __global__ void dilated_conv_verify_kernel(float *x, float *hist, float *
             z += w[i] * hist[(size_t)((t + i * dil) % span) * width + j];
         if (span) hist[(size_t)(t % span) * width + j] = cur;
         x[(size_t)r * width + j] = z * sigmoid(z);
+        if (span > 0 && before) {
+            const bool keep = snap_all ? (r < rows - 1) : (r == 0);
+            if (keep) {
+                float *dst = snap_all ? before + (size_t)r * hist_len : before;
+                for (int s = 0; s < span; ++s) dst[(size_t)s * width + j] = hist[(size_t)s * width + j];
+            }
+            if (!snap_all && before1 && r == 1) {
+                for (int s = 0; s < span; ++s) before1[(size_t)s * width + j] = hist[(size_t)s * width + j];
+            }
+        }
     }
 }
 extern "C" int ht_dilated_conv_verify(float *x, float *hist, float *before, float *before1, const float *w,
                                       int width, int taps, int dil, int rows, const int *pos, int offset,
-                                      cudaStream_t st) {
+                                      int snap_all, cudaStream_t st) {
     if (rows <= 0 || (taps > 1 && ((taps - 1) * dil <= 0))) return cudaErrorInvalidValue;
     dilated_conv_verify_kernel<<<(width + 255) / 256, 256, 0, st>>>(x, hist, before, before1, w, width, taps,
-                                                                   dil, rows, pos, offset);
+                                                                   dil, rows, pos, offset, snap_all);
     return cudaGetLastError();
 }
 static __global__ void signed_dot_gate(const float *q, const float *k, const float *v, float *out, int width,
@@ -420,13 +419,14 @@ extern "C" int ht_dilated_conv(float *x, float *out, float *hist, const float *w
 }
 // 一个 warp 持有状态矩阵的一列，多行按因果顺序依次更新，验证时可在首行后保存状态。
 static __global__ void delta_rows(float *state, const float *q, const float *k, const float *v,
-                                  const float *gamma, const float *beta, float *out, float *snap, float *snap1, int dim,
-                                  int nk, int nv, int rows, int qk_stride, int v_stride) {
+                                  const float *gamma, const float *beta, float *out, float *snap, float *snap1,
+                                  int snap_all, int dim, int nk, int nv, int rows, int qk_stride, int v_stride) {
     int h = blockIdx.y, j = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (j >= dim)
         return;
     int off = (h * dim + j) * dim;
     const int slots = (dim + 31 - lane) / 32;
+    const size_t snap_stride = (size_t)nv * dim * dim;
     for (int r = 0; r < rows; ++r) {
         const size_t ki = (size_t)r * qk_stride + (h % nk) * dim;
         const size_t vi = (size_t)r * v_stride + h * dim;
@@ -445,8 +445,10 @@ static __global__ void delta_rows(float *state, const float *q, const float *k, 
             float z = g * (state[off + i]) + delta * k[ki + i];
             state[off + i] = z;
             y += z * q[ki + i];
-            if (snap && r == 0)
-                snap[off + i] = z;
+            if (snap && (snap_all ? r < rows - 1 : r == 0)) {
+                float *dst = snap_all ? snap + (size_t)r * snap_stride : snap;
+                dst[off + i] = z;
+            }
             if (snap1 && r == 1)
                 snap1[off + i] = z;
         }
@@ -468,11 +470,12 @@ static __device__ __forceinline__ float delta_sum8(const float (&parts)[4]) {
 // 每 SM 只有 ~13 个 warp 时全卡在 L1TEX 依赖上）。归约仍在 8 个 lane 内完成。
 static __global__ void delta_rows128(float *state, const float *query, const float *key, const float *value,
                                      const float *gamma, const float *beta, float *out, float *snap, float *snap1,
-                                     int nk, int nv, int rows, int scale_dim, int qk_stride, int v_stride) {
+                                     int snap_all, int nk, int nv, int rows, int scale_dim, int qk_stride, int v_stride) {
     constexpr int lanes = 8, items = 128 / lanes, chunks = items / 4;
     const int head = blockIdx.y, lane = threadIdx.x % lanes;
     const int j = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
     const int off = (head * 128 + j) * 128 + lane * 4;
+    const size_t snap_stride = (size_t)nv * 128 * 128;
     float4 c[chunks];
 #pragma unroll
     for (int u = 0; u < chunks; ++u) c[u] = reinterpret_cast<const float4 *>(state + off + 32 * u)[0];
@@ -512,9 +515,10 @@ static __global__ void delta_rows128(float *state, const float *query, const flo
         const float y = delta_sum8(outputs);
         // 沿用逐行路径的运行期归一化，避免常量折叠改变末位舍入。
         if (!lane) out[vh * 128 + j] = y * rsqrtf(float(scale_dim));
-        if (snap && !r) {
+        if (snap && (snap_all ? r < rows - 1 : r == 0)) {
+            float *dst = snap_all ? snap + (size_t)r * snap_stride : snap;
 #pragma unroll
-            for (int u = 0; u < chunks; ++u) reinterpret_cast<float4 *>(snap + off + 32 * u)[0] = c[u];
+            for (int u = 0; u < chunks; ++u) reinterpret_cast<float4 *>(dst + off + 32 * u)[0] = c[u];
         }
         if (snap1 && r == 1) {
 #pragma unroll
@@ -525,13 +529,60 @@ static __global__ void delta_rows128(float *state, const float *query, const flo
 #pragma unroll
     for (int u = 0; u < chunks; ++u) reinterpret_cast<float4 *>(state + off + 32 * u)[0] = c[u];
 }
+// 长提示列并行路径：每块 64 线程（8 列状态）且限制 8 块/SM，不再用共享
+// 内存逐行同步；q/k 由同 head 的线程组广播读取并命中 L1。布局与
+// delta_rows128 完全一致，只是取消每行 __syncthreads 并提高驻留 warp 数。
+static __global__ void __launch_bounds__(64, 8) delta_rows64(
+        float *__restrict__ state, const float *__restrict__ query, const float *__restrict__ key,
+        const float *__restrict__ value, const float *__restrict__ gamma, const float *__restrict__ beta,
+        float *__restrict__ out, int nk, int nv, int rows, int qk_stride, int v_stride) {
+    constexpr int lanes = 8, chunks = 128 / lanes / 4;
+    const int head = blockIdx.y, lane = threadIdx.x % lanes;
+    const int j = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
+    if (j >= 128) return;
+    const size_t off = (size_t)(head * 128 + j) * 128 + lane * 4;
+    float4 c[chunks];
+#pragma unroll
+    for (int u = 0; u < chunks; ++u) c[u] = reinterpret_cast<const float4 *>(state + off + 32 * u)[0];
+    const size_t khbase = (head % nk) * 128;
+    for (int r = 0; r < rows; ++r) {
+        const int vh = r * nv + head;
+        const float decay = gamma[vh], gain = beta[vh];
+        const float v = value[(size_t)r * v_stride + head * 128 + j];
+        const float *qr = query + (size_t)r * qk_stride + khbase + lane * 4;
+        const float *kr = key + (size_t)r * qk_stride + khbase + lane * 4;
+        float4 q[chunks], k[chunks];
+        float dots[chunks] = {}, outputs[chunks] = {};
+#pragma unroll
+        for (int u = 0; u < chunks; ++u) {
+            k[u] = reinterpret_cast<const float4 *>(kr + 32 * u)[0];
+            q[u] = reinterpret_cast<const float4 *>(qr + 32 * u)[0];
+            dots[u] = c[u].x * k[u].x + c[u].y * k[u].y + c[u].z * k[u].z + c[u].w * k[u].w;
+        }
+        const float delta = gain * (v - decay * delta_sum8(dots));
+#pragma unroll
+        for (int u = 0; u < chunks; ++u) {
+            c[u].x = fmaf(decay, c[u].x, delta * k[u].x);
+            c[u].y = fmaf(decay, c[u].y, delta * k[u].y);
+            c[u].z = fmaf(decay, c[u].z, delta * k[u].z);
+            c[u].w = fmaf(decay, c[u].w, delta * k[u].w);
+            outputs[u] = c[u].x * q[u].x + c[u].y * q[u].y + c[u].z * q[u].z + c[u].w * q[u].w;
+        }
+        const float y = delta_sum8(outputs);
+        if (!lane) out[(size_t)vh * 128 + j] = y * rsqrtf(128.0f);
+    }
+#pragma unroll
+    for (int u = 0; u < chunks; ++u) reinterpret_cast<float4 *>(state + off + 32 * u)[0] = c[u];
+}
 extern "C" int ht_delta_rows(float *s, const float *q, const float *k, const float *v, const float *g,
-                             const float *b, float *y, float *snap, float *snap1, int dim, int nk, int nv, int rows,
-                             int qk_stride, int v_stride, cudaStream_t st) {
+                             const float *b, float *y, float *snap, float *snap1, int snap_all, int dim, int nk, int nv,
+                             int rows, int qk_stride, int v_stride, cudaStream_t st) {
     const dim3 grid((dim + 3) / 4, nv);
-    if (dim == 128 && (rows > 2 || rows == 1))
-        delta_rows128<<<dim3((dim + 15) / 16, nv), 128, 0, st>>>(s, q, k, v, g, b, y, snap, snap1, nk, nv, rows, dim, qk_stride, v_stride);
-    else delta_rows<<<grid, 128, 0, st>>>(s, q, k, v, g, b, y, snap, snap1, dim, nk, nv, rows, qk_stride, v_stride);
+    if (dim == 128 && rows > 2 && snap == nullptr && snap1 == nullptr)
+        delta_rows64<<<dim3((dim + 7) / 8, nv), 64, 0, st>>>(s, q, k, v, g, b, y, nk, nv, rows, qk_stride, v_stride);
+    else if (dim == 128 && (rows > 2 || rows == 1))
+        delta_rows128<<<dim3((dim + 15) / 16, nv), 128, 0, st>>>(s, q, k, v, g, b, y, snap, snap1, snap_all, nk, nv, rows, dim, qk_stride, v_stride);
+    else delta_rows<<<grid, 128, 0, st>>>(s, q, k, v, g, b, y, snap, snap1, snap_all, dim, nk, nv, rows, qk_stride, v_stride);
     return cudaGetLastError();
 }
 static __global__ void rope_prefix(float *x, int width, int rd, int heads, const int *pos, float base) {

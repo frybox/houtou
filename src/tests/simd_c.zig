@@ -49,7 +49,21 @@ const C = struct {
 
     extern fn quantize_q8_0(n: c_int, x: ?*const anyopaque, out: ?*anyopaque) void;
     extern fn quantize_q8_K(n: c_int, x: ?*const anyopaque, out: ?*anyopaque) void;
+    extern fn iq2_s_q8_k_multi(n: c_int, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: c_int) void;
+    extern fn iq3_s_q8_k_multi(n: c_int, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: c_int) void;
+    extern fn iq3_xxs_q8_k_multi(n: c_int, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: c_int) void;
 };
+
+/// 多 token 共用一次权重解码的 CPU 内核（验证 1..5 个激活的分支）。
+pub fn iq2_s_q8_k_multi(n: usize, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: usize) void {
+    C.iq2_s_q8_k_multi(@intCast(n), vx, inputs, out, @intCast(count));
+}
+pub fn iq3_s_q8_k_multi(n: usize, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: usize) void {
+    C.iq3_s_q8_k_multi(@intCast(n), vx, inputs, out, @intCast(count));
+}
+pub fn iq3_xxs_q8_k_multi(n: usize, vx: [*]const u8, inputs: [*]const [*]const u8, out: [*]f32, count: usize) void {
+    C.iq3_xxs_q8_k_multi(@intCast(n), vx, inputs, out, @intCast(count));
+}
 
 pub const dot32 = struct {
     pub fn q8_0_q8_0(n: usize, vx: [*]const u8, vy: [*]const u8) callconv(.c) f32 {
