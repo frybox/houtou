@@ -468,6 +468,31 @@ pub const Engine = struct {
 
     pub const max_seq_floor: usize = 16;
 
+    /// 层内张量名别名：safetensors 适配层用 HF 命名（`attn_post_norm`），
+    /// llama.cpp 转换的 GGUF 用 `post_attention_norm` / `post_ffw_norm`。
+    /// 返回 (逻辑后缀, GGUF 后缀)；没有别名时返回 null。
+    fn tensorAlias(name: []const u8) ?struct { []const u8, []const u8 } {
+        if (std.mem.endsWith(u8, name, "attn_post_norm.weight")) return .{ "attn_post_norm.weight", "post_attention_norm.weight" };
+        if (std.mem.endsWith(u8, name, "ffn_post_norm.weight")) return .{ "ffn_post_norm.weight", "post_ffw_norm.weight" };
+        return null;
+    }
+
+    /// 把 `name` 末尾的逻辑后缀替换成 GGUF 后缀（保留 `blk.N.` 前缀）。
+    fn aliasName(buf: []u8, name: []const u8, old_suffix: []const u8, new_suffix: []const u8) ?[]const u8 {
+        if (name.len < old_suffix.len or !std.mem.endsWith(u8, name, old_suffix)) return null;
+        const prefix = name[0 .. name.len - old_suffix.len];
+        return std.fmt.bufPrint(buf, "{s}{s}", .{ prefix, new_suffix }) catch null;
+    }
+
+    /// 查找逻辑名或别名对应的张量视图。
+    fn findTensor(a: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, name: []const u8) !?model_source.TensorView {
+        if (try loaded.tensor(a, name)) |tv| return tv;
+        const alias = tensorAlias(name) orelse return null;
+        var b: [96]u8 = undefined;
+        const alt = aliasName(&b, name, alias[0], alias[1]) orelse return null;
+        return try loaded.tensor(a, alt);
+    }
+
     /// 每层权重字节数（从第 0 层的张量视图累加，所有层同形）。
     fn layerBytes(a: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded) !usize {
         const names = [_][]const u8{
@@ -480,7 +505,7 @@ pub const Engine = struct {
         for (names) |nm| {
             var b: [96]u8 = undefined;
             const name = try std.fmt.bufPrint(&b, "blk.0.{s}", .{nm});
-            const tv = (try loaded.tensor(a, name)) orelse return error.MissingTensor;
+            const tv = (try findTensor(a, loaded, name)) orelse return error.MissingTensor;
             total += tv.data.len;
         }
         return total;
@@ -841,6 +866,18 @@ pub const Engine = struct {
         }
     }
 
+    /// 按逻辑名加载 f32 向量；GGUF 缺少逻辑名时尝试别名（见 `tensorAlias`）。
+    fn loadVecAlias(ex: backend.Exec, loaded_ptr: *const model_source.ModelSource.Loaded, a: std.mem.Allocator, name: []const u8, alias_buf: []u8) !backend.Buf {
+        return ex.loadVecF32(name) catch |err| {
+            if (err != error.MissingTensor) return err;
+            const alias = tensorAlias(name) orelse return err;
+            const alt = aliasName(alias_buf, name, alias[0], alias[1]) orelse return err;
+            // 确保别名确实存在于模型源（否则沿用原始 MissingTensor）。
+            if ((try loaded_ptr.tensor(a, alt)) == null) return err;
+            return ex.loadVecF32(alt);
+        };
+    }
+
     fn initStage(e: *Engine, st: *Stage, loaded_ptr: *const model_source.ModelSource.Loaded, threads: usize) !void {
         const a = e.alloc;
         const cfg = &e.cfg;
@@ -891,6 +928,7 @@ pub const Engine = struct {
         for (0..n_local) |li| {
             const g_layer = st.layer_begin + @as(u32, @intCast(li));
             var b: [96]u8 = undefined;
+            var b2: [96]u8 = undefined;
             const nm = struct {
                 fn f(buf: []u8, comptime fmt: []const u8, idx: u32) []const u8 {
                     return std.fmt.bufPrint(buf, fmt, .{idx}) catch unreachable;
@@ -899,9 +937,9 @@ pub const Engine = struct {
             const lw = &st.layers[li];
             lw.* = .{
                 .attn_norm = try ex.loadVecF32(nm.f(&b, "blk.{d}.attn_norm.weight", g_layer)),
-                .attn_post_norm = try ex.loadVecF32(nm.f(&b, "blk.{d}.attn_post_norm.weight", g_layer)),
+                .attn_post_norm = try loadVecAlias(ex, loaded_ptr, a, nm.f(&b, "blk.{d}.attn_post_norm.weight", g_layer), &b2),
                 .ffn_norm = try ex.loadVecF32(nm.f(&b, "blk.{d}.ffn_norm.weight", g_layer)),
-                .ffn_post_norm = try ex.loadVecF32(nm.f(&b, "blk.{d}.ffn_post_norm.weight", g_layer)),
+                .ffn_post_norm = try loadVecAlias(ex, loaded_ptr, a, nm.f(&b, "blk.{d}.ffn_post_norm.weight", g_layer), &b2),
                 .attn_q_norm = try ex.loadVecF32(nm.f(&b, "blk.{d}.attn_q_norm.weight", g_layer)),
                 .attn_k_norm = try ex.loadVecF32(nm.f(&b, "blk.{d}.attn_k_norm.weight", g_layer)),
                 .attn_q = try ex.loadLinear(nm.f(&b, "blk.{d}.attn_q.weight", g_layer)),
