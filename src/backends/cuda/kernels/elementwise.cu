@@ -862,3 +862,77 @@ extern "C" int wk_launch_scatter_routed_rows(float *dst, const float *src, const
     wk_scatter_routed_rows<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dst, src, positions, width, total);
     return (int)cudaGetLastError();
 }
+
+// ---- 通用行搬运 / 动态分组卷积（DFlash2 草稿模型用） -----------------------
+// 行搬运：把 `rows` 行（每行 `width` 个 f32）从连续源写到目标每行跨距
+// `dst_stride` 的位置（特征拼接：把一层 residual 写进 [rows][taps*d] 的一列）。
+static __global__ void wk_copy_rows_strided_kernel(float *__restrict__ dst, const float *__restrict__ src,
+                                                   int rows, int width, int dst_stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = rows * width;
+    if (i >= total) return;
+    const int r = i / width, c = i % width;
+    dst[(size_t)r * dst_stride + c] = src[i];
+}
+extern "C" int wk_launch_copy_rows_strided(float *dst, const float *src, int rows, int width,
+                                           int dst_stride, void *stream_v) {
+    if (rows <= 0 || width <= 0) return (int)cudaSuccess;
+    const int total = rows * width;
+    wk_copy_rows_strided_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream_v>>>(
+        dst, src, rows, width, dst_stride);
+    return (int)cudaGetLastError();
+}
+
+// 环形写：`src` 连续 `rows` 行写到 `dst` 环（`cap` 行）的 `pos % cap` 起。
+static __global__ void wk_ring_write_kernel(float *__restrict__ dst, const float *__restrict__ src,
+                                            int pos, int rows, int width, int cap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = rows * width;
+    if (i >= total) return;
+    const int r = i / width, c = i % width;
+    const int slot = (pos + r) % cap;
+    dst[(size_t)slot * width + c] = src[i];
+}
+extern "C" int wk_launch_ring_write(float *dst, const float *src, int pos, int rows,
+                                    int width, int cap, void *stream_v) {
+    if (rows <= 0 || width <= 0 || cap <= 0) return (int)cudaSuccess;
+    const int total = rows * width;
+    wk_ring_write_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream_v>>>(
+        dst, src, pos, rows, width, cap);
+    return (int)cudaGetLastError();
+}
+
+// 动态分组 token 卷积（DFlash2 `build_dflash2_conv` 的逐元素形式）：
+//   out[p, c] = Σ_{tap=0..min(kernel-1, p)} ( coeff[p, side, tap, c/group_size]
+//                                            + base[side, tap, c] ) * hidden[p - tap, c]
+// coeff 每 token 一段 `2*kernel*groups`（布局 [side][tap][group]），base 为
+// [side][tap][hidden]。
+static __global__ void wk_token_conv_kernel(float *__restrict__ out, const float *__restrict__ hidden,
+                                            const float *__restrict__ coeff, const float *__restrict__ base,
+                                            int rows, int hidden_size, int kernel, int groups, int side) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int p = blockIdx.y;
+    if (c >= hidden_size || p >= rows) return;
+    const int group_size = hidden_size / groups;
+    const int g = c / group_size;
+    const int per_tok = 2 * kernel * groups;
+    const int coeff_off = p * per_tok + side * kernel * groups + g;
+    const float *hrow = hidden + (size_t)p * hidden_size + c;
+    const float *brow = base + (size_t)side * kernel * hidden_size + c;
+    float acc = 0.0f;
+    const int taps = min(kernel, p + 1);
+    for (int tap = 0; tap < taps; ++tap) {
+        const float w = coeff[coeff_off + tap * groups] + brow[(size_t)tap * hidden_size];
+        acc = __fadd_rn(acc, __fmul_rn(w, hrow[-(size_t)tap * hidden_size]));
+    }
+    out[(size_t)p * hidden_size + c] = acc;
+}
+extern "C" int wk_launch_token_conv(float *out, const float *hidden, const float *coeff,
+                                    const float *base, int rows, int hidden_size, int kernel,
+                                    int groups, int side, void *stream_v) {
+    if (rows <= 0 || hidden_size <= 0 || kernel <= 0 || groups <= 0) return (int)cudaSuccess;
+    dim3 grid((hidden_size + 255) / 256, rows);
+    wk_token_conv_kernel<<<grid, 256, 0, (cudaStream_t)stream_v>>>(
+        out, hidden, coeff, base, rows, hidden_size, kernel, groups, side);
+    return (int)cudaGetLastError();
+}

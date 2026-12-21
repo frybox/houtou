@@ -47,6 +47,27 @@ pub fn bufRope(x: Buf, pos: u32, base: f32, rotary_dim: usize) void {
     applyRope(x.slice(), pos, base, rotary_dim);
 }
 
+/// 配对（interleaved）RoPE：旋转前 `rotary_dim` 内相邻的 (2j, 2j+1)。
+/// llama.cpp 的 `LLAMA_ROPE_TYPE_NORM` 语义；与 `applyRope`（rotate_half）是
+/// 同一旋转在两种坐标排列下的写法。
+pub fn applyRopePairs(x: []f32, pos: u32, base: f32, rotary_dim: usize) void {
+    std.debug.assert(rotary_dim % 2 == 0 and rotary_dim <= x.len);
+    const half = rotary_dim / 2;
+    for (0..half) |j| {
+        const theta = @as(f32, @floatFromInt(pos)) *
+            std.math.pow(f32, base, -@as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(rotary_dim)));
+        const c = @cos(theta);
+        const s = @sin(theta);
+        const a = x[2 * j];
+        const b = x[2 * j + 1];
+        x[2 * j] = a * c - b * s;
+        x[2 * j + 1] = a * s + b * c;
+    }
+}
+pub fn bufRopePairs(x: Buf, pos: u32, base: f32, rotary_dim: usize) void {
+    applyRopePairs(x.slice(), pos, base, rotary_dim);
+}
+
 pub fn bufRope64(x: Buf, pos: u32, base: f32) void { applyRope64(x.slice(), pos, base); }
 pub fn bufL2norm(x: Buf) void { l2norm(x.slice()); }
 pub fn bufScaleVec(x: Buf, s: f32) void { scaleVec(x.slice(), s); }

@@ -37,6 +37,7 @@ const backend = @import("../backend.zig");
 const backend_cpu = @import("../backends/cpu/backend.zig");
 const sampler = @import("../sampler.zig");
 const common = @import("common.zig");
+const dflash2 = @import("drafts/dflash2.zig");
 const Io = std.Io;
 
 const Buf = backend.Buf;
@@ -296,6 +297,10 @@ const Job = struct {
     n: usize = 0,
     pos0: u32 = 0,
     want_logits: bool = false,
+    /// 验证批：对全部 `n` 行写 logits 到 `Stage.logits_rows`（草稿验证用）。
+    all_logits: bool = false,
+    /// 草稿验证批不在这里自动 ingest（由调用方按接受前缀 ingest）。
+    skip_ingest: bool = false,
     hidden: []f32,
 };
 
@@ -423,6 +428,10 @@ const Stage = struct {
 
     logits: Buf = Buf.empty,
     sample_scratch: Buf = Buf.empty,
+    /// 草稿验证：全部行的 logits 与归一化行（`verify_rows * vocab/hidden`）。
+    logits_rows: Buf = Buf.empty,
+    norm_rows: Buf = Buf.empty,
+    verify_rows: usize = 0,
 
     in_q: JobQueue = .{},
     thread: ?std.Thread = null,
@@ -449,6 +458,9 @@ pub const Engine = struct {
     chunk: usize = default_chunk,
     plan: StagePlan = .{ .devices = &.{}, .begin = &.{}, .end = &.{}, .embed_stage = null, .head_stage = null, .usage = &.{} },
     stages: []*Stage = &.{},
+    /// DFlash2 草稿（`--dspark`）；仅单 stage 且 embed/head 都在设备上时可用。
+    draft: ?*dflash2.Model = null,
+    draft_max: usize = 1,
 
     jobs: []*Job = &.{},
     free_q: JobQueue = undefined,
@@ -821,6 +833,27 @@ pub const Engine = struct {
         e.head_host_scratch = &.{};
     }
 
+    /// 加载 DFlash2 草稿（`--dspark`）。只支持单 stage 且 embed / head 都在
+    /// 该 stage 设备上（草稿要复用 target 的 token_embd 与 lm_head）。
+    pub fn loadDraft(e: *Engine, path: []const u8, threads: usize) !void {
+        if (e.draft != null) return error.DraftAlreadyLoaded;
+        if (e.stages.len != 1) return error.UnsupportedDraftLayout;
+        const st = e.stages[0];
+        if (st.embed == null or st.output_weight == null) return error.UnsupportedDraftLayout;
+        const device: i32 = if (e.kind == .cuda) st.device else -1;
+        const m = try dflash2.Model.init(e.alloc, e.io, path, e.kind, device, threads, e.cfg.hidden, e.cfg.vocab, e.chunk);
+        errdefer {
+            m.deinit();
+            e.alloc.destroy(m);
+        }
+        const max_rows = @min(m.cfg.block_size, e.chunk);
+        if (max_rows < 2) return error.UnsupportedDraftLayout;
+        st.logits_rows = try st.exec.allocBuf(max_rows * e.cfg.vocab);
+        st.norm_rows = try st.exec.allocBuf(max_rows * e.cfg.hidden);
+        st.verify_rows = max_rows;
+        e.draft = m;
+    }
+
     fn stopThreads(e: *Engine) void {
         for (e.stages) |s| {
             if (s.in_q.items.len != 0) s.in_q.close();
@@ -856,6 +889,11 @@ pub const Engine = struct {
             }
             e.alloc.free(e.stages);
             e.stages = &.{};
+        }
+        if (e.draft) |dr| {
+            dr.deinit();
+            e.alloc.destroy(dr);
+            e.draft = null;
         }
         e.deinitHostFallback();
         e.freePlan();
@@ -1119,6 +1157,141 @@ pub const Engine = struct {
         return @intCast(e.max_seq);
     }
 
+    /// 提交一个验证批（rows 行、位置 pos0..pos0+rows-1），全部行的 argmax
+    /// 写回 `y[0..rows]`。只有单 stage、ads 在设备上的草稿路径会调用。
+    fn verifyBatch(e: *Engine, tokens: []const u32, pos0: usize, y: []u32) !void {
+        const st = e.stages[0];
+        const rows = tokens.len;
+        if (rows == 0 or rows > st.verify_rows or rows > st.verify_rows) return error.InvalidBatchSize;
+        const j = e.free_q.pop() orelse return error.JobPoolExhausted;
+        j.n = rows;
+        j.pos0 = @intCast(pos0);
+        j.want_logits = true;
+        j.all_logits = true;
+        j.skip_ingest = true;
+        @memcpy(j.tokens[0..rows], tokens);
+        st.in_q.push(j);
+        const done = e.done_q.pop() orelse return error.JobPoolExhausted;
+        e.free_q.push(done);
+        st.exec.argmaxRows(backend.StepCtx{}, st.logits_rows.span(0, rows * e.cfg.vocab), rows, y[0..rows]);
+    }
+
+    /// DFlash2 草稿的贪心推测解码：prefill 之后每轮草稿提议 + target 批量验证，
+    /// 输出与普通贪心解码逐 token 一致（草稿只省时间，不改变序列）。
+    fn generateDraft(
+        e: *Engine,
+        a: std.mem.Allocator,
+        prompt: []const u32,
+        n: usize,
+        progress: ?*const fn (?*anyopaque, u32) void,
+        ctx: ?*anyopaque,
+        halt: ?*const bool,
+    ) !common.GenResult {
+        const io = e.io;
+        const dr = e.draft.?;
+        const st = e.stages[0];
+        const start_ts = Io.Clock.Timestamp.now(io, .awake);
+        _ = e.prefill(prompt);
+        const mid_ts = Io.Clock.Timestamp.now(io, .awake);
+
+        var gen: std.ArrayList(u32) = .empty;
+        errdefer gen.deinit(a);
+        var next: u32 = e.sample();
+        var pos0: usize = prompt.len;
+        var eos = false;
+        var hit_limit = false;
+        var rounds: usize = 0;
+        var proposed: usize = 0;
+        var accepted: usize = 0;
+        var pos_reached: [64]usize = @splat(0);
+        var chain: [64]u32 = undefined;
+        var inputs: [64]u32 = undefined;
+        var y: [64]u32 = undefined;
+
+        outer: while (gen.items.len < n) {
+            if (pos0 >= e.limit) {
+                hit_limit = true;
+                break;
+            }
+            if (next == e.cfg.eos_token_id) {
+                eos = true;
+                break;
+            }
+            try gen.append(a, next);
+            if (progress) |cb| cb(ctx, next);
+            if (gen.items.len == n) break;
+            if (halt != null and halt.?.*) break;
+
+            const avail = e.limit - pos0;
+            const max_rows = @min(st.verify_rows, avail);
+            const max_chain = if (max_rows >= 2) @min(e.draft_max, @min(max_rows, dr.cfg.block_size) - 1) else 0;
+            if (max_chain == 0) {
+                // 上下文只剩最后一个位置：退化为单 token step（仍要更新草稿上下文）。
+                e.step(next, @intCast(pos0));
+                dr.ingest(pos0, 0, 1) catch {};
+                pos0 += 1;
+                next = e.sample();
+                continue;
+            }
+            const k = blk: {
+                const kk = dr.propose(st.exec, backend.StepCtx{}, st.embed.?, st.output_weight.?, pos0, next, chain[0..max_chain]) catch |err| {
+                    std.debug.print("[muse-glimmer] draft propose 失败：{s}\\n", .{@errorName(err)});
+                    break :blk 0;
+                };
+                break :blk kk;
+            };
+            if (k == 0) {
+                e.step(next, @intCast(pos0));
+                dr.ingest(pos0, 0, 1) catch {};
+                pos0 += 1;
+                next = e.sample();
+                continue;
+            }
+            inputs[0] = next;
+            @memcpy(inputs[1 .. k + 1], chain[0..k]);
+            try e.verifyBatch(inputs[0 .. k + 1], pos0, y[0 .. k + 1]);
+            var m: usize = 0;
+            while (m < k and y[m] == chain[m]) : (m += 1) {}
+            const next_after: u32 = if (m == k) y[k] else y[m];
+            rounds += 1;
+            proposed += k;
+            accepted += m;
+            if (m < pos_reached.len) pos_reached[m] += 1;
+            // 已提交 = 本轮处理的 next（pos0）加上接受的 m 个草稿，共 m+1 行特征。
+            dr.ingest(pos0, 0, m + 1) catch |err| {
+                std.debug.print("[muse-glimmer] draft ingest 失败：{s}\\n", .{@errorName(err)});
+            };
+            for (chain[0..m]) |tok| {
+                if (tok == e.cfg.eos_token_id) {
+                    eos = true;
+                    break :outer;
+                }
+                try gen.append(a, tok);
+                if (progress) |cb| cb(ctx, tok);
+                if (gen.items.len == n) break :outer;
+                if (halt != null and halt.?.*) break :outer;
+            }
+            pos0 += m + 1;
+            next = next_after;
+        }
+        const end_ts = Io.Clock.Timestamp.now(io, .awake);
+        const prefill_ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6;
+        const decode_ms: f64 = @as(f64, @floatFromInt(mid_ts.durationTo(end_ts).raw.nanoseconds)) / 1e6;
+        const total = gen.items.len;
+        return .{
+            .tokens = try gen.toOwnedSlice(a),
+            .prefill_ms = prefill_ms,
+            .decode_ms = decode_ms,
+            .ms_per_token = decode_ms / @as(f64, @floatFromInt(@max(total, 1))),
+            .hit_eos = eos,
+            .hit_context_limit = !eos and hit_limit,
+            .spec_proposed = proposed,
+            .spec_accepted = accepted,
+            .spec_rounds = rounds,
+            .spec_pos_reached = pos_reached,
+        };
+    }
+
     pub fn generate(
         e: *Engine,
         a: std.mem.Allocator,
@@ -1143,6 +1316,10 @@ pub const Engine = struct {
     ) !common.GenResult {
         _ = next_position;
         if (rows.len != 0) return error.UnsupportedImageInput;
+        if (e.draft != null and e.sampler.temperature <= 0) {
+            if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
+            return e.generateDraft(a, prompt, n, on_token, ctx, halt);
+        }
         return common.generateUntil(e.driver(), a, e.io, prompt, n, on_token, ctx, halt);
     }
 };
@@ -1221,6 +1398,7 @@ fn layerDecode(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos
     const mh = st.mlp_h.span(0, n_ff);
     const mh1 = st.mlp_h1.span(0, n_ff);
 
+    if (st.engine.draft) |dr| if (dr.tapIndex(global_layer)) |ti| dr.captureTap(ex, g, ti, x, 1);
     // ---- 注意力 ----
     ex.rmsnorm(g, x1, x, lw.attn_norm, c.rms_eps);
     ex.matvec(g, q, lw.attn_q, x1);
@@ -1230,8 +1408,9 @@ fn layerDecode(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos
     ex.rmsnormRows(g, k, k, lw.attn_k_norm, kv_heads, c.rms_eps);
     // 仅滑动层做 RoPE；全注意力层是 NoPE（llama.cpp: rope_pattern = is_swa_impl）
     if (c.sliding[global_layer]) {
-        ex.ropeRows(g, q, pos, c.rope_theta, 1, heads, hd, hd);
-        ex.ropeRows(g, k, pos, c.rope_theta, 1, kv_heads, hd, hd);
+        // GGUF 转换已把 Q/K 重排成 interleaved（NORM）布局，配对旋转。
+        ex.ropeRowsPairs(g, q, pos, c.rope_theta, 1, heads, hd, hd);
+        ex.ropeRowsPairs(g, k, pos, c.rope_theta, 1, kv_heads, hd, hd);
     }
     const cache = st.kv[li];
     ex.kvAppend(g, cache.k, k, pos, kv_dim, 1);
@@ -1279,6 +1458,7 @@ fn layerChunk(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos0
     const mh = st.mlpK.span(0, k * n_ff);
     const mh1 = st.mlpK1.span(0, k * n_ff);
 
+    if (st.engine.draft) |dr| if (dr.tapIndex(global_layer)) |ti| dr.captureTap(ex, g, ti, x, k);
     ex.rmsnormRows(g, x1, x, lw.attn_norm, k, c.rms_eps);
     ex.matvecBatchK(g, q, lw.attn_q, x1, k);
     ex.matvecBatchK(g, kk, lw.attn_k, x1, k);
@@ -1287,8 +1467,8 @@ fn layerChunk(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos0
     ex.rmsnormRows(g, q, q, lw.attn_q_norm, k * heads, c.rms_eps);
     ex.rmsnormRows(g, kk, kk, lw.attn_k_norm, k * kv_heads, c.rms_eps);
     if (c.sliding[global_layer]) {
-        ex.ropeRows(g, q, pos0, c.rope_theta, k, heads, hd, hd);
-        ex.ropeRows(g, kk, pos0, c.rope_theta, k, kv_heads, hd, hd);
+        ex.ropeRowsPairs(g, q, pos0, c.rope_theta, k, heads, hd, hd);
+        ex.ropeRowsPairs(g, kk, pos0, c.rope_theta, k, kv_heads, hd, hd);
     }
     const cache = st.kv[li];
     ex.kvAppend(g, cache.k, kk, pos0, kv_dim, k);
@@ -1320,6 +1500,26 @@ fn headDevice(st: *Stage, g: backend.StepCtx, last_row: Buf) void {
     ex.matvec(g, st.logits, st.output_weight.?, normed);
     if (c.logit_scale != 1.0) ex.scaleVec(g, st.logits, c.logit_scale);
     if (c.logit_softcap > 0) ex.softcap(g, st.logits, c.logit_softcap);
+}
+
+/// 草稿验证：对 `rows` 行都计算 output_norm + lm_head + scale/softcap，写入
+/// `st.logits_rows`（`rows * vocab`）；仅 head 在设备（`st.output_weight`）时可用。
+fn verifyHeadDevice(st: *Stage, g: backend.StepCtx, rows: usize) void {
+    const e = st.engine;
+    const c = &e.cfg;
+    const hidden: usize = c.hidden;
+    const vocab: usize = c.vocab;
+    const ex = st.exec;
+    const xk = st.xK;
+    for (0..rows) |r| {
+        const xrow = xk.span(r * hidden, hidden);
+        const normed = st.norm_rows.span(r * hidden, hidden);
+        const logits = st.logits_rows.span(r * vocab, vocab);
+        ex.rmsnorm(g, normed, xrow, st.output_norm, c.rms_eps);
+        ex.matvec(g, logits, st.output_weight.?, normed);
+        if (c.logit_scale != 1.0) ex.scaleVec(g, logits, c.logit_scale);
+        if (c.logit_softcap > 0) ex.softcap(g, logits, c.logit_softcap);
+    }
 }
 
 /// head 落在 host 时的末 stage 输出：设备上做 output_norm，拷回 host 后由
@@ -1389,10 +1589,20 @@ fn forwardChunk(st: *Stage, g: backend.StepCtx, job: *Job) void {
     for (st.layers, 0..) |_, li| {
         layerChunk(st, g, li, st.layer_begin + @as(u32, @intCast(li)), job.pos0, k);
     }
+    // 草稿上下文注入：本块已提交位置的 target 层特征写入草稿 KV。
+    if (e.draft) |dr| {
+        if (!job.skip_ingest) dr.ingest(job.pos0, 0, k) catch |err| {
+            std.debug.print("[muse-glimmer] draft ingest 失败：{s}\n", .{@errorName(err)});
+        };
+    }
     if (st.is_last) {
         if (job.want_logits) {
-            const last_row = st.xK.span((k - 1) * hidden, hidden);
-            if (st.has_head) headDevice(st, g, last_row) else headHostLast(e, st, g, last_row);
+            if (job.all_logits) {
+                if (st.has_head) verifyHeadDevice(st, g, k) else headHostLast(e, st, g, st.xK.span((k - 1) * hidden, hidden));
+            } else {
+                const last_row = st.xK.span((k - 1) * hidden, hidden);
+                if (st.has_head) headDevice(st, g, last_row) else headHostLast(e, st, g, last_row);
+            }
         }
     } else {
         ex.copyOut(g, job.hidden[0 .. k * hidden], xk);

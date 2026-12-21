@@ -81,7 +81,7 @@ pub const Engine = union(Architecture) {
         if (opts.no_stage and arch != .qwen4exp) return error.UnsupportedOption;
         if (opts.batch_k) |bk| if (arch != .qwen4exp or bk == 0 or bk > 32768) return error.UnsupportedOption;
         if (opts.draft_max != null and opts.draft_path == null) return error.DraftPathRequired;
-        if (opts.draft_path != null and arch != .inkling2_loop) return error.UnsupportedDraftArchitecture;
+        if (opts.draft_path != null and arch != .inkling2_loop and arch != .muse_glimmer) return error.UnsupportedDraftArchitecture;
         switch (arch) {
             .qwen3 => self.* = .{ .qwen3 = try qwen3.Engine.load(arena, path, io, opts.threads, opts.backend_kind, .f16, qwen3.Engine.max_seq) },
             .qwen35 => {
@@ -112,6 +112,8 @@ pub const Engine = union(Architecture) {
                 self.* = .{ .muse_glimmer = undefined };
                 try self.muse_glimmer.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.context_size);
                 errdefer self.muse_glimmer.deinit();
+                if (opts.draft_path) |draft| try self.muse_glimmer.loadDraft(draft, opts.threads);
+                if (opts.draft_max) |limit| self.muse_glimmer.draft_max = limit;
             },
         }
         switch (self.*) {

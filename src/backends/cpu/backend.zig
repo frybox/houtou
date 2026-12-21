@@ -1348,6 +1348,19 @@ pub const CpuBackend = struct {
         }
     }
 
+    fn vRopeRowsPairs(g: backend.StepCtx, ctx: *anyopaque, x: Buf, pos: u32, base: f32, rows_in: usize, heads: usize, hd: usize, rotary_dim: usize) void {
+        _ = g;
+        _ = ctx;
+        const row_len = heads * hd;
+        std.debug.assert(row_len != 0 and x.len % row_len == 0 and x.len / row_len == rows_in);
+        std.debug.assert(hd >= rotary_dim and rotary_dim >= 2);
+        for (0..rows_in) |r| {
+            const tpos = pos + @as(u32, @intCast(r));
+            for (0..heads) |h|
+                ew.bufRopePairs(x.span(r * row_len + h * hd, hd), tpos, base, rotary_dim);
+        }
+    }
+
     fn vL2norm(g: backend.StepCtx, ctx: *anyopaque, x: Buf) void {
         _ = g;
         _ = ctx;
@@ -1491,6 +1504,97 @@ pub const CpuBackend = struct {
                    gout: Buf, slot: usize, heads: usize, gqa: usize, hd: usize,
                    kv_dim: usize, scale: f32) void {
         vAttnDecodeWindow(g, ctx, q, gate, kcache, vcache, att, gout, slot, 0, heads, gqa, hd, kv_dim, scale);
+    }
+
+    fn vCopyRowsStrided(g: backend.StepCtx, ctx: *anyopaque, dst: Buf, src: Buf, rows: usize, width: usize, dst_stride: usize) void {
+        _ = g;
+        _ = ctx;
+        const d = dst.slice();
+        const s = src.slice();
+        for (0..rows) |r| {
+            @memcpy(d[r * dst_stride ..][0..width], s[r * width ..][0..width]);
+        }
+    }
+
+    fn vRingWrite(g: backend.StepCtx, ctx: *anyopaque, dst: Buf, src: Buf, pos: usize, rows: usize, width: usize, cap: usize) void {
+        _ = g;
+        _ = ctx;
+        const d = dst.slice();
+        const s = src.slice();
+        for (0..rows) |r| {
+            const slot = (pos + r) % cap;
+            @memcpy(d[slot * width ..][0..width], s[r * width ..][0..width]);
+        }
+    }
+
+    fn vTokenConv(g: backend.StepCtx, ctx: *anyopaque, out: Buf, hidden: Buf, coeff: Buf, base: Buf, rows: usize, hidden_size: usize, kernel: usize, groups: usize, side: usize) void {
+        _ = g;
+        _ = ctx;
+        const o = out.slice();
+        const h = hidden.slice();
+        const co = coeff.slice();
+        const ba = base.slice();
+        const group_size = hidden_size / groups;
+        const per_tok = 2 * kernel * groups;
+        for (0..rows) |p| {
+            const taps = @min(kernel, p + 1);
+            for (0..hidden_size) |c| {
+                var acc: f32 = 0;
+                const grp = c / group_size;
+                for (0..taps) |tap| {
+                    const w = co[p * per_tok + side * kernel * groups + tap * groups + grp] +
+                        ba[side * kernel * hidden_size + tap * hidden_size + c];
+                    acc += w * h[(p - tap) * hidden_size + c];
+                }
+                o[p * hidden_size + c] = acc;
+            }
+        }
+    }
+
+    fn vAttnBlock(g: backend.StepCtx, ctx: *anyopaque, q: Buf, kcache: Buf, vcache: Buf, out: Buf, pos0: usize, rows: usize, window: usize, ring_cap: usize, heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) void {
+        _ = g;
+        _ = ctx;
+        const qs = q.slice();
+        const ks = kcache.slice();
+        const vs = vcache.slice();
+        const os = out.slice();
+        const row_len = heads * hd;
+        const vis_end = pos0 + rows;
+        for (0..rows) |t| {
+            const p1 = pos0 + t;
+            const start = if (window > 0 and p1 + 1 > window) p1 + 1 - window else 0;
+            const n = vis_end - start;
+            for (0..heads) |h| {
+                const kvh = h / gqa;
+                const scores = std.heap.page_allocator.alloc(f32, n) catch continue;
+                defer std.heap.page_allocator.free(scores);
+                var peak: f32 = -std.math.inf(f32);
+                for (0..n) |ti| {
+                    const key = start + ti;
+                    const slot = if (ring_cap > 0) key % ring_cap else key;
+                    var dot: f32 = 0;
+                    for (0..hd) |j| {
+                        dot += qs[t * row_len + h * hd + j] * ks[slot * kv_dim + kvh * hd + j];
+                    }
+                    scores[ti] = dot * scale;
+                    peak = @max(peak, scores[ti]);
+                }
+                var mass: f32 = 0;
+                for (scores) |*sc| {
+                    sc.* = @exp(sc.* - peak);
+                    mass += sc.*;
+                }
+                for (0..hd) |j| {
+                    var acc: f32 = 0;
+                    for (0..n) |ti| {
+                        const key = start + ti;
+                        const slot = if (ring_cap > 0) key % ring_cap else key;
+                        acc += scores[ti] / mass * vs[slot * kv_dim + kvh * hd + j];
+                    }
+                    os[t * row_len + h * hd + j] = acc;
+                }
+            }
+        }
     }
 
     fn vAttnDecodeWindow(g: backend.StepCtx, ctx: *anyopaque, q: Buf, gate: Buf, kcache: Buf, vcache: Buf, att: Buf,
@@ -1855,6 +1959,10 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .allocScratchK = vAllocScratchK,
         .freeScratch = vFreeScratch,
         .copyRowsCtl = vCopyRowsCtl,
+        .copyRowsStrided = vCopyRowsStrided,
+        .ringWrite = vRingWrite,
+        .tokenConv = vTokenConv,
+        .attnBlock = vAttnBlock,
         .dequantRow = vDequantRow,
         .dequantRows = vDequantRows,
         .matvec = vMatvec,
@@ -1866,6 +1974,7 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .rope64 = vRope64,
         .rope64Rows = vRope64Rows,
         .ropeRows = vRopeRows,
+        .ropeRowsPairs = vRopeRowsPairs,
         .l2norm = vL2norm,
         .l2normRows = vL2normRows,
         .scaleVec = vScaleVec,

@@ -521,6 +521,10 @@ pub const Exec = struct {
         /// a parameter there would invalidate every captured node.  Backends
         /// that do not implement this may fall back to their CPU twin.
         ropeRows: *const fn (g: StepCtx, ctx: *anyopaque, x: Buf, pos: u32, base: f32, rows: usize, heads: usize, hd: usize, rotary_dim: usize) void,
+        /// 配对（interleaved）RoPE：与 `ropeRows` 相同的行/头形状，但旋转的是
+        /// 每个头 `rotary_dim` 内相邻的 (2j, 2j+1)，对应 llama.cpp
+        /// `LLAMA_ROPE_TYPE_NORM`（GGUF 转换后的 Q/K 布局）。
+        ropeRowsPairs: *const fn (g: StepCtx, ctx: *anyopaque, x: Buf, pos: u32, base: f32, rows: usize, heads: usize, hd: usize, rotary_dim: usize) void,
         /// x *= rsqrt(sum(x^2) + 1e-6)
         l2norm: *const fn (g: StepCtx, ctx: *anyopaque, x: Buf) void,
         /// x *= s
@@ -716,6 +720,22 @@ pub const Exec = struct {
         /// 的上界。行数走**设备控制块**，所以录进图之后 k 变化仍然正确 ——
         /// `copyRange` 的长度是主机实参，会被烘死成录制那一轮的 k。
         copyRowsCtl: *const fn (g: StepCtx, ctx: *anyopaque, dst: Buf, src: Buf, row_elems: usize) void,
+        /// 行搬运：`rows` 行每行 `width` 个 f32，从连续 `src` 写到目标
+        /// 每行跨距 `dst_stride` 的位置（特征拼接等）。`dst` 的指针是第 0 行
+        /// 的起始位置，总容量由调用方保证。
+        copyRowsStrided: *const fn (g: StepCtx, ctx: *anyopaque, dst: Buf, src: Buf, rows: usize, width: usize, dst_stride: usize) void,
+        /// 环形写：`src` 连续 `rows` 行每行 `width` 个 f32 写到 `dst`（`cap` 行的环）
+        /// 的位置 `pos % cap` 起，回绕覆盖。
+        ringWrite: *const fn (g: StepCtx, ctx: *anyopaque, dst: Buf, src: Buf, pos: usize, rows: usize, width: usize, cap: usize) void,
+        /// 动态分组 token 卷积（DFlash2）：对 `rows` 个连续 token，通道 c 在行 p 的
+        /// 输出为 Σ_{tap<=p} (coeff[p, side, tap, c/group_size] + base[side, tap, c])
+        /// * hidden[p - tap, c]。coeff 每 token 一段 `2*kernel*groups`（[side][tap][group]），
+        /// base 为 `[2][kernel][hidden_size]`。
+        tokenConv: *const fn (g: StepCtx, ctx: *anyopaque, out: Buf, hidden: Buf, coeff: Buf, base: Buf, rows: usize, hidden_size: usize, kernel: usize, groups: usize, side: usize) void,
+        /// 块内非因果滑动窗口注意力（DFlash2 草稿）：行 t（位置 `pos0+t`）可见
+        /// key 位置 `[max(0, pos0+t+1-window), pos0+rows)`，K/V 为 f32，可按
+        /// `ring_cap` 回绕；无 sigmoid gate。`q`/`out` 为 `rows * heads * hd`。
+        attnBlock: *const fn (g: StepCtx, ctx: *anyopaque, q: Buf, kcache: Buf, vcache: Buf, out: Buf, pos0: usize, rows: usize, window: usize, ring_cap: usize, heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) void,
         /// `copyRange` whose destination advances once per token: the KV cache
         /// append, `dst = cache.k/v + slot * kv_dim`.
         ///
@@ -989,6 +1009,10 @@ pub const Exec = struct {
     pub fn ropeRows(self: Exec, g: StepCtx, x: Buf, pos: u32, base: f32, rows: usize, heads: usize, hd: usize, rotary_dim: usize) void {
         self.vtable.ropeRows(g, self.ptr, x, pos, base, rows, heads, hd, rotary_dim);
     }
+    /// 配对（interleaved）RoPE，见 `VTable.ropeRowsPairs`。
+    pub fn ropeRowsPairs(self: Exec, g: StepCtx, x: Buf, pos: u32, base: f32, rows: usize, heads: usize, hd: usize, rotary_dim: usize) void {
+        self.vtable.ropeRowsPairs(g, self.ptr, x, pos, base, rows, heads, hd, rotary_dim);
+    }
     pub fn l2norm(self: Exec, g: StepCtx, x: Buf) void {
         self.vtable.l2norm(g, self.ptr, x);
     }
@@ -1104,6 +1128,22 @@ pub const Exec = struct {
     /// 拷贝 `g.ctl.rows` 行（每行 `row_elems` 个 f32），行数取设备控制块。
     pub fn copyRowsCtl(self: Exec, g: StepCtx, dst: Buf, src: Buf, row_elems: usize) void {
         self.vtable.copyRowsCtl(g, self.ptr, dst, src, row_elems);
+    }
+    /// 行搬运（跨距目标），见 `VTable.copyRowsStrided`。
+    pub fn copyRowsStrided(self: Exec, g: StepCtx, dst: Buf, src: Buf, rows: usize, width: usize, dst_stride: usize) void {
+        self.vtable.copyRowsStrided(g, self.ptr, dst, src, rows, width, dst_stride);
+    }
+    /// 环形写，见 `VTable.ringWrite`。
+    pub fn ringWrite(self: Exec, g: StepCtx, dst: Buf, src: Buf, pos: usize, rows: usize, width: usize, cap: usize) void {
+        self.vtable.ringWrite(g, self.ptr, dst, src, pos, rows, width, cap);
+    }
+    /// 动态分组 token 卷积（DFlash2），见 `VTable.tokenConv`。
+    pub fn tokenConv(self: Exec, g: StepCtx, out: Buf, hidden: Buf, coeff: Buf, base: Buf, rows: usize, hidden_size: usize, kernel: usize, groups: usize, side: usize) void {
+        self.vtable.tokenConv(g, self.ptr, out, hidden, coeff, base, rows, hidden_size, kernel, groups, side);
+    }
+    /// 块内非因果滑动窗口注意力，见 `VTable.attnBlock`。
+    pub fn attnBlock(self: Exec, g: StepCtx, q: Buf, kcache: Buf, vcache: Buf, out: Buf, pos0: usize, rows: usize, window: usize, ring_cap: usize, heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) void {
+        self.vtable.attnBlock(g, self.ptr, q, kcache, vcache, out, pos0, rows, window, ring_cap, heads, gqa, hd, kv_dim, scale);
     }
 
     /// Device -> host copy into a plain host slice.

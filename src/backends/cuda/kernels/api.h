@@ -314,6 +314,23 @@ void *wk_func_rope64_dpos(void);
 // accuracy contract applies (not bit-exact with the host, see rope.cu).
 int wk_launch_rope_rows_dim(float *d_x, int rows, int heads, int hd, int pos0,
                              float base, int rotary_dim, void *stream);
+// 配对（interleaved）RoPE：旋转每头前 rotary_dim 内相邻元素 (2j, 2j+1)。
+int wk_launch_rope_rows_pairs(float *d_x, int rows, int heads, int hd, int pos0,
+                              float base, int rotary_dim, void *stream);
+// 通用行搬运/环形写/动态分组卷积/块内非因果窗口注意力（DFlash2 草稿模型用）。
+int wk_launch_copy_rows_strided(float *dst, const float *src, int rows, int width,
+                                int dst_stride, void *stream);
+int wk_launch_ring_write(float *dst, const float *src, int pos, int rows,
+                         int width, int cap, void *stream);
+int wk_launch_token_conv(float *out, const float *hidden, const float *coeff,
+                         const float *base, int rows, int hidden_size, int kernel,
+                         int groups, int side, void *stream);
+int wk_launch_attn_block_flash(const float *d_q, const float *d_k, const float *d_v,
+                               float *d_out, float *d_partial, int pos0, int rows,
+                               int window, int ring_cap, int heads, int kv, int hd,
+                               int kv_dim, float scale, int splits, void *stream);
+
+
 
 // Row-batched twin of the above: `rows` rows x `heads` heads, rotating row r
 // at {pos+r, base} read from the same device channel.  Exists so decode can
@@ -493,6 +510,17 @@ int wk_launch_attn_chunk(const float *d_q, const float *d_gate,
                           float *d_gout, int slot0, int rows, int heads,
                           int gqa, int hd, int kv_dim, float scale,
                           int kv_kind, void *stream);
+
+// 长上下文全注意力 flash 路径（f16 KV、hd==128、heads/kv 为 8 的倍数）。
+// 每行 t（0..rows-1）的可见范围为 [max(0, pos0+t+1-window), pos0+t+1)，
+// window==0 表示整段因果前缀。部分结果写入 `d_partial`
+// （`rows * heads * splits * (hd + 2)` 个 float：未归一化输出 + peak + mass），
+// 内部再调用 merge 合并并乘 sigmoid gate 写入 `d_gout`。
+int wk_launch_attn_flash_full(const float *d_q, const float *d_gate,
+                              const float *d_kcache, const float *d_vcache,
+                              float *d_gout, float *d_partial, int pos0, int rows,
+                              int window, int heads, int kv, int hd, int kv_dim,
+                              float scale, int splits, void *stream);
 int wk_attn_chunk_max_rows(int slot0, int hd, int kv_kind);
 
 // `wk_launch_attn_chunk` 的 CUDA-graph 变体：起始行 `slot0` 从设备读

@@ -41,8 +41,9 @@ pub fn run(
                 "  -p  top-p / nucleus cutoff in (0,1); <=0 or >=1 = off (default)\n" ++
                 "  -s  PRNG seed for sampling (default 12345)\n" ++
                 "  --threads N  intra-op worker count (0 = default)\n" ++
+                "  --ctx-size N  context size (KV capacity, default 4096)\n" ++
                 "  --tokens-file FILE  comma or whitespace separated token IDs (run only)\n" ++
-                "  --dspark FILE  Inkling 2 Mini DSpark draft GGUF\n" ++
+                "  --dspark FILE  DSpark / DFlash2 draft GGUF（Muse-Glimmer 贪心推测解码）\n" ++
                 "  --draft-max N  maximum DSpark proposals per round (CUDA default 1, CPU default 2)\n" ++
                 "  --max-vram SIZE  Qwen4exp CUDA VRAM limit, e.g. 6GB or 6GiB\n" ++
                 "  --no-stage  Qwen4exp: disable multi-GPU pipeline parallelism\n" ++
@@ -77,7 +78,7 @@ pub fn run(
             opts.timings = true;
             continue;
         }
-        if ((opts.mode == .chat or tui_cmd) and std.mem.eql(u8, args[i], "--ctx-size")) {
+        if (std.mem.eql(u8, args[i], "--ctx-size")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.load.context_size = try std.fmt.parseInt(u32, args[i], 10);

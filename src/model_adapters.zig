@@ -1188,8 +1188,14 @@ pub fn museTensor(a: Allocator, st: *const safetensors.FileSet, root: std.json.V
     if (std.mem.eql(u8, rest, "attn_post_norm.weight")) return try museRawVec(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.post_attention_layernorm.weight", .{layer}), 1.0);
     if (std.mem.eql(u8, rest, "ffn_norm.weight")) return try museRawVec(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.pre_feedforward_layernorm.weight", .{layer}), 1.0);
     if (std.mem.eql(u8, rest, "ffn_post_norm.weight")) return try museRawVec(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.post_feedforward_layernorm.weight", .{layer}), 1.0);
-    if (std.mem.eql(u8, rest, "attn_q.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.q_proj.weight", .{layer}));
-    if (std.mem.eql(u8, rest, "attn_k.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.k_proj.weight", .{layer}));
+    if (std.mem.eql(u8, rest, "attn_q.weight") or std.mem.eql(u8, rest, "attn_k.weight")) {
+        const is_q = std.mem.eql(u8, rest, "attn_q.weight");
+        const raw = (try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.{s}.weight", .{ layer, if (is_q) "q_proj" else "k_proj" }))) orelse return null;
+        // HF rotate_half 布局 → llama.cpp 的 interleaved（NORM）布局，与转换脚本
+        // `_unpermute_for_rope` 一致；引擎侧统一用配对 RoPE。
+        const n_heads: usize = @intCast((if (is_q) cfgUint(cfg, "num_attention_heads") else cfgUint(cfg, "num_key_value_heads")) orelse return null);
+        return try museUnpermuteRopeRows(a, raw, n_heads, @intCast(head_dim));
+    }
     if (std.mem.eql(u8, rest, "attn_v.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.v_proj.weight", .{layer}));
     if (std.mem.eql(u8, rest, "attn_output.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.o_proj.weight", .{layer}));
     if (std.mem.eql(u8, rest, "attn_gate.weight")) return try museRawMatrix(a, st, try std.fmt.bufPrint(&lb, "layers.{d}.self_attn.gate_proj.weight", .{layer}));
@@ -1208,6 +1214,36 @@ pub fn museTensor(a: Allocator, st: *const safetensors.FileSet, root: std.json.V
         return .{ .data = std.mem.sliceAsBytes(out), .ttype = .f32, .dims = d1 };
     }
     return null;
+}
+
+/// 把 HF 的 rotate_half Q/K 行重排成 interleaved 行布局（NORM RoPE 约定）。
+/// TensorView 的数据是行主序 [rows=输出维][cols=输入维]。
+fn museUnpermuteRopeRows(a: Allocator, tv: TensorView, n_heads: usize, hd: usize) !TensorView {
+    if (tv.dims.len < 2) return error.InvalidTensorShape;
+    const cols: usize = @intCast(tv.dims[0]);
+    const rows: usize = @intCast(tv.dims[1]);
+    if (rows != n_heads * hd or hd % 2 != 0) return error.InvalidTensorShape;
+    const elem: usize = switch (tv.ttype) {
+        .f32 => 4,
+        .bf16, .f16 => 2,
+        else => return error.UnsupportedTensorType,
+    };
+    const row_bytes = cols * elem;
+    if (tv.data.len != row_bytes * rows) return error.InvalidTensorShape;
+    const out = try a.alloc(u8, tv.data.len);
+    const half = hd / 2;
+    for (0..n_heads) |h| {
+        for (0..half) |j| {
+            const src_lo = (h * hd + j) * row_bytes;
+            const src_hi = (h * hd + j + half) * row_bytes;
+            const dst_even = (h * hd + 2 * j) * row_bytes;
+            const dst_odd = (h * hd + 2 * j + 1) * row_bytes;
+            @memcpy(out[dst_even..][0..row_bytes], tv.data[src_lo..][0..row_bytes]);
+            @memcpy(out[dst_odd..][0..row_bytes], tv.data[src_hi..][0..row_bytes]);
+        }
+    }
+    const dims = try a.dupe(u64, tv.dims);
+    return .{ .data = out, .ttype = tv.ttype, .dims = dims };
 }
 
 fn museRawMatrix(a: Allocator, st: *const safetensors.FileSet, suffix: []const u8) !?TensorView {

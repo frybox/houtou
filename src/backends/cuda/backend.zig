@@ -194,6 +194,13 @@ const Kernels = struct {
     extern fn wk_launch_attn_chunk(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_attn_decode_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_attn_chunk_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    /// 长上下文全注意力 flash 路径：f16 KV、hd==128、heads/kv 为 8 的倍数。
+    extern fn wk_launch_attn_flash_full(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_copy_rows_strided(d_dst: ?[*]f32, d_src: ?[*]const f32, rows: c_int, width: c_int, dst_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_ring_write(d_dst: ?[*]f32, d_src: ?[*]const f32, pos: c_int, rows: c_int, width: c_int, cap: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    extern fn wk_launch_token_conv(d_out: ?[*]f32, d_hidden: ?[*]const f32, d_coeff: ?[*]const f32, d_base: ?[*]const f32, rows: c_int, hidden_size: c_int, kernel: c_int, groups: c_int, side: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    /// 块内非因果滑动窗口注意力（DFlash2 草稿）：f32 KV、可选环形缓存、无 gate。
+    extern fn wk_launch_attn_block_flash(d_q: ?[*]const f32, d_k: ?[*]const f32, d_v: ?[*]const f32, d_out: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, ring_cap: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_attn_chunk_max_rows(slot0: c_int, hd: c_int, kv_kind: c_int) callconv(.c) c_int;
     /// warp 分块 / 切分的 decode attention（实测数字见 api.h）。
     extern fn wk_launch_attn_decode_coal(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
@@ -221,6 +228,8 @@ const Kernels = struct {
     /// 转子嵌入，旋转宽度运行期可设（Qwen3 旋转整个头；Qwen3.5/3.8 旋 256 中的
     /// 64 个）。见 `api.h`。
     extern fn wk_launch_rope_rows_dim(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    /// 配对（interleaved）RoPE（NORM 布局）：旋转每头前 rotary_dim 内相邻对。
+    extern fn wk_launch_rope_rows_pairs(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_rope64_rows_dpos(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, d_dyn: ?*const anyopaque, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_func_rope64_rows_dpos() callconv(.c) ?*anyopaque;
     /// `wk_launch_rope64` 所发射的那个设备 kernel 的 host-stub 地址。捕获下来
@@ -253,6 +262,9 @@ const Kernels = struct {
 /// **325 GB/s**。
 ///
 /// `$WUKONG_CUDA_ATTN_SPLIT` 可以覆盖它（置 0 关闭，用于 A/B）。
+/// `attn.cu` 的 `WK_ATTN_MAX_ROWS`：原 decode/split kernel 可见行数上限。
+const attn_max_rows: usize = 8192;
+
 fn attnSplitFromEnv() usize {
     const v = cudart.getenv("WUKONG_CUDA_ATTN_SPLIT") orelse return 16;
     const n = std.fmt.parseInt(usize, std.mem.trim(u8, v, " \t"), 10) catch return 16;
@@ -383,6 +395,11 @@ const Launch = if (cuda_linked) struct {
     const attn_chunk = Kernels.wk_launch_attn_chunk;
     const attn_decode_window = Kernels.wk_launch_attn_decode_window;
     const attn_chunk_window = Kernels.wk_launch_attn_chunk_window;
+    const attn_flash_full = Kernels.wk_launch_attn_flash_full;
+    const copy_rows_strided = Kernels.wk_launch_copy_rows_strided;
+    const ring_write = Kernels.wk_launch_ring_write;
+    const token_conv = Kernels.wk_launch_token_conv;
+    const attn_block_flash = Kernels.wk_launch_attn_block_flash;
     const attn_chunk_max_rows = Kernels.wk_attn_chunk_max_rows;
     const attn_decode_dyn = Kernels.wk_launch_attn_decode_dyn;
     const attn_decode_coal = Kernels.wk_launch_attn_decode_coal;
@@ -412,6 +429,7 @@ const Launch = if (cuda_linked) struct {
     const rope64_setenv = Kernels.wk_launch_rope64_setenv;
     const rope64_rows = Kernels.wk_launch_rope64_rows;
     const rope_rows_dim = Kernels.wk_launch_rope_rows_dim;
+    const rope_rows_pairs = Kernels.wk_launch_rope_rows_pairs;
     const rope64_rows_dpos = Kernels.wk_launch_rope64_rows_dpos;
 } else struct {
     fn quantize_q8_0(d_x: ?[*]const f32, d_out: ?*anyopaque, nblocks: c_int, stream: ?*anyopaque) callconv(.c) c_int {
@@ -741,6 +759,30 @@ const Launch = if (cuda_linked) struct {
     }
     fn rope_rows_dim(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, rows, heads, hd, pos0, base, rotary_dim, stream };
+        return stubNoCudaKernels();
+    }
+    fn rope_rows_pairs(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_x, rows, heads, hd, pos0, base, rotary_dim, stream };
+        return stubNoCudaKernels();
+    }
+    fn attn_flash_full(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_q, d_gate, d_kcache, d_vcache, d_gout, d_partial, pos0, rows, window, heads, kv, hd, kv_dim, scale, splits, stream };
+        return stubNoCudaKernels();
+    }
+    fn copy_rows_strided(d_dst: ?[*]f32, d_src: ?[*]const f32, rows: c_int, width: c_int, dst_stride: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_dst, d_src, rows, width, dst_stride, stream };
+        return stubNoCudaKernels();
+    }
+    fn ring_write(d_dst: ?[*]f32, d_src: ?[*]const f32, pos: c_int, rows: c_int, width: c_int, cap: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_dst, d_src, pos, rows, width, cap, stream };
+        return stubNoCudaKernels();
+    }
+    fn token_conv(d_out: ?[*]f32, d_hidden: ?[*]const f32, d_coeff: ?[*]const f32, d_base: ?[*]const f32, rows: c_int, hidden_size: c_int, kernel: c_int, groups: c_int, side: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_out, d_hidden, d_coeff, d_base, rows, hidden_size, kernel, groups, side, stream };
+        return stubNoCudaKernels();
+    }
+    fn attn_block_flash(d_q: ?[*]const f32, d_k: ?[*]const f32, d_v: ?[*]const f32, d_out: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, ring_cap: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_q, d_k, d_v, d_out, d_partial, pos0, rows, window, ring_cap, heads, kv, hd, kv_dim, scale, splits, stream };
         return stubNoCudaKernels();
     }
     fn rope64_rows_dpos(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, d_ctl: ?*const anyopaque, stream: ?*anyopaque) c_int {
@@ -1697,9 +1739,13 @@ pub const CudaBackend = struct {
     /// reference kernel runs one block per head and each block re-derives the
     /// same scores -- but the split path runs the softmax as its OWN kernel, one
     /// block per head, so writing all heads into one shared row would race.
-    /// Sized `heads * WK_ATTN_MAX_ROWS` so the stride matches the kernel.
+    /// Sized `heads * attn_max_rows` so the stride matches the kernel.
     d_att_prob: ?*anyopaque = null,
     d_att_prob_bytes: usize = 0,
+    /// 长上下文全注意力 flash 路径的部分和缓冲（按需扩容，非图路径）；
+    /// 布局 `rows * heads * splits * (hd + 2)` 个 f32。
+    d_att_flash: ?*anyopaque = null,
+    d_att_flash_bytes: usize = 0,
     /// Rows-per-head reduction factor for the split attention path
     /// (`$WUKONG_CUDA_ATTN_SPLIT`, 0 = off -> coalesced kernel).
     attn_split: usize = 0,
@@ -1840,6 +1886,7 @@ pub const CudaBackend = struct {
             if (self.d_conf) |p| _ = cu.lib.Free(p);
             if (self.d_att_part) |p| _ = cu.lib.Free(p);
             if (self.d_att_prob) |p| _ = cu.lib.Free(p);
+            if (self.d_att_flash) |p| _ = cu.lib.Free(p);
             for (self.dev_rows.items) |e| _ = cu.lib.Free(e.dev);
             if (self.d_act) |p| _ = cu.lib.Free(p);
             if (self.d_xq) |p| _ = cu.lib.Free(p);
@@ -4007,7 +4054,7 @@ pub const CudaBackend = struct {
         self.attn_split = attnSplitFromEnv();
         if (self.attn_split > 0) {
             try ensureBuf(&cu.lib, &self.d_att_part, &self.d_att_part_bytes, 64 * self.attn_split * 512 * @sizeOf(f32));
-            // `heads * WK_ATTN_MAX_ROWS` floats; 64 heads x 8192 = 2 MB.
+            // `heads * attn_max_rows` floats; 64 heads x 8192 = 2 MB.
             try ensureBuf(&cu.lib, &self.d_att_prob, &self.d_att_prob_bytes, 64 * 8192 * @sizeOf(f32));
         }
         // Same reasoning for the device `slot` cell that `attn_decode` reads:
@@ -4284,6 +4331,9 @@ pub const CudaBackend = struct {
         if (self.d_xqm) |p| _ = cu.lib.Free(p);
         if (self.d_out) |p| _ = cu.lib.Free(p);
         if (self.d_deq) |p| _ = cu.lib.Free(p);
+        if (self.d_att_flash) |p| _ = cu.lib.Free(p);
+        self.d_att_flash = null;
+        self.d_att_flash_bytes = 0;
         if (self.d_bf16_in) |p| _ = cu.lib.Free(p);
         if (self.dense_handle) |h| Launch.dense_destroy(h);
         if (self.d_dense_ws) |p| _ = cu.lib.Free(p);
@@ -4542,6 +4592,81 @@ pub const CudaBackend = struct {
     fn dCopyRangeSlot_body(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf, slot: usize) void {
         _ = slot;
         CudaBackend.dCopyRange_body(g, ctx, dst, src);
+    }
+
+    // ---- 通用行搬运 / 环形写 / 动态分组卷积 / 块内非因果窗口注意力 ----
+    fn dCopyRowsStrided(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf, rows: usize, width: usize, dst_stride: usize) void {
+        const self = self_(ctx);
+        if (self.cu != null) {
+            if (dBufPtr(dst)) |pd| {
+                if (dBufPtr(src)) |ps| {
+                    const rc = Launch.copy_rows_strided(pd, ps, @intCast(rows), @intCast(width), @intCast(dst_stride), self.launchStream());
+                    if (rc == cudart.cudaSuccess) return;
+                    self.ewLaunchFail("copy_rows_strided", rc);
+                    return;
+                }
+            }
+        }
+        cpu_mod.CpuBackend.vtable.copyRowsStrided(g, @ptrCast(&self.cpu), dst, src, rows, width, dst_stride);
+    }
+
+    fn dRingWrite(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf, pos: usize, rows: usize, width: usize, cap: usize) void {
+        const self = self_(ctx);
+        if (self.cu != null) {
+            if (dBufPtr(dst)) |pd| {
+                if (dBufPtr(src)) |ps| {
+                    const rc = Launch.ring_write(pd, ps, @intCast(pos), @intCast(rows), @intCast(width), @intCast(cap), self.launchStream());
+                    if (rc == cudart.cudaSuccess) return;
+                    self.ewLaunchFail("ring_write", rc);
+                    return;
+                }
+            }
+        }
+        cpu_mod.CpuBackend.vtable.ringWrite(g, @ptrCast(&self.cpu), dst, src, pos, rows, width, cap);
+    }
+
+    fn dTokenConv(g: backend.StepCtx, ctx: *anyopaque, out: backend.Buf, hidden: backend.Buf, coeff: backend.Buf, base: backend.Buf, rows: usize, hidden_size: usize, kernel: usize, groups: usize, side: usize) void {
+        const self = self_(ctx);
+        if (self.cu != null) {
+            if (dBufPtr(out)) |po| {
+                if (dBufPtr(hidden)) |ph| {
+                    if (dBufPtr(coeff)) |pc| {
+                        if (dBufPtr(base)) |pb| {
+                            const rc = Launch.token_conv(po, ph, pc, pb, @intCast(rows), @intCast(hidden_size), @intCast(kernel), @intCast(groups), @intCast(side), self.launchStream());
+                            if (rc == cudart.cudaSuccess) return;
+                            self.ewLaunchFail("token_conv", rc);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        cpu_mod.CpuBackend.vtable.tokenConv(g, @ptrCast(&self.cpu), out, hidden, coeff, base, rows, hidden_size, kernel, groups, side);
+    }
+
+    fn dAttnBlock(g: backend.StepCtx, ctx: *anyopaque, q: backend.Buf, kcache: backend.Buf, vcache: backend.Buf, out: backend.Buf, pos0: usize, rows: usize, window: usize, ring_cap: usize, heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) void {
+        const self = self_(ctx);
+        if (self.cu != null and gqa != 0 and heads % gqa == 0) {
+            if (dBufPtr(q)) |pq| {
+                if (dBufPtr(kcache)) |pk| {
+                    if (dBufPtr(vcache)) |pv| {
+                        if (dBufPtr(out)) |po| {
+                            const kv = heads / gqa;
+                            const splits = @max(@as(usize, 1), @min((256 + rows - 1) / rows, 32));
+                            const part_floats = rows * heads * splits * (hd + 2);
+                            const cu = &(self.cu.?);
+                            ensureBuf(&cu.lib, &self.d_att_flash, &self.d_att_flash_bytes, part_floats * @sizeOf(f32)) catch return;
+                            const ppart: [*]f32 = @ptrCast(@alignCast(self.d_att_flash.?));
+                            const rc = Launch.attn_block_flash(pq, pk, pv, po, ppart, @intCast(pos0), @intCast(rows), @intCast(window), @intCast(ring_cap), @intCast(heads), @intCast(kv), @intCast(hd), @intCast(kv_dim), scale, @intCast(splits), self.launchStream());
+                            if (rc == cudart.cudaSuccess) return;
+                            self.ewLaunchFail("attn_block_flash", rc);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        cpu_mod.CpuBackend.vtable.attnBlock(g, @ptrCast(&self.cpu), q, kcache, vcache, out, pos0, rows, window, ring_cap, heads, gqa, hd, kv_dim, scale);
     }
 
     fn dCopyRange_body(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf) void {
@@ -8184,14 +8309,37 @@ pub const CudaBackend = struct {
         }
     }
 
+    /// 长上下文全注意力的 flash 路径（仅 f16 KV、hd==128、gqa 为 8 的倍数）。
+    /// 适用于可见行数超出 `attn_max_rows`（decode）或 48 KB 共享内存预算
+    /// （chunk）的全注意力层；成功发射返回 true，否则调用方走原 kernel。
+    fn launchAttnFlash(self: *CudaBackend, g: backend.StepCtx, pq: ?[*]const f32, pgate: ?[*]const f32,
+        pk: ?[*]const f32, pv: ?[*]const f32, pgout: ?[*]f32, pos0: usize, rows: usize, window: usize,
+        heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) bool {
+        if (self.kvKind() != 0 or hd != 128 or gqa == 0 or heads % gqa != 0 or (gqa % 8) != 0) return false;
+        const kv = heads / gqa;
+        if (kv == 0 or kv_dim != kv * hd) return false;
+        if (self.capturing(g)) self.graphAbandon(g, "attn flash partial buffer is not capture-safe");
+        // 小 rows 用较多分片提高并行度；大 chunk 用 1 片避免部分和缓冲过大。
+        const splits = @max(@as(usize, 1), @min((256 + rows - 1) / rows, 32));
+        const part_floats = rows * heads * splits * (hd + 2);
+        const cu = &(self.cu orelse return false);
+        ensureBuf(&cu.lib, &self.d_att_flash, &self.d_att_flash_bytes, part_floats * @sizeOf(f32)) catch return false;
+        const ppart: [*]f32 = @ptrCast(@alignCast(self.d_att_flash.?));
+        const rc = Launch.attn_flash_full(pq, pgate, pk, pv, pgout, ppart, @intCast(pos0), @intCast(rows),
+            @intCast(window), @intCast(heads), @intCast(kv), @intCast(hd), @intCast(kv_dim), scale, @intCast(splits), self.launchStream());
+        if (rc == cudart.cudaSuccess) return true;
+        self.ewLaunchFail("attn_flash_full", rc);
+        return false;
+    }
+
     /// 滑动窗口 decode 注意力：只观看最近 `window` 行。窗口在主机端按
     /// `first = max(0, slot+1-window)` 换算出可见行数，kernel 直接吃标量
     /// `slot`/`window`（不参与 CUDA graph 捕获，捕获时需另做 dyn 版本）。
+    /// 可见行数超过 `attn_max_rows`（全注意力长上下文）时改走 flash 路径。
     fn dAttnDecodeWindow(g: backend.StepCtx, ctx: *anyopaque, q: backend.Buf, gate: backend.Buf, kcache: backend.Buf,
                          vcache: backend.Buf, att: backend.Buf, gout: backend.Buf, slot: usize, window: usize,
                          heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) void {
         const self = self_(ctx);
-        _ = g;
         const nrows = slot + 1;
         const cache_row_elems: usize = (backend.kvRowBytes(kv_dim, self.kv_type) + 3) / 4;
         if (self.cu != null and heads != 0 and hd != 0 and
@@ -8204,11 +8352,15 @@ pub const CudaBackend = struct {
                         if (dBufPtr(vcache)) |pv| {
                             if (dBufPtr(att)) |patt| {
                                 if (dBufPtr(gout)) |pgout| {
+                                    const visible = if (window == 0 or window >= nrows) nrows else window;
+                                    if (visible > attn_max_rows and
+                                        self.launchAttnFlash(g, pq, pgate, pk, pv, pgout, slot, 1, window, heads, gqa, hd, kv_dim, scale)) return;
                                     const rc = Launch.attn_decode_window(pq, pgate, pk, pv, patt, pgout,
                                         @intCast(slot), @intCast(window), @intCast(heads), @intCast(gqa),
                                         @intCast(hd), @intCast(kv_dim), scale, self.kvKind(), self.launchStream());
                                     if (rc == cudart.cudaSuccess) return;
                                     self.ewLaunchFail("attn_decode_window", rc);
+                                    return;
                                 } else return;
                             } else return;
                         } else return;
@@ -8237,16 +8389,26 @@ pub const CudaBackend = struct {
                     if (dBufPtr(kcache)) |pk| {
                         if (dBufPtr(vcache)) |pv| {
                             if (dBufPtr(gout)) |pgout| {
+                                // 长上下文走 flash（旧 chunk 内核无 GQA 共享且受 48 KB
+                                // 共享内存限制；可见行数超过上限时必然走）。短上下文
+                                // 保持旧内核，避免改变小 prompt 的数值路径。
+                                const first = if (window == 0 or window >= n_tot) 0 else n_tot - window;
+                                const visible_max = n_tot - first;
+                                const long_ctx = visible_max > attn_max_rows or visible_max + 2 > 12288 or
+                                    rows >= 16;
+                                if (long_ctx and
+                                    self.launchAttnFlash(g, pq, pgate, pk, pv, pgout, slot0, rows, window, heads, gqa, hd, kv_dim, scale)) return;
                                 const rc = Launch.attn_chunk_window(pq, pgate, pk, pv, pgout,
                                     @intCast(slot0), @intCast(rows), @intCast(window), @intCast(heads),
                                     @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, self.kvKind(), self.launchStream());
                                 if (rc == cudart.cudaSuccess) return;
                                 self.ewLaunchFail("attn_chunk_window", rc);
-                            }
-                        }
-                    }
-                }
-            }
+                                return;
+                            } else return;
+                        } else return;
+                    } else return;
+                } else return;
+            } else return;
         }
         // 回退：逐行调用窗口 decode（设备或 CPU 后端）。
         var r: usize = 0;
@@ -8347,6 +8509,28 @@ pub const CudaBackend = struct {
     }
 
 
+    /// 配对（interleaved）RoPE，见 `VTable.ropeRowsPairs`。
+    fn dRopeRowsPairs(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, pos: u32, base: f32, rows: usize, heads: usize, hd: usize, rotary_dim: usize) void {
+        const self = self_(ctx);
+        const row_len = heads * hd;
+        if (!ropeOnDevice() or rows == 0 or heads == 0 or
+            rotary_dim < 2 or rotary_dim > hd or
+            row_len == 0 or x.len != rows * row_len or self.cu == null)
+        {
+            cpu_mod.CpuBackend.vtable.ropeRowsPairs(.{}, @ptrCast(&self.cpu), x, pos, base, rows, heads, hd, rotary_dim);
+            return;
+        }
+        if (self.capturing(g)) {
+            self.graphAbandon(g, "ropeRowsPairs (variable rotary_dim) is not capture-safe");
+        }
+        if (dBufPtr(x)) |px| {
+            const rc = Launch.rope_rows_pairs(px, @intCast(rows), @intCast(heads), @intCast(hd), @bitCast(pos), base, @intCast(rotary_dim), self.launchStream());
+            if (rc == cudart.cudaSuccess) return;
+            self.ewLaunchFail("rope_rows_pairs", rc);
+        }
+        cpu_mod.CpuBackend.vtable.ropeRowsPairs(.{}, @ptrCast(&self.cpu), x, pos, base, rows, heads, hd, rotary_dim);
+    }
+
     fn dRope64Rows(g: backend.StepCtx, ctx: *anyopaque, x: backend.Buf, pos: u32, base: f32, rows_in: usize, heads_in: usize, hd_in: usize) void {
         const self = self_(ctx);
         const xg_prev = xg_push_slot(g.slot);
@@ -8423,6 +8607,7 @@ pub const vtable = backend.Exec.VTable{
     .rope64 = CudaBackend.dRope64,
     .rope64Rows = CudaBackend.dRope64Rows,
     .ropeRows = CudaBackend.dRopeRows,
+    .ropeRowsPairs = CudaBackend.dRopeRowsPairs,
     .l2norm = CudaBackend.dL2norm,
     .l2normRows = CudaBackend.dL2normRows,
     .siluInPlace = CudaBackend.dSiluInPlace,
@@ -8466,6 +8651,10 @@ pub const vtable = backend.Exec.VTable{
     .copyRange = CudaBackend.dCopyRange,
     .copyOut = CudaBackend.dCopyToHost,
     .copyRangeSlot = CudaBackend.dCopyRangeSlot,
+    .copyRowsStrided = CudaBackend.dCopyRowsStrided,
+    .ringWrite = CudaBackend.dRingWrite,
+    .tokenConv = CudaBackend.dTokenConv,
+    .attnBlock = CudaBackend.dAttnBlock,
     .deinterleaveQG = CudaBackend.dDeinterleaveQG,
     .deinterleaveQGStrided = CudaBackend.dDeinterleaveQGStrided,
     .zeroBuf = CudaBackend.dZeroBuf,

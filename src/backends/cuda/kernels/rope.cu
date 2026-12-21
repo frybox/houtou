@@ -171,6 +171,31 @@ __global__ void k_rope_rows_dim(float *__restrict__ x, int rows, int heads, int 
     }
 }
 
+// 配对（interleaved）RoPE：与 `k_rope_rows_dim` 相同的形状与频率，旋转每头前
+// `rotary_dim` 内相邻元素 (2j, 2j+1)（llama.cpp `LLAMA_ROPE_TYPE_NORM`，
+// 转换脚本已把 HF 的 rotate_half Q/K 重排成该布局）。
+__global__ void k_rope_rows_pairs(float *__restrict__ x, int rows, int heads, int hd,
+                                  int pos0, float base, int rotary_dim) {
+    const int lane = threadIdx.x & (kHalf - 1);
+    const int local_head = threadIdx.x / kHalf;
+    const int rh = blockIdx.x * kHeadsPerBlockDim + local_head;
+    if (rh >= rows * heads) return;
+    const int r = rh / heads;
+    float *hp = x + ((size_t)rh) * (size_t)hd;
+    const int pos = pos0 + r;
+    const int half = rotary_dim >> 1;
+    for (int j = lane; j < half; j += kHalf) {
+        const float exponent = -2.0f * (float)j / (float)rotary_dim;
+        const float theta = __fmul_rn((float)pos, powf(base, exponent));
+        const float c = cosf(theta);
+        const float s = sinf(theta);
+        const float a = hp[2 * j];
+        const float b = hp[2 * j + 1];
+        hp[2 * j] = __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s));
+        hp[2 * j + 1] = __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c));
+    }
+}
+
 // Device-position variant of `k_rope64`.
 //
 // WHY THIS EXISTS (this is the whole point of the kernel):
@@ -329,6 +354,17 @@ extern "C" int wk_launch_rope_rows_dim(float *d_x, int rows, int heads, int hd, 
     const int total = rows * heads;
     const int blocks = (total + kHeadsPerBlockDim - 1) / kHeadsPerBlockDim;
     k_rope_rows_dim<<<blocks, threads, 0, stream>>>(d_x, rows, heads, hd, pos0, base, rotary_dim);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int wk_launch_rope_rows_pairs(float *d_x, int rows, int heads, int hd, int pos0,
+                                          float base, int rotary_dim, void *stream_v) {
+    if (rows <= 0 || heads <= 0 || rotary_dim < 2 || rotary_dim > hd) return (int)cudaSuccess;
+    cudaStream_t stream = (cudaStream_t)stream_v;
+    const int threads = kHalf * kHeadsPerBlockDim;
+    const int total = rows * heads;
+    const int blocks = (total + kHeadsPerBlockDim - 1) / kHeadsPerBlockDim;
+    k_rope_rows_pairs<<<blocks, threads, 0, stream>>>(d_x, rows, heads, hd, pos0, base, rotary_dim);
     return (int)cudaGetLastError();
 }
 

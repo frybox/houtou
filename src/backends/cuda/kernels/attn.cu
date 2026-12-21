@@ -2983,6 +2983,400 @@ static int launch_indexed_mma(const float *q, const half2 *k, const half2 *v, fl
     indexed_mma<PT><<<dim3(1, splits, rows), 256, bytes, st>>>(q, k, v, partial, ids, pos, h, kv, budget);
     return cudaGetLastError();
 }
+
+// ---------------------------------------------------------------------------
+// 长上下文全注意力（window==0 且可见行数超过 WK_ATTN_MAX_ROWS / 共享内存预算）
+// 的 tensor-core flash 内核。
+//
+// 与 `indexed_mma_pair` 同一套 mma 分片结构，但去掉池索引（dense 前缀）、
+// 维度特化为 `DIM`（128），并按行支持因果前缀 + 窗口与分片合并。
+// 每个 block 64 线程（2 warp）处理一个 kv head 下最多 16 个 query head，
+// 一个 split 段内的 key；部分结果写 `partial[t][head][split][DIM+2]`
+// （DIM 个未归一化和 + peak + mass），由 `relative_attention_merge` 合并并乘
+// sigmoid gate（与 `attnDecodeWindow` / `attnChunkWindow` 的输出契约一致）。
+// ---------------------------------------------------------------------------
+template <int DIM>
+static __device__ __forceinline__ void stage_kv_row_d(half *tile, const void *src, int row, int kv,
+                                                      int kv_head, int p, int lane) {
+    // 每行 DIM 个 half = DIM/8 个 16 字节块；只有前 DIM/8 个 lane 参与搬运。
+    if (lane >= DIM / 8) return;
+    const auto *in = reinterpret_cast<const uint4 *>(
+        reinterpret_cast<const half2 *>(src) + ((size_t)row * kv + kv_head) * (DIM / 2));
+    const uint4 val = in[lane];
+    reinterpret_cast<uint4 *>(tile + (size_t)p * DIM)[lane ^ (p & 7)] = val;
+}
+
+template <int DIM>
+static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
+    const float *__restrict__ q, const void *__restrict__ k, const void *__restrict__ v,
+    float *__restrict__ partial, int pos0, int rows, int window,
+    int heads, int kv, float scale)
+{
+    const int t = blockIdx.z;
+    const int total = pos0 + t + 1;
+    const int vis_start = (window > 0 && total > window) ? total - window : 0;
+    const int len = total - vis_start;
+    const int splits = gridDim.y;
+    const int per = (((len + splits - 1) / splits) + 15) / 16 * 16;
+    const int begin = vis_start + (int)blockIdx.y * per;
+    const int end = min(total, begin + per);
+    const int heads_per_kv = heads / kv, tiles_per_kv = (heads_per_kv + 7) / 8;
+    const int pairs = (tiles_per_kv + 1) / 2;
+    const int kh = blockIdx.x / pairs;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31,
+              group = lane >> 2, col = lane & 3;
+    const int tile_in_kv = (blockIdx.x % pairs) * 2 + warp;
+    const int valid = tile_in_kv < tiles_per_kv ? min(8, heads_per_kv - tile_in_kv * 8) : 0;
+    const int base = tile_in_kv < tiles_per_kv ? kh * heads_per_kv + tile_in_kv * 8 : kh * heads_per_kv;
+    const int out_stride = DIM + 2;
+
+    if (begin >= end) {
+        for (int jj = 0; jj < 2; ++jj) {
+            const int hloc = 2 * col + jj;
+            if (hloc >= valid) continue;
+            float *dst = partial + (((size_t)t * heads + base + hloc) * splits + blockIdx.y) * out_stride;
+#pragma unroll
+            for (int z = 0; z < DIM / 16; ++z) {
+                dst[z * 16 + group] = 0.f;
+                dst[z * 16 + group + 8] = 0.f;
+            }
+            if (group == 0) { dst[DIM] = -CUDART_INF_F; dst[DIM + 1] = 0.f; }
+        }
+        return;
+    }
+
+    __shared__ __align__(16) half tile_k[16 * DIM], tile_v[16 * DIM];
+    __shared__ half prob[2][8][16];
+    q += ((size_t)t * heads + base + (group < valid ? group : 0)) * DIM;
+    unsigned query[DIM / 16][2];
+#pragma unroll
+    for (int z = 0; z < DIM / 16; ++z) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float2 pair = *reinterpret_cast<const float2 *>(q + z * 16 + i * 8 + col * 2);
+            const half2 packed = __floats2half2_rn(pair.x, pair.y);
+            query[z][i] = *reinterpret_cast<const unsigned *>(&packed);
+        }
+    }
+    float acc[DIM / 16][4] = {};
+    float peak[2] = { -CUDART_INF_F, -CUDART_INF_F }, mass[2] = { 0.f, 0.f };
+    for (int j = begin; j < end; j += 16) {
+        const int count = min(16, end - j);
+        int phys_lane = 0;
+        if (lane < 16 && lane < count) phys_lane = j + lane;
+        auto stage = [&](const void *src, half *tile) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int p = warp * 8 + r;
+                const int row = __shfl_sync(~0u, phys_lane, p);
+                stage_kv_row_d<DIM>(tile, src, row, kv, kh, p, lane);
+            }
+        };
+        stage(k, tile_k);
+        stage(v, tile_v);
+        __syncthreads();
+        float score[4] = {};
+        const int p = lane % 16;
+#pragma unroll
+        for (int z = 0; z < DIM / 16; ++z) {
+            unsigned a[4];
+            const int chunk = (2 * z + lane / 16) ^ (p % 8);
+            attn_ldsm4<false>(tile_k + p * DIM + chunk * 8, a[0], a[1], a[2], a[3]);
+            attn_mma16816(score, a, query[z][0], query[z][1]);
+        }
+        float alpha[2];
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const float lo = group < count ? score[hh] * scale : -CUDART_INF_F;
+            const float hi = group + 8 < count ? score[hh + 2] * scale : -CUDART_INF_F;
+            float pk = fmaxf(peak[hh], fmaxf(lo, hi));
+#pragma unroll
+            for (int d = 4; d < 32; d *= 2) pk = fmaxf(pk, __shfl_xor_sync(~0u, pk, d));
+            alpha[hh] = pk == -CUDART_INF_F ? 0.f : __expf(peak[hh] - pk);
+            const float a = pk == -CUDART_INF_F ? 0.f : __expf(lo - pk);
+            const float b = pk == -CUDART_INF_F ? 0.f : __expf(hi - pk);
+            float sum = a + b;
+#pragma unroll
+            for (int d = 4; d < 32; d *= 2) sum += __shfl_xor_sync(~0u, sum, d);
+            mass[hh] = mass[hh] * alpha[hh] + sum;
+            peak[hh] = pk;
+            prob[warp][2 * col + hh][group] = __float2half_rn(a);
+            prob[warp][2 * col + hh][group + 8] = __float2half_rn(b);
+        }
+        __syncwarp();
+        const auto *b = reinterpret_cast<const unsigned *>(prob[warp][group]);
+        const unsigned b0 = b[col], b1 = b[col + 4];
+#pragma unroll
+        for (int z = 0; z < DIM / 16; ++z) {
+            unsigned a[4];
+            const int chunk = (2 * z + lane / 16) ^ (p % 8);
+            attn_ldsm4<true>(tile_v + p * DIM + chunk * 8, a[0], a[2], a[1], a[3]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[z][i] *= alpha[i & 1];
+            attn_mma16816(acc[z], a, b0, b1);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int jj = 0; jj < 2; ++jj) {
+        if (2 * col + jj >= valid) continue;
+        const int head = base + 2 * col + jj;
+        float *dst = partial + (((size_t)t * heads + head) * splits + blockIdx.y) * out_stride;
+#pragma unroll
+        for (int z = 0; z < DIM / 16; ++z) {
+            dst[z * 16 + group] = acc[z][jj];
+            dst[z * 16 + group + 8] = acc[z][jj + 2];
+        }
+        if (group == 0) { dst[DIM] = peak[jj]; dst[DIM + 1] = mass[jj]; }
+    }
+}
+
+extern "C" int wk_launch_attn_flash_full(
+    const float *d_q, const float *d_gate, const float *d_kcache, const float *d_vcache,
+    float *d_gout, float *d_partial, int pos0, int rows, int window,
+    int heads, int kv, int hd, int kv_dim, float scale, int splits, void *stream)
+{
+    if (rows <= 0 || heads <= 0 || hd <= 0) return (int)cudaSuccess;
+    if (d_q == nullptr || d_gate == nullptr || d_kcache == nullptr || d_vcache == nullptr ||
+        d_gout == nullptr || d_partial == nullptr)
+        return (int)cudaErrorInvalidValue;
+    if (hd != 128 || kv <= 0 || heads % kv != 0 || ((heads / kv) % 8) != 0) return (int)cudaErrorInvalidValue;
+    if (kv_dim != kv * hd) return (int)cudaErrorInvalidValue;
+    if (splits < 1) splits = 1;
+    const int tiles_per_kv = (heads / kv + 7) / 8;
+    const int pairs = (tiles_per_kv + 1) / 2;
+    dim3 grid((unsigned)(kv * pairs), (unsigned)splits, (unsigned)rows);
+    attn_flash_pair_kernel<128><<<grid, 64, 0, (cudaStream_t)stream>>>(
+        d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
+    int rc = (int)cudaGetLastError();
+    if (rc != (int)cudaSuccess) return rc;
+    RelativeInputs inputs = { nullptr, nullptr, nullptr, d_gate, heads * hd, 0, 0 };
+    relative_attention_merge<false><<<dim3((unsigned)heads, (unsigned)rows), 128, 0, (cudaStream_t)stream>>>(
+        d_partial, inputs, d_gout, heads, hd, splits);
+    return (int)cudaGetLastError();
+}
+// ---------------------------------------------------------------------------
+// 块内非因果滑动窗口注意力（DFlash2 草稿模型）：f32 KV、可选环形缓存、无 gate。
+// 行 t（位置 p1 = pos0+t）可见 key 位置 [max(0,p1+1-window), pos0+rows)：
+// 包含同批后续块位置（非因果）与环内最近窗口内的已提交位置。K/V 按
+// `pos % ring_cap`（ring_cap==0 时按 pos）取行，staging 时转成 half 复用同一
+// mma 路径；部分和按 `[rows][heads][splits][DIM+2]` 写出，由专用 merge 合并
+// （不做 sigmoid gate）。
+// ---------------------------------------------------------------------------
+template <int DIM>
+static __device__ __forceinline__ void stage_kv_row_f32_d(half *tile, const float *src, int row, int kv,
+                                                          int kv_head, int p, int lane) {
+    if (lane >= DIM / 8) return;
+    const float *in = src + ((size_t)row * kv + kv_head) * DIM + lane * 8;
+    const half2 h0 = __floats2half2_rn(in[0], in[1]);
+    const half2 h1 = __floats2half2_rn(in[2], in[3]);
+    const half2 h2 = __floats2half2_rn(in[4], in[5]);
+    const half2 h3 = __floats2half2_rn(in[6], in[7]);
+    uint4 val;
+    val.x = *reinterpret_cast<const unsigned *>(&h0);
+    val.y = *reinterpret_cast<const unsigned *>(&h1);
+    val.z = *reinterpret_cast<const unsigned *>(&h2);
+    val.w = *reinterpret_cast<const unsigned *>(&h3);
+    reinterpret_cast<uint4 *>(tile + (size_t)p * DIM)[lane ^ (p & 7)] = val;
+}
+
+template <int DIM>
+static __global__ void __launch_bounds__(64) attn_block_flash_pair_kernel(
+    const float *__restrict__ q, const float *__restrict__ k, const float *__restrict__ v,
+    float *__restrict__ partial, int pos0, int rows, int window, int ring_cap,
+    int heads, int kv, float scale)
+{
+    const int t = blockIdx.z;
+    const int p1 = pos0 + t;
+    const int vis_start = (window > 0 && p1 + 1 > window) ? p1 + 1 - window : 0;
+    const int vis_end = pos0 + rows;
+    const int len = vis_end - vis_start;
+    const int splits = gridDim.y;
+    const int per = (((len + splits - 1) / splits) + 15) / 16 * 16;
+    const int begin = vis_start + (int)blockIdx.y * per;
+    const int end = min(vis_end, begin + per);
+    const int heads_per_kv = heads / kv, tiles_per_kv = (heads_per_kv + 7) / 8;
+    const int pairs = (tiles_per_kv + 1) / 2;
+    const int kh = blockIdx.x / pairs;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31,
+              group = lane >> 2, col = lane & 3;
+    const int tile_in_kv = (blockIdx.x % pairs) * 2 + warp;
+    const int valid = tile_in_kv < tiles_per_kv ? min(8, heads_per_kv - tile_in_kv * 8) : 0;
+    const int base = tile_in_kv < tiles_per_kv ? kh * heads_per_kv + tile_in_kv * 8 : kh * heads_per_kv;
+    const int out_stride = DIM + 2;
+    if (begin >= end) {
+        for (int jj = 0; jj < 2; ++jj) {
+            const int hloc = 2 * col + jj;
+            if (hloc >= valid) continue;
+            float *dst = partial + (((size_t)t * heads + base + hloc) * splits + blockIdx.y) * out_stride;
+#pragma unroll
+            for (int z = 0; z < DIM / 16; ++z) {
+                dst[z * 16 + group] = 0.f;
+                dst[z * 16 + group + 8] = 0.f;
+            }
+            if (group == 0) { dst[DIM] = -CUDART_INF_F; dst[DIM + 1] = 0.f; }
+        }
+        return;
+    }
+    __shared__ __align__(16) half tile_k[16 * DIM], tile_v[16 * DIM];
+    __shared__ half prob[2][8][16];
+    q += ((size_t)t * heads + base + (group < valid ? group : 0)) * DIM;
+    unsigned query[DIM / 16][2];
+#pragma unroll
+    for (int z = 0; z < DIM / 16; ++z) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float2 pair = *reinterpret_cast<const float2 *>(q + z * 16 + i * 8 + col * 2);
+            const half2 packed = __floats2half2_rn(pair.x, pair.y);
+            query[z][i] = *reinterpret_cast<const unsigned *>(&packed);
+        }
+    }
+    float acc[DIM / 16][4] = {};
+    float peak[2] = { -CUDART_INF_F, -CUDART_INF_F }, mass[2] = { 0.f, 0.f };
+    for (int j = begin; j < end; j += 16) {
+        const int count = min(16, end - j);
+        int phys_lane = 0;
+        if (lane < 16 && lane < count) {
+            const int key = j + lane;
+            phys_lane = ring_cap > 0 ? (key % ring_cap) : key;
+        }
+        auto stage = [&](const float *src, half *tile) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int p = warp * 8 + r;
+                const int row = __shfl_sync(~0u, phys_lane, p);
+                stage_kv_row_f32_d<DIM>(tile, src, row, kv, kh, p, lane);
+            }
+        };
+        stage(k, tile_k);
+        stage(v, tile_v);
+        __syncthreads();
+        float score[4] = {};
+        const int p = lane % 16;
+#pragma unroll
+        for (int z = 0; z < DIM / 16; ++z) {
+            unsigned a[4];
+            const int chunk = (2 * z + lane / 16) ^ (p % 8);
+            attn_ldsm4<false>(tile_k + p * DIM + chunk * 8, a[0], a[1], a[2], a[3]);
+            attn_mma16816(score, a, query[z][0], query[z][1]);
+        }
+        float alpha[2];
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const float lo = group < count ? score[hh] * scale : -CUDART_INF_F;
+            const float hi = group + 8 < count ? score[hh + 2] * scale : -CUDART_INF_F;
+            float pk = fmaxf(peak[hh], fmaxf(lo, hi));
+#pragma unroll
+            for (int d = 4; d < 32; d *= 2) pk = fmaxf(pk, __shfl_xor_sync(~0u, pk, d));
+            alpha[hh] = pk == -CUDART_INF_F ? 0.f : __expf(peak[hh] - pk);
+            const float a = pk == -CUDART_INF_F ? 0.f : __expf(lo - pk);
+            const float b = pk == -CUDART_INF_F ? 0.f : __expf(hi - pk);
+            float sum = a + b;
+#pragma unroll
+            for (int d = 4; d < 32; d *= 2) sum += __shfl_xor_sync(~0u, sum, d);
+            mass[hh] = mass[hh] * alpha[hh] + sum;
+            peak[hh] = pk;
+            prob[warp][2 * col + hh][group] = __float2half_rn(a);
+            prob[warp][2 * col + hh][group + 8] = __float2half_rn(b);
+        }
+        __syncwarp();
+        const auto *b = reinterpret_cast<const unsigned *>(prob[warp][group]);
+        const unsigned b0 = b[col], b1 = b[col + 4];
+#pragma unroll
+        for (int z = 0; z < DIM / 16; ++z) {
+            unsigned a[4];
+            const int chunk = (2 * z + lane / 16) ^ (p % 8);
+            attn_ldsm4<true>(tile_v + p * DIM + chunk * 8, a[0], a[2], a[1], a[3]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[z][i] *= alpha[i & 1];
+            attn_mma16816(acc[z], a, b0, b1);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int jj = 0; jj < 2; ++jj) {
+        if (2 * col + jj >= valid) continue;
+        const int head = base + 2 * col + jj;
+        float *dst = partial + (((size_t)t * heads + head) * splits + blockIdx.y) * out_stride;
+#pragma unroll
+        for (int z = 0; z < DIM / 16; ++z) {
+            dst[z * 16 + group] = acc[z][jj];
+            dst[z * 16 + group + 8] = acc[z][jj + 2];
+        }
+        if (group == 0) { dst[DIM] = peak[jj]; dst[DIM + 1] = mass[jj]; }
+    }
+}
+
+static __global__ void attn_block_merge_kernel(const float *__restrict__ partial, float *__restrict__ out,
+                                               int heads, int hd, int splits) {
+    const int h = blockIdx.x, row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int stride = hd + 2;
+    const float *base = partial + ((size_t)row * heads + h) * splits * stride;
+    __shared__ float s_peak;
+    if (tid == 0) {
+        float pk = -CUDART_INF_F;
+        for (int s = 0; s < splits; ++s) pk = fmaxf(pk, base[s * stride + hd]);
+        s_peak = pk;
+    }
+    __syncthreads();
+    const float pk = s_peak;
+    if (tid < hd) {
+        float sum = 0.f, mass = 0.f;
+        for (int s = 0; s < splits; ++s) {
+            const float w = expf(base[s * stride + hd] - pk);
+            sum += w * base[s * stride + tid];
+            mass += w * base[s * stride + hd + 1];
+        }
+        out[((size_t)row * heads + h) * hd + tid] = sum / mass;
+    }
+}
+
+extern "C" int wk_launch_attn_block_flash(
+    const float *d_q, const float *d_k, const float *d_v, float *d_out, float *d_partial,
+    int pos0, int rows, int window, int ring_cap, int heads, int kv, int hd, int kv_dim,
+    float scale, int splits, void *stream)
+{
+    if (rows <= 0 || heads <= 0 || hd <= 0) return (int)cudaSuccess;
+    if (d_q == nullptr || d_k == nullptr || d_v == nullptr || d_out == nullptr || d_partial == nullptr)
+        return (int)cudaErrorInvalidValue;
+    // 每 block 2 warp 各管最多 8 个 query head；heads/kv 可小于 8（如草稿的 4），
+    // 尾部无效头只参与同步与 staging、不写回。
+    if (hd != 128 || kv <= 0 || heads % kv != 0) return (int)cudaErrorInvalidValue;
+    if (kv_dim != kv * hd) return (int)cudaErrorInvalidValue;
+    if (splits < 1) splits = 1;
+    const int tiles_per_kv = (heads / kv + 7) / 8;
+    const int pairs = (tiles_per_kv + 1) / 2;
+    dim3 grid((unsigned)(kv * pairs), (unsigned)splits, (unsigned)rows);
+    attn_block_flash_pair_kernel<128><<<grid, 64, 0, (cudaStream_t)stream>>>(
+        d_q, d_k, d_v, d_partial, pos0, rows, window, ring_cap, heads, kv, scale);
+    int rc = (int)cudaGetLastError();
+    if (rc != (int)cudaSuccess) return rc;
+    attn_block_merge_kernel<<<dim3((unsigned)heads, (unsigned)rows), 128, 0, (cudaStream_t)stream>>>(
+        d_partial, d_out, heads, hd, splits);
+    return (int)cudaGetLastError();
+}
+#else
+extern "C" int wk_launch_attn_block_flash(
+    const float *d_q, const float *d_k, const float *d_v, float *d_out, float *d_partial,
+    int pos0, int rows, int window, int ring_cap, int heads, int kv, int hd, int kv_dim,
+    float scale, int splits, void *stream)
+{
+    (void)d_q; (void)d_k; (void)d_v; (void)d_out; (void)d_partial;
+    (void)pos0; (void)rows; (void)window; (void)ring_cap; (void)heads; (void)kv; (void)hd;
+    (void)kv_dim; (void)scale; (void)splits; (void)stream;
+    return (int)cudaErrorNotSupported;
+}
+extern "C" int wk_launch_attn_flash_full(
+    const float *d_q, const float *d_gate, const float *d_kcache, const float *d_vcache,
+    float *d_gout, float *d_partial, int pos0, int rows, int window,
+    int heads, int kv, int hd, int kv_dim, float scale, int splits, void *stream)
+{
+    (void)d_q; (void)d_gate; (void)d_kcache; (void)d_vcache; (void)d_gout; (void)d_partial;
+    (void)pos0; (void)rows; (void)window; (void)heads; (void)kv; (void)hd; (void)kv_dim;
+    (void)scale; (void)splits; (void)stream;
+    return (int)cudaErrorNotSupported;
+}
 #endif
 
 extern "C" int ht_indexed_causal(const float *q, const float *gate, const float *k, const float *v,
