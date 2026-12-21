@@ -3854,7 +3854,7 @@ test "多行验证卷积逐行写快照并与单行结果一致" {
     const hist = try g.upload(std.mem.asBytes(&history));
     const before = try g.alloc(span * width * (rows - 1));
     g.recording = true;
-    try g.dilatedConvVerify(x, hist, before, null, w.ptr, width, taps, dil, rows, true);
+    try g.dilatedConvVerify(x, hist, before, null, w.ptr[0 .. width * taps], width, taps, dil, rows, true);
     g.recording = false;
     var values: [rows * width]f32 = undefined;
     var snaps: [(rows - 1) * span * width]f32 = undefined;
@@ -4605,9 +4605,9 @@ test "Q6_K SoA 三到五词元投影与逐词元结果一致" {
     }
     for ([_]usize{ 3, 5 }) |n| {
         const out = try g.alloc(n * rows);
-        try check(wk_launch_q6k_soa_f32_tokens(@ptrCast(wdev.ptr), x.ptr, out.ptr, rows, cols, @ptrCast(q.ptr), n, g.stream));
+        try check(wk_launch_q6k_soa_f32_tokens(@ptrCast(wdev.ptr), x.ptr, out.ptr, rows, cols, @ptrCast(q.ptr), @intCast(n), g.stream));
         var got: [tokens * rows]f32 = undefined;
-        try g.get(std.mem.asBytes(got[0 .. n * rows]), out);
+        try g.get(std.mem.sliceAsBytes(got[0 .. n * rows]), out);
         for (0..n) |t| for (0..rows) |j| {
             try std.testing.expectEqual(@as(u32, @bitCast(ref[t][j])), @as(u32, @bitCast(got[t * rows + j])));
         };
