@@ -1,5 +1,7 @@
 # houtou
 
+> **本项目已停止开发（封版）。** houtou 的全部代码、文档与历史已迁移合入悟空（`wukong`）项目，作为单一 `wukong` 可执行文件的调推一体引擎；后续开发、问题修复与发布均在 wukong 仓库进行。本仓库仅保留作历史参考，不再接受新功能或修复。
+
 houtou 支持 Qwen3、Qwen3.5、Qwen4、DeepSeek-V4.1-Flash（`deepseek41`，含超连接、压缩稀疏注意力、Engram 与 MoE）和 Inkling 2 Mini 的 GGUF 推理，提供 CPU 和 CUDA 后端。对话与 HTTP 接口的运行示例见 [对话 API 文档](docs/chat-api.md)。
 
 DeepSeek-V4.1-Flash 引擎位于 `src/engines/deepseek41.zig`：读取 `deepseek41.*` GGUF 元数据（兼容 Unsloth `ple.*`/Engram 布局与 ds4 的 `engram.*` 命名），支持 7 分片模型、每层超连接（mHC）、滑动窗口 + 压缩 KV + 两级索引器的稀疏注意力、Engram 词级注入（MXFP8/Q6_K 等表布局）、384 专家 sqrt-softplus 路由 MoE 与共享专家；稠密投影走 `MatvecContext`（CPU/CUDA），路由专家走主机 mmap 计算。预填目前逐 token 前向；官方 Jinja 模板暂由 `chat/template.zig` 的 `renderDeepseek41` 简化渲染纯文本对话（工具调用/多模态模板特性返回不支持）。
